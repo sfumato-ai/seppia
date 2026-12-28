@@ -31,8 +31,6 @@ namespace ctrl = seppia::kernels::control;
 namespace dense = seppia::kernels::dense;
 namespace head = seppia::kernels::head;
 
-constexpr std::size_t k_wide_align_bytes = 256;
-
 int pick_host_width(int draft_count, int rem_ctx, std::span<const int> verify_widths) noexcept {
     if (draft_count <= 0 || rem_ctx < 2 || verify_widths.empty()) return 1;
     const int want = std::min(draft_count + 1, rem_ctx);
@@ -80,6 +78,8 @@ void layout_dflash_tree(Bump& b, DFlashTreeRuntime& dt) {
     dt.out_dev = b.alloc<DFlashTreeOut>(1);
 }
 
+}  // namespace
+
 void layout_wide_buffers_ctx(nn::Ctx& c, int max_t, std::size_t scratch_bytes, bool is_sealed,
                              WideVerifyRuntime& w) {
     const ArchParams& arch = w.arch;
@@ -113,6 +113,8 @@ void layout_wide_buffers_ctx(nn::Ctx& c, int max_t, std::size_t scratch_bytes, b
     w.scratch_base = c.alloc_ws(scratch_bytes).data;
     w.scratch_bytes = scratch_bytes;
 }
+
+namespace {
 
 void compact_tree_taps(uint16_t* taps_dev, std::span<const uint8_t> path, int path_len, int hidden,
                        Stream s) {
@@ -159,9 +161,9 @@ void Model::emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& b
                                       int32_t* argmax_dst, bool is_forced,
                                       MappedControlBlock* dev_blk) {
     const DecodeOut& out = scratch_->out(m);
-    if (pruned_unembed_.ready && !is_forced) {
+    if (pruned_head_.ready && !is_forced) {
         nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-        const auto ph = pruned_unembed_.handle();
+        const auto ph = pruned_head_.handle();
         make_lm_head().topk(
             hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
             nn::HeadTopkArgs{
@@ -238,10 +240,10 @@ void Model::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
                         static_cast<seppia::models::inkling2::kernels::TreeAcceptRecord*>(tree_spec_.record_dev_ptr()),
                         cs);
                 } else {
-                    if (pruned_unembed_.ready) {
+                    if (pruned_head_.ready) {
                         nn::Ctx hc =
                             nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs, {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-                        const auto ph = pruned_unembed_.handle();
+                        const auto ph = pruned_head_.handle();
                         make_lm_head().topk(
                             hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), bm, arch_.hidden},
                             nn::HeadTopkArgs{
@@ -325,7 +327,7 @@ void Model::verify_dflash_tree_round(const seppia::kernels::TreeSpec* tree_spec_
                                      std::array<uint8_t, 8>& round_path) {
     ensure_dflash_tree(s);
     constexpr int k_m = k_inkling2_max_tree_nodes;
-    const bool use_pruned = pruned_unembed_.ready;
+    const bool use_pruned = pruned_head_.ready;
     const bool copy_in_graph = is_greedy && dflash_tree_.host_pinned;
     if (dflash_tree_.bound_tree_spec != nullptr && dflash_tree_.bound_tree_spec != tree_spec_dev) {
         step_graphs_.trim_where(
@@ -391,74 +393,6 @@ std::size_t Model::measure_wide_scratch(int max_t, const WideVerifyRuntime& prob
     return math::align_up(m.total_bytes(), k_wide_align_bytes);
 }
 
-bool init_wide_verify_runtime(
-    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
-    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
-    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables) {
-    if (wide.initialized) return wide.max_tokens > 0;
-    const spec::WideVerifyPlan plan{
-        .chunk_cap = chunk_cap,
-        .vram_floor_bytes = vram_floor_bytes,
-        .headroom_bytes = 0,
-        .align_bytes = k_wide_align_bytes,
-        .oom_note_detail = "inkling2: insufficient free VRAM for wide suffix verify buffers",
-    };
-
-    WideVerifyRuntime next{};
-    next.arch = wide.arch;
-    next.is_sealed = is_sealed;
-    cuda::DeviceBuffer next_buf;
-    std::size_t chosen_sc_bytes = 0;
-
-    const int chosen = spec::init_wide_verify(
-        plan, s, next_buf,
-        [&](nn::Ctx& c, int cand) {
-            WideVerifyRuntime probe{};
-            probe.arch = wide.arch;
-            probe.is_sealed = is_sealed;
-            chosen_sc_bytes = measure_scratch(cand, probe);
-            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, probe);
-        },
-        [&](int cand, nn::Ctx& c) {
-            next = WideVerifyRuntime{};
-            next.arch = wide.arch;
-            next.is_sealed = is_sealed;
-            next.max_tokens = cand;
-            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, next);
-            if (next.arch.is_prod()) {
-                SEPPIA_CHECK(
-                    static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
-                                             reinterpret_cast<const std::byte*>(next.hist_k_base)) >=
-                        static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
-                    "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
-            }
-            bind_block_tables(next, s);
-            const std::size_t host_bytes =
-                math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
-            auto pin = cuda::try_pin(host_bytes);
-            if (!pin) {
-                perf::state().note("unpinned_host",
-                                   "inkling2: wide verify host results fell back to pageable");
-            }
-            next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
-            next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
-            next.initialized = true;
-        });
-
-    if (chosen <= 0) {
-        const ArchParams keep_arch = wide.arch;
-        wide = {};
-        wide.arch = keep_arch;
-        wide.initialized = true;
-        wide.is_sealed = is_sealed;
-        return false;
-    }
-
-    next.dev_buf = std::move(next_buf);
-    wide = std::move(next);
-    return true;
-}
-
 bool Model::ensure_wide_verify(Stream s) {
     wide_.arch = arch_;
     const int chunk_cap =
@@ -504,7 +438,7 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
                    &wide_.tables, &wide_, taps_ptr, xf_ptr);
 
     const bool constrain_active = (constraint != nullptr && constraint->is_active());
-    const bool fast_greedy = is_greedy && !constrain_active && pruned_unembed_.ready;
+    const bool fast_greedy = is_greedy && !constrain_active && pruned_head_.ready;
     const bool fast_topk = !is_greedy && !constrain_active && use_pruned_topk;
     const uint64_t rng_start = rng.counter;
     const int c_mark = constrain_active ? constraint->checkpoint() : 0;
@@ -515,7 +449,7 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
     if (fast_greedy || fast_topk) {
         head::SamplingParams sp_topk = sp;
         sp_topk.softcap = 0.0f;
-        const auto ph = pruned_unembed_.handle();
+        const auto ph = pruned_head_.handle();
         for (int off = 0; off < m; off += 8) {
             const int slice_m = std::min(8, m - off);
             const auto* const xf_slice = reinterpret_cast<const __nv_bfloat16*>(
@@ -810,7 +744,7 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
         auto vals = c.alloc<float>(width, sp.top_k);
         topk_ids_dev = ids.data;
         topk_vals_dev = vals.data;
-        const auto ph = pruned_unembed_.handle();
+        const auto ph = pruned_head_.handle();
         make_lm_head().topk(
             c, {reinterpret_cast<const __nv_bfloat16*>(scratch_->out(width).xf), width, arch_.hidden},
             nn::HeadTopkArgs{
@@ -870,7 +804,7 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
         if (m > 1) save_verify_state(*state_, scratch_->backup, scratch_->pos_dev, m, arch_, s);
 
         const bool want_pruned_greedy =
-            greedy && !forced && !has_modifiers && pruned_unembed_.ready;
+            greedy && !forced && !has_modifiers && pruned_head_.ready;
         const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
         auto run_eager_no_head = [&](int width) {
             const int slot = width_slot(width);
@@ -882,7 +816,7 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
             run_eager_no_head(m);
             nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
               {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-            const auto ph = pruned_unembed_.handle();
+            const auto ph = pruned_head_.handle();
             make_lm_head().topk(
                 hc, {reinterpret_cast<const __nv_bfloat16*>(scratch_->out(m).xf), m, arch_.hidden},
                 nn::HeadTopkArgs{
@@ -999,7 +933,7 @@ class Inkling2Verify final : public spec::VerifyModel {
         forced_ = forced;
         greedy_ = greedy;
         has_modifiers_ = has_modifiers;
-        supports_pruned_topk_ = !greedy && !forced && !has_modifiers && m_.pruned_unembed_.ready &&
+        supports_pruned_topk_ = !greedy && !forced && !has_modifiers && m_.pruned_head_.ready &&
                                 sp.top_k >= 1 && sp.top_k <= topk_limit;
         can_wide_verify_ =
             !forced && !has_modifiers && m_.has_width(8) && (m_.scratch_->max_prefill_chunk >= 16);
@@ -1073,7 +1007,7 @@ class Inkling2Verify final : public spec::VerifyModel {
         int verified_m = req.m;
         int acc = 0;
 
-        if (req.is_wide) {
+        if (req.path == spec::VerifyPath::wide) {
             int32_t next_tok = 0;
             m_.verify_wide_round(req.tokens, req.pos, req.record_taps, greedy_,
                                  supports_pruned_topk_, req.sampling, rng,
@@ -1087,7 +1021,7 @@ class Inkling2Verify final : public spec::VerifyModel {
             out.emitted_filled = true;
             out.verified_rows = static_cast<int>(req.tokens.size());
             out.taps_dev = req.record_taps ? m_.wide_.taps_dev : nullptr;
-        } else if (req.is_tree) {
+        } else if (spec::is_tree_path(req.path)) {
             const int32_t anchor_in[1] = {req.tokens[0]};
             ctrl::set_step_inputs(anchor_in, 1, req.pos, m_.scratch_->token_dev,
                                   m_.scratch_->pos_dev, stream_);
@@ -1116,7 +1050,8 @@ class Inkling2Verify final : public spec::VerifyModel {
             const int32_t anchor_in[1] = {req.tokens[0]};
             ctrl::set_step_inputs(anchor_in, 1, req.pos, m_.scratch_->token_dev,
                                   m_.scratch_->pos_dev, stream_);
-            if (req.is_forced) {
+            const bool is_forced = (req.path == spec::VerifyPath::forced);
+            if (is_forced) {
                 for (int i = 0; i < 8; ++i) {
                     const std::size_t idx = static_cast<std::size_t>(req.generated_tokens + i);
                     host_blk_->forced_window[i] =
@@ -1125,7 +1060,7 @@ class Inkling2Verify final : public spec::VerifyModel {
             }
 
             const bool can_switch = req.is_device_overlap ||
-                                    (req.is_forced && use_greedy_switch_ &&
+                                    (is_forced && use_greedy_switch_ &&
                                      rem_ctx >= max_verify_w_ && prop.host_count < 0);
             const bool crossing_tree_edge =
                 use_device_overlap_ && !drafter.native_tree_enabled_at(req.pos) &&
@@ -1179,7 +1114,7 @@ class Inkling2Verify final : public spec::VerifyModel {
                 const bool use_linear_pruned_topk =
                     supports_pruned_topk_ &&
                     (prop.mode != draft::Mode::distribution || prop.sparse_ids_dev != nullptr);
-                m_.verify_linear_round(rem_ctx, can_switch, greedy_, req.is_forced,
+                m_.verify_linear_round(rem_ctx, can_switch, greedy_, is_forced,
                                        req.has_modifiers, use_linear_pruned_topk,
                                        req.generated_tokens, req.forced_tokens, widths_, prop,
                                        req.sampling, sp_topk, rng, host_blk_, dev_blk_, stream_,
@@ -1203,13 +1138,15 @@ class Inkling2Verify final : public spec::VerifyModel {
             path[static_cast<std::size_t>(k)] =
                 static_cast<uint8_t>(sc.tree_commit.path[static_cast<std::size_t>(k)]);
         }
+        const bool is_wide = (sc.path == spec::VerifyPath::wide);
+        const bool is_tree = spec::is_tree_path(sc.path);
         uint16_t* const taps_m =
             sc.record_taps
-                ? (sc.is_wide ? m_.wide_.taps_dev : m_.scratch_->out(sc.verified_rows).taps)
+                ? (is_wide ? m_.wide_.taps_dev : m_.scratch_->out(sc.verified_rows).taps)
                 : nullptr;
-        if (sc.is_wide) {
+        if (is_wide) {
             m_.commit_wide_state(sc.round_pos, sc.verified_rows, sc.keep_rows, stream_);
-        } else if (sc.is_tree) {
+        } else if (is_tree) {
             const float* hist[4]{};
             hist_ptrs_for(m_.scratch_->out(sc.verified_rows), hist);
             if (last_is_dflash_tree_) {
@@ -1242,7 +1179,7 @@ class Inkling2Verify final : public spec::VerifyModel {
                     drafter_.finish_overlapped(acc_span, keep_acc + 1, stream_);
                 } else {
                     const int32_t* dev_acc = stage_verified_tokens(
-                        host_blk_, dev_blk_, sc.is_wide, sc.committed_tokens, keep_acc);
+                        host_blk_, dev_blk_, is_wide, sc.committed_tokens, keep_acc);
                     drafter_.finish_round(acc_span, dev_acc, taps_m, sc.round_pos + 1, stream_);
                 }
             } else {
@@ -1330,9 +1267,9 @@ SpecStats Model::run_spec_decode(
     Inkling2Verify vm(*this, drafter, static_cast<MappedControlBlock*>(chain_host_.data()),
                       static_cast<MappedControlBlock*>(chain_host_.device_ptr()), s, widths,
                       max_verify_w);
-    return spec::Verify::run(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, active_sink,
-                             &draft_host_io_);
+    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, active_sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::inkling2

@@ -379,7 +379,7 @@ const std::byte* ExpertTier::stage_nvme_expert(const PlaneRuntime& pr, int exper
     return stage_base + lead;
 }
 
-ExpertTier::PlaneSourceKind ExpertTier::select_promote_source(const LayerRuntime& lr,
+ExpertTier::PlaneSourceKind ExpertTier::pick_promote_source(const LayerRuntime& lr,
                                                               const PlaneRuntime& pr,
                                                               int expert_id) const noexcept {
     if (expert_id < 0 || expert_id >= lr.experts || pr.stride_bytes == 0) {
@@ -703,14 +703,15 @@ void ExpertTier::fetch_peer_expert_to_slot(std::size_t layer_index, int plane_in
     copy_done_ev_.wait(compute_stream);
 }
 
-bool ExpertTier::begin_async_swap(const ExpertSwapJob& job, Stream compute_stream) {
+// dead-wiring-ok: renamed existing public tier API exercised by tests
+bool ExpertTier::start_async_swap(const ExpertSwapJob& job, Stream compute_stream) {
     if (job.layer < 0 || static_cast<std::size_t>(job.layer) >= layers_.size()) return false;
     const LayerRuntime& lr = layers_[static_cast<std::size_t>(job.layer)];
     if (job.plane < 0 || job.plane >= lr.plane_count) return false;
     if (job.promote_expert < 0 || job.promote_expert >= lr.experts) return false;
     if (job.dst_slot < 0 || job.dst_slot >= lr.fetch_scratch_slots + lr.live_lru_slots) return false;
     cuda::DeviceGuard guard(primary_device_id_);
-    if (!schedule_.try_begin_swap()) return false;
+    if (!schedule_.try_start_swap()) return false;
     try {
         compute_done_ev_.record(compute_stream);
         compute_done_ev_.wait(copy_stream_.get());
@@ -746,7 +747,7 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
                          "ExpertTier::step_async_swap: plane missing swap staging buffer");
             const std::size_t expert_off =
                 static_cast<std::size_t>(job.promote_expert) * pr.stride_bytes;
-            const PlaneSourceKind src_kind = select_promote_source(lr, pr, job.promote_expert);
+            const PlaneSourceKind src_kind = pick_promote_source(lr, pr, job.promote_expert);
             SEPPIA_CHECK(src_kind != PlaneSourceKind::none,
                          "ExpertTier::step_async_swap: no backing source for promote_expert");
             switch (src_kind) {
@@ -842,7 +843,7 @@ void ExpertTier::sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream c
 LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream compute_stream) {
     LentVmmBatch batch{};
     if (max_detach_bytes == 0 || layers_.empty()) return batch;
-    if (!schedule_.begin_vmm_reclaim()) return batch;
+    if (!schedule_.start_vmm_reclaim()) return batch;
 
     struct ReclaimScope {
         ExpertTierSchedule* p = nullptr;

@@ -161,7 +161,7 @@ void test_layer_streamer_unwind(const GpuContext& ctx) {
 
         bool caught = false;
         try {
-            auto lease = streamer.begin_prologue_and_layer0(st, stage, 0, k_slot_bytes, k_slot_bytes,
+            auto lease = streamer.start_prologue_and_layer0(st, stage, 0, k_slot_bytes, k_slot_bytes,
                                                             k_slot_bytes, 2, ctx.stream.get());
             SEPPIA_TEST_CHECK(static_cast<bool>(lease));
             throw std::runtime_error("streamer_unwind");

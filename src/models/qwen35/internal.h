@@ -205,21 +205,10 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
                                           std::size_t l2_bytes, kernels::gdn::HeadMap head_map,
                                           int active_slots = 1,
                                           bool l2_persist_enabled = true) noexcept {
-    kernels::gdn::Shape shape{
-        .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
-        .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
-        .head_dim = model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim,
-        .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
-        .rms_eps = model.rms_norm_eps,
-        .head_map = head_map,
-        .gate_act = kernels::gdn::GateAct::silu,
-    };
-    const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
-    const std::size_t per_slot_bytes =
-        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
-    shape.persist_state_l2 =
-        l2_persist_enabled && l2_bytes > 0 && slots_u * per_slot_bytes * 10u <= l2_bytes * 9u;
-    return shape;
+    return kernels::gdn::make_shape(model.gdn_k_heads, model.gdn_v_heads, model.gdn_head_dim,
+                                    model.gdn_conv_k, model.rms_norm_eps, num_gdn_layers, l2_bytes,
+                                    head_map, kernels::gdn::GateAct::silu, active_slots,
+                                    l2_persist_enabled);
 }
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
@@ -402,8 +391,6 @@ class Model final : public models::Model {
     void flush_pending_gdn_if_needed(Stream stream);
     spec::GqaCommitTarget gqa_commit_target() const noexcept;
     BatchResult step_solo_linear_t1(const BatchRequest& req);
-    void arm_batch_gdn_commits(const spec::BatchStepPlan& plan, const BatchResult& result,
-                               int next_gdn_bank, Stream stream);
     spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
     void reset_spec_session_state(draft::Drafter* d) noexcept;
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req,
@@ -525,7 +512,7 @@ class Model final : public models::Model {
     cuda::PinnedHost spec_io_pinned_;
     kernels::TreeSpec* host_batch_trees_ = nullptr;
     int32_t* host_page_updates_ = nullptr;
-    spec::DraftHostIo spec_host_io_{};
+    spec::DraftHostIo draft_host_io_{};
     std::vector<uint32_t> host_spec_bitmask_;
     std::array<int64_t, k_max_total_slots> rope_pos_delta_{};
     int32_t solo_linear_token_ = 0;
@@ -556,7 +543,7 @@ class Model final : public models::Model {
     std::array<Stream, 1> aux_sync_streams_{nullptr};
 
     cuda::DmaBatch dma_batch_;
-    SpillMoe::PrefillGuard* active_spill_prefill_ = nullptr;
+    SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
     int pending_spill_settle_rows_ = 0;
     l2::Persist l2_persist_;
 

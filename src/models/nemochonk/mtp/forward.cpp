@@ -351,7 +351,7 @@ class MtpBackend final : public spec::MtpBackend {
         return spec;
     }
 
-    uint64_t select_graph_flags(int steps, bool stochastic, int max_end_cell,
+    uint64_t pick_graph_flags(int steps, bool stochastic, int max_end_cell,
                                 int& out_draft_vocab, uint8_t& out_extra_bucket) {
         const bool sparse = weights->has_indexer && (max_end_cell > rt.config().indexer_budget);
         const uint8_t h_bucket = sparse ? pick_dsa_horizon_bucket(max_end_cell, max_ctx) : 0;
@@ -401,114 +401,33 @@ class MtpBackend final : public spec::MtpBackend {
                           nn::Tensor<const __nv_bfloat16> h_final, bool stochastic,
                           bool use_pruned_argmax, const weights::Dense* lm_head_override,
                           int pruned_vocab_limit, bool batch_mode) const {
-        const ModelConfig& m = rt.config();
-        const ArchConfig& arch = rt.arch();
         const weights::Dense& head_w =
             lm_head_override != nullptr ? *lm_head_override : rt.weights().lm_head;
-        const int head_vocab = head_w.rows;
-        const int top_k =
-            stochastic ? std::min(seppia::kernels::head::k_max_sparse_topk, head_vocab) : 1;
-
-        auto hsc = c.scope();
-        auto cand_ids = c.alloc<int32_t>(exec_slots, top_k);
-        auto cand_vals = stochastic ? c.alloc<float>(exec_slots, top_k) : nn::Tensor<float>{};
-
-        auto emit_commit = [&] {
-            if (c.is_measuring()) return;
-            if (batch_mode) {
-                spec::MtpBatchParams* bp = drafter_->batch_staging().device_params();
-                if (stochastic) {
-                    seppia::kernels::control::mtp_sample_batch_step_tokens(
-                        cand_ids.data, cand_vals.data, exec_slots, top_k, bp->in.temperature,
-                        bp->in.top_k, bp->in.top_p, bp->in.seed, step_idx,
-                        spec::MtpBatchStaging::k_max_steps, bp->out.draft_tokens, c.stream);
-                } else {
-                    seppia::kernels::control::mtp_scatter_draft_step_tokens(
-                        cand_ids.data, exec_slots, spec::MtpBatchStaging::k_max_steps, step_idx,
-                        bp->out.draft_tokens, c.stream);
-                }
-            } else if (stochastic) {
-                seppia::kernels::control::mtp_sample_batch_step_tokens(
-                    cand_ids.data, cand_vals.data, 1, top_k, &dev_solo_sampling->temperature,
-                    &dev_solo_sampling->top_k, &dev_solo_sampling->top_p,
-                    &dev_solo_sampling->seed, step_idx, spec::k_mtp_staging_max_steps,
-                    dev_prop_tokens, c.stream);
-            } else {
-                CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens + step_idx, cand_ids.data,
-                                           sizeof(int32_t), cudaMemcpyDeviceToDevice, c.stream));
-            }
-        };
-
-        if (!stochastic && use_pruned_argmax && rt.pruned_head().ready &&
-            lm_head_override == nullptr && exec_slots <= seppia::kernels::head::pruned::k_max_batch_rows) {
-            if (!c.is_measuring()) {
-                int32_t* direct_out = batch_mode ? cand_ids.data : (dev_prop_tokens + step_idx);
-                rt.pruned_head().argmax_rows(h_final.data, exec_slots, direct_out, c.stream,
-                                             nullptr, arch.softmax_tanh_gating, nullptr,
-                                             pruned_vocab_limit);
-                if (batch_mode) emit_commit();
-            }
-            return;
-        }
-
-        if (seppia::kernels::dense::supports_gemv_topk(head_w, exec_slots, top_k)) {
-            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(head_vocab);
-            auto stage_vals = c.alloc<float>(exec_slots, n_blocks * top_k);
-            auto stage_ids = c.alloc<int32_t>(exec_slots, n_blocks * top_k);
-            auto out_val =
-                (cand_vals.data == nullptr) ? c.alloc<float>(exec_slots, 1) : nn::Tensor<float>{};
-            if (!c.is_measuring()) {
-                seppia::kernels::dense::gemv_topk(h_final.data, exec_slots, m.hidden, head_w, head_vocab,
-                                          top_k, stage_vals.data, stage_ids.data, rt.facts(),
-                                          rt.paths(), c.stream);
-                seppia::kernels::head::topk_merge(stage_vals.data, stage_ids.data, exec_slots, n_blocks,
-                                          top_k, 1.0f, arch.softmax_tanh_gating, cand_ids.data,
-                                          cand_vals.data ? cand_vals.data : out_val.data, c.stream,
-                                          head_w.row_map);
-                emit_commit();
-            }
-            return;
-        }
-
-        if (seppia::kernels::head::supports_q6k_lm_head_topk(head_w, exec_slots, top_k)) {
-            const int n_blocks = seppia::kernels::head::q6k_topk_blocks(head_vocab);
-            const int n_q8_blocks = m.hidden >> 5;
-            auto q8_qs = c.alloc<int32_t>(exec_slots, n_q8_blocks * 8);
-            auto q8_d = c.alloc<float>(exec_slots, n_q8_blocks);
-            auto stage_vals = c.alloc<float>(exec_slots, n_blocks * top_k);
-            auto stage_ids = c.alloc<int32_t>(exec_slots, n_blocks * top_k);
-            auto out_val =
-                (cand_vals.data == nullptr) ? c.alloc<float>(exec_slots, 1) : nn::Tensor<float>{};
-            if (!c.is_measuring()) {
-                seppia::kernels::head::q6k_lm_head_topk(h_final.data, exec_slots, m.hidden, head_w,
-                                                head_vocab, top_k, q8_qs.data, q8_d.data,
-                                                stage_vals.data, stage_ids.data, c.stream);
-                seppia::kernels::head::topk_merge(stage_vals.data, stage_ids.data, exec_slots, n_blocks,
-                                          top_k, 1.0f, arch.softmax_tanh_gating, cand_ids.data,
-                                          cand_vals.data ? cand_vals.data : out_val.data, c.stream,
-                                          head_w.row_map);
-                emit_commit();
-            }
-            return;
-        }
-
-        const int stride =
-            static_cast<int>(math::align_up(static_cast<std::size_t>(head_vocab), 4u));
-        auto step_logits = c.alloc<float>(exec_slots, stride);
-        nn::Tensor<float> lout{step_logits.data, exec_slots, head_vocab};
-        rt.make_lm_head(lm_head_override).forward(c, h_final, lout);
-        auto stage_vals = c.alloc<float>(exec_slots, seppia::kernels::head::k_topk_chunks * top_k);
-        auto stage_ids = c.alloc<int32_t>(exec_slots, seppia::kernels::head::k_topk_chunks * top_k);
-        auto out_val =
-            (cand_vals.data == nullptr) ? c.alloc<float>(exec_slots, 1) : nn::Tensor<float>{};
-        if (!c.is_measuring()) {
-            seppia::kernels::head::topk_candidates(step_logits.data, exec_slots, head_vocab, stride, top_k,
-                                           1.0f, 0.0f, stage_vals.data, stage_ids.data,
-                                           cand_ids.data,
-                                           cand_vals.data ? cand_vals.data : out_val.data, c.stream,
-                                           head_w.row_map);
-            emit_commit();
-        }
+        spec::emit_mtp_head(
+            c, spec::MtpHeadArgs{
+                   .rows = exec_slots,
+                   .hidden = rt.config().hidden,
+                   .step_idx = step_idx,
+                   .draft_vocab = head_w.rows,
+                   .max_sparse_k = seppia::kernels::head::k_max_sparse_topk,
+                   .pruned_vocab_limit = pruned_vocab_limit,
+                   .softcap = rt.arch().softmax_tanh_gating,
+                   .stochastic = stochastic,
+                   .batched = batch_mode,
+                   .allow_pruned_argmax = use_pruned_argmax && lm_head_override == nullptr,
+                   .allow_pruned_topk = false,
+                   .final_h = h_final,
+                   .lm_head = head_w,
+                   .facts = &rt.facts(),
+                   .paths = &rt.paths(),
+                   .pruned = lm_head_override == nullptr ? &rt.pruned_head() : nullptr,
+                   .solo_tokens_dev = dev_prop_tokens,
+                   .solo_temp_dev = &dev_solo_sampling->temperature,
+                   .solo_top_k_dev = &dev_solo_sampling->top_k,
+                   .solo_top_p_dev = &dev_solo_sampling->top_p,
+                   .solo_seed_dev = &dev_solo_sampling->seed,
+                   .drafter = drafter_,
+               });
     }
 
     void emit_layer_body(nn::Ctx& c, int rows, int bucket_slots, int step_idx,
@@ -977,7 +896,7 @@ class MtpBackend final : public spec::MtpBackend {
 
     spec::MtpGraphPlan plan_graph(int steps, bool stochastic, int max_end_cell) override {
         spec::MtpGraphPlan plan{};
-        plan.flags = select_graph_flags(steps, stochastic, max_end_cell, plan.draft_vocab,
+        plan.flags = pick_graph_flags(steps, stochastic, max_end_cell, plan.draft_vocab,
                                         plan.extra_bucket);
         return plan;
     }

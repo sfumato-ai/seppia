@@ -125,10 +125,10 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                  "muse_glimmer::step_batch: bucket dimensions out of range");
 
     const bool any_draft = record_batch_pages(slots_, req);
-    const bool has_pruned = pruned_unembed_.ready && plan.exec_rows <= k_max_step_rows;
+    const bool has_pruned = pruned_head_.ready && plan.exec_rows <= k_max_step_rows;
     const bool has_s8tc_q6k = seppia::kernels::dense::supports_s8tc_q6k_topk(lm_head_, plan.exec_rows, 1);
     const models::SamplerGraphKey sk =
-        sampler_.select_graph_key(plan.effective_req, has_pruned, has_s8tc_q6k);
+        sampler_.pick_graph_key(plan.effective_req, has_pruned, has_s8tc_q6k);
     const nn::HeadSamplePath head_path = sk.head_path;
     const int head_top_k =
         head_path == nn::HeadSamplePath::dense_logits ? 0
@@ -183,7 +183,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         .top_k = std::max(1, head_top_k),
         .slots_dev = sampler_.slot_inputs_dev(),
         .capture_slots = plan.capture_slots,
-        .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+        .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
         .logits_dev = dev_batch_logits_,
         .solo_ids_out = head_top_k > 1 ? dev_topk_ids_ : dev_argmax_,
         .solo_vals_out = head_top_k > 1 ? dev_topk_vals_ : nullptr,

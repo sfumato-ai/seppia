@@ -822,7 +822,7 @@ void Model::measure_and_alloc_decode_scratch() {
                     .top_k = top_k,
                     .slots_dev = paged ? measure_slots : nullptr,
                     .capture_slots = paged ? cap_slots : 0,
-                    .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+                    .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
                     .logits_dev = dev_logits_,
                     .solo_ids_out = top_k > 1 ? dev_topk_ids_ : dev_argmax_,
                     .solo_vals_out = top_k > 1 ? dev_topk_vals_ : nullptr,
@@ -834,10 +834,10 @@ void Model::measure_and_alloc_decode_scratch() {
                 peak = std::max(peak, m.total_bytes());
             };
             const nn::HeadSamplePath base_path =
-                (!paged && r > k_max_decode_m && pruned_unembed_.ready) ? nn::HeadSamplePath::pruned_argmax
+                (!paged && r > k_max_decode_m && pruned_head_.ready) ? nn::HeadSamplePath::pruned_argmax
                                                                         : nn::HeadSamplePath::dense_logits;
             measure_path(base_path, 1);
-            if (pruned_unembed_.ready && (r == k_max_step_rows || r == seppia::kernels::head::pruned::k_max_batch_rows)) {
+            if (pruned_head_.ready && (r == k_max_step_rows || r == seppia::kernels::head::pruned::k_max_batch_rows)) {
                 measure_path(nn::HeadSamplePath::pruned_topk, k_graph_top_k);
             }
             if (seppia::kernels::dense::supports_s8tc_q6k_topk(lm_head_, r, k_graph_top_k) &&
@@ -1019,7 +1019,7 @@ void Model::run_greedy_step1() {
 
     const int32_t* const bt = slot0_block_table();
     const nn::HeadSamplePath head_path =
-        pruned_unembed_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
+        pruned_head_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
     const uint8_t flags =
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
@@ -1028,7 +1028,7 @@ void Model::run_greedy_step1() {
     const LmHeadEmitArgs head_args{
         .path = head_path,
         .top_k = 1,
-        .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+        .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
         .logits_dev = dev_logits_,
         .solo_ids_out = dev_argmax_,
     };
@@ -1265,7 +1265,7 @@ void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_ho
 void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                               std::span<const int> verify_row_buckets,
                               std::size_t vram_floor_bytes) {
-    const bool fast = pruned_unembed_.ready;
+    const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
         drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
@@ -1313,7 +1313,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 const LmHeadEmitArgs head_args{
                     .path = head_path,
                     .top_k = 1,
-                    .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+                    .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
                     .logits_dev = dev_logits_,
                     .solo_ids_out = dev_argmax_,
                 };

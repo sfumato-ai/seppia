@@ -258,7 +258,7 @@ std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_sr
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb_src, rgb_bytes, cudaMemcpyHostToDevice,
                                        c.stream));
-            const auto pro_lease = streamer->begin_prologue_and_layer0(
+            const auto pro_lease = streamer->start_prologue_and_layer0(
                 w.storage, stage, w.layout.tower.prologue_off, w.layout.tower.prologue_bytes,
                 w.layout.tower.layers_off, w.layout.tower.layer_stride_bytes, vk::k_layers,
                 c.stream);

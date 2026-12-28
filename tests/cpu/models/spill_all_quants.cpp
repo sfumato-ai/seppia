@@ -2262,35 +2262,35 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
 #if defined(__x86_64__) || defined(_M_X64)
     const auto f_alder = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base, 0}, 0x6ULL, {1u, k_avx2_ebx, 0u, 0u}, {1u << 4, 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_alder), CpuMoeIsa::avx2_vnni);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_alder), CpuMoeIsa::avx2_vnni);
 
     const auto f_zmm_off = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base, 0}, 0x6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
         {(1u << 4) | (1u << 5), 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_zmm_off), CpuMoeIsa::avx2_vnni);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_zmm_off), CpuMoeIsa::avx2_vnni);
 
     const auto f_zen3 = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base, 0}, 0x6ULL, {0u, k_avx2_ebx, 0u, 0u}, {0xFFFFFFFFu, 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_zen3), CpuMoeIsa::avx2);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_zen3), CpuMoeIsa::avx2);
 
     const auto f_icelake = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base, 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u}, {0u, 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_icelake), CpuMoeIsa::avx512_vnni);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_icelake), CpuMoeIsa::avx512_vnni);
 
     const auto f_spr = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base, 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
         {1u << 5, 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_spr), CpuMoeIsa::avx512_bf16);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_spr), CpuMoeIsa::avx512_bf16);
 
     const auto f_no_f16c = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base & ~(1u << 29), 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
         {(1u << 4) | (1u << 5), 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_no_f16c), CpuMoeIsa::scalar);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_no_f16c), CpuMoeIsa::scalar);
 
     const auto f_no_fma = os::detail::decode_cpu_features(
         7u, {0, 0, k_r1_base & ~(1u << 12), 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
         {(1u << 4) | (1u << 5), 0, 0, 0});
-    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_no_fma), CpuMoeIsa::scalar);
+    SEPPIA_TEST_EQ(pick_cpu_moe_isa(f_no_fma), CpuMoeIsa::scalar);
 #endif
 
     const os::CpuFeatures host_f = os::probe_cpu_features();

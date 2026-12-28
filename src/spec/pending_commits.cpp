@@ -150,4 +150,64 @@ std::optional<PendingBatchUpload> PendingCommits::take_batch(Stream stream) {
     };
 }
 
+void PendingCommits::arm_or_copy_batch_gdn(
+    const models::BatchRequest& req, const models::BatchResult& result, int capture_slots,
+    int max_rows, int next_gdn_bank, bool use_batch_tree, int max_tree_nodes,
+    std::span<float* const> conv_bank0, std::span<float* const> conv_bank1,
+    std::size_t conv_slot_stride_elems, std::size_t conv_copy_bytes, Stream stream) {
+    if (conv_bank0.empty()) return;
+    std::array<kernels::SlotInput, models::k_max_active_slots> p_slots{};
+    std::array<int32_t, models::k_max_active_slots> p_acc{};
+    std::array<kernels::SlotTreeCommit, models::k_max_active_slots> p_commits{};
+    bool any_accepted = false;
+    const int capped_slots = std::clamp(capture_slots, 0, models::k_max_active_slots);
+    for (int b = 0; b < capped_slots; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        if (b < req.active_slots) {
+            p_slots[bu] = req.slots[bu];
+            const int32_t acc = b < static_cast<int>(result.slot_accepted_tokens.size())
+                                    ? result.slot_accepted_tokens[bu]
+                                    : 0;
+            p_acc[bu] = acc;
+            if (use_batch_tree && b < static_cast<int>(result.slot_tree_commits.size())) {
+                p_commits[bu] = result.slot_tree_commits[bu];
+            } else {
+                kernels::SlotTreeCommit lin{};
+                lin.count = static_cast<decltype(lin.count)>(std::min(acc, max_tree_nodes));
+                for (int j = 0; j < static_cast<int>(lin.count); ++j) {
+                    lin.path[j] = static_cast<int8_t>(j);
+                }
+                p_commits[bu] = lin;
+            }
+            if (p_slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
+        } else {
+            p_slots[bu] = kernels::SlotInput{};
+            p_slots[bu].slot_id = -1;
+        }
+    }
+    if (any_accepted) {
+        const auto n = static_cast<std::size_t>(capped_slots);
+        arm_batch(next_gdn_bank, capped_slots, req.active_slots, use_batch_tree, max_rows,
+                  std::span<const kernels::SlotInput>(p_slots.data(), n),
+                  std::span<const int32_t>(p_acc.data(), n),
+                  use_batch_tree ? std::span<const kernels::SlotTreeCommit>(p_commits.data(), n)
+                                 : std::span<const kernels::SlotTreeCommit>{});
+        return;
+    }
+    if (next_gdn_bank == 1) {
+        const std::size_t n_layers = std::min(conv_bank0.size(), conv_bank1.size());
+        for (int b = 0; b < req.active_slots; ++b) {
+            const int32_t slot_id = req.slots[static_cast<std::size_t>(b)].slot_id;
+            if (slot_id < 0) continue;
+            const std::size_t off = static_cast<std::size_t>(slot_id) * conv_slot_stride_elems;
+            for (std::size_t g = 0; g < n_layers; ++g) {
+                CUDA_CHECK(cudaMemcpyAsync(conv_bank0[g] + off, conv_bank1[g] + off,
+                                           conv_copy_bytes, cudaMemcpyDeviceToDevice,
+                                           static_cast<cudaStream_t>(stream)));
+            }
+        }
+    }
+    reset();
+}
+
 }  // namespace seppia::spec

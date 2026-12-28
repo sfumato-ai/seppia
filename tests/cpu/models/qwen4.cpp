@@ -604,21 +604,21 @@ void test_ple_direct_io_parity() {
 
     {
         test::ScopedEnv low_ram("SEPPIA_HOST_RAM_MB", "64");
-        SEPPIA_TEST_CHECK(q4::select_ple_host_io_mode(std::size_t{32} << 20) ==
+        SEPPIA_TEST_CHECK(q4::pick_ple_host_io_mode(std::size_t{32} << 20) ==
                           weights::HostTableIoMode::direct);
-        SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(std::size_t{1} << 30, std::nullopt),
+        SEPPIA_TEST_EQ(q4::pick_ple_cache_bytes(std::size_t{1} << 30, std::nullopt),
                        std::size_t{0});
-        SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(std::size_t{1} << 30, std::size_t{512} << 20),
+        SEPPIA_TEST_EQ(q4::pick_ple_cache_bytes(std::size_t{1} << 30, std::size_t{512} << 20),
                        std::size_t{0});
     }
-    SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(std::size_t{1} << 30, std::size_t{0}),
+    SEPPIA_TEST_EQ(q4::pick_ple_cache_bytes(std::size_t{1} << 30, std::size_t{0}),
                    std::size_t{0});
     if (os::host_mem_info().effective_available_bytes() > (std::size_t{8} << 30)) {
-        SEPPIA_TEST_CHECK(q4::select_ple_host_io_mode(std::size_t{1} << 20) ==
+        SEPPIA_TEST_CHECK(q4::pick_ple_host_io_mode(std::size_t{1} << 20) ==
                           weights::HostTableIoMode::mmap);
-        SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(std::size_t{32} << 20, std::size_t{1} << 30),
+        SEPPIA_TEST_EQ(q4::pick_ple_cache_bytes(std::size_t{32} << 20, std::size_t{1} << 30),
                        std::size_t{32} << 20);
-        const std::size_t auto_b = q4::select_ple_cache_bytes(std::size_t{8} << 30, std::nullopt);
+        const std::size_t auto_b = q4::pick_ple_cache_bytes(std::size_t{8} << 30, std::nullopt);
         SEPPIA_TEST_CHECK(auto_b >= (std::size_t{64} << 20) && auto_b <= (std::size_t{8} << 30));
     }
 }

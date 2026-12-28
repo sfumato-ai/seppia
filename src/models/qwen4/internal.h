@@ -98,9 +98,9 @@ struct StepOutDev {
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
 
-class Qwen4L2SuspendGuard {
+class Qwen4L2SuspendScope {
   public:
-    Qwen4L2SuspendGuard(Stream main_stream, Stream aux_stream, Stream bg_stream) noexcept
+    Qwen4L2SuspendScope(Stream main_stream, Stream aux_stream, Stream bg_stream) noexcept
         : main_aux_(main_stream, aux_stream), bg_(bg_stream, nullptr) {}
 
   private:
@@ -192,24 +192,16 @@ inline bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Den
     return false;
 }
 
-inline seppia::kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
-                                          std::size_t l2_bytes, seppia::kernels::gdn::HeadMap head_map,
-                                          int active_slots = 1,
-                                          bool l2_persist_enabled = true) noexcept {
-    seppia::kernels::gdn::Shape shape{
-        .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
-        .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
-        .head_dim = model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim,
-        .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
-        .rms_eps = model.rms_norm_eps,
-        .head_map = head_map,
-    };
-    const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
-    const std::size_t per_slot_gdn_state_bytes =
-        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
-    shape.persist_state_l2 = l2_persist_enabled && l2_bytes > 0 &&
-                             slots_u * per_slot_gdn_state_bytes * 10u <= l2_bytes * 9u;
-    return shape;
+inline seppia::kernels::gdn::Shape make_gdn_shape(const ModelConfig& model,
+                                                  std::size_t num_gdn_layers, std::size_t l2_bytes,
+                                                  seppia::kernels::gdn::HeadMap head_map,
+                                                  int active_slots = 1,
+                                                  bool l2_persist_enabled = true) noexcept {
+    return seppia::kernels::gdn::make_shape(model.gdn_k_heads, model.gdn_v_heads,
+                                            model.gdn_head_dim, model.gdn_conv_k,
+                                            model.rms_norm_eps, num_gdn_layers, l2_bytes, head_map,
+                                            seppia::kernels::gdn::GateAct::sigmoid, active_slots,
+                                            l2_persist_enabled);
 }
 
 struct GdnWeights {
@@ -324,7 +316,7 @@ struct State {
     bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
-    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
+    SpillMoe::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
 
@@ -490,7 +482,7 @@ struct State {
     int32_t* host_draft_tokens_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
-    models::PrunedHead pruned_unembed;
+    models::PrunedHead pruned_head;
 
     int cur_pos = 0;
     std::array<int64_t, k_max_total_slots> rope_pos_delta{};
@@ -576,7 +568,7 @@ class Model final : public models::Model {
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override {
-        return state_ != nullptr && state_->pruned_unembed.ready;
+        return state_ != nullptr && state_->pruned_head.ready;
     }
     vision::GridSpec vision_grid() const noexcept override {
         return vision::GridSpec{

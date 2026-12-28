@@ -983,7 +983,7 @@ void Model::run_latent_moe_exec(
     const float* const pre_wts = (pre != nullptr) ? pre->wts.data : nullptr;
     const __nv_bfloat16* const pre_x_lat = (pre != nullptr) ? pre->x_lat.data : nullptr;
     float* const pre_lat_out_f32 = (pre != nullptr) ? pre->lat_out_f32.data : nullptr;
-    PrefetchJoinGuard* const join_guard =
+    PrefetchJoinScope* const join_guard =
         (pre != nullptr && pre->join_guard.has_value()) ? &(*pre->join_guard) : nullptr;
     const ArchConfig& arch = weights_->arch;
     const bool enable_pdl = !is_prefill && (paths().pdl);
@@ -1058,7 +1058,7 @@ void Model::run_latent_moe_exec(
         is_side_stream_safe_dense(moe_w.shared_w1) &&
         is_side_stream_safe_dense(moe_w.shared_w2);
 
-    std::optional<PrefetchJoinGuard> shared_guard;
+    std::optional<PrefetchJoinScope> shared_guard;
     if (overlap_shared) {
         nn::Ctx shared_m = nn::Ctx::measure();
         run_sqrelu_mlp(shared_m, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,

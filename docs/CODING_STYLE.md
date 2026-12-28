@@ -346,7 +346,7 @@ std::optional<Meta> checkpoint::try_read_meta(const fs::path& path, std::span<co
 | `ToolSchemaCoercer` | `text::coerce_tool_args` (`src/text/tool_args.{h,cpp}`) |
 | `StbiBudgetGuard` | `image::DecodeScope` |
 | `L2PersistController`, `CoopGridToken` | `l2::Persist`, `sync::CoopGrid` |
-| `SpecVerifyEngine`, `DeferredCommitQueue` | `spec::Verify` (`spec/verify.{h,cpp}`), `spec::PendingCommits` |
+| `SpecVerifyEngine`, `DeferredCommitQueue` | `spec::run_verify` (`spec/verify.{h,cpp}`), `spec::PendingCommits` |
 | `MtpDrafterHost`, `MtpBackend` | `spec::MtpHost`, `spec::MtpBackend` (`spec/mtp.{h,cpp}`, plain 4-method cold interface — zero `void* self`) |
 | `ModelRuntimeBase`, `WeightLoader` | `<family>::Model` (flat fields `weights`, `kv`, `graphs`, `scratch`, `head`, `sampler` — zero `RuntimeCore` wrapper), `models::Loader` (`loader.{h,cpp}`) |
 | `StateBundleDesc`, `KvStateMachine`, `TierCatalog`, `DiskTx` | `models::StateBundle`, `engine::KvState` (`kv_admit`/`kv_shrink`), `engine::TierIndex`, `tier::DiskWrite` |

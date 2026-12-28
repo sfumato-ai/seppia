@@ -12,7 +12,7 @@ Window::Window(models::SpillMoe* spill, Stream stream, int* pending_settle_rows)
         spill_->settle_accepted(*pending_settle_rows_);
         *pending_settle_rows_ = 0;
     }
-    spill_->begin_window(stream_);
+    spill_->start_window(stream_);
 }
 
 Window::~Window() noexcept {

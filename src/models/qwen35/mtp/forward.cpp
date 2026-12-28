@@ -11,7 +11,6 @@
 #include "kernels/rope/rope.h"
 #include "kernels/attn/qsa_prep.h"
 #include "kernels/control/spec.h"
-#include "kernels/norm/norm.h"
 #include "weights/layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -317,118 +316,32 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
 void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
                            nn::Tensor<const __nv_bfloat16> final_h, int draft_vocab,
                            bool stochastic, bool batched) const {
-    const int hidden = rt_.config().hidden;
-    const int vocab = rt_.config().vocab_size;
-    const int valid_v = std::clamp(draft_vocab, 1, vocab);
-    const weights::Dense& hw = rt_.weights().lm_head;
-    const int top_k = stochastic ? std::min(k_mtp_sparse_k, valid_v) : 1;
-
-    auto hsc = c.scope();
-    auto batch_ids = batched ? c.alloc<int32_t>(rows, top_k) : nn::Tensor<int32_t>{};
-    auto batch_vals = (batched && stochastic) ? c.alloc<float>(rows, top_k) : nn::Tensor<float>{};
-    auto stoch_ids = (!batched && stochastic) ? c.alloc<int32_t>(1, top_k) : nn::Tensor<int32_t>{};
-    auto stoch_vals = (!batched && stochastic) ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
-
-    int32_t* const solo_out_tok = dev_draft_tokens_ + step_idx;
-    int32_t* const cand_ids = batched ? batch_ids.data : (stochastic ? stoch_ids.data : solo_out_tok);
-    float* const cand_vals = batched ? batch_vals.data : (stochastic ? stoch_vals.data : nullptr);
-
-    auto emit_commit = [&] {
-        if (c.is_measuring()) return;
-        if (batched) {
-            SEPPIA_CHECK(drafter_ != nullptr, "qwen35::mtp::emit_head: drafter not bound");
-            spec::MtpBatchParams* bp = drafter_->batch_staging().device_params();
-            if (stochastic) {
-                kernels::control::mtp_sample_batch_step_tokens(
-                    cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
-                    bp->in.top_p, bp->in.seed, step_idx, spec::MtpBatchStaging::k_max_steps,
-                    bp->out.draft_tokens, c.stream);
-            } else {
-                kernels::control::mtp_scatter_draft_step_tokens(
-                    cand_ids, rows, spec::MtpBatchStaging::k_max_steps, step_idx,
-                    bp->out.draft_tokens, c.stream);
-            }
-            return;
-        }
-        if (stochastic) {
-            const std::size_t off =
-                static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(k_mtp_sparse_k);
-            kernels::head::sample_sparse_topk(
-                cand_ids, cand_vals, top_k, &dev_sampling_stage_->temperature,
-                &dev_sampling_stage_->top_k, &dev_sampling_stage_->top_p,
-                &dev_sampling_stage_->seed, step_idx, solo_out_tok, dev_sparse_ids_ + off,
-                dev_sparse_probs_ + off, c.stream, nullptr);
-        }
-    };
-
-    const auto& pu = rt_.pruned_head();
-    if (pu.ready && hw.row_map == nullptr && rows <= kernels::head::pruned::k_max_batch_rows &&
-        (!stochastic || top_k <= k_graph_top_k)) {
-        if (!c.is_measuring()) {
-            if (!stochastic) {
-                pu.argmax_rows(final_h.data, rows, cand_ids, c.stream, nullptr, 0.0f);
-                if (batched) emit_commit();
-            } else {
-                pu.topk_rows(final_h.data, rows, top_k, cand_ids, cand_vals, c.stream, nullptr,
-                             false);
-                emit_commit();
-            }
-        }
-        return;
-    }
-
-    if (kernels::dense::supports_gemv_topk(hw, rows, top_k)) {
-        const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
-        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
-        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
-        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
-        if (!c.is_measuring()) {
-            kernels::dense::gemv_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
-                                      stage_vals.data, stage_ids.data, rt_.facts(), rt_.paths(),
-                                      c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
-                                      0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
-                                      c.stream, hw.row_map);
-            emit_commit();
-        }
-        return;
-    }
-    if (kernels::head::supports_q6k_lm_head_topk(hw, rows, top_k)) {
-        const int n_blocks = kernels::head::q6k_topk_blocks(valid_v);
-        const int n_q8_blocks = hidden >> 5;
-        auto q8_qs = c.alloc<int32_t>(rows, n_q8_blocks * 8);
-        auto q8_d = c.alloc<float>(rows, n_q8_blocks);
-        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
-        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
-        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
-        if (!c.is_measuring()) {
-            kernels::head::q6k_lm_head_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
-                                            q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
-                                            c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
-                                      0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
-                                      c.stream, hw.row_map);
-            emit_commit();
-        }
-        return;
-    }
-
-    weights::Dense pruned_w = hw;
-    if (pruned_w.row_map == nullptr) pruned_w.rows = valid_v;
-    const int stride = static_cast<int>(math::align_up(static_cast<std::size_t>(pruned_w.rows), 4u));
-    auto step_logits = c.alloc<float>(rows, stride);
-    nn::LmHead head{pruned_w, &rt_.facts(), &rt_.paths()};
-    head.forward(c, final_h, {step_logits.data, rows, pruned_w.rows});
-    auto stage_vals = c.alloc<float>(rows, kernels::head::k_topk_chunks * top_k);
-    auto stage_ids = c.alloc<int32_t>(rows, kernels::head::k_topk_chunks * top_k);
-    auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
-    if (!c.is_measuring()) {
-        kernels::head::topk_candidates(step_logits.data, rows, pruned_w.rows, stride, top_k, 1.0f,
-                                       0.0f, stage_vals.data, stage_ids.data, cand_ids,
-                                       cand_vals ? cand_vals : out_val.data, c.stream,
-                                       pruned_w.row_map);
-        emit_commit();
-    }
+    spec::emit_mtp_head(
+        c, spec::MtpHeadArgs{
+               .rows = rows,
+               .hidden = rt_.config().hidden,
+               .step_idx = step_idx,
+               .draft_vocab = draft_vocab,
+               .max_sparse_k = k_mtp_sparse_k,
+               .pruned_max_top_k = k_graph_top_k,
+               .stochastic = stochastic,
+               .batched = batched,
+               .allow_pruned_argmax = true,
+               .allow_pruned_topk = true,
+               .final_h = final_h,
+               .lm_head = rt_.weights().lm_head,
+               .facts = &rt_.facts(),
+               .paths = &rt_.paths(),
+               .pruned = &rt_.pruned_head(),
+               .solo_tokens_dev = dev_draft_tokens_,
+               .solo_sparse_ids_dev = dev_sparse_ids_,
+               .solo_sparse_probs_dev = dev_sparse_probs_,
+               .solo_temp_dev = &dev_sampling_stage_->temperature,
+               .solo_top_k_dev = &dev_sampling_stage_->top_k,
+               .solo_top_p_dev = &dev_sampling_stage_->top_p,
+               .solo_seed_dev = &dev_sampling_stage_->seed,
+               .drafter = drafter_,
+           });
 }
 
 void MtpBackend::emit_step(nn::Ctx& c, const spec::MtpStepArgs& args) {

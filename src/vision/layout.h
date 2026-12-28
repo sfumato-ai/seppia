@@ -89,7 +89,7 @@ struct EncodeGrid {
     int total_tokens = 0;
 };
 
-constexpr EncodeGrid encode_grid(const image::GridSpec& spec, int height, int width, int merge,
+constexpr EncodeGrid encode_grid(const GridSpec& spec, int height, int width, int merge,
                                  int patch) {
     (void)area(height, width, 3);
     const auto gd = spec.dims(height, width);

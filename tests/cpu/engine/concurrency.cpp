@@ -1807,18 +1807,18 @@ void test_expert_tier_policy_concurrent_stress() {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    const auto swaps = policy.select_swaps(layer, resident, 4, 1 + (iter & 3));
+                    const auto swaps = policy.pick_swaps(layer, resident, 4, 1 + (iter & 3));
                     if (swaps.size() > 4u) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    if ((t & 3) == 0 && policy.try_begin_swap()) {
+                    if ((t & 3) == 0 && policy.try_start_swap()) {
                         (void)policy.advance_swap(models::SwapState::usage_in_flight,
                                                   models::SwapState::demote_copy);
                         (void)policy.advance_swap(models::SwapState::demote_copy,
                                                   models::SwapState::promote_copy);
                         policy.unwind_swap();
-                    } else if ((t & 3) == 1 && policy.begin_vmm_reclaim()) {
+                    } else if ((t & 3) == 1 && policy.start_vmm_reclaim()) {
                         (void)policy.is_vmm_reclaim_active();
                         policy.end_vmm_reclaim();
                     } else if ((t & 3) == 2 && (iter & 7) == 0) {

@@ -270,10 +270,12 @@ void SuffixIndex::bump_gen() noexcept {
     }
 }
 
+namespace {
 void scrub_vec(std::vector<int32_t>& vec) noexcept {
     volatile int32_t* p = vec.data();
     for (std::size_t i = 0; i < vec.size(); ++i) p[i] = 0;
 }
+}  // namespace
 
 void SuffixIndex::reset() noexcept {
     if (log::is_zdr()) {
@@ -659,10 +661,10 @@ SuffixMatch SuffixIndex::lookup_with_extra(std::span<const int32_t> extra_tokens
     return out;
 }
 
-void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
+void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
                                     std::span<const int32_t> tokens) {
     SEPPIA_CHECK(tokens.size() <= (std::size_t{1} << 31),
-                 "draft::suffix::build_corpus_file: corpus exceeds 2^31 tokens");
+                 "spec::SuffixIndex::write_corpus_file: corpus exceeds 2^31 tokens");
     std::vector<uint32_t> sa;
     sa.reserve(tokens.size());
     for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {

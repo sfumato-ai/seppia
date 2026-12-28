@@ -53,9 +53,9 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols);
 using PleIoMode = weights::HostTableIoMode;
 using PleCacheStats = weights::HostTableCacheStats;
 
-PleIoMode select_ple_host_io_mode(
+PleIoMode pick_ple_host_io_mode(
     std::size_t table_bytes, std::optional<std::size_t> avail_ram_bytes = std::nullopt) noexcept;
-std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
+std::size_t pick_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
                                    std::optional<std::size_t> avail_ram_bytes = std::nullopt);
 
 struct PleStagingSlotState {
@@ -86,17 +86,14 @@ class PleStagingRing {
         return s;
     }
 
-    void mark_tree_spec_d2h_queued(int slot_idx) noexcept;
+    void set_tree_spec_d2h_pending(int slot_idx, bool pending) noexcept;
     bool has_tree_spec_d2h_pending(int slot_idx) const noexcept;
-    void mark_tree_spec_d2h_ready(int slot_idx) noexcept;
 
-    void mark_host_in_flight(int slot_idx) noexcept;
+    void set_host_in_flight(int slot_idx, bool in_flight) noexcept;
     bool is_host_in_flight(int slot_idx) const noexcept;
-    void mark_host_done(int slot_idx) noexcept;
 
-    void mark_dev_in_use(int slot_idx) noexcept;
+    void set_dev_in_use(int slot_idx, bool in_use) noexcept;
     bool is_dev_in_use(int slot_idx) const noexcept;
-    void mark_dev_consumed(int slot_idx) noexcept;
 
     void activate_slot(int slot_idx, int tree_rows = 0, int unique_rows = 0,
                        bool deduped = false) noexcept;

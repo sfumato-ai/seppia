@@ -269,7 +269,7 @@ void write_corpus(const std::filesystem::path& path) {
         corpus.insert(corpus.end(), tokens.begin(), tokens.end());
         corpus.push_back(-1);
     }
-    spec::SuffixIndex::build_corpus_file(path, corpus);
+    spec::SuffixIndex::write_corpus_file(path, corpus);
 }
 
 models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path& path,

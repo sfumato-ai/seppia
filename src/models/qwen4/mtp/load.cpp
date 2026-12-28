@@ -34,11 +34,12 @@ int resolve_mtp_steps(const draft::Settings& settings) {
     return std::clamp(steps, 1, k_max_mtp_steps);
 }
 
-int resolve_mtp_vocab_override(int vocab) {
-    const int env_vocab = env::integer_or("SEPPIA_MTP_VOCAB", 0);
-    if (env_vocab <= 0) return 0;
+int resolve_mtp_vocab_override(const draft::Settings& settings, int vocab) {
+    const int raw = settings.vocab_override > 0 ? settings.vocab_override
+                                                : env::integer_or("SEPPIA_MTP_VOCAB", 0);
+    if (raw <= 0) return 0;
     const int lo = std::min(k_mtp_vocab_min, vocab);
-    return std::clamp(env_vocab, lo, vocab);
+    return std::clamp(raw, lo, vocab);
 }
 
 }  // namespace
@@ -49,7 +50,7 @@ MtpBackend::MtpBackend(Model& rt, const draft::Settings& settings, int max_ctx_t
       fitted_ctx_tokens_(std::max(16, max_ctx_tokens)),
       max_ctx_tokens_(std::max(16, max_ctx_tokens)),
       max_steps_(resolve_mtp_steps(settings)),
-      vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
+      vocab_override_(resolve_mtp_vocab_override(settings, rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");

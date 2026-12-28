@@ -180,7 +180,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, const vision::EncodeGrid& p,
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_f32_dev.data, resized_rgb, resized_elems * sizeof(float),
                                        cudaMemcpyHostToDevice, c.stream));
-            const auto pro = streamer->begin_prologue_and_layer0(
+            const auto pro = streamer->start_prologue_and_layer0(
                 storage_, stage, layout_.tower.prologue_off, layout_.tower.prologue_bytes,
                 layout_.tower.layers_off, layout_.tower.layer_stride_bytes,
                 cfg_.num_layers, c.stream);

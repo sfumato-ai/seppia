@@ -385,7 +385,7 @@ void LayerLruState::resize_live_slots(int new_live_slots) {
     }
 }
 
-void LayerLruState::begin_spec_window() {
+void LayerLruState::start_spec_window() {
     has_spec_snapshot_ = true;
     snap_stamp_clock_ = stamp_clock_;
     snap_tokens_seen_ = tokens_seen_;
@@ -799,7 +799,7 @@ bool is_cpu_moe_isa_supported(const os::CpuFeatures& features, CpuMoeIsa isa) no
     return false;
 }
 
-CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features) noexcept {
+CpuMoeIsa pick_cpu_moe_isa(const os::CpuFeatures& features) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
     if (is_cpu_moe_isa_supported(features, CpuMoeIsa::avx512_bf16)) {
         return CpuMoeIsa::avx512_bf16;
@@ -1348,7 +1348,7 @@ HostComputeProbe probe_host_compute(int worker_count) {
                          x_bf16_buf.as<uint16_t>() + static_cast<std::size_t>(t) * k_probe_cols);
     }
 
-    const CpuMoeIsa isa = select_cpu_moe_isa(os::probe_cpu_features());
+    const CpuMoeIsa isa = pick_cpu_moe_isa(os::probe_cpu_features());
     constexpr int k_iters = 4;
     const auto c0 = std::chrono::steady_clock::now();
     {
@@ -1560,7 +1560,7 @@ struct alignas(64) ExpertPool::Impl {
     ~Impl() noexcept { stop_and_join(); }
 
     CpuMoeIsa resolve_isa() const noexcept {
-        return forced_isa.value_or(select_cpu_moe_isa(features));
+        return forced_isa.value_or(pick_cpu_moe_isa(features));
     }
 
     void apply_up_act_row(UpActMode act_mode, const float* gate, const float* up,

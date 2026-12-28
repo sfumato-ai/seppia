@@ -5,10 +5,13 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "cuda/buffer.h"
+#include "cuda/pinned_ring.h"
 #include "cuda/stream.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/batch.h"
+#include "models/common/graph_key.h"
+#include "models/common/logprob.h"
 #include "nn/dispatch.h"
 #include "seppia/engine.h"
 #include "seppia/types.h"
@@ -23,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace seppia::models {
@@ -78,6 +82,44 @@ struct SamplerGraphKey {
     constexpr bool operator==(const SamplerGraphKey&) const noexcept = default;
 };
 
+constexpr StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
+    if (sk.head_path == nn::HeadSamplePath::pruned_argmax) return StepHeadKind::pruned_argmax;
+    if (sk.head_path == nn::HeadSamplePath::pruned_topk) return StepHeadKind::pruned_topk;
+    if (sk.head_path == nn::HeadSamplePath::s8tc_q6k_topk ||
+        sk.head_path == nn::HeadSamplePath::exl3_gemv_topk ||
+        sk.head_path == nn::HeadSamplePath::gemv_topk) {
+        return sk.pruned_top_k == 1 ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk;
+    }
+    return StepHeadKind::dense_logits;
+}
+
+class LogprobCapture {
+  public:
+    LogprobCapture() = default;
+    ~LogprobCapture() noexcept = default;
+
+    LogprobCapture(const LogprobCapture&) = delete;
+    LogprobCapture& operator=(const LogprobCapture&) = delete;
+
+    bool active() const noexcept { return active_; }
+
+    bool init(int vocab, int k, int rows, int stride, std::string* error_out = nullptr);
+
+    void capture(const float* logits_dev, cudaStream_t stream);
+
+    std::span<const TokenLogprob> drain(std::span<const int32_t> tokens);
+
+  private:
+    int vocab_ = 0;
+    int k_ = 0;
+    int rows_ = 0;
+    int stride_ = 0;
+    bool active_ = false;
+    cuda::PinnedRing<float> ring_;
+    std::vector<std::size_t> pending_slots_;
+    std::vector<TokenLogprob> stats_;
+};
+
 class Sampler {
   public:
     Sampler() = default;
@@ -131,8 +173,8 @@ class Sampler {
                             std::span<const int32_t> history_ids, Stream stream);
     bool slot_has_modifiers(int slot_id) const noexcept;
 
-    SamplerGraphKey select_graph_key(const BatchRequest& req, bool has_pruned,
-                                     bool has_s8tc_q6k) const noexcept;
+    SamplerGraphKey pick_graph_key(const BatchRequest& req, bool has_pruned,
+                                   bool has_s8tc_q6k) const noexcept;
 
     void stage_request(const BatchRequest& req, Stream stream);
     void stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream);

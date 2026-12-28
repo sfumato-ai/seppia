@@ -383,12 +383,10 @@ target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_
 set(_seppia_spec_cpu_sources
   src/spec/dflash2/config.cpp
   src/spec/gate.cpp
+  src/spec/round.cpp
   src/spec/suffix.cpp
   src/spec/suffix_hybrid.cpp
 )
-if(NOT SEPPIA_ENABLE_CUDA)
-  list(APPEND _seppia_spec_cpu_sources src/spec/verify.cpp)
-endif()
 seppia_static_library(seppia_spec_cpu ${_seppia_spec_cpu_sources})
 target_link_libraries(seppia_spec_cpu PUBLIC seppia_models_common_host)
 target_link_libraries(seppia_spec_cpu PRIVATE nlohmann_json::nlohmann_json)

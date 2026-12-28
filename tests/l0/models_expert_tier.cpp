@@ -112,7 +112,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
 
         const ExpertSwapJob job{.layer = 0, .plane = 0, .promote_expert = 11,
                                 .demote_expert = 0, .dst_slot = 4};
-        SEPPIA_TEST_CHECK(tier.begin_async_swap(job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(tier.start_async_swap(job, ctx.stream.get()));
         SEPPIA_TEST_CHECK(tier.schedule().swap_state() == SwapState::usage_in_flight);
         SEPPIA_TEST_CHECK(tier.step_async_swap(ctx.stream.get()) == SwapState::demote_copy);
         SEPPIA_TEST_CHECK(tier.step_async_swap(ctx.stream.get()) == SwapState::promote_copy);
@@ -131,7 +131,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         }
 
         for (int interrupt_step : {0, 1, 2}) {
-            SEPPIA_TEST_CHECK(tier.begin_async_swap(job, ctx.stream.get()));
+            SEPPIA_TEST_CHECK(tier.start_async_swap(job, ctx.stream.get()));
             for (int s = 0; s < interrupt_step; ++s) {
                 (void)tier.step_async_swap(ctx.stream.get());
             }
@@ -167,7 +167,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
             SEPPIA_TEST_CHECK(threw);
         }
 
-        SEPPIA_TEST_CHECK(tier.begin_async_swap(job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(tier.start_async_swap(job, ctx.stream.get()));
         (void)tier.step_async_swap(ctx.stream.get());
     }
 
@@ -211,7 +211,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
 
         const ExpertSwapJob uva_job{.layer = 0, .plane = 0, .promote_expert = 14,
                                     .demote_expert = 0, .dst_slot = 5};
-        SEPPIA_TEST_CHECK(uva_tier.begin_async_swap(uva_job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(uva_tier.start_async_swap(uva_job, ctx.stream.get()));
         SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::demote_copy);
         SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::promote_copy);
         SEPPIA_TEST_CHECK(uva_tier.step_async_swap(ctx.stream.get()) == SwapState::finalize);
@@ -238,7 +238,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         unbacked_tier.init(0, unbacked_descs, 0, 0x3333ULL, ctx.stream.get());
         const ExpertSwapJob bad_job{.layer = 0, .plane = 0, .promote_expert = 11,
                                     .demote_expert = 0, .dst_slot = 4};
-        SEPPIA_TEST_CHECK(unbacked_tier.begin_async_swap(bad_job, ctx.stream.get()));
+        SEPPIA_TEST_CHECK(unbacked_tier.start_async_swap(bad_job, ctx.stream.get()));
         SEPPIA_TEST_CHECK(unbacked_tier.step_async_swap(ctx.stream.get()) == SwapState::demote_copy);
         SEPPIA_TEST_THROWS((void)unbacked_tier.step_async_swap(ctx.stream.get()),
                            std::runtime_error);
@@ -382,7 +382,7 @@ void run_swap_staging(GpuContext& ctx) {
     ExpertTier tier;
     tier.init(0, descs, 0, 0, ctx.stream.get());
     SEPPIA_TEST_EQ(owned() - before, expected);
-    SEPPIA_TEST_CHECK(tier.begin_async_swap({.layer = 1}, second.get()));
+    SEPPIA_TEST_CHECK(tier.start_async_swap({.layer = 1}, second.get()));
     SEPPIA_TEST_CHECK(tier.step_async_swap(second.get()) == SwapState::demote_copy);
     SEPPIA_TEST_CHECK(tier.step_async_swap(second.get()) == SwapState::promote_copy);
     tier.unwind_active_swap(second.get());
@@ -390,10 +390,10 @@ void run_swap_staging(GpuContext& ctx) {
         const ExpertSwapJob job{.layer = l, .promote_expert = l};
         const ExpertSwapJob conflict{.layer = 1 - l};
         const auto stream = l == 0 ? ctx.stream.get() : second.get();
-        SEPPIA_TEST_CHECK(tier.begin_async_swap(job, stream));
+        SEPPIA_TEST_CHECK(tier.start_async_swap(job, stream));
         for (auto phase : {SwapState::demote_copy, SwapState::promote_copy,
                            SwapState::finalize, SwapState::idle}) {
-            SEPPIA_TEST_CHECK(!tier.begin_async_swap(conflict, second.get()));
+            SEPPIA_TEST_CHECK(!tier.start_async_swap(conflict, second.get()));
             SEPPIA_TEST_CHECK(tier.step_async_swap(stream) == phase);
         }
     }

@@ -145,7 +145,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const bool has_pruned =
         pruned_head_.ready && exec_rows <= seppia::kernels::head::pruned::k_max_rows;
-    const SamplerGraphKey sk = sampler_.select_graph_key(plan.effective_req, has_pruned, false);
+    const SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, has_pruned, false);
     const nn::HeadSamplePath head_path = sk.head_path;
 
     sampler_.stage_request(plan.effective_req, stream);

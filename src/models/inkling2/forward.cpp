@@ -248,11 +248,11 @@ void Model::run_greedy_step1() {
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
     const models::StepKey key =
         make_step_key(k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, 1, flags);
-    (void)dispatch_step_graph(key, cfg_.use_cuda_graphs && pruned_unembed_.ready, false);
+    (void)dispatch_step_graph(key, cfg_.use_cuda_graphs && pruned_head_.ready, false);
 }
 
 void Model::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned) {
-    const auto h = pruned_unembed_.handle();
+    const auto h = pruned_head_.handle();
     const uint16_t* const xf = c.is_measuring() ? nullptr : scratch_->out(1).xf;
     make_lm_head().topk(
         c, {reinterpret_cast<const __nv_bfloat16*>(xf), 1, arch_.hidden},
@@ -895,7 +895,7 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
         .top_k = requested_top_k,
         .slots_dev = sampler_.slot_inputs_dev(),
         .capture_slots = B,
-        .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+        .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
         .round_bf16_out = true,
         .logits_dev = state_->dev_batch_logits,
         .sampler = &sampler_,
@@ -1452,7 +1452,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchRequ
         decode_pass(c, rows, out, bt, scratch_->pos_dev, history, record_taps, nullptr, nullptr,
                     emit_logits);
         if (head_path == nn::HeadSamplePath::pruned_argmax) {
-            const auto ph = pruned_unembed_.handle();
+            const auto ph = pruned_head_.handle();
             const uint16_t* const xf = c.is_measuring() ? nullptr : out->xf;
             make_lm_head().topk(
                 c, {reinterpret_cast<const __nv_bfloat16*>(xf), rows, arch_.hidden},
@@ -1489,7 +1489,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchRequ
         decode_pass(c, k_m, &out8, &scratch_->tables(k_m), scratch_->pos_dev, true, record_taps,
                     tree_spec_dev->attn_mask, tree_spec_dev->depth, emit_logits);
         if (c.is_measuring()) return;
-        const auto ph = pruned_unembed_.handle();
+        const auto ph = pruned_head_.handle();
         if (is_greedy) {
             if (use_pruned) {
                 make_lm_head().topk(

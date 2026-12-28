@@ -23,7 +23,10 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     spec_last_ctx_preproj_rows_ = 0;
     spec_last_taps_dev_ = nullptr;
     if (!spec_has_before_round_sink_) ensure_unpaged_kv_pages(req.pos + req.m);
-    if (req.is_wide) perf::state().record_wide_suffix(true);
+    const bool is_tree = spec::is_tree_path(req.path);
+    const bool is_mega = (req.path == spec::VerifyPath::mega);
+    const bool is_forced = (req.path == spec::VerifyPath::forced);
+    if (req.path == spec::VerifyPath::wide) perf::state().record_wide_suffix(true);
 
     const uint16_t* const solo_taps_dev =
         (req.record_taps && num_taps_ > 0 && dev_taps_ != nullptr)
@@ -36,7 +39,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     outcome.verified_rows = req.m;
     outcome.taps_dev = solo_taps_dev;
 
-    if (req.is_tree) {
+    if (is_tree) {
         if (pending_gdn_.batch_active()) flush_pending_gdn_if_needed(stream);
         const int next_gdn_bank = pending_gdn_.next_bank();
         step_io_.wait_in_consumed();
@@ -70,7 +73,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
                 : (req.head_path == nn::HeadSamplePath::pruned_topk
                        ? models::StepHeadKind::pruned_topk
                        : models::StepHeadKind::dense_logits);
-        const bool run_mega = req.is_mega && (tree_head != models::StepHeadKind::dense_logits);
+        const bool run_mega = is_mega && (tree_head != models::StepHeadKind::dense_logits);
         const bool overlap_ctx_proj =
             req.allow_bg_ctx_proj && num_taps_ > 0 && can_overlap_draft_ctx_proj(req.m);
         const uint8_t tree_flags = static_cast<uint8_t>(
@@ -151,9 +154,9 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         !req.has_modifiers && req.sampling.temperature > 0.0f && req.sampling.top_k >= 1 &&
         req.sampling.top_k <= k_graph_top_k;
     const bool use_solo_linear =
-        !req.is_forced && !req.has_modifiers && !weights_->embed_on_host &&
+        !is_forced && !req.has_modifiers && !weights_->embed_on_host &&
         !kv::is_sealed(kv_.format) && req.m <= gdn_stash_max_rows_ && req.m <= batch_logits_rows_ &&
-        (req.is_wide || req.is_cascade ||
+        (req.path == spec::VerifyPath::wide || req.path == spec::VerifyPath::cascade ||
          (req.m > 1 && fast_greedy && !(req.constraint != nullptr && req.constraint->is_active())));
 
     if (use_solo_linear) {
@@ -251,7 +254,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     ss.rng_seed = req.rng.seed;
     ss.rng_counter = req.rng.counter;
     ss.forced_token_id =
-        (req.is_forced && k_draft == 0 &&
+        (is_forced && k_draft == 0 &&
          static_cast<std::size_t>(req.generated_tokens) < req.forced_tokens.size())
             ? req.forced_tokens[static_cast<std::size_t>(req.generated_tokens)]
             : -1;
@@ -279,7 +282,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     spec_last_batch_armed_rows_ =
         !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
 
-    if (req.is_forced && k_draft > 0) {
+    if (is_forced && k_draft > 0) {
         if (!spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens, req.generated_tokens,
                                       outcome)) {
             const int idx = std::min(outcome.accepted,
@@ -467,9 +470,9 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
     };
 
     Qwen35Verify vm(*this);
-    return spec::Verify::run(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                             &spec_host_io_);
+    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::qwen35

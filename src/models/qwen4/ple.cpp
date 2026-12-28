@@ -341,12 +341,12 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     return *rb;
 }
 
-PleIoMode select_ple_host_io_mode(std::size_t table_bytes,
+PleIoMode pick_ple_host_io_mode(std::size_t table_bytes,
                                   std::optional<std::size_t> avail_ram_bytes) noexcept {
     return weights::pick_host_table_io_mode(table_bytes, avail_ram_bytes);
 }
 
-std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
+std::size_t pick_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
                                    std::optional<std::size_t> avail_ram_bytes) {
     return weights::plan_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped",
                                                   "qwen4", avail_ram_bytes);
@@ -358,40 +358,28 @@ void PleStagingRing::reset() noexcept {
     prefetch_slot_ = 0;
 }
 
-void PleStagingRing::mark_tree_spec_d2h_queued(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = true;
+void PleStagingRing::set_tree_spec_d2h_pending(int slot_idx, bool pending) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = pending;
 }
 
 bool PleStagingRing::has_tree_spec_d2h_pending(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending;
 }
 
-void PleStagingRing::mark_tree_spec_d2h_ready(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = false;
-}
-
-void PleStagingRing::mark_host_in_flight(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = true;
+void PleStagingRing::set_host_in_flight(int slot_idx, bool in_flight) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = in_flight;
 }
 
 bool PleStagingRing::is_host_in_flight(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight;
 }
 
-void PleStagingRing::mark_host_done(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = false;
-}
-
-void PleStagingRing::mark_dev_in_use(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = true;
+void PleStagingRing::set_dev_in_use(int slot_idx, bool in_use) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = in_use;
 }
 
 bool PleStagingRing::is_dev_in_use(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use;
-}
-
-void PleStagingRing::mark_dev_consumed(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = false;
 }
 
 void PleStagingRing::activate_slot(int slot_idx, int tree_rows, int unique_rows,

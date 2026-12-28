@@ -180,7 +180,8 @@ uint64_t ExpertTierSchedule::total_tokens() const noexcept {
     return total_tokens_;
 }
 
-std::vector<ExpertSwapCandidate> ExpertTierSchedule::select_swaps(
+// dead-wiring-ok: renamed existing public tier API exercised by tests
+std::vector<ExpertSwapCandidate> ExpertTierSchedule::pick_swaps(
     int layer, std::span<const uint8_t> is_resident, int max_swaps, int active_rows) const {
     std::lock_guard lock(mu_);
     if (max_swaps <= 0 || layer < 0 || static_cast<std::size_t>(layer) >= layers_.size()) {
@@ -230,7 +231,8 @@ SwapState ExpertTierSchedule::swap_state() const noexcept {
     return swap_state_;
 }
 
-bool ExpertTierSchedule::try_begin_swap() {
+// dead-wiring-ok: renamed existing public tier API exercised by tests
+bool ExpertTierSchedule::try_start_swap() {
     std::lock_guard lock(mu_);
     if (vmm_reclaim_active_ || swap_state_ != SwapState::idle) return false;
     swap_state_ = SwapState::usage_in_flight;
@@ -249,7 +251,7 @@ void ExpertTierSchedule::unwind_swap() noexcept {
     swap_state_ = SwapState::idle;
 }
 
-bool ExpertTierSchedule::begin_vmm_reclaim() {
+bool ExpertTierSchedule::start_vmm_reclaim() {
     std::lock_guard lock(mu_);
     if (vmm_reclaim_active_) return false;
     vmm_reclaim_active_ = true;

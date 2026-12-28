@@ -21,7 +21,6 @@
 #include "weights/layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/names.h"
-#include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 
 #include <cuda_runtime.h>

@@ -1,6 +1,7 @@
 #include "models/common/sampler.h"
 
 #include "core/perf.h"
+#include "core/scope.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/footprint.h"
 #include "models/common/logprob.h"
@@ -161,18 +162,8 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
     if (constraint == nullptr) return false;
     const int rows = static_cast<int>(draft_tokens.size()) + 1;
     SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
-    struct RollbackGuard {
-        TokenConstraint* target;
-        int mark;
-        ~RollbackGuard() noexcept {
-            try {
-                target->rollback_to(mark);
-            } catch (...) {
-            }
-        }
-    };
     const int mark = constraint->checkpoint();
-    const RollbackGuard rollback_guard{constraint, mark};
+    const core::ScopeRollback rollback{[constraint, mark] { constraint->rollback_to(mark); }};
     bool any_masked = false;
     uint32_t unmasked_bits = 0u;
     for (int r = 0; r < rows; ++r) {
@@ -596,8 +587,8 @@ bool Sampler::slot_uses_modifiers(const BatchRequest& req, int slot_idx) const n
     return sampling.has_modifiers || slot_has_modifiers(slot_id);
 }
 
-SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_pruned,
-                                          bool has_s8tc_q6k) const noexcept {
+SamplerGraphKey Sampler::pick_graph_key(const BatchRequest& req, bool has_pruned,
+                                        bool has_s8tc_q6k) const noexcept {
     SamplerGraphKey key{};
     bool can_fast_head = (req.active_slots > 0);
     int max_top_k = 0;

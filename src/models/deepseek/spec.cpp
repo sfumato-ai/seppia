@@ -169,7 +169,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     spec::VerifyStepOutcome out{};
     out.verified_rows = m;
     out.taps_dev = reinterpret_cast<const uint16_t*>(state_->taps_dev.data());
-    if (req.is_forced) {
+    if (req.path == spec::VerifyPath::forced) {
         if (!spec::match_forced_draft(req.tokens, n_draft, req.forced_tokens, req.generated_tokens,
                                       out)) {
             out.next_token = spec_out_tokens_host_[out.accepted];
@@ -219,9 +219,9 @@ SpecStats Model::run_spec_decode(
         .use_decode_logits_for_m1 = true,
     };
     DeepseekVerify vm(*this);
-    return spec::Verify::run(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                             &draft_host_io_);
+    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::deepseek

@@ -127,7 +127,7 @@ class LayerStreamer {
 
     void drain() noexcept;
 
-    [[nodiscard]] Pin begin_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
+    [[nodiscard]] Pin start_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
                                                 std::size_t pro_off, std::size_t pro_bytes,
                                                 std::size_t layers_off,
                                                 std::size_t layer_stride_bytes, int num_layers,

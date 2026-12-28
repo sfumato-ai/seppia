@@ -107,17 +107,17 @@ class ExpertTierSchedule {
     float combined_score(int layer, int expert) const;
     uint64_t total_tokens() const noexcept;
 
-    std::vector<ExpertSwapCandidate> select_swaps(int layer,
+    std::vector<ExpertSwapCandidate> pick_swaps(int layer,
                                                   std::span<const uint8_t> is_resident,
                                                   int max_swaps,
                                                   int active_rows = 1) const;
 
     SwapState swap_state() const noexcept;
-    bool try_begin_swap();
+    bool try_start_swap();
     bool advance_swap(SwapState expected, SwapState next);
     void unwind_swap() noexcept;
 
-    bool begin_vmm_reclaim();
+    bool start_vmm_reclaim();
     void end_vmm_reclaim() noexcept;
     bool is_vmm_reclaim_active() const noexcept;
 

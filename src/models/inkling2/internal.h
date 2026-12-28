@@ -672,7 +672,7 @@ class Model final : public models::Model {
     int cap_ctx_tokens() const noexcept { return state_ ? state_->kv.max_ctx : cfg_.cap_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv.format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
+    bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
     vision::GridSpec vision_grid() const noexcept override {
         return vision::GridSpec{
             .tile_px = vision_ ? vision_->tile_px() : VisionArch::production().tile_px(),
@@ -916,7 +916,7 @@ class Model final : public models::Model {
     mutable models::Sampler sampler_;
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
-    models::PrunedHead pruned_unembed_{};
+    models::PrunedHead pruned_head_{};
 
     cuda::DeviceBuffer segments_buf_;
     const int* seg_sliding_single_ = nullptr;
@@ -938,9 +938,77 @@ class Model final : public models::Model {
     WideVerifyRuntime wide_{};
 };
 
-bool init_wide_verify_runtime(
-    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
-    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
-    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables);
+inline constexpr std::size_t k_wide_align_bytes = 256;
+
+void layout_wide_buffers_ctx(nn::Ctx& c, int max_t, std::size_t scratch_bytes, bool is_sealed,
+                             WideVerifyRuntime& w);
+
+template <class MeasureFn, class BindFn>
+bool init_wide_verify_runtime(WideVerifyRuntime& wide, int chunk_cap, bool is_sealed,
+                              std::size_t vram_floor_bytes, Stream s, MeasureFn&& measure_scratch,
+                              BindFn&& bind_block_tables) {
+    if (wide.initialized) return wide.max_tokens > 0;
+    const spec::WideVerifyPlan plan{
+        .chunk_cap = chunk_cap,
+        .vram_floor_bytes = vram_floor_bytes,
+        .headroom_bytes = 0,
+        .align_bytes = k_wide_align_bytes,
+        .oom_note_detail = "inkling2: insufficient free VRAM for wide suffix verify buffers",
+    };
+
+    WideVerifyRuntime next{};
+    next.arch = wide.arch;
+    next.is_sealed = is_sealed;
+    cuda::DeviceBuffer next_buf;
+    std::size_t chosen_sc_bytes = 0;
+
+    const int chosen = spec::init_wide_verify(
+        plan, s, next_buf,
+        [&](nn::Ctx& c, int cand) {
+            WideVerifyRuntime probe{};
+            probe.arch = wide.arch;
+            probe.is_sealed = is_sealed;
+            chosen_sc_bytes = measure_scratch(cand, probe);
+            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, probe);
+        },
+        [&](int cand, nn::Ctx& c) {
+            next = WideVerifyRuntime{};
+            next.arch = wide.arch;
+            next.is_sealed = is_sealed;
+            next.max_tokens = cand;
+            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, next);
+            if (next.arch.is_prod()) {
+                SEPPIA_CHECK(
+                    static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
+                                             reinterpret_cast<const std::byte*>(next.hist_k_base)) >=
+                        static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
+                    "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+            }
+            bind_block_tables(next, s);
+            const std::size_t host_bytes =
+                math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
+            auto pin = cuda::try_pin(host_bytes);
+            if (!pin) {
+                perf::state().note("unpinned_host",
+                                   "inkling2: wide verify host results fell back to pageable");
+            }
+            next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
+            next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
+            next.initialized = true;
+        });
+
+    if (chosen <= 0) {
+        const ArchParams keep_arch = wide.arch;
+        wide = {};
+        wide.arch = keep_arch;
+        wide.initialized = true;
+        wide.is_sealed = is_sealed;
+        return false;
+    }
+
+    next.dev_buf = std::move(next_buf);
+    wide = std::move(next);
+    return true;
+}
 
 }  // namespace seppia::models::inkling2

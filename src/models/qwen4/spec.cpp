@@ -77,12 +77,12 @@ int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
     if (ring_buf != nullptr && st.ple_ring.has_tree_spec_d2h_pending(slot) &&
         st.tree_spec_shadow_src[idx] == src_spec) {
         if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
-        st.ple_ring.mark_tree_spec_d2h_ready(slot);
+        st.ple_ring.set_tree_spec_d2h_pending(slot, false);
         st.tree_spec_shadow_src[idx] = nullptr;
     } else {
         if (st.ple_ring.has_tree_spec_d2h_pending(slot)) {
             if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
-            st.ple_ring.mark_tree_spec_d2h_ready(slot);
+            st.ple_ring.set_tree_spec_d2h_pending(slot, false);
             st.tree_spec_shadow_src[idx] = nullptr;
         }
         st.tree_spec_ready_ev[idx].record(compute_stream);
@@ -95,7 +95,7 @@ int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
 
     if (st.ple_ring.is_host_in_flight(slot)) {
         if (!st.ple_host_done[idx].is_ready()) cuda::sync_stage(st.ple_host_done[idx]);
-        st.ple_ring.mark_host_done(slot);
+        st.ple_ring.set_host_in_flight(slot, false);
     }
 
     const PleParams& pp = w.ple_table.params;
@@ -130,7 +130,7 @@ int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
             std::span<const uint64_t>(uniq_u64.data(), unique_count), host_dst);
         if (st.ple_ring.is_dev_in_use(slot)) {
             st.ple_consumed_event[idx].wait(copy_stream);
-            st.ple_ring.mark_dev_consumed(slot);
+            st.ple_ring.set_dev_in_use(slot, false);
         }
         st.ple_dev_raw[idx].copy_from_host_async(
             host_dst, unique_count * st.ple_row_bytes, copy_stream);
@@ -140,13 +140,13 @@ int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
         w.ple_table.host.gather_rows_raw(ids, host_dst);
         if (st.ple_ring.is_dev_in_use(slot)) {
             st.ple_consumed_event[idx].wait(copy_stream);
-            st.ple_ring.mark_dev_consumed(slot);
+            st.ple_ring.set_dev_in_use(slot, false);
         }
         st.ple_dev_raw[idx].copy_from_host_async(host_dst, n_rows * st.ple_row_bytes, copy_stream);
     }
     st.ple_ready_event[idx].record(copy_stream);
     st.ple_host_done[idx].record(copy_stream);
-    st.ple_ring.mark_host_in_flight(slot);
+    st.ple_ring.set_host_in_flight(slot, true);
     st.ple_ring.activate_slot(slot, tree_m, static_cast<int>(unique_count), use_dedup);
     st.ple_ready_event[idx].wait(compute_stream);
     return slot;
@@ -209,12 +209,12 @@ class Qwen4Verify final : public spec::VerifyModel {
         const bool fast_greedy =
             !has_modifiers && greedy &&
             (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
-             exl3_greedy || st.pruned_unembed.ready);
+             exl3_greedy || st.pruned_head.ready);
         const bool fast_topk =
             !has_modifiers && !greedy && sp.top_k >= 1 && sp.top_k <= k_graph_top_k &&
             (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
                                                             k_graph_top_k) ||
-             st.pruned_unembed.ready);
+             st.pruned_head.ready);
         const bool dense_tree =
             !has_modifiers && st.dev_logits != nullptr && st.head_scratch != nullptr;
         const int tree_top_k = greedy ? 1 : sp.top_k;
@@ -223,7 +223,7 @@ class Qwen4Verify final : public spec::VerifyModel {
             .top_k = tree_top_k,
             .pruned_max_m = seppia::kernels::head::pruned::k_max_batch_rows,
             .pruned_max_k = k_graph_top_k,
-            .has_pruned = st.pruned_unembed.ready,
+            .has_pruned = st.pruned_head.ready,
             .has_s8tc_q6k =
                 seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
                                                                tree_top_k),
@@ -295,7 +295,9 @@ class Qwen4Verify final : public spec::VerifyModel {
         outcome.taps_dev = taps_ptr();
         outcome.rng_counter_after = req.rng.counter;
 
-        if (!req.is_tree && req.m == 1) {
+        const bool is_tree = spec::is_tree_path(req.path);
+        const bool is_mega = (req.path == spec::VerifyPath::mega);
+        if (!is_tree && req.m == 1) {
             rt.flush_pending_gdn_if_needed(stream);
             const int32_t anchor = req.tokens.empty() ? 0 : req.tokens[0];
             const std::array<int32_t, 1> tok_arr{anchor};
@@ -304,13 +306,13 @@ class Qwen4Verify final : public spec::VerifyModel {
                 !req.constrain_round && !req.has_modifiers && greedy &&
                 (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
                  seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1) ||
-                 st.pruned_unembed.ready);
+                 st.pruned_head.ready);
             const bool use_fast_topk =
                 !req.constrain_round && !req.has_modifiers && !greedy && req.sampling.top_k >= 1 &&
                 req.sampling.top_k <= k_graph_top_k &&
                 (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
                                                                 k_graph_top_k) ||
-                 st.pruned_unembed.ready);
+                 st.pruned_head.ready);
             const models::StepHeadKind head_kind =
                 use_fast_greedy ? models::StepHeadKind::pruned_argmax
                                 : (use_fast_topk ? models::StepHeadKind::pruned_topk
@@ -326,7 +328,7 @@ class Qwen4Verify final : public spec::VerifyModel {
                 rt.run_step_graph(key, rt.allow_staged_ple_graph());
             if (st.has_ple && !ple_uva) {
                 st.ple_consumed_event[0].record(stream);
-                st.ple_ring.mark_dev_in_use(0);
+                st.ple_ring.set_dev_in_use(0, true);
             }
 
             int32_t single_tok = 0;
@@ -395,7 +397,7 @@ class Qwen4Verify final : public spec::VerifyModel {
             return outcome;
         }
 
-        if (req.is_tree) {
+        if (is_tree) {
             const int tree_m = req.m;
             rt.ensure_kv_capacity(req.pos + tree_m);
             last_next_gdn_bank_ = st.pending_gdn.next_bank();
@@ -438,8 +440,8 @@ class Qwen4Verify final : public spec::VerifyModel {
                            : models::StepHeadKind::dense_logits);
             const models::StepKey key = rt.make_step_key(
                 tree_m, static_cast<uint8_t>(tree_head),
-                req.is_mega ? models::StepKind::solo_drafter_mega
-                            : models::StepKind::solo_verify_only,
+                is_mega ? models::StepKind::solo_drafter_mega
+                        : models::StepKind::solo_verify_only,
                 tree_flags, 1, static_cast<uint8_t>(tree_ple_slot));
             if (req.snap_mega_rollback) {
                 rt.snapshot_mega_rollback_state(req.pos, tree_m, stream);
@@ -449,9 +451,9 @@ class Qwen4Verify final : public spec::VerifyModel {
             if (st.has_ple && !ple_uva) {
                 const auto slot_idx = static_cast<std::size_t>(tree_ple_slot);
                 st.ple_consumed_event[slot_idx].record(stream);
-                st.ple_ring.mark_dev_in_use(tree_ple_slot);
+                st.ple_ring.set_dev_in_use(tree_ple_slot, true);
             }
-            if (!req.is_mega) {
+            if (!is_mega) {
                 if (tree_head == models::StepHeadKind::pruned_argmax) {
                     seppia::kernels::head::verify_accept_tree_greedy(
                         st.step_out_dev->argmax_tokens, st.dev_tree_spec,
@@ -509,7 +511,8 @@ class Qwen4Verify final : public spec::VerifyModel {
         const int rem_ctx = st.kv.max_ctx - req.pos;
         const int tree_linear_bucket = (m <= k_evict_tree_m) ? k_evict_tree_m : k_max_decode_m;
         const uint8_t bucket_rows =
-            (d.supports_tree_mode() && !req.is_wide && !req.is_cascade && m <= k_max_decode_m &&
+            (d.supports_tree_mode() && req.path != spec::VerifyPath::wide &&
+             req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
              tree_linear_bucket <= rem_ctx)
                 ? static_cast<uint8_t>(tree_linear_bucket)
                 : pick_solo_verify_rows(m);
@@ -548,13 +551,13 @@ class Qwen4Verify final : public spec::VerifyModel {
             !req.constrain_round && !req.has_modifiers && greedy &&
             (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
              seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1) ||
-             st.pruned_unembed.ready);
+             st.pruned_head.ready);
         const bool use_fast_topk =
             !req.constrain_round && !req.has_modifiers && !greedy && req.sampling.top_k >= 1 &&
             req.sampling.top_k <= k_graph_top_k &&
             (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
                                                             k_graph_top_k) ||
-             st.pruned_unembed.ready);
+             st.pruned_head.ready);
         const models::StepHeadKind head_kind =
             use_fast_greedy ? models::StepHeadKind::pruned_argmax
                             : (use_fast_topk ? models::StepHeadKind::pruned_topk
@@ -594,7 +597,7 @@ class Qwen4Verify final : public spec::VerifyModel {
         }
         if (st.has_ple && !ple_uva) {
             st.ple_consumed_event[0].record(stream);
-            st.ple_ring.mark_dev_in_use(0);
+            st.ple_ring.set_dev_in_use(0, true);
         }
 
         int accepted = 0;
@@ -723,8 +726,10 @@ class Qwen4Verify final : public spec::VerifyModel {
             st.pending_gdn.reset();
         }
 
-        if (!sc.is_mega) {
-            if (sc.is_tree) {
+        const bool is_tree = spec::is_tree_path(sc.path);
+        const bool is_mega = (sc.path == spec::VerifyPath::mega);
+        if (!is_mega) {
+            if (is_tree) {
                 if (st.flush_gdn_h2d_in_flight && st.ev_flush_gdn_h2d_done) {
                     cuda::sync_stage(st.ev_flush_gdn_h2d_done);
                     st.flush_gdn_h2d_in_flight = false;
@@ -739,7 +744,7 @@ class Qwen4Verify final : public spec::VerifyModel {
                     st.flush_gdn_h2d_in_flight = true;
                 }
             }
-            rt.commit_solo_non_gdn_deferred(sc.keep_rows, sc.round_pos, sc.is_tree,
+            rt.commit_solo_non_gdn_deferred(sc.keep_rows, sc.round_pos, is_tree,
                                             sc.record_taps && rt.num_taps_ > 0, stream);
             if (last_solo_seal_wide_) {
                 commit_solo_seal_wide_slots(st, rt.model_, sc.keep_rows, stream);
@@ -828,7 +833,7 @@ const float* Model::run_step(int m) {
     (void)run_step_graph(key, allow_staged_ple_graph());
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
-        state_->ple_ring.mark_dev_in_use(0);
+        state_->ple_ring.set_dev_in_use(0, true);
     }
     return state_->dev_logits;
 }
@@ -850,7 +855,7 @@ void Model::run_greedy_step1() {
     set_l2_window_suspended(false);
     const bool fast_greedy = seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
                              seppia::kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, 1) ||
-                             state_->pruned_unembed.ready;
+                             state_->pruned_head.ready;
     const models::StepKey key = make_step_key(
         1,
         static_cast<uint8_t>(fast_greedy ? models::StepHeadKind::pruned_argmax
@@ -870,7 +875,7 @@ void Model::run_greedy_step1() {
     }
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
-        state_->ple_ring.mark_dev_in_use(0);
+        state_->ple_ring.set_dev_in_use(0, true);
     }
 }
 
@@ -960,8 +965,8 @@ SpecStats Model::run_spec_decode(
     cfg.seal_wide_ready = seal_wide_ready;
     cfg.has_offloaded_experts = has_live_offloaded_experts(*weights_);
 
-    return spec::Verify::run(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink);
+    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink);
 }
 
 }  // namespace seppia::models::qwen4

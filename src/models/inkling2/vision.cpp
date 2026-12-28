@@ -237,7 +237,7 @@ std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, 
             CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb_src,
                                        static_cast<std::size_t>(height_px) * width_px * 3,
                                        cudaMemcpyHostToDevice, c.stream));
-            const auto pro_lease = streamer->begin_prologue_and_layer0(
+            const auto pro_lease = streamer->start_prologue_and_layer0(
                 w.storage, stage, w.layout.tower.prologue_off, w.layout.tower.prologue_bytes,
                 w.layout.tower.layers_off, w.layout.tower.layer_stride_bytes, va.layers, c.stream);
             const std::byte* pb = pro_lease.data();

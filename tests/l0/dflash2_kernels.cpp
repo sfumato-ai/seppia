@@ -2974,7 +2974,18 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
     df.clear_caches();
     df.clear_caches();
 
+    const uint64_t live_before_recap =
+        perf::state().live_graph_instantiations.load(std::memory_order_relaxed);
     const RoundOut after_lin = run_solo_round(df, false);
+    const uint64_t live_after_recap =
+        perf::state().live_graph_instantiations.load(std::memory_order_relaxed);
+    SEPPIA_TEST_CHECK(live_after_recap > live_before_recap);
+    const RoundOut replay_lin = run_solo_round(df, false);
+    const uint64_t live_after_replay =
+        perf::state().live_graph_instantiations.load(std::memory_order_relaxed);
+    SEPPIA_TEST_EQ(live_after_replay, live_after_recap);
+    SEPPIA_TEST_EQ(replay_lin.propose_cnt, base_lin.propose_cnt);
+    SEPPIA_TEST_CHECK(replay_lin.propose_toks == base_lin.propose_toks);
     const RoundOut after_tree = run_solo_round(df, true);
     const auto after_batch = run_batch_round(df);
 

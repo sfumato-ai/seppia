@@ -150,7 +150,7 @@ class Dspark final : public draft::Drafter {
     void upload_w1_and_map(std::span<const int32_t> ids, int row, int new_total_rows, Stream stream);
     void fold_shortlist_rows(int dst_row, int count, Stream stream);
     void set_context_rows(int rows, Stream stream);
-    void mark_global_written(int begin_pos, int end_pos) noexcept;
+    void set_global_written(int begin_pos, int end_pos) noexcept;
     int bucket_index_for(int pos) const noexcept;
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
@@ -306,8 +306,6 @@ class Dspark final : public draft::Drafter {
     cuda::Graph commit_graph_;
     cuda::DeviceBuffer q8_workspace_owned_;
 };
-
-static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
 
 std::unique_ptr<draft::Drafter> make_inkling2_drafter(
     draft::Kind kind, const draft::Settings& settings, const gpu::Facts& facts,

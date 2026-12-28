@@ -837,12 +837,7 @@ PrefillResult Model::prefill_layer_major(const PrefillRequest& req,
         cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) * sizeof(int32_t));
         cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                      sizeof(__nv_bfloat16));
-        struct SbDrainGuard {
-            Stream s = nullptr;
-            ~SbDrainGuard() noexcept {
-                if (s != nullptr) cuda::drain_teardown(s);
-            }
-        } sb_drain{stream_.get()};
+        cuda::StreamDrain sb_drain(stream_.get());
 
         h_prefill_mask_.assign(static_cast<std::size_t>(sb_n), 0u);
         h_prefill_safe_toks_.assign(static_cast<std::size_t>(sb_n), 0);

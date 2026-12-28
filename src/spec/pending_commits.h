@@ -1,15 +1,12 @@
 #pragma once
 
+#include "cuda/arena.h"
+#include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "models/common/batch.h"
 #include "seppia/types.h"
-
-#if defined(SEPPIA_HAS_CUDA)
-#include "cuda/arena.h"
-#include "cuda/buffer.h"
-#include "cuda/stream.h"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -52,9 +49,7 @@ class PendingCommits {
     PendingCommits& operator=(const PendingCommits&) = delete;
 
     PendingCommits(PendingCommits&& other) noexcept
-        :
-#if defined(SEPPIA_HAS_CUDA)
-          pinned_(std::move(other.pinned_)),
+        : pinned_(std::move(other.pinned_)),
           dev_(std::move(other.dev_)),
           h2d_done_(std::move(other.h2d_done_)),
           h2d_in_flight_(std::exchange(other.h2d_in_flight_, false)),
@@ -67,7 +62,6 @@ class PendingCommits {
           dev_slots_(std::exchange(other.dev_slots_, nullptr)),
           dev_accepted_(std::exchange(other.dev_accepted_, nullptr)),
           dev_commits_(std::exchange(other.dev_commits_, nullptr)),
-#endif
           solo_active_(std::exchange(other.solo_active_, false)),
           batch_active_(std::exchange(other.batch_active_, false)),
           batch_has_trees_(std::exchange(other.batch_has_trees_, false)),
@@ -79,13 +73,11 @@ class PendingCommits {
           solo_commit_(std::exchange(other.solo_commit_, kernels::TreeCommit{})),
           batch_slots_(other.batch_slots_),
           batch_accepted_(other.batch_accepted_),
-          batch_commits_(other.batch_commits_) {
-    }
+          batch_commits_(other.batch_commits_) {}
 
     PendingCommits& operator=(PendingCommits&& other) noexcept {
         if (this == &other) return *this;
         drain_h2d();
-#if defined(SEPPIA_HAS_CUDA)
         pinned_ = std::move(other.pinned_);
         dev_ = std::move(other.dev_);
         h2d_done_ = std::move(other.h2d_done_);
@@ -99,7 +91,6 @@ class PendingCommits {
         dev_slots_ = std::exchange(other.dev_slots_, nullptr);
         dev_accepted_ = std::exchange(other.dev_accepted_, nullptr);
         dev_commits_ = std::exchange(other.dev_commits_, nullptr);
-#endif
         solo_active_ = std::exchange(other.solo_active_, false);
         batch_active_ = std::exchange(other.batch_active_, false);
         batch_has_trees_ = std::exchange(other.batch_has_trees_, false);
@@ -237,23 +228,25 @@ class PendingCommits {
         }
     }
 
-#if defined(SEPPIA_HAS_CUDA)
     void init(int max_slots, Stream stream);
     void wait_h2d_done();
     bool is_initialized() const noexcept { return max_slots_ > 0; }
     std::optional<PendingSoloUpload> take_solo(Stream stream);
     std::optional<PendingBatchUpload> take_batch(Stream stream);
-#endif
+    void arm_or_copy_batch_gdn(const models::BatchRequest& req, const models::BatchResult& result,
+                               int capture_slots, int max_rows, int next_gdn_bank,
+                               bool use_batch_tree, int max_tree_nodes,
+                               std::span<float* const> conv_bank0,
+                               std::span<float* const> conv_bank1,
+                               std::size_t conv_slot_stride_elems, std::size_t conv_copy_bytes,
+                               Stream stream);
 
   private:
     void drain_h2d() noexcept {
-#if defined(SEPPIA_HAS_CUDA)
         if (h2d_in_flight_ && h2d_done_) cuda::drain_teardown(h2d_done_);
         h2d_in_flight_ = false;
-#endif
     }
 
-#if defined(SEPPIA_HAS_CUDA)
     static constexpr std::size_t k_align_bytes = 256;
 
     cuda::PinnedHost pinned_;
@@ -271,7 +264,6 @@ class PendingCommits {
     kernels::SlotInput* dev_slots_ = nullptr;
     int32_t* dev_accepted_ = nullptr;
     kernels::SlotTreeCommit* dev_commits_ = nullptr;
-#endif
 
     bool solo_active_ = false;
     bool batch_active_ = false;

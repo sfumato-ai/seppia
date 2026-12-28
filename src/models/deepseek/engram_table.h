@@ -38,7 +38,7 @@ struct EngramParams {
     std::array<uint64_t, k_engram_total_heads> head_offsets{};
     uint64_t total_rows = 0;
 
-    static EngramParams build(const EngramHashConfig& cfg,
+    static EngramParams make(const EngramHashConfig& cfg,
                               std::span<const std::string> vocab_pieces = {});
 
     static EngramParams from_bundle(const EngramHashConfig& cfg, const weights::checkpoint::Bundle& bundle,

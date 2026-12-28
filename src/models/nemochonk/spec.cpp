@@ -76,8 +76,10 @@ class NemochonkVerify final : public spec::VerifyModel {
         m_.flush_pending_gdp_if_needed(s);
         m_.ensure_mapped_ctx(req.pos + rows, s);
 
+        const bool is_tree = spec::is_tree_path(req.path);
+        const bool is_forced = (req.path == spec::VerifyPath::forced);
         const bool use_step_io = !req.is_device_handoff;
-        if (req.is_tree) {
+        if (is_tree) {
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tree_spec, req.tree_spec_dev,
                                        sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                        s));
@@ -109,16 +111,16 @@ class NemochonkVerify final : public spec::VerifyModel {
             req.record_taps && m_.num_taps_ > 0 && st.dev_taps != nullptr;
         const bool fast_greedy_eligible =
             (req.sampling.temperature <= 0.0f) && !req.has_modifiers && !req.constrain_round &&
-            !req.is_forced && m_.pruned_head().ready;
+            !is_forced && m_.pruned_head().ready;
         const nn::HeadSamplePath head_path =
-            req.is_tree ? req.head_path
-                        : nn::pick_head_path(nn::HeadSampleQuery{
-                              .m = rows,
-                              .top_k = fast_greedy_eligible ? 1 : 0,
-                              .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
-                              .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
-                              .has_pruned = m_.pruned_head().ready,
-                          });
+            is_tree ? req.head_path
+                    : nn::pick_head_path(nn::HeadSampleQuery{
+                          .m = rows,
+                          .top_k = fast_greedy_eligible ? 1 : 0,
+                          .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
+                          .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
+                          .has_pruned = m_.pruned_head().ready,
+                      });
         const bool fast_greedy_verify = (head_path == nn::HeadSamplePath::pruned_argmax);
         float* const logits_dst =
             (rows > k_max_decode_m && !fast_greedy_verify && st.dev_wide_logits != nullptr)
@@ -131,7 +133,7 @@ class NemochonkVerify final : public spec::VerifyModel {
             (m_.edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
             (defer_gdp ? static_cast<uint8_t>(k_step_defer_gdp) : uint8_t{0}) |
             (record_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
-            (req.is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
+            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
             (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
         const models::StepKey key = m_.make_step_key(
             rows, 1, static_cast<uint8_t>(head_path),
@@ -139,7 +141,7 @@ class NemochonkVerify final : public spec::VerifyModel {
                                           : models::StepKind::linear_decode),
             flags);
         const int32_t* const tok_dev =
-            req.is_tree ? st.dev_tree_spec->tokens : st.step_in_dev->tokens;
+            is_tree ? st.dev_tree_spec->tokens : st.step_in_dev->tokens;
 
         const uint64_t caps_before = m_.step_graph_captures();
         m_.run_or_replay_step(key, use_step_io, [&](nn::Ctx& c) {
@@ -148,20 +150,20 @@ class NemochonkVerify final : public spec::VerifyModel {
                               false, defer_gdp, bt,
                               bt != nullptr ? m_.slots().max_pages_per_slot : 0, logits_dst,
                               st.dev_y_final, 0, record_dflash_taps ? st.dev_taps : nullptr,
-                              req.is_tree ? st.dev_tree_spec : nullptr);
+                              is_tree ? st.dev_tree_spec : nullptr);
         });
 
         spec::VerifyStepOutcome out{};
         out.verified_rows = rows;
         out.was_graph_capture = (m_.step_graph_captures() != caps_before);
-        out.is_tree_actual = req.is_tree;
+        out.is_tree_actual = is_tree;
         out.rng_counter_after = req.rng.counter;
         out.taps_dev =
             record_dflash_taps
-                ? reinterpret_cast<const uint16_t*>(req.is_tree ? st.dev_taps_compact : st.dev_taps)
+                ? reinterpret_cast<const uint16_t*>(is_tree ? st.dev_taps_compact : st.dev_taps)
                 : reinterpret_cast<const uint16_t*>(st.dev_y_final);
 
-        if (req.is_tree) {
+        if (is_tree) {
             seppia::kernels::head::verify_accept_tree_greedy(
                 st.dev_argmax, st.dev_tree_spec, st.dev_accept, st.dev_tree_commit,
                 st.dev_tree_emitted, s);
@@ -234,8 +236,8 @@ class NemochonkVerify final : public spec::VerifyModel {
             return out;
         }
 
-        if (req.is_forced && spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens,
-                                                      req.generated_tokens, out)) {
+        if (is_forced && spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens,
+                                                  req.generated_tokens, out)) {
             return out;
         }
 
@@ -285,7 +287,7 @@ class NemochonkVerify final : public spec::VerifyModel {
                                    m_.sampler_.slot_accepted_tokens_dev(), sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, s));
         cuda::sync_download(s);
-        if (req.is_forced) {
+        if (is_forced) {
             out.next_token = st.host_out_token_pinned[out.accepted];
             out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
             out.emitted_filled = true;
@@ -310,11 +312,12 @@ class NemochonkVerify final : public spec::VerifyModel {
             st.pending_gdp.arm_solo(0, sc.tree_commit, sc.round_pos);
             m_.flush_pending_gdp_if_needed(s);
         }
-        const bool need_seal = (sc.verified_rows > 1) || sc.is_tree;
+        const bool is_tree = spec::is_tree_path(sc.path);
+        const bool need_seal = (sc.verified_rows > 1) || is_tree;
         spec::commit_gqa_solo(m_.make_gqa_commit_target(), sc.round_pos, st.step_in_dev->pos,
-                              sc.keep_rows, sc.is_tree, need_seal,
-                              sc.is_tree ? st.dev_tree_commit : nullptr, bt, max_pages, s);
-        if (sc.is_tree && st.num_dsa > 0) {
+                              sc.keep_rows, is_tree, need_seal,
+                              is_tree ? st.dev_tree_commit : nullptr, bt, max_pages, s);
+        if (is_tree && st.num_dsa > 0) {
             std::array<uint8_t*, kv::k_max_full_visits> idx_pools{};
             for (int f = 0; f < st.num_dsa; ++f) {
                 idx_pools[static_cast<std::size_t>(f)] =
@@ -450,9 +453,9 @@ SpecStats Model::run_spec_decode(
         .use_decode_logits_for_m1 = true,
     };
     NemochonkVerify vm(*this);
-    return spec::Verify::run(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                             &draft_host_io_);
+    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::nemochonk

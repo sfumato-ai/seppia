@@ -69,26 +69,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
       graphs_enabled_(cfg.use_cuda_graphs) {
-    if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != weights::edit::Kind::steer) {
-            throw std::invalid_argument("qwen35: --ablate is not supported on Qwen3.5 models");
-        }
-        for (const weights::edit::Visit& v : edit_plan_.attn) {
-            if (v.is_active()) {
-                throw std::invalid_argument(
-                    "qwen35: attention-branch steering is not supported on Qwen3.5 models");
-            }
-        }
-        for (const weights::edit::Visit& v : edit_plan_.mlp) {
-            if (v.has_ablation()) {
-                throw std::invalid_argument("qwen35: --ablate is not supported on Qwen3.5 models");
-            }
-            if (v.has_steer() && v.steer_alpha != 1.0f) {
-                throw std::invalid_argument(
-                    "qwen35: only pre-scaled GGUF control vectors are supported");
-            }
-        }
-    }
+    models::validate_mlp_steer_only(edit_plan_, "qwen35");
     CUDA_CHECK(cudaGetDevice(&device_index_));
     lora_hash_ = lora::hash_files(0, cfg_.loras);
     edit_plan_hash_ = hash_edit_plan(edit_plan_);
@@ -553,9 +534,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 
     draft::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
-    SpillMoe::PrefillGuard spill_guard;
+    SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
-        SpillMoe::PrefillGuard** slot = nullptr;
+        SpillMoe::PrefillScope** slot = nullptr;
         ~SpillPrefillBind() noexcept {
             if (slot != nullptr) *slot = nullptr;
         }
@@ -574,7 +555,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             est_scratch > cur_scratch ? (est_scratch - cur_scratch) : std::size_t{0};
         const std::size_t stream_bytes_per_tok =
             static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-        spill_guard = weights_->spill_moe->begin_prefill(total, need_extra, stream, est_chunk,
+        spill_guard = weights_->spill_moe->start_prefill(total, need_extra, stream, est_chunk,
                                                          stream_bytes_per_tok);
         if (spill_guard.is_staged()) {
             active_spill_prefill_ = &spill_guard;

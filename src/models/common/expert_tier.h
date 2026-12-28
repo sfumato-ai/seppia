@@ -101,7 +101,7 @@ class ExpertTier {
     void fetch_peer_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
                                    int phys_slot, Stream compute_stream);
 
-    bool begin_async_swap(const ExpertSwapJob& job, Stream compute_stream);
+    bool start_async_swap(const ExpertSwapJob& job, Stream compute_stream);
     SwapState step_async_swap(Stream compute_stream);
     void unwind_active_swap(Stream compute_stream) noexcept;
 
@@ -165,7 +165,7 @@ class ExpertTier {
     void ensure_nvme_staging(std::size_t min_bytes);
     std::byte* nvme_stage_buffer(std::size_t min_bytes);
     const std::byte* stage_nvme_expert(const PlaneRuntime& pr, int expert_id);
-    PlaneSourceKind select_promote_source(const LayerRuntime& lr, const PlaneRuntime& pr,
+    PlaneSourceKind pick_promote_source(const LayerRuntime& lr, const PlaneRuntime& pr,
                                           int expert_id) const noexcept;
     void drain_streams_noexcept(Stream compute_stream) noexcept;
     void sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream compute_stream);

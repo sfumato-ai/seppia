@@ -151,7 +151,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(lru.slot_state(0), SlotState::resident);
     SEPPIA_TEST_EQ(lru.expert_to_slot()[5], 0);
 
-    lru.begin_spec_window();
+    lru.start_spec_window();
     const uint64_t stamp1_before = lru.slot_stamp(1);
     const int looks1_before = lru.slot_looks(1);
     const std::array<int32_t, 4> spec_ids{5, 1, 1, 1};
@@ -195,11 +195,11 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
 
     std::vector<PromoClaim> settle_claims;
     const std::array<int32_t, 1> miss7{7};
-    seed_lru.begin_spec_window();
+    seed_lru.start_spec_window();
     seed_lru.settle_accepted(1, 1, miss7, 0, &settle_claims);
     SEPPIA_TEST_EQ(seed_lru.use_count(7), 1);
     SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{0});
-    seed_lru.begin_spec_window();
+    seed_lru.start_spec_window();
     seed_lru.settle_accepted(1, 1, miss7, 0, &settle_claims);
     SEPPIA_TEST_EQ(seed_lru.use_count(7), 2);
     SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{1});
@@ -228,7 +228,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[12], 0);
     SEPPIA_TEST_EQ(warm_lru.slot_looks(0), 1);
 
-    warm_lru.begin_spec_window();
+    warm_lru.start_spec_window();
     warm_lru.warm_slot(3, 14);
     const uint64_t stamp_after_warm = warm_lru.slot_stamp(3);
     SEPPIA_TEST_CHECK(stamp_after_warm > 0);
@@ -236,7 +236,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(warm_lru.slot_stamp(3), stamp_after_warm);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), 14);
 
-    warm_lru.begin_spec_window();
+    warm_lru.start_spec_window();
     warm_lru.resize_live_slots(2);
     warm_lru.settle_accepted(0, 1, {}, 0, nullptr);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(2), -1);

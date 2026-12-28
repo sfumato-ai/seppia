@@ -204,7 +204,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             kv_.max_ctx, std::max(staged_chunk_cap, k_spill_staged_prefill_chunk_tokens));
     }
     VramLoan scratch_loan;
-    SpillMoe::PrefillGuard spill_guard;
+    SpillMoe::PrefillScope spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
         Stream stream = nullptr;
@@ -239,7 +239,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         int est_chunk = std::min(n_tok, staged_chunk_cap);
         while (true) {
             const std::size_t need_extra = prefill_arena_reclaim_bytes(prefill_demand(est_chunk));
-            spill_guard = weights_->spill_moe->begin_prefill(n_tok, need_extra, s, est_chunk,
+            spill_guard = weights_->spill_moe->start_prefill(n_tok, need_extra, s, est_chunk,
                                                              state_bytes_per_tok);
             if (spill_guard.is_staged() || est_chunk <= 512 ||
                 n_tok <= weights_->spill_moe->crossover_tokens()) {

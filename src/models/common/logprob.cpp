@@ -1,7 +1,8 @@
-#include "models/common/logprob.h"
+#include "models/common/sampler.h"
 
 #include "core/check.h"
 #include "core/os.h"
+#include "models/common/logprob.h"
 
 #include <algorithm>
 

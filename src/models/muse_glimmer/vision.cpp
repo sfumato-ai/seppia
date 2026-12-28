@@ -430,7 +430,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                                        c.stream));
             kernels::vit_patchify_bf16(rgb_dev.data, patches.data, grid_h, grid_w,
                                           cfg_.patch_size, c.stream);
-            pro_lease = streamer_.begin_prologue_and_layer0(
+            pro_lease = streamer_.start_prologue_and_layer0(
                 storage_, stage, layout_.tower.prologue_off, layout_.tower.prologue_bytes,
                 layout_.tower.layers_off, layout_.tower.layer_stride_bytes, cfg_.num_layers,
                 c.stream);

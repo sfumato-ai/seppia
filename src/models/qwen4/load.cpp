@@ -684,13 +684,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 const bool use_direct =
                     io == PleIoPreference::direct ||
                     (io == PleIoPreference::auto_pick &&
-                     select_ple_host_io_mode(ple_bytes, avail_ram_above_headroom) ==
+                     pick_ple_host_io_mode(ple_bytes, avail_ram_above_headroom) ==
                          PleIoMode::direct);
                 if (use_direct) {
                     const auto cache_bytes =
                         plan.resolved_ple_io == PleIoPreference::direct
                             ? plan.ple_host_ram_bytes
-                            : select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes,
+                            : pick_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes,
                                                      avail_ram_bytes);
                     const bool unbuffered =
                         w->ple_table.host.enable_direct_io(cache_bytes, "ple_cache_alloc_failed");

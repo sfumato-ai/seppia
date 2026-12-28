@@ -174,15 +174,15 @@ std::array<uint64_t, k_engram_max_ngram> compute_engram_multipliers(int layer_id
     return out;
 }
 
-EngramParams EngramParams::build(const EngramHashConfig& cfg,
+EngramParams EngramParams::make(const EngramHashConfig& cfg,
                                  std::span<const std::string> vocab_pieces) {
-    SEPPIA_CHECK(cfg.vocab_size > 0, "deepseek::EngramParams::build: vocab_size must be > 0");
+    SEPPIA_CHECK(cfg.vocab_size > 0, "deepseek::EngramParams::make: vocab_size must be > 0");
     SEPPIA_CHECK(cfg.max_ngram_size >= 2 && cfg.max_ngram_size <= k_engram_max_ngram,
-                 "deepseek::EngramParams::build: invalid max_ngram_size");
+                 "deepseek::EngramParams::make: invalid max_ngram_size");
     const int n_orders = cfg.max_ngram_size - 1;
     const int total_h = n_orders * cfg.heads_per_ngram;
     SEPPIA_CHECK(total_h > 0 && total_h <= k_engram_total_heads,
-                 "deepseek::EngramParams::build: invalid head count");
+                 "deepseek::EngramParams::make: invalid head count");
 
     EngramParams p{};
     p.cfg = cfg;
@@ -235,7 +235,7 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
                                        std::span<const std::string> vocab_pieces) {
     const weights::gguf::File* gf = bundle.gguf();
     if (gf == nullptr) {
-        return build(cfg, vocab_pieces);
+        return make(cfg, vocab_pieces);
     }
 
     std::span<const std::string> pieces = vocab_pieces;
@@ -267,7 +267,7 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
     read_u64_bound(pfx + "ple.heads_per_ngram", 1, k_engram_total_heads, eff.heads_per_ngram);
     read_u64_bound(pfx + "embedding_length_per_layer_input", 1, k_max_i32, eff.head_dim);
 
-    EngramParams p = build(eff, pieces);
+    EngramParams p = make(eff, pieces);
     const int ord = std::max(0, eff.layer_ordinal);
 
     if (const auto* tok_map = gf->kv_i32_array(pfx + "engram.token_map");

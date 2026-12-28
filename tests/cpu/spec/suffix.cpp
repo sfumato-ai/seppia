@@ -145,7 +145,7 @@ void test_tier2_mmap_and_validation() {
         11, 12, 13, 14, 15, 16, 17, 18, 99, 98, -1,
         50, 51, 52, 53, -1, 60, 61, 62, 63,
     };
-    seppia::spec::SuffixIndex::build_corpus_file(bin_path, corpus);
+    seppia::spec::SuffixIndex::write_corpus_file(bin_path, corpus);
 
     {
         seppia::spec::SuffixIndex idx;
@@ -644,7 +644,7 @@ void test_wide_lookup_tier1_and_tier2() {
     std::vector<int32_t> corpus;
     for (int i = 0; i < 12; ++i) corpus.push_back(200 + i);
     for (int i = 0; i < 140; ++i) corpus.push_back(5000 + i);
-    seppia::spec::SuffixIndex::build_corpus_file(corpus_path, corpus);
+    seppia::spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
 
     seppia::spec::SuffixIndex with_corpus;
     with_corpus.load_corpus(corpus_path);
@@ -935,7 +935,7 @@ void test_dflash2_tree_suffix_plan() {
         for (int i = 0; i < 12; ++i) corpus.push_back(600 + i);
         for (int i = 0; i < 5; ++i) corpus.push_back(8100 + i);
         corpus.push_back(-1);
-        seppia::spec::SuffixIndex::build_corpus_file(corpus_path, corpus);
+        seppia::spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
 
         seppia::spec::SuffixIndex idx;
         idx.load_corpus(corpus_path);
@@ -971,7 +971,7 @@ void test_dflash2_tree_suffix_plan() {
         std::vector<int32_t> corpus;
         for (int i = 0; i < 12; ++i) corpus.push_back(900 + i);
         for (int i = 0; i < 24; ++i) corpus.push_back(9100 + i);
-        seppia::spec::SuffixIndex::build_corpus_file(corpus_path, corpus);
+        seppia::spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
 
         seppia::spec::SuffixIndex idx;
         idx.load_corpus(corpus_path);
@@ -1152,7 +1152,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
         const auto corrupt_path = tmp.child("interior_sa_oob.bin");
         std::vector<int32_t> corpus;
         for (int i = 0; i < 64; ++i) corpus.push_back(10 + (i % 17));
-        seppia::spec::SuffixIndex::build_corpus_file(bin_path, corpus);
+        seppia::spec::SuffixIndex::write_corpus_file(bin_path, corpus);
 
         std::ifstream in(bin_path, std::ios::binary);
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
@@ -1183,7 +1183,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
             11, 12, 13, 14, 99, 98, -1,
             11, 12, 13, 14, 99, 98, -1,
         };
-        seppia::spec::SuffixIndex::build_corpus_file(vbin, vcorpus);
+        seppia::spec::SuffixIndex::write_corpus_file(vbin, vcorpus);
         seppia::spec::SuffixIndex vocab_checked;
         SEPPIA_TEST_THROWS(vocab_checked.load_corpus(vbin, 50), std::runtime_error);
         vocab_checked.load_corpus(vbin, 200);

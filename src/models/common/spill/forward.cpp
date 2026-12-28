@@ -1101,19 +1101,19 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
     }
 };
 
-SpillMoe::PrefillGuard::~PrefillGuard() noexcept {
+SpillMoe::PrefillScope::~PrefillScope() noexcept {
     if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
         owner_->impl_->end_prefill(owner_);
     }
 }
 
-SpillMoe::PrefillGuard::PrefillGuard(PrefillGuard&& other) noexcept
+SpillMoe::PrefillScope::PrefillScope(PrefillScope&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       stream_(std::exchange(other.stream_, nullptr)),
       is_staged_(std::exchange(other.is_staged_, false)),
       span_plan_(std::exchange(other.span_plan_, PrefillSpanPlan{})) {}
 
-SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) noexcept {
+SpillMoe::PrefillScope& SpillMoe::PrefillScope::operator=(PrefillScope&& other) noexcept {
     if (this != &other) {
         if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
             owner_->impl_->end_prefill(owner_);
@@ -1126,13 +1126,13 @@ SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) 
     return *this;
 }
 
-weights::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
+weights::PrefillMissStage SpillMoe::PrefillScope::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
-                 "SpillMoe::PrefillGuard::stage_layer: guard is not staged");
+                 "SpillMoe::PrefillScope::stage_layer: guard is not staged");
     auto& impl = *owner_->impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
-                 "SpillMoe::PrefillGuard::stage_layer: layer_index out of range");
+                 "SpillMoe::PrefillScope::stage_layer: layer_index out of range");
     impl.prefill.active_layer = layer_index;
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
@@ -1155,7 +1155,7 @@ weights::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     return st;
 }
 
-void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
+void SpillMoe::PrefillScope::prefetch_pass_start(Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
     auto& impl = *owner_->impl_;
     if (impl.layers.empty()) return;
@@ -1171,7 +1171,7 @@ void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
     }
 }
 
-void SpillMoe::PrefillGuard::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
+void SpillMoe::PrefillScope::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                                           Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr || ids_dev == nullptr ||
         tokens <= 0) {
@@ -1522,8 +1522,8 @@ weights::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
     return view;
 }
 
-void SpillMoe::begin_window(Stream compute_stream) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_window: null instance");
+void SpillMoe::start_window(Stream compute_stream) {
+    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_window: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
@@ -1557,7 +1557,7 @@ void SpillMoe::begin_window(Stream compute_stream) {
     }
 
     for (Impl::LayerRuntime& lr : impl.layers) {
-        lr.lru.begin_spec_window();
+        lr.lru.start_spec_window();
     }
 
     impl.active_window = impl.doorbell->open_window();
@@ -1739,14 +1739,14 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     }
 }
 
-SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
+SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                                Stream compute_stream, int chunk_tokens,
                                                std::size_t per_token_state_bytes) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_prefill: null instance");
+    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_prefill: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     if (!should_stage_spill_prefill(prompt_tokens, impl.crossover_tokens) || impl.prefill.active) {
-        return PrefillGuard(this, compute_stream, false);
+        return PrefillScope(this, compute_stream, false);
     }
 
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
@@ -1814,7 +1814,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     const auto maximum = lendable ? span_budget(lendable) : available;
     if (!maximum) {
         perf::state().note("spill_prefill_decode_fallback", "prefill scratch exceeds the budget");
-        return PrefillGuard(this, compute_stream, false);
+        return PrefillScope(this, compute_stream, false);
     }
     const auto extra = checked::mul(*maximum - available.value_or(0), per_token_state_bytes);
     const auto final_span = plan_prefill_span_with_vmm_borrow({
@@ -1857,7 +1857,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             restore_slots(impl.prefill.restore_slots, compute_stream, nullptr);
             impl.prefill.restore_slots.clear();
             perf::state().note("spill_prefill_decode_fallback", "prefill budget changed");
-            return PrefillGuard(this, compute_stream, false);
+            return PrefillScope(this, compute_stream, false);
         }
     }
 
@@ -1886,7 +1886,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
     impl.prefill.active = true;
     impl.prefill.stream = compute_stream;
-    PrefillGuard guard(this, compute_stream, true, final_span);
+    PrefillScope guard(this, compute_stream, true, final_span);
     loan_rollback.self = nullptr;
 
     for (auto& lr : impl.layers) {

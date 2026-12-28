@@ -223,7 +223,7 @@ class SuffixIndex {
     SuffixWideMatch lookup_wide(std::span<const int32_t> context,
                                 std::span<int32_t> out_tokens) const noexcept;
 
-    static void build_corpus_file(const std::filesystem::path& out_path,
+    static void write_corpus_file(const std::filesystem::path& out_path,
                                   std::span<const int32_t> tokens);
 
   private:
@@ -375,11 +375,5 @@ constexpr draft::Proposal bind_verify_proposal(const draft::Proposal& prop,
     out.count_dev = nullptr;
     return out;
 }
-
-#if defined(SEPPIA_HAS_CUDA)
-std::unique_ptr<draft::Drafter> make_suffix_drafter(const draft::Settings& settings,
-                                                    int max_ctx_tokens, Stream stream,
-                                                    int vocab_size = 0);
-#endif
 
 }  // namespace seppia::spec

@@ -148,7 +148,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                               static_cast<int32_t*>(ptr(plan.wpos)), stream_);
 
     {
-        const auto pro = streamer_.begin_prologue_and_layer0(
+        const auto pro = streamer_.start_prologue_and_layer0(
             storage_, stage, layout_.tower.prologue_off, layout_.tower.prologue_bytes,
             layout_.tower.layers_off, layout_.tower.layer_stride_bytes, cfg_.num_layers, stream_);
         seppia::kernels::blas::bf16_gemm(ptr(plan.patches), patch_in, pro.data(), patch_in,

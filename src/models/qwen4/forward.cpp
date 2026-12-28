@@ -1148,7 +1148,7 @@ void Model::stage_ple_rows_deduped(int slot, std::span<const int32_t> row_ids, i
         if (!state_->ple_host_done[idx].is_ready()) {
             cuda::sync_stage(state_->ple_host_done[idx]);
         }
-        state_->ple_ring.mark_host_done(slot);
+        state_->ple_ring.set_host_in_flight(slot, false);
     }
 
     std::byte* const host_dst = state_->ple_host_ring[idx].data();
@@ -1185,7 +1185,7 @@ void Model::stage_ple_rows_deduped(int slot, std::span<const int32_t> row_ids, i
         weights_->ple_table.host.gather_rows_u64(uniq_u64.subspan(0, unique_count), host_dst);
         if (state_->ple_ring.is_dev_in_use(slot)) {
             state_->ple_consumed_event[idx].wait(copy_stream);
-            state_->ple_ring.mark_dev_consumed(slot);
+            state_->ple_ring.set_dev_in_use(slot, false);
         }
         state_->ple_dev_raw[idx].copy_from_host_async(
             host_dst, unique_count * state_->ple_row_bytes, copy_stream);
@@ -1195,14 +1195,14 @@ void Model::stage_ple_rows_deduped(int slot, std::span<const int32_t> row_ids, i
         weights_->ple_table.host.gather_rows_raw(row_ids, host_dst);
         if (state_->ple_ring.is_dev_in_use(slot)) {
             state_->ple_consumed_event[idx].wait(copy_stream);
-            state_->ple_ring.mark_dev_consumed(slot);
+            state_->ple_ring.set_dev_in_use(slot, false);
         }
         state_->ple_dev_raw[idx].copy_from_host_async(
             host_dst, n_rows * state_->ple_row_bytes, copy_stream);
     }
     state_->ple_ready_event[idx].record(copy_stream);
     state_->ple_host_done[idx].record(copy_stream);
-    state_->ple_ring.mark_host_in_flight(slot);
+    state_->ple_ring.set_host_in_flight(slot, true);
     state_->ple_ring.activate_slot(slot, n_tokens, static_cast<int>(unique_count), use_dedup);
 }
 
@@ -1245,8 +1245,8 @@ void Model::submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids) {
         .record_ready = &state_->ple_ready_event[idx],
         .record_host_done = &state_->ple_host_done[idx],
     });
-    state_->ple_ring.mark_host_in_flight(slot);
-    state_->ple_ring.mark_dev_consumed(slot);
+    state_->ple_ring.set_host_in_flight(slot, true);
+    state_->ple_ring.set_dev_in_use(slot, false);
 }
 
 void Model::submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
@@ -3395,7 +3395,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
                   .pruned_max_m = std::max(rows, seppia::kernels::head::pruned::k_max_batch_rows),
                   .pruned_max_k = k_graph_top_k,
                   .has_pruned =
-                      c.is_measuring() ? can_use_pruned_unembed() : state_->pruned_unembed.ready,
+                      c.is_measuring() ? can_use_pruned_unembed() : state_->pruned_head.ready,
                   .has_s8tc_q6k =
                       seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, rows, fast_top_k),
                   .has_exl3_topk =
@@ -3420,7 +3420,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
                     state_->step_in_dev != nullptr ? &state_->step_in_dev->active_rows : nullptr,
                 .slots_dev = slots_dev,
                 .capture_slots = capture_slots,
-                .pruned = &state_->pruned_unembed,
+                .pruned = &state_->pruned_head,
                 .round_bf16_out = false,
                 .logits_dev = state_->dev_batch_logits,
                 .sampler = is_prefill_last ? nullptr : &sampler_,
@@ -3445,7 +3445,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
             LmHeadEmitArgs{
                 .path = head_path,
                 .top_k = std::max(1, fast_top_k),
-                .pruned = &state_->pruned_unembed,
+                .pruned = &state_->pruned_head,
                 .active_k_dev = (is_solo_mega && is_topk_head && state_->step_in_dev != nullptr)
                                     ? &state_->step_in_dev->solo_args.top_k
                                     : nullptr,
@@ -3879,7 +3879,7 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
         if (il == ple_layer && use_ple_async) {
             const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
             state_->ple_consumed_event[slot_idx].record(stream_.get());
-            state_->ple_ring.mark_dev_in_use(chunk_ple_slot);
+            state_->ple_ring.set_dev_in_use(chunk_ple_slot, true);
             if (on_ple_consumed) on_ple_consumed();
         }
     }
@@ -3941,7 +3941,7 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
 PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
-    Qwen4L2SuspendGuard l2_suspend(stream_.get(),
+    Qwen4L2SuspendScope l2_suspend(stream_.get(),
                                    state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
@@ -4172,7 +4172,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 
     PlePrefetchGuard ple_guard{state_.get()};
     VramLoan scratch_loan;
-    SpillMoe::PrefillGuard spill_guard;
+    SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
         State* st = nullptr;
         ~SpillPrefillBind() noexcept {
@@ -4190,7 +4190,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
         const std::size_t need_extra =
             est_scratch > cur_scratch ? (est_scratch - cur_scratch) : std::size_t{0};
-        spill_guard = weights_->spill_moe->begin_prefill(total, need_extra, stream_.get(),
+        spill_guard = weights_->spill_moe->start_prefill(total, need_extra, stream_.get(),
                                                          est_chunk, 0);
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
@@ -4379,7 +4379,7 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
 
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
-    Qwen4L2SuspendGuard l2_suspend(stream_.get(),
+    Qwen4L2SuspendScope l2_suspend(stream_.get(),
                                    state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
 
     std::array<bool, k_max_active_slots> seen_slots{};

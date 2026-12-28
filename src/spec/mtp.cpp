@@ -2,11 +2,16 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "cuda/check.h"
 #include "cuda/probe.h"
+#include "kernels/control/spec.h"
+#include "kernels/dense/dense.h"
+#include "kernels/head/topk_lm_head.h"
 #include "models/common/step_graph.h"
+#include "nn/head.h"
 #include "spec/suffix.h"
 #include "weights/layout.h"
 
@@ -723,7 +728,7 @@ void MtpDrafter::emit_chain(nn::Ctx& c, int start_step, int end_step,
     }
 }
 
-draft::Proposal MtpDrafter::build_proposal(int count, bool stochastic,
+draft::Proposal MtpDrafter::make_proposal(int count, bool stochastic,
                                            int draft_vocab) const noexcept {
     const MtpBuffers& b = buf();
     draft::Proposal p = make_greedy_proposal(b.dev_draft_tokens, count);
@@ -750,9 +755,9 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
     const MtpConfig& c = cfg();
     const MtpSlotView& sv = slot_pool_.slot(0);
     const int rem = sv.window.remaining_from(abs_pos0);
-    if (rem <= 0) return build_proposal(0, false, c.vocab_size);
+    if (rem <= 0) return make_proposal(0, false, c.vocab_size);
     const int steps = std::min(max_tokens(), rem);
-    if (steps <= 0) return build_proposal(0, false, c.vocab_size);
+    if (steps <= 0) return make_proposal(0, false, c.vocab_size);
 
     const bool stochastic = temperature > 0.0f;
     const MtpGraphPlan gp =
@@ -768,7 +773,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
         nn::Ctx ctx = scratch_ctx(stream);
         emit_chain(ctx, 0, steps, first_h, gp.draft_vocab, stochastic, gp.flags);
         spill_win.commit(0);
-        return build_proposal(steps, stochastic, gp.draft_vocab);
+        return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
     SEPPIA_CHECK(b.dev_embed_stage != nullptr,
@@ -802,7 +807,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
         }
     }
     spill_win.commit(0);
-    return build_proposal(steps, stochastic, gp.draft_vocab);
+    return make_proposal(steps, stochastic, gp.draft_vocab);
 }
 
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -812,7 +817,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     const int abs_pos0 = token_pos - 1;
     MtpSlotView& sv = slot_pool_.slot(0);
     if (abs_pos0 < 0 || sv.pending_h_pos != abs_pos0) {
-        return build_proposal(0, false, c.vocab_size);
+        return make_proposal(0, false, c.vocab_size);
     }
     if (!sv.window.contains(abs_pos0)) sv.window.reanchor_at(abs_pos0);
 
@@ -822,7 +827,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
 
     if (!c.embed_on_host && c.graphs_enabled) {
         const int steps = std::min(max_tokens(), sv.window.remaining_from(abs_pos0));
-        if (steps <= 0) return build_proposal(0, false, c.vocab_size);
+        if (steps <= 0) return make_proposal(0, false, c.vocab_size);
         const MtpGraphPlan gp =
             backend_->plan_graph(steps, stochastic, sv.window.cell_of(abs_pos0) + steps);
         stage_solo_inputs(anchor_token, {}, abs_pos0, abs_pos0, steps, temperature, seed, stream);
@@ -846,7 +851,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
                                               gp.flags);
                                });
         spill_win.commit(0);
-        return build_proposal(steps, stochastic, gp.draft_vocab);
+        return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
     return run_chain(anchor_token, abs_pos0, pending_h, temperature, seed, stream);
@@ -886,7 +891,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                 commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
                                    verified_taps_bf16_dev, abs_pos0, stream);
             }
-            return build_proposal(0, false, c.vocab_size);
+            return make_proposal(0, false, c.vocab_size);
         }
         const MtpGraphPlan gp =
             backend_->plan_graph(steps, stochastic, sv.window.cell_of(chain_pos0) + steps);
@@ -929,7 +934,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                 emit_chain(ctx, 0, steps, anchor_h, gp.draft_vocab, stochastic, gp.flags);
             });
         spill_win.commit(0);
-        return build_proposal(steps, stochastic, gp.draft_vocab);
+        return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
     if (commit_acc > 0) {
@@ -975,14 +980,6 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
     tok_stage_done_.record(stream);
     tok_stage_in_flight_ = true;
     return make_greedy_proposal(dst, n);
-}
-
-bool MtpDrafter::has_pending_h(int abs_pos0) const noexcept {
-    return slot_pool_.initialized() && slot_pool_.slot(0).pending_h_pos == abs_pos0;
-}
-
-bool MtpDrafter::in_window(int abs_pos0) const noexcept {
-    return slot_pool_.initialized() && slot_pool_.slot(0).window.contains(abs_pos0);
 }
 
 void MtpDrafter::save_checkpoint(Stream stream) {
@@ -1032,6 +1029,154 @@ bool MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
     ckpt_ctx_meta_ = {ckpt_h_pos_, ckpt_pos_base_};
     has_checkpoint_ = true;
     return true;
+}
+
+void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args) {
+    const int rows = args.rows;
+    const int hidden = args.hidden;
+    const weights::Dense& hw = args.lm_head;
+    const int valid_v =
+        std::clamp(args.draft_vocab > 0 ? args.draft_vocab : hw.rows, 1, hw.rows);
+    const int top_k = args.stochastic ? std::min(args.max_sparse_k, valid_v) : 1;
+
+    auto hsc = c.scope();
+    auto batch_ids = args.batched ? c.alloc<int32_t>(rows, top_k) : nn::Tensor<int32_t>{};
+    auto batch_vals =
+        (args.batched && args.stochastic) ? c.alloc<float>(rows, top_k) : nn::Tensor<float>{};
+    auto stoch_ids =
+        (!args.batched && args.stochastic) ? c.alloc<int32_t>(1, top_k) : nn::Tensor<int32_t>{};
+    auto stoch_vals =
+        (!args.batched && args.stochastic) ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
+
+    int32_t* const solo_out_tok =
+        args.solo_tokens_dev != nullptr ? (args.solo_tokens_dev + args.step_idx) : nullptr;
+    int32_t* const cand_ids =
+        args.batched ? batch_ids.data : (args.stochastic ? stoch_ids.data : solo_out_tok);
+    float* const cand_vals =
+        args.batched ? batch_vals.data : (args.stochastic ? stoch_vals.data : nullptr);
+
+    auto emit_commit = [&] {
+        if (c.is_measuring()) return;
+        if (args.batched) {
+            SEPPIA_CHECK(args.drafter != nullptr, "spec::emit_mtp_head: unbound drafter");
+            MtpBatchParams* const bp = args.drafter->batch_staging().device_params();
+            if (args.stochastic) {
+                kernels::control::mtp_sample_batch_step_tokens(
+                    cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
+                    bp->in.top_p, bp->in.seed, args.step_idx, MtpBatchStaging::k_max_steps,
+                    bp->out.draft_tokens, c.stream);
+            } else {
+                kernels::control::mtp_scatter_draft_step_tokens(
+                    cand_ids, rows, MtpBatchStaging::k_max_steps, args.step_idx,
+                    bp->out.draft_tokens, c.stream);
+            }
+            return;
+        }
+        if (args.stochastic) {
+            if (args.solo_sparse_ids_dev != nullptr && args.solo_sparse_probs_dev != nullptr) {
+                const std::size_t off = static_cast<std::size_t>(args.step_idx) *
+                                        static_cast<std::size_t>(args.max_sparse_k);
+                kernels::head::sample_sparse_topk(
+                    cand_ids, cand_vals, top_k, args.solo_temp_dev, args.solo_top_k_dev,
+                    args.solo_top_p_dev, args.solo_seed_dev, args.step_idx, solo_out_tok,
+                    args.solo_sparse_ids_dev + off, args.solo_sparse_probs_dev + off, c.stream,
+                    nullptr);
+            } else {
+                kernels::control::mtp_sample_batch_step_tokens(
+                    cand_ids, cand_vals, 1, top_k, args.solo_temp_dev, args.solo_top_k_dev,
+                    args.solo_top_p_dev, args.solo_seed_dev, args.step_idx,
+                    k_mtp_staging_max_steps, args.solo_tokens_dev, c.stream);
+            }
+        }
+    };
+
+    const bool can_pruned =
+        args.pruned != nullptr && args.pruned->ready && hw.row_map == nullptr &&
+        rows <= kernels::head::pruned::k_max_batch_rows &&
+        (!args.stochastic ? args.allow_pruned_argmax
+                          : (args.allow_pruned_topk && top_k <= args.pruned_max_top_k));
+    if (can_pruned) {
+        if (!c.is_measuring()) {
+            if (!args.stochastic) {
+                args.pruned->argmax_rows(args.final_h.data, rows, cand_ids, c.stream, nullptr,
+                                         args.softcap, nullptr, args.pruned_vocab_limit);
+                if (args.batched) emit_commit();
+            } else {
+                args.pruned->topk_rows(args.final_h.data, rows, top_k, cand_ids, cand_vals,
+                                       c.stream, nullptr, false);
+                emit_commit();
+            }
+        }
+        return;
+    }
+
+    if (kernels::dense::supports_gemv_topk(hw, rows, top_k)) {
+        const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
+        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
+        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
+        if (!c.is_measuring()) {
+            kernels::dense::gemv_topk(args.final_h.data, rows, hidden, hw, valid_v, top_k,
+                                      stage_vals.data, stage_ids.data, *args.facts, *args.paths,
+                                      c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+                                      args.softcap, cand_ids, cand_vals ? cand_vals : out_val.data,
+                                      c.stream, hw.row_map);
+            emit_commit();
+        }
+        return;
+    }
+
+    if (kernels::head::supports_q6k_lm_head_topk(hw, rows, top_k)) {
+        const int n_blocks = kernels::head::q6k_topk_blocks(valid_v);
+        const int n_q8_blocks = hidden >> 5;
+        auto q8_qs = c.alloc<int32_t>(rows, n_q8_blocks * 8);
+        auto q8_d = c.alloc<float>(rows, n_q8_blocks);
+        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
+        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
+        if (!c.is_measuring()) {
+            kernels::head::q6k_lm_head_topk(args.final_h.data, rows, hidden, hw, valid_v, top_k,
+                                            q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
+                                            c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+                                      args.softcap, cand_ids, cand_vals ? cand_vals : out_val.data,
+                                      c.stream, hw.row_map);
+            emit_commit();
+        }
+        return;
+    }
+
+    weights::Dense pruned_w = hw;
+    if (pruned_w.row_map == nullptr) pruned_w.rows = valid_v;
+    const int stride = static_cast<int>(math::align_up(static_cast<std::size_t>(pruned_w.rows), 4u));
+    auto step_logits = c.alloc<float>(rows, stride);
+    nn::LmHead head{};
+    head.w = pruned_w;
+    head.facts = args.facts;
+    head.paths = args.paths;
+    head.softcap = args.softcap;
+    head.valid_vocab = pruned_w.rows;
+    head.forward(c, args.final_h, {step_logits.data, rows, pruned_w.rows});
+    if (!args.stochastic && args.argmax_ws != nullptr) {
+        if (!c.is_measuring()) {
+            nn::Sampler sampler{};
+            sampler.argmax(c, {step_logits.data, rows, pruned_w.rows}, cand_ids, stride,
+                           *args.argmax_ws);
+            if (args.batched) emit_commit();
+        }
+        return;
+    }
+    auto stage_vals = c.alloc<float>(rows, kernels::head::k_topk_chunks * top_k);
+    auto stage_ids = c.alloc<int32_t>(rows, kernels::head::k_topk_chunks * top_k);
+    auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
+    if (!c.is_measuring()) {
+        kernels::head::topk_candidates(step_logits.data, rows, pruned_w.rows, stride, top_k, 1.0f,
+                                       0.0f, stage_vals.data, stage_ids.data, cand_ids,
+                                       cand_vals ? cand_vals : out_val.data, c.stream,
+                                       pruned_w.row_map);
+        emit_commit();
+    }
 }
 
 }  // namespace seppia::spec

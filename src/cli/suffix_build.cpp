@@ -180,7 +180,7 @@ int suffix_build(int argc, char** argv) {
             corpus.add(t.snippet.text, t.snippet.tool, *t.tally);
         }
 
-        spec::SuffixIndex::build_corpus_file(flags.out_path, corpus.tokens());
+        spec::SuffixIndex::write_corpus_file(flags.out_path, corpus.tokens());
         const std::uintmax_t out_bytes = fs::file_size(flags.out_path);
         std::size_t snippets = 0;
         std::size_t redactions = 0;

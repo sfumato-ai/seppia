@@ -831,7 +831,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
         DeviceArray<float> d_out(x_elems);
         d_out.zero(ctx.stream.get());
 
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, rows, d_idx.get(), d_remapped.get(), d_x.get(),
                                  ctx.stream.get(), false);
 
@@ -872,7 +872,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
 
         {
             auto guard =
-                spill->begin_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
+                spill->start_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
             SEPPIA_TEST_CHECK(guard.is_staged());
             const auto stage = guard.stage_layer(0, ctx.stream.get());
             SEPPIA_TEST_CHECK(stage.staged_experts.w13 != nullptr &&

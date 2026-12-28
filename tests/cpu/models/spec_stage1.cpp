@@ -1,6 +1,5 @@
-#include "spec/pending_commits.h"
+#include "spec/round.h"
 #include "spec/suffix_hybrid.h"
-#include "spec/verify.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -88,66 +87,49 @@ class HostMockDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 };
 
-class HostMockVerifyModel final : public VerifyModel {
-  public:
-    VerifyCaps caps = VerifyCaps::none;
-    int verify_calls = 0;
-    int commit_calls = 0;
-    int next_tok = 100;
+void test_plan_batch_step_and_forced_match() {
+    std::array<SlotInput, 2> slots{};
+    slots[0].slot_id = 0;
+    slots[0].token_id = 10;
+    slots[0].offset_rows = 0;
+    slots[0].draft_tokens = 2;
+    slots[1].slot_id = 1;
+    slots[1].token_id = 20;
+    slots[1].offset_rows = 3;
+    slots[1].draft_tokens = 1;
+    const std::array<int32_t, 3> drafts{11, 12, 21};
 
-    VerifyMode mode(const Sampling&, bool, const draft::Drafter&, int, int) override {
-        return VerifyMode{.caps = caps};
-    }
+    BatchRequest req{};
+    req.slots = slots;
+    req.draft_token_ids = drafts;
+    req.active_slots = 2;
+    req.bucket_slots = 2;
+    req.total_rows = 5;
+    req.verify_bucket_rows = 8;
 
-    VerifyStepOutcome verify_step(const VerifyStepRequest& req, draft::Drafter&) override {
-        ++verify_calls;
-        VerifyStepOutcome out{};
-        out.verified_rows = req.m;
-        const int k_draft = std::max(0, req.m - 1);
-        out.accepted = k_draft;
-        out.next_token = next_tok++;
-        out.rng_counter_after = req.rng.counter;
-        return out;
-    }
+    const BatchStepPlan plan = plan_batch_step(req, 4, 32, true, false);
+    SEPPIA_TEST_EQ(plan.exec_rows, 8);
+    SEPPIA_TEST_EQ(plan.capture_slots, 2);
+    SEPPIA_TEST_CHECK(!plan.use_batch_tree);
 
-    void commit_or_rollback(const StateCommit&) override { ++commit_calls; }
-};
+    std::array<int32_t, 8> host_toks{};
+    SEPPIA_TEST_CHECK(!fill_batch_step_host_inputs(plan, host_toks.data(), nullptr, 8));
+    SEPPIA_TEST_EQ(host_toks[0], 10);
+    SEPPIA_TEST_EQ(host_toks[1], 11);
+    SEPPIA_TEST_EQ(host_toks[2], 12);
+    SEPPIA_TEST_EQ(host_toks[3], 20);
+    SEPPIA_TEST_EQ(host_toks[4], 21);
 
-void test_verify_model_basic_round() {
-    HostMockDrafter drafter;
-    HostMockVerifyModel vm;
-    DraftCostModel cost{};
-    int cur_pos = 4;
-    int slot0_pos = 4;
-    const VerifyConfig cfg{
-        .solo_draft_cost = &cost,
-        .slot0_pos = &slot0_pos,
-        .cur_pos = &cur_pos,
-        .vocab_size = 1024,
-        .max_ctx_tokens = 256,
-        .max_decode_m = 8,
-        .max_wide_rows = 8,
-    };
-
-    Sampling sampling{};
-    sampling.temperature = 0.0f;
-    const std::array<int32_t, 6> forced{11, 12, 13, 14, 15, 16};
-    sampling.forced = forced;
-    std::vector<int32_t> emitted;
-    const SpecStats stats = Verify::run(
-        vm, cfg, nullptr, 4, 6, sampling, {}, drafter,
-        [&](std::span<const int32_t> toks) {
-            emitted.insert(emitted.end(), toks.begin(), toks.end());
-            return true;
-        },
-        CancelToken{}, std::span<const int32_t>{});
-
-    SEPPIA_TEST_EQ(stats.generated_tokens, 6);
-    SEPPIA_TEST_EQ(static_cast<int>(emitted.size()), 6);
-    SEPPIA_TEST_CHECK(vm.verify_calls > 0);
-    SEPPIA_TEST_CHECK(vm.commit_calls > 0);
-    SEPPIA_TEST_EQ(cur_pos, 9);
-    SEPPIA_TEST_EQ(slot0_pos, 9);
+    const std::array<int32_t, 4> batch{10, 11, 12, 99};
+    const std::array<int32_t, 5> forced{10, 11, 12, 13, 14};
+    VerifyStepOutcome out{};
+    SEPPIA_TEST_CHECK(match_forced_draft(batch, 3, forced, 1, out));
+    SEPPIA_TEST_EQ(out.accepted, 2);
+    SEPPIA_TEST_EQ(out.next_token, 13);
+    SEPPIA_TEST_CHECK(out.emitted_filled);
+    SEPPIA_TEST_CHECK(is_tree_path(VerifyPath::tree));
+    SEPPIA_TEST_CHECK(is_tree_path(VerifyPath::mega));
+    SEPPIA_TEST_CHECK(!is_tree_path(VerifyPath::wide));
 }
 
 void test_suffix_hybrid_drafter_flat() {
@@ -171,37 +153,12 @@ void test_suffix_hybrid_drafter_flat() {
     hybrid.reset(nullptr);
 }
 
-void test_pending_commits_solo_and_batch_state() {
-    PendingCommits pc;
-    SEPPIA_TEST_CHECK(!pc.has_pending());
-    kernels::TreeCommit tc{};
-    tc.count = 3;
-    pc.arm_solo(0, tc, 12);
-    SEPPIA_TEST_CHECK(pc.has_pending());
-    SEPPIA_TEST_CHECK(pc.solo_active());
-    SEPPIA_TEST_EQ(pc.solo_commit().count, 3);
-    pc.reset();
-    SEPPIA_TEST_CHECK(!pc.has_pending());
-
-    std::array<SlotInput, 2> slots{};
-    slots[0].slot_id = 0;
-    slots[1].slot_id = 1;
-    const std::array<int32_t, 2> acc{2, 1};
-    pc.arm_batch(0, 2, 2, false, 4, slots, acc, {});
-    SEPPIA_TEST_CHECK(pc.has_pending());
-    SEPPIA_TEST_CHECK(pc.batch_active());
-    SEPPIA_TEST_EQ(pc.batch_bucket_slots(), 2);
-    pc.reset();
-    SEPPIA_TEST_CHECK(!pc.has_pending());
-}
-
 }  // namespace
 }  // namespace seppia
 
 int main() {
     return seppia::test::run("models_spec_stage1", [] {
-        seppia::test_verify_model_basic_round();
+        seppia::test_plan_batch_step_and_forced_match();
         seppia::test_suffix_hybrid_drafter_flat();
-        seppia::test_pending_commits_solo_and_batch_state();
     });
 }

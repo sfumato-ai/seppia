@@ -55,7 +55,7 @@ std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCache& cache) {
     return specs;
 }
 
-struct PoolReturnGuard {
+struct PoolReturnScope {
     cuda::VmmReservoir* reservoir = nullptr;
     std::vector<cuda::VmmChunk>* pool = nullptr;
     std::size_t pre_pool_size = 0;
@@ -63,7 +63,7 @@ struct PoolReturnGuard {
     bool release_all_pool = false;
     bool active = true;
 
-    ~PoolReturnGuard() noexcept { release(); }
+    ~PoolReturnScope() noexcept { release(); }
 
     void release() noexcept {
         if (!active || pool == nullptr) return;
@@ -111,7 +111,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
 
     std::vector<cuda::VmmChunk> pool =
         reservoir ? reservoir->take_all() : std::vector<cuda::VmmChunk>{};
-    PoolReturnGuard pool_guard{reservoir, &pool, pool.size(), false, false, true};
+    PoolReturnScope pool_guard{reservoir, &pool, pool.size(), false, false, true};
 
     auto extents_of = [&]() {
         std::vector<cuda::VmmExtent> out;

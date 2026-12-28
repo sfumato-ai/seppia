@@ -4,12 +4,19 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
+#include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "models/common/graph.h"
+#include "models/common/pruned_head.h"
 #include "nn/ctx.h"
 #include "seppia/draft.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/weights.h"
 #include "spec/mtp_pool.h"
 #include "spec/suffix.h"
 #include "spec/window.h"
+
+#include <cuda_bf16.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -211,8 +218,6 @@ class MtpDrafter final : public draft::Drafter {
                             Stream stream) override;
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
 
-    bool has_pending_h(int abs_pos0) const noexcept;
-    bool in_window(int abs_pos0) const noexcept;
     const MtpSlotPool& slot_pool() const noexcept { return slot_pool_; }
     const MtpBatchStaging& batch_staging() const noexcept { return batch_staging_; }
     MtpBackend& backend() noexcept { return *backend_; }
@@ -244,7 +249,7 @@ class MtpDrafter final : public draft::Drafter {
     draft::Proposal run_chain(int32_t anchor_token, int abs_pos0,
                               nn::Tensor<const nn::TapScalar> first_h, float temperature,
                               uint64_t seed, Stream stream);
-    draft::Proposal build_proposal(int count, bool stochastic, int draft_vocab) const noexcept;
+    draft::Proposal make_proposal(int count, bool stochastic, int draft_vocab) const noexcept;
 
     std::unique_ptr<MtpBackend> backend_;
     int max_ctx_tokens_ = 4096;
@@ -273,5 +278,36 @@ class MtpDrafter final : public draft::Drafter {
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;
 };
+
+struct MtpHeadArgs {
+    int rows = 1;
+    int hidden = 0;
+    int step_idx = 0;
+    int draft_vocab = 0;
+    int max_sparse_k = kernels::head::k_max_sparse_topk;
+    int pruned_vocab_limit = 0;
+    int pruned_max_top_k = 0;
+    float softcap = 0.0f;
+    bool stochastic = false;
+    bool batched = false;
+    bool allow_pruned_argmax = true;
+    bool allow_pruned_topk = false;
+    nn::Tensor<const __nv_bfloat16> final_h{};
+    weights::Dense lm_head{};
+    const gpu::Facts* facts = nullptr;
+    const gpu::Paths* paths = nullptr;
+    const models::PrunedHead* pruned = nullptr;
+    const kernels::head::Workspace* argmax_ws = nullptr;
+    int32_t* solo_tokens_dev = nullptr;
+    int32_t* solo_sparse_ids_dev = nullptr;
+    float* solo_sparse_probs_dev = nullptr;
+    const float* solo_temp_dev = nullptr;
+    const int32_t* solo_top_k_dev = nullptr;
+    const float* solo_top_p_dev = nullptr;
+    const uint64_t* solo_seed_dev = nullptr;
+    const MtpDrafter* drafter = nullptr;
+};
+
+void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args);
 
 }  // namespace seppia::spec

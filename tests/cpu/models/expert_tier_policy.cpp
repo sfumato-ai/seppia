@@ -76,7 +76,7 @@ void test_ema_bus_and_size_class_floor() {
     SEPPIA_TEST_CHECK(policy.combined_score(0, 5) > policy.combined_score(0, 1));
 
     const std::array<uint8_t, 8> res{1, 1, 1, 0, 0, 0, 0, 0};
-    const auto swaps = policy.select_swaps(0, res, 2, 4);
+    const auto swaps = policy.pick_swaps(0, res, 2, 4);
     SEPPIA_TEST_EQ(swaps.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(swaps[0].promote_expert == 3 || swaps[0].promote_expert == 5);
     SEPPIA_TEST_CHECK(swaps[0].score_delta > 0.0f);
@@ -119,23 +119,23 @@ void test_swap_state_machine_and_vmm_serialization() {
     const std::array<int, 2> counts{8, 8};
     ExpertTierSchedule policy(counts, 0x1111ULL);
     SEPPIA_TEST_CHECK(policy.swap_state() == SwapState::idle);
-    SEPPIA_TEST_CHECK(policy.try_begin_swap());
-    SEPPIA_TEST_CHECK(!policy.try_begin_swap());
+    SEPPIA_TEST_CHECK(policy.try_start_swap());
+    SEPPIA_TEST_CHECK(!policy.try_start_swap());
     SEPPIA_TEST_CHECK(policy.advance_swap(SwapState::usage_in_flight, SwapState::demote_copy));
     SEPPIA_TEST_CHECK(!policy.advance_swap(SwapState::usage_in_flight, SwapState::promote_copy));
     SEPPIA_TEST_CHECK(policy.advance_swap(SwapState::demote_copy, SwapState::promote_copy));
     policy.unwind_swap();
     SEPPIA_TEST_CHECK(policy.swap_state() == SwapState::idle);
 
-    SEPPIA_TEST_CHECK(policy.try_begin_swap());
-    SEPPIA_TEST_CHECK(policy.begin_vmm_reclaim());
-    SEPPIA_TEST_CHECK(!policy.begin_vmm_reclaim());
+    SEPPIA_TEST_CHECK(policy.try_start_swap());
+    SEPPIA_TEST_CHECK(policy.start_vmm_reclaim());
+    SEPPIA_TEST_CHECK(!policy.start_vmm_reclaim());
     SEPPIA_TEST_CHECK(policy.swap_state() == SwapState::idle);
     SEPPIA_TEST_CHECK(policy.is_vmm_reclaim_active());
-    SEPPIA_TEST_CHECK(!policy.try_begin_swap());
+    SEPPIA_TEST_CHECK(!policy.try_start_swap());
     policy.end_vmm_reclaim();
     SEPPIA_TEST_CHECK(!policy.is_vmm_reclaim_active());
-    SEPPIA_TEST_CHECK(policy.try_begin_swap());
+    SEPPIA_TEST_CHECK(policy.try_start_swap());
     SEPPIA_TEST_CHECK(policy.advance_swap(SwapState::usage_in_flight, SwapState::demote_copy));
     SEPPIA_TEST_CHECK(policy.advance_swap(SwapState::demote_copy, SwapState::promote_copy));
     SEPPIA_TEST_CHECK(policy.advance_swap(SwapState::promote_copy, SwapState::finalize));
@@ -315,9 +315,9 @@ void test_concurrent_policy_and_profile_stress() {
                         policy.record_hits(i & 3, hits, 2);
                         const std::array<uint8_t, 16> res{1, 1, 1, 1, 0, 0, 0, 0,
                                                           0, 0, 0, 0, 0, 0, 0, 0};
-                        (void)policy.select_swaps(i & 3, res, 2, 4);
+                        (void)policy.pick_swaps(i & 3, res, 2, 4);
                     } else if (role == 1) {
-                        if (policy.try_begin_swap()) {
+                        if (policy.try_start_swap()) {
                             (void)policy.advance_swap(SwapState::usage_in_flight,
                                                       SwapState::demote_copy);
                             if ((i & 1) == 0) {
@@ -331,7 +331,7 @@ void test_concurrent_policy_and_profile_stress() {
                             }
                         }
                     } else if (role == 2) {
-                        if (policy.begin_vmm_reclaim()) {
+                        if (policy.start_vmm_reclaim()) {
                             policy.end_vmm_reclaim();
                         }
                     } else {

@@ -257,7 +257,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
                                 static_cast<const float*>(d_wts.data()),
                                 static_cast<float*>(d_out_ref.data()), act_buf, ws_buf, cnt_buf);
 
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, m, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -331,7 +331,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
 
     const int reps = fast ? 4 : 16;
     for (int r = 0; r < reps; ++r) {
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
         spill->after_graph_launch(ctx.stream.get());
         spill->settle_accepted(gm);
@@ -376,7 +376,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         std::vector<int32_t> one_miss = {0, 1, 2, 11, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
         CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), one_miss.data(), one_miss.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 4, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -392,7 +392,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         spill->after_graph_launch(ctx.stream.get());
         spill->settle_accepted(1);
         cuda::sync_setup(ctx.stream.get());
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->settle_accepted(0);
         SEPPIA_TEST_EQ(spill->stats().promotions, uint64_t{0});
     }
@@ -402,7 +402,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         std::vector<int32_t> h_ids = {0, 1, 2, cold, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
         CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), h_ids.data(), h_ids.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 4, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -419,7 +419,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         spill->settle_accepted(1);
     }
     cuda::sync_setup(ctx.stream.get());
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->settle_accepted(0);
 
     const SpillStats st = spill->stats();
@@ -431,7 +431,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
     {
-        auto inert = spill->begin_prefill(16, 0, ctx.stream.get());
+        auto inert = spill->start_prefill(16, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(!inert.is_staged());
     }
 
@@ -491,7 +491,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     }
 
     {
-        auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        auto guard = spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(guard.is_staged());
 
         const auto st0 = guard.stage_layer(0, ctx.stream.get());
@@ -574,7 +574,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         CUDA_CHECK(cudaMemcpyAsync(d_wts_warm.data(), warm_wts.data(), sizeof(warm_wts),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
         const uint64_t misses_before = spill->stats().cpu_misses;
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_warm.data()),
                                  static_cast<int32_t*>(d_slot_warm.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -648,7 +648,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                                            sizeof(uint16_t));
         }
         {
-            auto g4 = spill4->begin_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
+            auto g4 = spill4->start_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
             SEPPIA_TEST_CHECK(g4.is_staged());
             for (int l = 0; l < 4; ++l) {
                 const auto st = g4.stage_layer(l, ctx.stream.get());
@@ -743,7 +743,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     std::array<const void*, 2> banks{};
     for (auto need : {std::size_t{0}, gran, std::size_t{0}}) {
         {
-            auto guard = spill->begin_prefill(tokens, need, ctx.stream.get());
+            auto guard = spill->start_prefill(tokens, need, ctx.stream.get());
             SEPPIA_TEST_CHECK(guard.is_staged());
             SEPPIA_TEST_CHECK(spill->lent_bytes() >= need);
             cuda::DeviceBuffer scratch(need);
@@ -760,7 +760,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
         SEPPIA_TEST_EQ(spill->lent_bytes(), std::size_t{0});
         for (int i = 0; i < 2; ++i) SEPPIA_TEST_EQ(spill->live_slots(i), cfg.layers[i].vram_slots);
     }
-    SEPPIA_TEST_THROWS(spill->begin_prefill(tokens, 0, ctx.stream.get(), 1,
+    SEPPIA_TEST_THROWS(spill->start_prefill(tokens, 0, ctx.stream.get(), 1,
                                            std::numeric_limits<std::size_t>::max()),
                        std::overflow_error);
     SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
@@ -786,7 +786,7 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
 
             {
                 auto guard =
-                    spill->begin_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
+                    spill->start_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
                 SEPPIA_TEST_CHECK(guard.is_staged());
             }
 
@@ -866,7 +866,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     CUDA_CHECK(cudaMemcpyAsync(d_wts.data(), h_wts.data(), h_wts.size() * sizeof(float),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
 
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->abort();
     spill->record_layer_ring(0, 2, static_cast<const int32_t*>(d_ids.data()),
                              static_cast<int32_t*>(d_slot_ids.data()),
@@ -882,7 +882,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
                             static_cast<const int32_t*>(d_ids.data()),
                             static_cast<const float*>(d_wts.data()),
                             static_cast<float*>(d_out_ref.data()), act_buf, ws_buf, cnt_buf);
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->record_layer_ring(0, 2, static_cast<const int32_t*>(d_ids.data()),
                              static_cast<int32_t*>(d_slot_ids.data()),
                              static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -909,7 +909,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
 
     {
         auto doomed = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
-        doomed->begin_window(ctx.stream.get());
+        doomed->start_window(ctx.stream.get());
     }
 }
 
@@ -1040,7 +1040,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         const int guard_tokens = std::max(total_tokens, spill->crossover_tokens() + 64);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(3 * k_hidden) * sizeof(float);
         auto guard =
-            spill->begin_prefill(guard_tokens, 0, ctx.stream.get(), k_chunk, per_tok_bytes);
+            spill->start_prefill(guard_tokens, 0, ctx.stream.get(), k_chunk, per_tok_bytes);
         SEPPIA_TEST_CHECK(guard.is_staged());
         SEPPIA_TEST_CHECK(guard.span_plan().chunks_per_span >= 2);
         SEPPIA_TEST_EQ(guard.span_plan().state_bytes,
@@ -1087,7 +1087,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
             }
             done += pass_toks;
         }
-        guard = SpillMoe::PrefillGuard{};
+        guard = SpillMoe::PrefillScope{};
 
         std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(total_tokens * k_hidden));
         std::vector<uint16_t> h_got_u16(static_cast<std::size_t>(total_tokens * k_hidden));
@@ -1143,7 +1143,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     CUDA_CHECK(cudaMemcpyAsync(d_wts_w.data(), hot_wts.data(), sizeof(hot_wts),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
     const uint64_t misses_before = spill->stats().cpu_misses;
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_w.data()),
                              static_cast<int32_t*>(d_slot_w.data()),
                              static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -1269,7 +1269,7 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     }
 
     {
-        auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        auto guard = spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(guard.is_staged());
         const auto st0 = guard.stage_layer(0, ctx.stream.get());
         const int expected_waves =
@@ -1412,7 +1412,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
     const std::size_t owned_before = ledger.inspect(dev_res).value().account.owned_bytes;
 
-    const auto verify_partition_and_parity = [&](SpillMoe::PrefillGuard& guard, int layer_idx,
+    const auto verify_partition_and_parity = [&](SpillMoe::PrefillScope& guard, int layer_idx,
                                                  const nn::MoE& moe_sp,
                                                  const std::vector<float>& f_ref) {
         CUDA_CHECK(cudaMemsetAsync(d_out_stg.data(), 0, d_out_stg.bytes(), ctx.stream.get()));
@@ -1456,7 +1456,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     {
         VramLoan scratch_loan;
         auto spill_guard =
-            spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+            spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill_guard.is_staged());
 
         const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);

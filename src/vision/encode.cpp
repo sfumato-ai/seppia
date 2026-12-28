@@ -149,32 +149,32 @@ void LayerStreamer::check_pending_error() {
     }
 }
 
-LayerStreamer::Pin LayerStreamer::begin_prologue_and_layer0(
+LayerStreamer::Pin LayerStreamer::start_prologue_and_layer0(
     const WeightStorage& st, const StageBuffer& stage, std::size_t pro_off, std::size_t pro_bytes,
     std::size_t layers_off, std::size_t layer_stride_bytes, int num_layers, Stream compute_stream) {
     check_pending_error();
     SEPPIA_CHECK(!has_active_pin_,
-                 "LayerStreamer::begin_prologue_and_layer0: previous pin still active");
-    SEPPIA_CHECK(num_layers >= 0, "LayerStreamer::begin_prologue_and_layer0: negative num_layers");
+                 "LayerStreamer::start_prologue_and_layer0: previous pin still active");
+    SEPPIA_CHECK(num_layers >= 0, "LayerStreamer::start_prologue_and_layer0: negative num_layers");
     SEPPIA_CHECK(pro_off <= st.total_bytes && pro_bytes <= st.total_bytes - pro_off,
-                 "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
+                 "LayerStreamer::start_prologue_and_layer0: prologue range out of bounds");
     if (num_layers > 0) {
         SEPPIA_CHECK(layers_off <= st.total_bytes &&
                          layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
-                     "LayerStreamer::begin_prologue_and_layer0: layer range out of bounds");
+                     "LayerStreamer::start_prologue_and_layer0: layer range out of bounds");
     }
     if (st.is_resident()) {
         has_active_pin_ = true;
         return Pin(this, st.resident_base() + pro_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr,
-                 "LayerStreamer::begin_prologue_and_layer0: null staging buffer");
+                 "LayerStreamer::start_prologue_and_layer0: null staging buffer");
     SEPPIA_CHECK(pro_bytes <= stage.slot_stride_bytes &&
                      stage.slot_stride_bytes <= stage.total_bytes / 2u,
-                 "LayerStreamer::begin_prologue_and_layer0: prologue exceeds staging slot");
+                 "LayerStreamer::start_prologue_and_layer0: prologue exceeds staging slot");
     if (num_layers > 0) {
         SEPPIA_CHECK(layer_stride_bytes <= stage.slot_stride_bytes,
-                     "LayerStreamer::begin_prologue_and_layer0: layer exceeds staging slot");
+                     "LayerStreamer::start_prologue_and_layer0: layer exceeds staging slot");
     }
     wait_epilogue_if_recorded();
     compute_done_[1].wait(copy_stream_.get());

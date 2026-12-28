@@ -18,7 +18,7 @@ struct TapTable {
     std::vector<float> weights;
 };
 
-TapTable build_taps(int in_px, int out_px) {
+TapTable make_taps(int in_px, int out_px) {
     TapTable table;
     table.spans.resize(std::size_t(out_px));
     table.weights.reserve(std::size_t(in_px) + std::size_t(out_px));
@@ -53,8 +53,8 @@ std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_p
         out_width_px > width_px || rgb.size() != std::size_t(height_px) * width_px * 3) {
         throw std::invalid_argument("vision::reduce: bad sizes");
     }
-    const TapTable tx = build_taps(width_px, out_width_px);
-    const TapTable ty = build_taps(height_px, out_height_px);
+    const TapTable tx = make_taps(width_px, out_width_px);
+    const TapTable ty = make_taps(height_px, out_height_px);
     const TapSpan* x_spans = tx.spans.data();
     const float* x_weights = tx.weights.data();
     const TapSpan* y_spans = ty.spans.data();

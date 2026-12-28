@@ -124,7 +124,7 @@ Model::~Model() {
     step_graphs_.clear(stream_.get());
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
-    pruned_unembed_.reset();
+    pruned_head_.reset();
     wide_.dev_buf.reset();
     dflash_tree_.dev_buf.reset();
     segments_buf_.reset();
@@ -172,7 +172,7 @@ models::ElasticKvArgs Model::elastic_kv_args() {
 models::StepKey Model::make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
                                     int rows, std::uint8_t flags, int top_k,
                                     int solo_slot_id) const noexcept {
-    if (pruned_unembed_.ready) flags |= k_step_flag_pruned_ready;
+    if (pruned_head_.ready) flags |= k_step_flag_pruned_ready;
     return models::StepKey{
         .bucket_rows = static_cast<std::uint16_t>(rows),
         .bucket_slots = static_cast<std::uint16_t>(bucket_slots),
@@ -224,7 +224,7 @@ std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
 }
 
 seppia::kernels::head::pruned::Handle Model::pruned_unembed() const noexcept {
-    return pruned_unembed_.handle();
+    return pruned_head_.handle();
 }
 
 void Model::bind_drafter(draft::Drafter* drafter) {
@@ -282,14 +282,14 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
         initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= reserved_ctx_tokens,
         "inkling2::Model::bind_single_stream: initial_mapped_ctx_tokens out of range");
     cfg_.max_ctx_tokens = reserved_ctx_tokens;
-    if (pruned_unembed_.ready && initial_mapped_ctx_tokens > state_->kv.mapped_ctx) {
-        pruned_unembed_.reset();
+    if (pruned_head_.ready && initial_mapped_ctx_tokens > state_->kv.mapped_ctx) {
+        pruned_head_.reset();
     }
     state_->map_ctx(initial_mapped_ctx_tokens, stream_.get());
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
-    (void)pruned_unembed_.try_init(
+    (void)pruned_head_.try_init(
         cfg_.use_pruned_unembed, weights_->unembed, arch_.vocab_unpadded, cfg_.facts, stream_.get(),
         cfg_.vram_floor_bytes, "inkling2: insufficient free VRAM for pruned unembed index");
 
@@ -317,11 +317,11 @@ void Model::prepare_single_stream_graphs() {
         for (int warm = 0; warm < 2; ++warm) {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
-        if (pruned_unembed_.ready) {
+        if (pruned_head_.ready) {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
                                       {},
                                       {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-            const auto h = pruned_unembed_.handle();
+            const auto h = pruned_head_.handle();
             make_lm_head().topk(
                 c, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
                 nn::HeadTopkArgs{
@@ -331,12 +331,12 @@ void Model::prepare_single_stream_graphs() {
                     .pruned = &h,
                 });
         }
-        if (slot == 0 && (pruned_unembed_.ready ||
+        if (slot == 0 && (pruned_head_.ready ||
                           (weights_->unembed.format == weights::QuantFormat::bf16 &&
                            seppia::kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
                                       {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-            emit_topk_head1(c, 1, pruned_unembed_.ready);
+            emit_topk_head1(c, 1, pruned_head_.ready);
         }
         cuda::sync_setup(stream_.get());
 
@@ -351,7 +351,7 @@ void Model::prepare_single_stream_graphs() {
             forward_step(c, dense_key);
         });
 
-        if (slot == 0 && pruned_unembed_.ready) {
+        if (slot == 0 && pruned_head_.ready) {
             const std::uint8_t g_flags =
                 static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
             const models::StepKey greedy_key =
@@ -470,7 +470,7 @@ void Model::prepare_single_stream_graphs() {
 #endif
         if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
             has_width(k_inkling2_max_tree_nodes)) {
-            const spec::TreeModeGuard tg{*drafter_};
+            const spec::TreeModeScope tg{*drafter_};
             drafter_->set_tree_config(draft::TreeConfig{
                 .enabled = true,
                 .target_nodes = k_inkling2_max_tree_nodes,
@@ -489,7 +489,7 @@ void Model::prepare_single_stream_graphs() {
                     k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
                     (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
                 const nn::HeadSamplePath hp =
-                    pruned_unembed_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
+                    pruned_head_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
                 const models::StepKey tree_key =
                     make_step_key(k_step_dflash_tree, hp, 1, k_inkling2_max_tree_nodes, tflags, 0);
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,

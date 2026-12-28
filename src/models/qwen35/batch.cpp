@@ -17,18 +17,6 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-models::StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
-    if (sk.head_path == nn::HeadSamplePath::pruned_argmax) return models::StepHeadKind::pruned_argmax;
-    if (sk.head_path == nn::HeadSamplePath::pruned_topk) return models::StepHeadKind::pruned_topk;
-    if (sk.head_path == nn::HeadSamplePath::s8tc_q6k_topk ||
-        sk.head_path == nn::HeadSamplePath::exl3_gemv_topk ||
-        sk.head_path == nn::HeadSamplePath::gemv_topk) {
-        return sk.pruned_top_k == 1 ? models::StepHeadKind::pruned_argmax
-                                    : models::StepHeadKind::pruned_topk;
-    }
-    return models::StepHeadKind::dense_logits;
-}
-
 void record_slot_page_update(models::KvSlots& slots, int32_t slot_id, int32_t logical_page,
                              int32_t page_id) {
     auto& bt = slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
@@ -55,7 +43,7 @@ void patch_batch_page_updates(models::KvSlots& slots, const BatchRequest& req,
     }
 }
 
-StepInDev build_batch_step_in(const spec::BatchStepPlan& plan, const spec::PendingCommits& gdn,
+StepInDev make_batch_step_in(const spec::BatchStepPlan& plan, const spec::PendingCommits& gdn,
                               int next_gdn_bank, std::span<const int64_t> rope_pos_delta) {
     const BatchRequest& req = plan.effective_req;
     StepInDev in{};
@@ -245,7 +233,7 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req) {
 
     const bool supports_s8tc = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const SamplerGraphKey sk =
-        sampler_.select_graph_key(plan.effective_req, pruned_head_.ready, supports_s8tc);
+        sampler_.pick_graph_key(plan.effective_req, pruned_head_.ready, supports_s8tc);
     const models::StepHeadKind head_kind = head_kind_from_sampler(sk);
     const models::StepKey key = make_step_key(1u, 1u, head_kind, models::StepKind::linear_decode,
                                               current_step_flags(true));
@@ -328,7 +316,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const int next_gdn_bank = pending_gdn_.next_bank();
     step_io_.wait_in_consumed();
     patch_batch_page_updates(slots_, req, dev_block_tables_, host_page_updates_, stream);
-    const StepInDev in = build_batch_step_in(plan, pending_gdn_, next_gdn_bank, rope_pos_delta_);
+    const StepInDev in = make_batch_step_in(plan, pending_gdn_, next_gdn_bank, rope_pos_delta_);
     *step_io_.in_host() = in;
 
     if (plan.use_batch_tree) {
@@ -349,7 +337,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const bool supports_s8tc =
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, exec_rows, 1);
     const SamplerGraphKey sk =
-        sampler_.select_graph_key(plan.effective_req, pruned_head_.ready, supports_s8tc);
+        sampler_.pick_graph_key(plan.effective_req, pruned_head_.ready, supports_s8tc);
     const models::StepHeadKind head_kind = head_kind_from_sampler(sk);
     const bool overlap_ctx_proj =
         req.record_taps && num_taps_ > 0 && can_overlap_draft_ctx_proj(exec_rows);
@@ -392,68 +380,14 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         }
     }
 
-    if (num_gdn_ > 0) arm_batch_gdn_commits(plan, result, next_gdn_bank, stream);
+    if (num_gdn_ > 0) {
+        pending_gdn_.arm_or_copy_batch_gdn(
+            plan.effective_req, result, plan.capture_slots, plan.exec_rows, next_gdn_bank,
+            plan.use_batch_tree, k_qwen35_max_tree_nodes, gdn_conv_[0], gdn_conv_[1],
+            static_cast<std::size_t>(gdn_conv_slot_stride_elems_),
+            gdn_conv_elems(model_) * sizeof(float), stream);
+    }
     return result;
-}
-
-void Model::arm_batch_gdn_commits(const spec::BatchStepPlan& plan, const BatchResult& result,
-                                  int next_gdn_bank, Stream stream) {
-    const BatchRequest& req = plan.effective_req;
-    const int capture_slots = plan.capture_slots;
-    std::array<kernels::SlotInput, k_max_active_slots> p_slots{};
-    std::array<int32_t, k_max_active_slots> p_acc{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> p_commits{};
-    bool any_accepted = false;
-    for (int b = 0; b < capture_slots; ++b) {
-        const auto bu = static_cast<std::size_t>(b);
-        if (b < req.active_slots) {
-            p_slots[bu] = req.slots[bu];
-            const int32_t acc = b < static_cast<int>(result.slot_accepted_tokens.size())
-                                    ? result.slot_accepted_tokens[bu]
-                                    : 0;
-            p_acc[bu] = acc;
-            if (plan.use_batch_tree && b < static_cast<int>(result.slot_tree_commits.size())) {
-                p_commits[bu] = result.slot_tree_commits[bu];
-            } else {
-                kernels::SlotTreeCommit lin{};
-                lin.count =
-                    static_cast<decltype(lin.count)>(std::min(acc, k_qwen35_max_tree_nodes));
-                for (int j = 0; j < static_cast<int>(lin.count); ++j) {
-                    lin.path[j] = static_cast<int8_t>(j);
-                }
-                p_commits[bu] = lin;
-            }
-            if (p_slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
-        } else {
-            p_slots[bu] = SlotInput{};
-            p_slots[bu].slot_id = -1;
-        }
-    }
-    if (any_accepted) {
-        const auto n = static_cast<std::size_t>(capture_slots);
-        pending_gdn_.arm_batch(
-            next_gdn_bank, capture_slots, req.active_slots, plan.use_batch_tree, plan.exec_rows,
-            std::span<const kernels::SlotInput>(p_slots.data(), n),
-            std::span<const int32_t>(p_acc.data(), n),
-            plan.use_batch_tree ? std::span<const kernels::SlotTreeCommit>(p_commits.data(), n)
-                                : std::span<const kernels::SlotTreeCommit>{});
-        return;
-    }
-    if (next_gdn_bank == 1) {
-        const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-        for (int b = 0; b < req.active_slots; ++b) {
-            const int32_t slot_id = req.slots[static_cast<std::size_t>(b)].slot_id;
-            if (slot_id < 0) continue;
-            const std::size_t off = static_cast<std::size_t>(slot_id) *
-                                    static_cast<std::size_t>(gdn_conv_slot_stride_elems_);
-            for (int g = 0; g < num_gdn_; ++g) {
-                const auto gi = static_cast<std::size_t>(g);
-                CUDA_CHECK(cudaMemcpyAsync(gdn_conv_[0][gi] + off, gdn_conv_[1][gi] + off, conv_b,
-                                           cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-    }
-    pending_gdn_.reset();
 }
 
 std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> reqs,

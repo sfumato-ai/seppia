@@ -207,7 +207,7 @@ void Dspark::note_tokens(std::span<const int32_t> tokens, Stream stream) {
     upload_w1_and_map(add_scratch_, row, short_k_ + short_extra_count_, stream);
 }
 
-void Dspark::mark_global_written(int begin_pos, int end_pos) noexcept {
+void Dspark::set_global_written(int begin_pos, int end_pos) noexcept {
     if (!has_checkpoint_ || checkpoint_clobbered_ || end_pos <= begin_pos) return;
     const int live = std::min(checkpoint_length_, ctx_);
     checkpoint_clobbered_ = end_pos - begin_pos >= ctx_ || (begin_pos % ctx_) < live ||
@@ -326,7 +326,7 @@ void Dspark::commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos,
                             f_norm_, f_rnn_, stream, enable_pdl_);
         }
     }
-    mark_global_written(start_pos, start_pos + rows);
+    set_global_written(start_pos, start_pos + rows);
     length_ = start_pos + rows;
 }
 
@@ -364,7 +364,7 @@ void Dspark::clear_caches() {
 }
 
 void Dspark::launch_draft(int pos, float temperature, Stream stream) {
-    mark_global_written(pos, pos + k_block);
+    set_global_written(pos, pos + k_block);
     const bool tree_mode = (temperature <= 0.0f) && native_tree_enabled_at(pos);
     const int idx = bucket_index_for(pos);
     if (idx >= 0) {
@@ -441,7 +441,7 @@ void Dspark::bind_round(const RoundBinding& in, Stream stream) {
 Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     SEPPIA_CHECK(round_bound_, "draft::dspark::advance_device: round not bound");
-    mark_global_written(round_start_pos, round_start_pos + 2 * k_block);
+    set_global_written(round_start_pos, round_start_pos + 2 * k_block);
     const int idx = bucket_index_for(round_start_pos + k_block);
     if (idx >= 0) {
         auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];

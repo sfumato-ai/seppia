@@ -315,9 +315,9 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     pp.total_rows = k_rows;
 
     const std::size_t clamped =
-        q4::select_ple_cache_bytes(payload.size(), payload.size() * 8u);
+        q4::pick_ple_cache_bytes(payload.size(), payload.size() * 8u);
     SEPPIA_TEST_CHECK(clamped <= payload.size());
-    SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(payload.size(), std::size_t{0}), std::size_t{0});
+    SEPPIA_TEST_EQ(q4::pick_ple_cache_bytes(payload.size(), std::size_t{0}), std::size_t{0});
 
     const weights::checkpoint::Bundle bundle(st_path);
     q4::PleTable mmap_tbl;
@@ -765,13 +765,13 @@ void test_ple_staging_ring_state_machine_and_cancel_drain() {
     SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 1);
     SEPPIA_TEST_EQ(ring.acquire_prefetch_slot(), 0);
 
-    ring.mark_tree_spec_d2h_queued(1);
+    ring.set_tree_spec_d2h_pending(1, true);
     SEPPIA_TEST_CHECK(ring.has_tree_spec_d2h_pending(1));
     SEPPIA_TEST_CHECK(!ring.has_tree_spec_d2h_pending(0));
-    ring.mark_tree_spec_d2h_ready(1);
+    ring.set_tree_spec_d2h_pending(1, false);
     SEPPIA_TEST_CHECK(!ring.has_tree_spec_d2h_pending(1));
 
-    ring.mark_host_in_flight(1);
+    ring.set_host_in_flight(1, true);
     ring.activate_slot(1, 8, 73, true);
     SEPPIA_TEST_EQ(ring.active_slot(), 1);
     SEPPIA_TEST_EQ(ring.next_slot(), 0);
@@ -780,8 +780,8 @@ void test_ple_staging_ring_state_machine_and_cancel_drain() {
     SEPPIA_TEST_EQ(ring.slot(1).staged_unique_rows, 73);
     SEPPIA_TEST_CHECK(ring.slot(1).staged_deduped);
 
-    ring.mark_dev_in_use(1);
-    ring.mark_tree_spec_d2h_queued(0);
+    ring.set_dev_in_use(1, true);
+    ring.set_tree_spec_d2h_pending(0, true);
     std::array<int, 2> drained_counts{0, 0};
     ring.drain_all([&](int s, const q4::PleStagingSlotState& st) {
         if (s == 0) {

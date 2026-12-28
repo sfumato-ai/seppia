@@ -131,7 +131,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     const int clamped_ckpts = std::max(0, checkpoint_slots);
     const int total_slots = clamped_slots + clamped_ckpts;
 
-    (void)pruned_unembed_.try_init(cfg_.use_pruned_unembed, lm_head_, model_.vocab_size, cfg_.facts,
+    (void)pruned_head_.try_init(cfg_.use_pruned_unembed, lm_head_, model_.vocab_size, cfg_.facts,
                                    stream_.get(), cfg_.vram_floor_bytes,
                                    "muse_glimmer: pruned unembed skipped (low VRAM)");
 

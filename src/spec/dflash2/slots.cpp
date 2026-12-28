@@ -665,7 +665,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
     }
 
     if (segment_count == 1 && segments[0].slot_id == 0 && total_rows <= cfg_.block_size &&
-        total_rows <= ring_slots_ && use_cuda_graphs_ && graph_ready_) {
+        total_rows <= ring_slots_ && use_cuda_graphs_ && solo_graphs_armed_) {
         if (commit_ptr != commit_taps_stage_dev_) {
             CUDA_CHECK(cudaMemcpyAsync(
                 commit_taps_stage_dev_, commit_ptr,

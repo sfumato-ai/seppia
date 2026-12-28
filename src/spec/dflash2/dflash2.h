@@ -403,6 +403,7 @@ class DFlash2 final : public draft::Drafter {
 
     models::GraphCache<DFlashGraphKey, std::monostate, k_max_dflash_graphs> graphs_;
     bool graph_ready_ = false;
+    bool solo_graphs_armed_ = false;
     std::array<bool, 2> tree_graph_ready_{};
 
     bool tree_mode_ = false;
@@ -436,8 +437,6 @@ class DFlash2 final : public draft::Drafter {
     std::array<int16_t, k_max_block_size> preprojected_row_indices_{};
     int preprojected_row_index_count_ = 0;
 };
-
-static_assert(std::is_same_v<decltype(&DFlash2::clear_caches), void (DFlash2::*)()>);
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,

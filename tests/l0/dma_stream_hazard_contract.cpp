@@ -10,6 +10,7 @@
 #include "models/common/logprob.h"
 #include "models/common/sampler.h"
 #include "spec/suffix.h"
+#include "spec/verify.h"
 
 #include <atomic>
 #include <cstdint>

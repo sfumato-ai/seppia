@@ -226,7 +226,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     }
 
     sampler_.stage_request(plan.effective_req, s);
-    const SamplerGraphKey sk = sampler_.select_graph_key(plan.effective_req, false, false);
+    const SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, false, false);
     if (bucket == 1 && plan.effective_req.active_slots == 1 &&
         plan.effective_req.slots[0].slot_id == 0 && plan.effective_req.slots[0].draft_tokens == 0) {
         const SlotInput& s0 = plan.effective_req.slots[0];

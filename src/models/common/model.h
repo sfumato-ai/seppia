@@ -293,6 +293,33 @@ inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bo
     }
 }
 
+inline void validate_mlp_steer_only(const weights::edit::Plan& edit_plan,
+                                    std::string_view family_label) {
+    if (!edit_plan.is_active()) return;
+    if (edit_plan.kind != weights::edit::Kind::steer) {
+        throw std::invalid_argument(std::string(family_label) +
+                                    ": --ablate is not supported on this model family");
+    }
+    for (const weights::edit::Visit& v : edit_plan.attn) {
+        if (v.is_active()) {
+            throw std::invalid_argument(
+                std::string(family_label) +
+                ": attention-branch steering is not supported on this model family");
+        }
+    }
+    for (const weights::edit::Visit& v : edit_plan.mlp) {
+        if (v.has_ablation()) {
+            throw std::invalid_argument(std::string(family_label) +
+                                        ": --ablate is not supported on this model family");
+        }
+        if (v.has_steer() && v.steer_alpha != 1.0f) {
+            throw std::invalid_argument(
+                std::string(family_label) +
+                ": only pre-scaled GGUF control vectors are supported");
+        }
+    }
+}
+
 inline std::vector<gpu::Backing> arena_backings(const auto&... arenas) {
     return {{arenas.data(), arenas.capacity_bytes()}...};
 }

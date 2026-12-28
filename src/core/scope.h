@@ -1,5 +1,6 @@
 #pragma once
 
+#include <type_traits>
 #include <utility>
 
 namespace seppia::core {
@@ -27,5 +28,29 @@ template <class T>
 ScopedRestore(T&, T) -> ScopedRestore<T>;
 template <class T>
 ScopedRestore(T&) -> ScopedRestore<T>;
+
+template <class Fn>
+class ScopeRollback {
+  public:
+    explicit ScopeRollback(Fn&& fn) noexcept : fn_(std::move(fn)) {}
+
+    ScopeRollback(const ScopeRollback&) = delete;
+    ScopeRollback& operator=(const ScopeRollback&) = delete;
+    ScopeRollback(ScopeRollback&&) = delete;
+    ScopeRollback& operator=(ScopeRollback&&) = delete;
+
+    ~ScopeRollback() noexcept {
+        try {
+            fn_();
+        } catch (...) {
+        }
+    }
+
+  private:
+    Fn fn_;
+};
+
+template <class Fn>
+ScopeRollback(Fn&&) -> ScopeRollback<std::decay_t<Fn>>;
 
 }  // namespace seppia::core

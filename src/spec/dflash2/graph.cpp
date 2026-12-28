@@ -1457,6 +1457,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
         }
     }
     graph_ready_ = true;
+    solo_graphs_armed_ = true;
 }
 
 void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier, bool& warm_middle_tiers) {

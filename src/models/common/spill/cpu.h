@@ -5,7 +5,6 @@
 #include "mem/layout.h"
 #include "seppia/weights.h"
 #include "weights/repack.h"
-#include "seppia/weights.h"
 
 #include <array>
 #include <atomic>
@@ -253,7 +252,7 @@ class LayerLruState {
     void warm_slot(int slot, int32_t expert);
     void resize_live_slots(int new_live_slots);
 
-    void begin_spec_window();
+    void start_spec_window();
     void observe_window(int rows, int top_k, std::span<const int32_t> ids, int layer_id,
                         std::vector<PromoClaim>& claims_out);
     void land_claim(const PromoClaim& claim);
@@ -350,7 +349,7 @@ int compute_crossover_tokens(const CrossoverInput& in) noexcept;
 bool should_stage_spill_prefill(int prompt_tokens, int crossover_tokens) noexcept;
 bool is_pinned_hybrid_spill_profitable(const CrossoverInput& in) noexcept;
 
-CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features) noexcept;
+CpuMoeIsa pick_cpu_moe_isa(const os::CpuFeatures& features) noexcept;
 bool is_cpu_moe_isa_supported(const os::CpuFeatures& features, CpuMoeIsa isa) noexcept;
 std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int part_idx,
                                                 int row_align = 1) noexcept;

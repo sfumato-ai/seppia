@@ -246,14 +246,14 @@ struct SpillMoeConfig {
 
 class SpillMoe {
   public:
-    class PrefillGuard {
+    class PrefillScope {
       public:
-        PrefillGuard() noexcept = default;
-        ~PrefillGuard() noexcept;
-        PrefillGuard(PrefillGuard&& other) noexcept;
-        PrefillGuard& operator=(PrefillGuard&& other) noexcept;
-        PrefillGuard(const PrefillGuard&) = delete;
-        PrefillGuard& operator=(const PrefillGuard&) = delete;
+        PrefillScope() noexcept = default;
+        ~PrefillScope() noexcept;
+        PrefillScope(PrefillScope&& other) noexcept;
+        PrefillScope& operator=(PrefillScope&& other) noexcept;
+        PrefillScope(const PrefillScope&) = delete;
+        PrefillScope& operator=(const PrefillScope&) = delete;
 
         bool is_staged() const noexcept { return is_staged_; }
         const PrefillSpanPlan& span_plan() const noexcept { return span_plan_; }
@@ -264,7 +264,7 @@ class SpillMoe {
 
       private:
         friend class SpillMoe;
-        PrefillGuard(SpillMoe* owner, Stream stream, bool is_staged,
+        PrefillScope(SpillMoe* owner, Stream stream, bool is_staged,
                      PrefillSpanPlan span_plan = {}) noexcept
             : owner_(owner), stream_(stream), is_staged_(is_staged), span_plan_(span_plan) {}
 
@@ -284,7 +284,7 @@ class SpillMoe {
                                             cuda::VmmReservoir* reservoir = nullptr);
 
     weights::Expert layer_gpu_view(int layer_index) const noexcept;
-    void begin_window(Stream compute_stream);
+    void start_window(Stream compute_stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
                            Stream moe_stream, bool enable_pdl, bool record_log = true);
@@ -294,7 +294,7 @@ class SpillMoe {
                             Stream moe_stream, bool enable_pdl, bool record_done_event = true);
     void after_graph_launch(Stream compute_stream);
     void settle_accepted(int accepted_rows);
-    PrefillGuard begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
+    PrefillScope start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                Stream compute_stream, int chunk_tokens = 0,
                                std::size_t per_token_state_bytes = 0);
     void abort() noexcept;

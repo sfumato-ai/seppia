@@ -141,7 +141,7 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
         req.slots = slots;
         req.sampling = samps;
 
-        const models::SamplerGraphKey sk = sampler.select_graph_key(req, false, false);
+        const models::SamplerGraphKey sk = sampler.pick_graph_key(req, false, false);
         sampler.stage_request(req, ctx.stream.get());
         sampler.emit_apply_and_sample(d_logits.get(), k_vocab, req, ctx.stream.get(),
                                       sk.has_modifiers);

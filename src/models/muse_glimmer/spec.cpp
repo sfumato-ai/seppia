@@ -38,7 +38,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
     spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const draft::Drafter& d,
                           int /*pos*/, int /*want_wide_tokens*/) override {
         const bool fast_greedy = (s.temperature <= 0.0f) && !has_modifiers && s.forced.empty() &&
-                                 m_.pruned_unembed_.ready;
+                                 m_.pruned_head_.ready;
         spec::VerifyCaps caps = spec::VerifyCaps::none;
         if (fast_greedy) {
             if (!kv::is_sealed(m_.kv_.format)) caps = caps | spec::VerifyCaps::wide_linear_verify;
@@ -65,10 +65,12 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
 
         m_.flush_pending_swa_if_needed(s);
         m_.ensure_mapped_ctx(req.pos + m);
-        if (req.is_wide) perf::state().record_wide_suffix(true);
+        const bool is_tree = spec::is_tree_path(req.path);
+        const bool is_forced = (req.path == spec::VerifyPath::forced);
+        if (req.path == spec::VerifyPath::wide) perf::state().record_wide_suffix(true);
 
         const bool use_step_io = !req.is_device_handoff;
-        if (req.is_tree) {
+        if (is_tree) {
             CUDA_CHECK(cudaMemcpyAsync(m_.dev_tree_spec_, req.tree_spec_dev,
                                        sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                        s));
@@ -96,9 +98,9 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
         const int max_pages = bt != nullptr ? m_.slots_.max_pages_per_slot : 0;
         const bool defer_swa = (m > 1);
         const bool fast_greedy = (req.sampling.temperature <= 0.0f) && !req.has_modifiers &&
-                                 !req.constrain_round && !req.is_forced &&
-                                 m_.pruned_unembed_.ready;
-        const nn::HeadSamplePath head_path = (req.is_tree || fast_greedy)
+                                 !req.constrain_round && !is_forced &&
+                                 m_.pruned_head_.ready;
+        const nn::HeadSamplePath head_path = (is_tree || fast_greedy)
                                                  ? nn::HeadSamplePath::pruned_argmax
                                                  : nn::HeadSamplePath::dense_logits;
         const uint8_t flags =
@@ -106,7 +108,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
             (m_.edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
             (defer_swa ? static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged) : uint8_t{0}) |
             (req.record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
-            (req.is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
+            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
             (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
         const models::StepKey key = m_.make_step_key(
             m, 1, head_path,
@@ -114,12 +116,12 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
         const LmHeadEmitArgs head_args{
             .path = head_path,
             .top_k = 1,
-            .pruned = m_.pruned_unembed_.ready ? &m_.pruned_unembed_ : nullptr,
+            .pruned = m_.pruned_head_.ready ? &m_.pruned_head_ : nullptr,
             .logits_dev = m_.dev_logits_,
             .solo_ids_out = m_.dev_argmax_,
         };
         const int32_t* const tok_dev =
-            req.is_tree ? m_.dev_tree_spec_->tokens : m_.step_in_dev_->tokens;
+            is_tree ? m_.dev_tree_spec_->tokens : m_.step_in_dev_->tokens;
 
         const uint64_t captures_before = m_.step_graph_captures_;
         (void)m_.run_or_replay_step(key, true, use_step_io, [&](nn::Ctx& c) {
@@ -127,7 +129,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                             m_.embed_on_host_ ? m_.dev_embed_stage_ : nullptr, nullptr, 1, false,
                             defer_swa, bt, max_pages, false, false, head_args, m_.dev_y_final_, 0,
                             req.record_taps ? m_.dev_taps_ : nullptr,
-                            req.is_tree ? m_.dev_tree_spec_ : nullptr);
+                            is_tree ? m_.dev_tree_spec_ : nullptr);
         });
 
         spec::VerifyStepOutcome out{};
@@ -137,7 +139,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                                        : reinterpret_cast<const uint16_t*>(m_.dev_y_final_);
         out.rng_counter_after = req.rng.counter;
 
-        if (req.is_tree) {
+        if (is_tree) {
             seppia::kernels::head::verify_accept_tree_greedy(
                 m_.dev_argmax_, m_.dev_tree_spec_, m_.dev_accept_, m_.dev_tree_commit_,
                 m_.dev_tree_emitted_, s);
@@ -223,7 +225,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                     out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
                 }
             }
-        } else if (req.is_forced) {
+        } else if (is_forced) {
             out.next_token = req.forced_tokens[static_cast<std::size_t>(req.generated_tokens)];
         } else {
             SEPPIA_CHECK(static_cast<int>(req.tokens.size()) >= m,
@@ -293,7 +295,8 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
             m_.pending_swa_.arm_solo(0, sc.tree_commit, static_cast<int64_t>(sc.round_pos));
             m_.flush_pending_swa_if_needed(s);
         }
-        if ((defer_swa || sc.is_tree) && kv::is_sealed(m_.kv_.format) && m_.kv_.num_layers > 0) {
+        if ((defer_swa || spec::is_tree_path(sc.path)) && kv::is_sealed(m_.kv_.format) &&
+            m_.kv_.num_layers > 0) {
             const int32_t* const bt = m_.slot0_block_table();
             spec::commit_gqa_solo(m_.make_gqa_commit_target(), static_cast<int64_t>(sc.round_pos),
                                   m_.step_in_dev_->pos, sc.keep_rows, false, true, nullptr, bt,
@@ -356,9 +359,9 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         .tree_depth_decay = 1.0f,
         .tree_max_width = 4,
     };
-    return spec::Verify::run(verify, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                             &draft_host_io_);
+    return spec::run_verify(verify, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::muse_glimmer

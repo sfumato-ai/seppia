@@ -248,7 +248,7 @@ struct Weights {
     uint64_t hash = 0;
 };
 
-struct PrefetchJoinGuard {
+struct PrefetchJoinScope {
     Stream main_stream = nullptr;
     cudaEvent_t done_event = nullptr;
     bool armed = false;
@@ -263,13 +263,13 @@ struct PrefetchJoinGuard {
         }
     }
 
-    ~PrefetchJoinGuard() noexcept { join(); }
+    ~PrefetchJoinScope() noexcept { join(); }
 
-    PrefetchJoinGuard() = default;
-    PrefetchJoinGuard(Stream s, cudaEvent_t ev) noexcept
+    PrefetchJoinScope() = default;
+    PrefetchJoinScope(Stream s, cudaEvent_t ev) noexcept
         : main_stream(s), done_event(ev), armed(s != nullptr && ev != nullptr) {}
-    PrefetchJoinGuard(const PrefetchJoinGuard&) = delete;
-    PrefetchJoinGuard& operator=(const PrefetchJoinGuard&) = delete;
+    PrefetchJoinScope(const PrefetchJoinScope&) = delete;
+    PrefetchJoinScope& operator=(const PrefetchJoinScope&) = delete;
 };
 
 struct LatentMoeFork {
@@ -278,7 +278,7 @@ struct LatentMoeFork {
     nn::Tensor<float> wts{};
     nn::Tensor<__nv_bfloat16> x_lat{};
     nn::Tensor<float> lat_out_f32{};
-    std::optional<PrefetchJoinGuard> join_guard;
+    std::optional<PrefetchJoinScope> join_guard;
     bool use_remapped_idx = false;
 };
 
@@ -389,7 +389,7 @@ struct State {
     seppia::kernels::TreeCommit* dev_tree_commit = nullptr;
     int32_t* dev_tree_emitted = nullptr;
 
-    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
+    SpillMoe::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
 
     int cur_pos = 0;

@@ -262,7 +262,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 
     const std::size_t tap_stride =
         static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
-    if (use_cuda_graphs_ && graph_ready_ && rows <= cfg_.block_size && rows <= ring_slots_) {
+    if (use_cuda_graphs_ && solo_graphs_armed_ && rows <= cfg_.block_size && rows <= ring_slots_) {
         CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, taps_bf16_dev,
                                    static_cast<std::size_t>(rows) * tap_stride *
                                        sizeof(__nv_bfloat16),
@@ -294,7 +294,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
     constexpr int k_small_graph_commit_max_rows = 64;
     for (int off = skip; off < rows; off += k_ctx_chunk_rows) {
         const int n = std::min(k_ctx_chunk_rows, rows - off);
-        if (use_cuda_graphs_ && graph_ready_ && n <= k_small_graph_commit_max_rows) {
+        if (use_cuda_graphs_ && solo_graphs_armed_ && n <= k_small_graph_commit_max_rows) {
             replay_small_graphed(off, n);
             continue;
         }
@@ -331,13 +331,13 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
                         tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes, evict_nodes);
     if (use_tree) {
         const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
-        if (use_cuda_graphs_ && graph_ready_) {
+        if (use_cuda_graphs_ && solo_graphs_armed_) {
             launch_tree_graph(max_nodes_tier, target_nodes, stream);
         } else {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_draft_pass(c, active_tier_, true, 0, 0, target_nodes);
         }
-    } else if (use_cuda_graphs_ && graph_ready_) {
+    } else if (use_cuda_graphs_ && solo_graphs_armed_) {
         launch_draft_graph(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
@@ -538,7 +538,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     preprojected_rows_ = 0;
     preprojected_row_index_count_ = 0;
 
-    if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
+    if (use_cuda_graphs_ && solo_graphs_armed_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
         const bool use_tree = tree_mode_ && supports_tree_mode();
         const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
@@ -658,7 +658,7 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
                         static_cast<int64_t>(base_pos), raw_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, 0.0f, tree_depth_decay_, tree_max_width_, {},
                         static_cast<int64_t>(rope_offset));
-    if (use_cuda_graphs_ && graph_ready_) {
+    if (use_cuda_graphs_ && solo_graphs_armed_) {
         launch_draft_graph(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {}, {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});

@@ -68,27 +68,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
-    if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != weights::edit::Kind::steer) {
-            throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
-        }
-        for (const weights::edit::Visit& v : edit_plan_.attn) {
-            if (v.is_active()) {
-                throw std::invalid_argument(
-                    "qwen4: attention-branch steering is not supported on Qwen4 models");
-            }
-        }
-        for (const weights::edit::Visit& v : edit_plan_.mlp) {
-            if (v.has_ablation()) {
-                throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
-            }
-            if (v.has_steer() && v.steer_alpha != 1.0f) {
-                throw std::invalid_argument(
-                    "qwen4: only pre-scaled GGUF control vectors are supported "
-                    "(use --control-vector or --steer <file.gguf>)");
-            }
-        }
-    }
+    models::validate_mlp_steer_only(edit_plan_, "qwen4");
     state_->kv.format = require_kv_format(cfg_.profile.precision.kv);
     state_->kv.page_tokens = seppia::kernels::attn::k_kv_page_tokens;
     state_->kv.num_layers = num_full_layers(model_);
@@ -937,7 +917,7 @@ bool Model::can_use_pruned_unembed() const noexcept {
 
 void Model::init_pruned_unembed() {
     if (weights_ == nullptr) return;
-    (void)state_->pruned_unembed.try_init(
+    (void)state_->pruned_head.try_init(
         cfg_.use_pruned_unembed, weights_->lm_head, model_.vocab_size, cfg_.facts, stream_.get(),
         cfg_.vram_floor_bytes, "qwen4: insufficient free VRAM for pruned unembed index");
 }

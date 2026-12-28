@@ -472,8 +472,8 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const Stream s = stream_.get();
     const bool supports_s8tc_q6k = dense::supports_s8tc_q6k_topk(weights_->unembed, exec_r, 1);
-    const models::SamplerGraphKey sk = sampler_.select_graph_key(
-        step_req, pruned_unembed_.ready, supports_s8tc_q6k);
+    const models::SamplerGraphKey sk = sampler_.pick_graph_key(
+        step_req, pruned_head_.ready, supports_s8tc_q6k);
     const std::uint8_t flags = static_cast<std::uint8_t>(
         (step_req.record_taps ? k_step_flag_record_taps : 0u) |
         (step_req.is_spec_verify() ? k_step_flag_is_spec : 0u));
@@ -536,7 +536,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                               std::size_t vram_floor_bytes) {
     const bool taps = drafter_ && drafter_->has_taps();
     const bool fast_head =
-        pruned_unembed_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
+        pruned_head_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
     const models::WarmGraphPlan plan{
         .graphs_enabled = cfg_.use_cuda_graphs,
         .pool_initialized = state_->batch_pool_initialized,

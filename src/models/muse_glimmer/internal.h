@@ -132,7 +132,7 @@ class Model final : public models::Model {
     kv::Format kv_format() const noexcept override { return kv_.format; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
+    bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
     vision::GridSpec vision_grid() const noexcept override;
     std::size_t vision_encode_scratch_bytes(
         std::span<const PromptImage> images) const override;
@@ -383,7 +383,7 @@ class Model final : public models::Model {
     __nv_bfloat16* dev_prefill_taps_ = nullptr;
     int dev_prefill_taps_cap_rows_ = 0;
 
-    models::PrunedHead pruned_unembed_{};
+    models::PrunedHead pruned_head_{};
 
     int cur_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_set_tokens_{};

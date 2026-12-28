@@ -79,7 +79,7 @@ struct StepCandidate {
     float joint_prob = 0.0f;
 };
 
-void build_prior_shape(bool has_offloaded_experts,
+void make_prior_shape(bool has_offloaded_experts,
                        std::array<double, DraftCostModel::k_max_rows + 1>& shape) noexcept {
     constexpr double k_unhit_prob = 248.0 / 256.0;
     constexpr double k_one_hit = 1.0 - k_unhit_prob;
@@ -248,7 +248,7 @@ DraftCostModel::DraftCostModel(bool has_offloaded_experts) noexcept {
 void DraftCostModel::configure(bool has_offloaded_experts) noexcept {
     has_offloaded_experts_ = has_offloaded_experts;
     is_configured_ = true;
-    build_prior_shape(has_offloaded_experts_, prior_shape_);
+    make_prior_shape(has_offloaded_experts_, prior_shape_);
     reset();
 }
 

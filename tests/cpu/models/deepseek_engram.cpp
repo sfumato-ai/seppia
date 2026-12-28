@@ -76,7 +76,7 @@ void test_dead_image_isolation_and_incremental_parity() {
     cfg.layer_id = 1;
     cfg.vocab_size = 129280;
     cfg.vocab_base = 1000;
-    const EngramParams params = EngramParams::build(cfg);
+    const EngramParams params = EngramParams::make(cfg);
 
     const std::vector<int32_t> seq_img = {10, 20, k_image_token_id, 30, 40, -1, 50, -42, 60};
     const std::vector<int32_t> seq_neg = {10, 20, -7, 30, 40, k_image_token_id, 50, k_image_token_id, 60};
@@ -237,7 +237,7 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
     cfg.vocab_base = 64;
     cfg.max_ngram_size = 3;
     cfg.heads_per_ngram = 2;
-    const EngramParams base = EngramParams::build(cfg);
+    const EngramParams base = EngramParams::make(cfg);
     const std::array<int32_t, 2> toks = {10, 20};
     const auto h_sz = static_cast<std::size_t>(base.total_heads);
 

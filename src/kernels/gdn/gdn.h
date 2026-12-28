@@ -46,6 +46,29 @@ struct Shape {
     }
 };
 
+[[nodiscard]] constexpr Shape make_shape(int k_heads, int v_heads, int head_dim, int conv_k,
+                                         float rms_eps, std::size_t num_gdn_layers,
+                                         std::size_t l2_bytes, HeadMap head_map,
+                                         GateAct gate_act = GateAct::sigmoid, int active_slots = 1,
+                                         bool l2_persist_enabled = true) noexcept {
+    Shape shape{
+        .k_heads = k_heads > 0 ? k_heads : 16,
+        .v_heads = v_heads > 0 ? v_heads : 32,
+        .head_dim = head_dim > 0 ? head_dim : 128,
+        .conv_k = conv_k > 0 ? conv_k : 4,
+        .rms_eps = rms_eps,
+        .head_map = head_map,
+        .persist_state_l2 = false,
+        .gate_act = gate_act,
+    };
+    const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
+    const std::size_t per_slot_gdn_state_bytes =
+        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
+    shape.persist_state_l2 = l2_persist_enabled && l2_bytes > 0 &&
+                             slots_u * per_slot_gdn_state_bytes * 10u <= l2_bytes * 9u;
+    return shape;
+}
+
 void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state_in,
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
                  cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1,

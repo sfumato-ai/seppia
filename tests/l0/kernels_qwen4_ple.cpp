@@ -644,14 +644,14 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
                                    sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost,
                                    copy_stream.get()));
         spec_d2h_ev[idx].record(copy_stream.get());
-        ring.mark_tree_spec_d2h_queued(slot);
+        ring.set_tree_spec_d2h_pending(slot, true);
 
         if (!spec_d2h_ev[idx].is_ready()) cuda::sync_stage(spec_d2h_ev[idx]);
-        ring.mark_tree_spec_d2h_ready(slot);
+        ring.set_tree_spec_d2h_pending(slot, false);
 
         if (ring.is_host_in_flight(slot)) {
             if (!host_done_ev[idx].is_ready()) cuda::sync_stage(host_done_ev[idx]);
-            ring.mark_host_done(slot);
+            ring.set_host_in_flight(slot, false);
         }
 
         const auto* h_ts = reinterpret_cast<const kernels::TreeSpec*>(spec_host[idx].data());
@@ -670,14 +670,14 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
         }
         if (ring.is_dev_in_use(slot)) {
             consumed_ev[idx].wait(copy_stream.get());
-            ring.mark_dev_consumed(slot);
+            ring.set_dev_in_use(slot, false);
         }
         dev_raw[idx].copy_from_host_async(host_ring[idx].data(), unique_count * row_bytes,
                                           copy_stream.get());
         inv_dev[idx].copy_from_host_async(inv_ptr, n_rows * sizeof(uint16_t), copy_stream.get());
         ready_ev[idx].record(copy_stream.get());
         host_done_ev[idx].record(copy_stream.get());
-        ring.mark_host_in_flight(slot);
+        ring.set_host_in_flight(slot, true);
         ring.activate_slot(slot, k_tree_m, static_cast<int>(unique_count), true);
 
         ready_ev[idx].wait(compute_stream);
@@ -687,7 +687,7 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
                                         reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                         static_cast<cudaStream_t>(compute_stream));
         consumed_ev[idx].record(compute_stream);
-        ring.mark_dev_in_use(slot);
+        ring.set_dev_in_use(slot, true);
     }
 
     ring.drain_all([&](int s, const q4::PleStagingSlotState& st) {

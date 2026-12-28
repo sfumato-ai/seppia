@@ -234,8 +234,6 @@ class Dspark final : public draft::Drafter {
     int ckpt_committed_pos_ = 0;
 };
 
-static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
-
 std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
                                                    const draft::SharedWeights& shared,
                                                    const draft::Settings& settings,

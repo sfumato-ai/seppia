@@ -45,7 +45,7 @@ bool is_dflash2_arch_name(std::string_view arch) noexcept {
     return arch.ends_with("DFlash2DraftModel") || arch.ends_with("DFlash2BeamDraftModel");
 }
 
-std::string extract_dflash2_arch_prefix(std::string_view arch) {
+std::string parse_dflash2_arch_prefix(std::string_view arch) {
     constexpr std::string_view k_sfxs[] = {"DFlash2BeamDraftModel", "DFlash2DraftModel"};
     for (const std::string_view sfx : k_sfxs) {
         if (arch.ends_with(sfx) && arch.size() > sfx.size()) {
@@ -299,7 +299,7 @@ Config parse_config_json(std::string_view json_text) {
         j["architectures"].is_array()) {
         for (const auto& a : j["architectures"]) {
             if (!a.is_string()) continue;
-            std::string pfx = extract_dflash2_arch_prefix(a.get<std::string>());
+            std::string pfx = parse_dflash2_arch_prefix(a.get<std::string>());
             if (!pfx.empty()) {
                 cfg.target_architecture = std::move(pfx);
                 break;

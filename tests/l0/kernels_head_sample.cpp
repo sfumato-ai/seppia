@@ -1051,7 +1051,7 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     breq64.total_rows = 64;
     breq64.slots = sin64;
     breq64.sampling = ssamp64;
-    const models::SamplerGraphKey sk64 = mod_sampler.select_graph_key(breq64, true, false);
+    const models::SamplerGraphKey sk64 = mod_sampler.pick_graph_key(breq64, true, false);
     resize_ok &= (sk64.head_path == nn::HeadSamplePath::dense_logits);
     std::printf("%s sampler ensure_spec_rows (#688/#689) preserves modifiers & pruned_max_m\n",
                 resize_ok ? "PASS" : "FAIL");
