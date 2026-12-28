@@ -2,8 +2,8 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
-#include "models/common/head_policy.h"
-#include "models/common/spec/window.h"
+#include "nn/dispatch.h"
+#include "spec/window.h"
 #include "test_support.h"
 
 #include <array>
@@ -107,7 +107,7 @@ void test_moe_decode_chunk_limit_ssot() {
 }
 
 void test_mtp_slot_pool_budget_and_window_invariants() {
-    using namespace models;
+    using namespace seppia::spec;
 
     MtpSlotPoolSpec nc_spec{};
     nc_spec.max_slots = 32;
@@ -223,15 +223,15 @@ void test_mtp_slot_pool_budget_and_window_invariants() {
 }
 
 void test_head_query_pruned_defaults_and_chunk_scratch_bounds() {
-    const models::HeadQuery q{};
+    const nn::HeadSampleQuery q{};
     SEPPIA_TEST_EQ(q.pruned_max_m, kernels::head::pruned::k_max_rows);
     SEPPIA_TEST_EQ(q.pruned_max_k, kernels::head::pruned::k_max_top_k);
 
-    models::HeadQuery probe{};
+    nn::HeadSampleQuery probe{};
     probe.m = kernels::head::pruned::k_max_rows;
     probe.top_k = 1;
     probe.has_pruned = true;
-    SEPPIA_TEST_CHECK(models::select_head_path(probe) == models::HeadPath::pruned_argmax);
+    SEPPIA_TEST_CHECK(nn::pick_head_path(probe) == nn::HeadSamplePath::pruned_argmax);
 
     constexpr std::size_t k_16mib = std::size_t{16} << 20;
     for (int cols : {1024, 2048, 2560, 4096, 5120, 7168, 8192}) {

@@ -19,7 +19,9 @@
 #include <type_traits>
 #include <utility>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
+
+using namespace seppia::kernels;
 
 static_assert(sizeof(__nv_bfloat16) == sizeof(uint16_t));
 static_assert(sizeof(unsigned long long) == sizeof(uint64_t));
@@ -73,4 +75,4 @@ void launch_pdl(void (*kernel)(Params...), dim3 grid, dim3 block, Stream stream,
     CUDA_CHECK(pdl_launch(kernel, grid, block, 0, stream, enable_pdl, std::forward<Args>(args)...));
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

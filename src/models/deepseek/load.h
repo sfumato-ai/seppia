@@ -9,7 +9,7 @@
 #include "models/common/model.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
-#include "models/deepseek/engram_host.h"
+#include "models/deepseek/engram_table.h"
 #include "models/deepseek/probe.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
@@ -60,15 +60,15 @@ struct LayerWeights {
     weights::Dense shared_up{};
     weights::Dense shared_down{};
     weights::Expert experts{};
-    kernels::moe::ExpertLora expert_lora{};
+    seppia::kernels::moe::ExpertLora expert_lora{};
     bool experts_offloaded = false;
     bool experts_in_graph_cache = false;
     int expert_tier_index = -1;
-    kernels::moe::cache::Table moe_cache{};
+    seppia::kernels::moe::cache::Table moe_cache{};
 
     bool has_engram = false;
     EngramGpuWeights engram_gpu{};
-    EngramHostTable engram_host;
+    EngramTable engram;
 };
 
 struct LoadedWeights {

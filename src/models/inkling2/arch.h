@@ -34,7 +34,7 @@ inline constexpr int k_d_rel = 16;
 inline constexpr int k_rel_extent = 1024;
 inline constexpr int k_window = 1024;
 inline constexpr int k_max_prefill_chunk_tokens =
-    kernels::attn::k_prefill_max_tiles * kernels::attn::k_prefill_key_tile - k_window;
+    seppia::kernels::attn::k_prefill_max_tiles * seppia::kernels::attn::k_prefill_key_tile - k_window;
 inline constexpr int k_default_prefill_chunk_tokens = 2048;
 
 constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens,
@@ -43,7 +43,7 @@ constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens,
     const int max_chunk =
         eff_win < k_window
             ? std::max(576, eff_win * 2)
-            : std::max(1, kernels::attn::k_prefill_max_tiles * kernels::attn::k_prefill_key_tile -
+            : std::max(1, seppia::kernels::attn::k_prefill_max_tiles * seppia::kernels::attn::k_prefill_key_tile -
                               eff_win);
     const int def_chunk =
         eff_win < k_window ? max_chunk : k_default_prefill_chunk_tokens;
@@ -386,7 +386,6 @@ struct ArchParams {
     }
 };
 static_assert(std::is_trivially_copyable_v<ArchParams>);
-static_assert(!std::is_polymorphic_v<ArchParams>);
 
 struct VisionArch {
     int layers = 23;
@@ -394,7 +393,6 @@ struct VisionArch {
     int heads = 16;
     int head_dim = 64;
     int patch_px = 20;
-    int tile_px = 40;
     int patch_dim = 1200;
     int pos_grid = 32;
     int mlp_dim = 4096;
@@ -403,17 +401,18 @@ struct VisionArch {
     int weight_group = 128;
     int llm_hidden = k_hidden;
 
+    constexpr int tile_px() const noexcept { return patch_px * 2; }
+
     constexpr bool is_prod() const noexcept {
         return layers == 23 && hidden == 1024 && heads == 16 && head_dim == 64 &&
-               patch_px == 20 && tile_px == 40 && patch_dim == 1200 && pos_grid == 32 &&
-               mlp_dim == 4096 && merged == 4096 && rope_freqs == 16 && weight_group == 128 &&
+               patch_px == 20 && patch_dim == 1200 && pos_grid == 32 && mlp_dim == 4096 &&
+               merged == 4096 && rope_freqs == 16 && weight_group == 128 &&
                llm_hidden == k_hidden;
     }
 
     static constexpr VisionArch production() noexcept { return VisionArch{}; }
 };
 static_assert(std::is_trivially_copyable_v<VisionArch>);
-static_assert(!std::is_polymorphic_v<VisionArch>);
 
 constexpr int width_slot(int m) noexcept {
     switch (m) {

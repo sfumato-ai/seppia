@@ -1,4 +1,4 @@
-#include "models/qwen4/adapters.h"
+#include "models/qwen4/names.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/probe.h"
@@ -197,8 +197,8 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
 std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                                  Stream stream) {
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
-    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
-    if (has_ple_override) extra.push_back(*cfg.ple_path);
+    const bool has_ple_override = cfg.host_table_path.has_value() && !cfg.host_table_path->empty();
+    if (has_ple_override) extra.push_back(*cfg.host_table_path);
     weights::checkpoint::Bundle bundle(cfg.model_path, extra,
                               weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
@@ -216,7 +216,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     const auto dense_fmt = weights::pick_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
-        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
+        cfg.facts.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm();
     models::Loader ld(bundle, uploader, w->heap, stream, dense_fmt, dense_fp8_repack,
                       allow_nvfp4_lt, lora_stack.get(), cfg.profile.precision.exl3_dense, true);
 
@@ -252,7 +252,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
         [&](std::string_view name) { return has_hf_linear(bundle, name); });
 
     if (cfg.policy.is_embed_host) {
-        model::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
+        models::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
                                      [&](const weights::checkpoint::TensorInfo& t, void* dst) {
                                          uploader.read_host(dst, t.mapped, t.file_offset, t.bytes,
                                                             t.data);
@@ -442,7 +442,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                 lw.gdn.norm_w = ld.load_norm_f32(gp + "ssm_norm.weight", gdn_hd, false);
                 lw.gdn.out = ld.load_dense(gp + "ssm_out.weight", hidden, gdn_val_dim);
                 lw.gdn.a_is_neg_exp = true;
-                lw.gdn.head_map = kernels::gdn::HeadMap::tiled;
+                lw.gdn.head_map = seppia::kernels::gdn::HeadMap::tiled;
             } else {
                 const std::string lp = hp + "linear_attn.";
                 const std::string qkv_n = lp + "in_proj_qkv.weight";
@@ -485,7 +485,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                 lw.gdn.norm_w = ld.load_norm_f32(lp + "norm.weight", gdn_hd, false);
                 lw.gdn.out = ld.load_dense(lp + "out_proj.weight", hidden, gdn_val_dim);
                 lw.gdn.a_is_neg_exp = false;
-                lw.gdn.head_map = kernels::gdn::HeadMap::grouped;
+                lw.gdn.head_map = seppia::kernels::gdn::HeadMap::grouped;
             }
             w->resolved_policy.wproj[static_cast<std::size_t>(il)] =
                 lw.gdn.qkv_z.data ? lw.gdn.qkv_z.format : lw.gdn.qkv.format;
@@ -589,7 +589,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
-        w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
+        w->has_ple_table = load_ple_table(w->ple_table, ple_params, bundle, false);
     }
 
     w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
@@ -623,7 +623,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     if (model.ple_layer_idx >= 0) {
         if (!w->has_ple_table) {
-            SEPPIA_CHECK(cfg.ple_io == PleIoPreference::auto_pick && !cfg.ple_path,
+            SEPPIA_CHECK(cfg.ple_io == PleIoPreference::auto_pick && !cfg.host_table_path,
                          "qwen4: requested PLE table is missing");
             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
                       "running with PLE disabled (pass --ple-path to load external table)");
@@ -634,13 +634,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const auto io = plan.resolved_ple_io == PleIoPreference::auto_pick
                                 ? cfg.ple_io
                                 : plan.resolved_ple_io;
-            const auto ple_bytes = w->ple_table.total_bytes();
+            const auto ple_bytes = w->ple_table.host.total_bytes();
             if (io == PleIoPreference::ram) {
-                SEPPIA_CHECK(can_map_ple(w->ple_table.storage(), w->ple_table.params().head_dim),
+                SEPPIA_CHECK(can_map_ple(w->ple_table.storage, w->ple_table.params.head_dim),
                              "qwen4: requested PLE RAM mapping is unsupported");
                 std::string pin_err;
                 auto uva = weights::HostTableUvaSlices::try_create(
-                    w->ple_table.host_table(), weights::k_default_uva_slice_bytes,
+                    w->ple_table.host, weights::k_default_uva_slice_bytes,
                     os::host_pin_headroom_bytes(), &pin_err);
                 if (!uva) {
                     const std::string msg = "qwen4: cannot pin PLE table: " + pin_err;
@@ -649,8 +649,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 }
                 w->ple_uva = std::move(*uva);
 
-                const PleParams& pp = w->ple_table.params();
-                kernels_q4::PleDeviceParams dp{};
+                const PleParams& pp = w->ple_table.params;
+                kernels::PleDeviceParams dp{};
                 for (int i = 0; i < k_max_ple_ngram; ++i) {
                     dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
                 }
@@ -658,7 +658,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     dp.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
                     dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
                 }
-                dp.total_rows = w->ple_table.total_rows();
+                dp.total_rows = w->ple_table.host.total_rows();
                 dp.ngram_size = pp.ngram_size;
                 dp.heads_per_ngram = pp.heads_per_ngram;
                 dp.n_heads = pp.n_heads;
@@ -666,7 +666,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 dp.eos_token_id = pp.eos_token_id;
                 dp.fallback_token_id =
                     pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
-                dp.fp8_scale = w->ple_table.fp8_scale();
+                dp.fp8_scale = w->ple_table.fp8_scale;
                 w->ple_dev_params = dp;
 
                 char msg[192];
@@ -692,7 +692,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             ? plan.ple_host_ram_bytes
                             : select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes,
                                                      avail_ram_bytes);
-                    const bool unbuffered = w->ple_table.enable_direct_io(cache_bytes);
+                    const bool unbuffered =
+                        w->ple_table.host.enable_direct_io(cache_bytes, "ple_cache_alloc_failed");
                     perf::state().note(
                         "ple_direct_io",
                         io == PleIoPreference::direct
@@ -700,13 +701,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             : "qwen4: host RAM tight; streaming PLE table via direct SSD reads");
                     const char* io_desc = unbuffered ? "unbuffered SSD" : "O_DIRECT unavailable";
                     char msg[224];
-                    if (w->ple_table.has_ram_cache()) {
+                    if (w->ple_table.host.has_ram_cache()) {
                         std::snprintf(
                             msg, sizeof(msg),
                             "qwen4: PLE io=direct (%.2f GiB %s, %.0f MiB RAM cache, %zu slots)",
                             static_cast<double>(ple_bytes) / k_gib_bytes, io_desc,
-                            static_cast<double>(w->ple_table.ram_cache_bytes()) / k_mib_bytes,
-                            w->ple_table.ram_cache_slots());
+                            static_cast<double>(w->ple_table.host.ram_cache_bytes()) / k_mib_bytes,
+                            w->ple_table.host.ram_cache_slots());
                     } else {
                         std::snprintf(msg, sizeof(msg),
                                       "qwen4: PLE io=direct (%.2f GiB %s, 0 B host RAM)",
@@ -724,7 +725,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             "ple_mmap_fallback",
                             "qwen4: PLE auto_pick downgraded to mmap on discrete GPU");
                     }
-                    w->ple_table.start_prefault(avail_ram_above_headroom);
+                    start_ple_prefault(w->ple_table.host, avail_ram_above_headroom);
                     char msg[160];
                     std::snprintf(msg, sizeof(msg), "qwen4: PLE io=mmap (%.2f GiB)",
                                   static_cast<double>(ple_bytes) / k_gib_bytes);
@@ -741,8 +742,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
                                              Stream stream) {
     log::progress("load", "done=0 total=0 label=mtp drafter");
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
-    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
-    if (has_ple_override) extra.push_back(*cfg.ple_path);
+    const bool has_ple_override = cfg.host_table_path.has_value() && !cfg.host_table_path->empty();
+    if (has_ple_override) extra.push_back(*cfg.host_table_path);
     weights::checkpoint::Bundle bundle(cfg.model_path, extra,
                               weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
@@ -754,7 +755,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     const auto dense_fmt = weights::pick_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
-        cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
+        cfg.facts.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm();
     models::Loader ld(bundle, uploader, w->heap, stream, dense_fmt, dense_fp8_repack,
                       allow_nvfp4_lt, nullptr, cfg.profile.precision.exl3_dense);
 

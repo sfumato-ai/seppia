@@ -1,6 +1,6 @@
 #include "core/log.h"
 #include "core/perf.h"
-#include "models/common/spec/round.h"
+#include "spec/round.h"
 #include "models/deepseek/prompt.h"
 #include "models/muse_glimmer/prompt.h"
 #include "models/nemochonk/prompt.h"
@@ -890,7 +890,7 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     for (int i = 0; i < 61; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
     SEPPIA_TEST_CHECK(!c->is_active());
     const std::array<int32_t, 5> draft = {pool[1], pool[2], pool[3], pool[4], pool[5]};
-    const int clipped = seppia::models::clip_constrained_draft(c.get(), draft);
+    const int clipped = seppia::spec::clip_constrained_draft(c.get(), draft);
     SEPPIA_TEST_EQ(clipped, 2);
     SEPPIA_TEST_CHECK(!c->is_active());
 
@@ -970,7 +970,7 @@ void test_thinking_guard_solo_gate_boundaries() {
     constexpr int k_evict_m = 5;
     constexpr int k_min_wide = 15;
     constexpr int k_cascade = 16;
-    const seppia::models::WideVerifyConfig wide_pol{
+    const seppia::spec::WideVerifyConfig wide_pol{
         .max_decode_m = k_tree_m,
         .min_wide_draft_tokens = k_min_wide,
         .max_wide_draft_tokens = 63,
@@ -986,7 +986,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
 
         const auto g0 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 256, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 256, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g0.rem_force, 40);
         SEPPIA_TEST_EQ(g0.rem_spec, 40);
         SEPPIA_TEST_CHECK(!g0.constrain_round && g0.allow_mega && g0.allow_wide && g0.allow_cascade);
@@ -998,7 +998,7 @@ void test_thinking_guard_solo_gate_boundaries() {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i % 24)]));
         }
         const auto g16 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 232, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 232, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g16.rem_force, 16);
         SEPPIA_TEST_CHECK(g16.allow_wide && g16.allow_mega && g16.allow_cascade);
         const int wk16 = wide_pol.plan(drafter, wide_buf, 64, 4096, g16.rem_spec, 0.0f, c.get());
@@ -1007,30 +1007,30 @@ void test_thinking_guard_solo_gate_boundaries() {
 
         SEPPIA_TEST_CHECK(c->try_accept(pool[25]));
         const auto g15 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 231, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 231, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g15.rem_force, 15);
         SEPPIA_TEST_CHECK(!g15.allow_wide && !g15.allow_cascade && g15.allow_mega);
 
         for (int i = 0; i < 7; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         const auto g8 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 224, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 224, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g8.rem_force, 8);
         SEPPIA_TEST_CHECK(!g8.allow_wide && g8.allow_mega);
 
         SEPPIA_TEST_CHECK(c->try_accept(pool[26]));
         const auto g7_m8 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 223, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g7_m8.rem_force, 7);
         SEPPIA_TEST_CHECK(!g7_m8.allow_wide && !g7_m8.allow_mega && g7_m8.may_activate_mega);
         const auto g7_m5 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 223, k_evict_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(!g7_m5.allow_wide && g7_m5.allow_mega);
 
         for (int i = 0; i < 3; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(27 + i)]));
         }
         const auto g4_m5 =
-            seppia::models::eval_solo_constraint_gate(c.get(), 220, k_evict_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 220, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g4_m5.rem_force, 4);
         SEPPIA_TEST_CHECK(!g4_m5.allow_mega && g4_m5.may_activate_mega);
 
@@ -1039,7 +1039,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         }
         SEPPIA_TEST_CHECK(c->is_active());
         const auto g_act =
-            seppia::models::eval_solo_constraint_gate(c.get(), 216, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 216, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(g_act.constrain_round && !g_act.allow_mega && !g_act.allow_wide &&
                           !g_act.allow_cascade);
         const auto forced = c->pending_forced_tokens();
@@ -1050,7 +1050,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         SEPPIA_TEST_CHECK(!c->try_accept(q_open));
 
         const auto g_ans =
-            seppia::models::eval_solo_constraint_gate(c.get(), 215, k_tree_m, k_min_wide, k_cascade);
+            seppia::spec::eval_solo_constraint_gate(c.get(), 215, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g_ans.rem_force, -1);
         SEPPIA_TEST_CHECK(g_ans.constrain_round && !g_ans.allow_mega && !g_ans.allow_wide &&
                           !g_ans.allow_cascade);
@@ -1063,13 +1063,13 @@ void test_thinking_guard_solo_gate_boundaries() {
         rf.schema_json =
             R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
         auto active_json = engine.create_constraint(rf, qfmt.no_thinking_prefill());
-        const auto ga = seppia::models::eval_solo_constraint_gate(
+        const auto ga = seppia::spec::eval_solo_constraint_gate(
             active_json.get(), 256, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(ga.constrain_round && !ga.allow_mega && !ga.allow_wide &&
                           !ga.allow_cascade);
 
         auto dormant_json = engine.create_constraint(rf, std::vector<int32_t>{q_open});
-        const auto gd = seppia::models::eval_solo_constraint_gate(
+        const auto gd = seppia::spec::eval_solo_constraint_gate(
             dormant_json.get(), 256, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(!gd.constrain_round && !gd.allow_mega && !gd.allow_wide &&
                           !gd.allow_cascade);
@@ -1077,7 +1077,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         auto wrapped_json = engine.wrap_thinking_guard(
             ThinkingGuardOptions{.budget_tokens = 200, .loop_ngram_tokens = 32},
             std::vector<int32_t>{q_open}, std::move(dormant_json));
-        const auto gw = seppia::models::eval_solo_constraint_gate(
+        const auto gw = seppia::spec::eval_solo_constraint_gate(
             wrapped_json.get(), 256, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(!gw.constrain_round && !gw.allow_mega && !gw.allow_wide &&
                           !gw.allow_cascade);
@@ -1088,7 +1088,7 @@ void test_thinking_guard_solo_gate_boundaries() {
             ThinkingGuardOptions{.budget_tokens = 0, .loop_ngram_tokens = 8, .max_new_tokens = 256},
             std::vector<int32_t>{q_open}, nullptr);
         SEPPIA_TEST_CHECK(loop_only != nullptr && !loop_only->is_active());
-        const auto g_pre = seppia::models::eval_solo_constraint_gate(
+        const auto g_pre = seppia::spec::eval_solo_constraint_gate(
             loop_only.get(), 256, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g_pre.rem_force, -1);
         SEPPIA_TEST_CHECK(g_pre.allow_mega && g_pre.allow_wide && g_pre.allow_cascade);
@@ -1100,7 +1100,7 @@ void test_thinking_guard_solo_gate_boundaries() {
             }
         }
         SEPPIA_TEST_CHECK(loop_only->is_active());
-        const auto g_loop = seppia::models::eval_solo_constraint_gate(
+        const auto g_loop = seppia::spec::eval_solo_constraint_gate(
             loop_only.get(), 240, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(g_loop.constrain_round && !g_loop.allow_mega && !g_loop.allow_wide);
         SEPPIA_TEST_CHECK(!loop_only->pending_forced_tokens().empty() &&
@@ -1168,7 +1168,7 @@ void test_thinking_guard_spec_round_forcing_close() {
         std::vector<int32_t> wide_committed;
         for (int i = 0; i < 8; ++i) wide_committed.push_back(pool[static_cast<std::size_t>(i)]);
         for (int i = 0; i < 6; ++i) wide_committed.push_back(pool[static_cast<std::size_t>(i + 8)]);
-        const auto rc = seppia::models::commit_spec_round_tokens(
+        const auto rc = seppia::spec::commit_spec_round_tokens(
             wide_committed, 240, no_stops, c.get(), false);
         SEPPIA_TEST_EQ(rc.emit_tokens, 8);
         SEPPIA_TEST_EQ(rc.round_tokens, 8);
@@ -1191,7 +1191,7 @@ void test_thinking_guard_spec_round_forcing_close() {
             }
             SEPPIA_TEST_EQ(allowed_count, 1);
             const std::array<int32_t, 1> step_tok{allowed};
-            const auto frc = seppia::models::commit_spec_round_tokens(
+            const auto frc = seppia::spec::commit_spec_round_tokens(
                 step_tok, 200, no_stops, c.get(), false);
             SEPPIA_TEST_EQ(frc.emit_tokens, 1);
             SEPPIA_TEST_CHECK(!frc.constraint_truncated);
@@ -1202,7 +1202,7 @@ void test_thinking_guard_spec_round_forcing_close() {
         SEPPIA_TEST_CHECK(!c->try_accept(q_open));
 
         const std::array<int32_t, 4> answer_round{pool[10], pool[11], pool[12], pool[13]};
-        const auto arc = seppia::models::commit_spec_round_tokens(
+        const auto arc = seppia::spec::commit_spec_round_tokens(
             answer_round, 150, no_stops, c.get(), false);
         SEPPIA_TEST_EQ(arc.emit_tokens, 4);
         SEPPIA_TEST_EQ(arc.round_tokens, 4);
@@ -1218,7 +1218,7 @@ void test_thinking_guard_spec_round_forcing_close() {
             std::vector<int32_t>{q_open}, nullptr);
         const std::array<int32_t, 8> multi{pool[0], pool[1], pool[2], pool[3],
                                            pool[4], pool[5], pool[6], pool[7]};
-        const auto rc = seppia::models::commit_spec_round_tokens(
+        const auto rc = seppia::spec::commit_spec_round_tokens(
             multi, 64, no_stops, c.get(), false);
         SEPPIA_TEST_EQ(rc.emit_tokens, 5);
         SEPPIA_TEST_EQ(rc.round_tokens, 5);
@@ -1236,7 +1236,7 @@ void test_thinking_guard_spec_round_forcing_close() {
         for (int rep = 0; rep < 4; ++rep) {
             for (int i = 0; i < 8; ++i) loop_drafter.pattern.push_back(pool[static_cast<std::size_t>(i)]);
         }
-        const seppia::models::WideVerifyConfig wide_pol{
+        const seppia::spec::WideVerifyConfig wide_pol{
             .max_decode_m = 8, .min_wide_draft_tokens = 15, .max_wide_draft_tokens = 63,
             .allow_sampled = true};
         std::array<int32_t, 64> wide_buf{};
@@ -1271,7 +1271,7 @@ void test_thinking_guard_spec_round_forcing_close() {
         }
         SEPPIA_TEST_CHECK(bad_tok >= 0);
         const std::array<int32_t, 2> step_with_bad_bonus{brace, bad_tok};
-        const auto rc = seppia::models::commit_spec_round_tokens(
+        const auto rc = seppia::spec::commit_spec_round_tokens(
             step_with_bad_bonus, 64, no_stops, json_c.get(), false);
         SEPPIA_TEST_EQ(rc.emit_tokens, 1);
         SEPPIA_TEST_EQ(rc.round_tokens, 1);

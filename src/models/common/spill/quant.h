@@ -2,8 +2,7 @@
 
 #include "core/convert.h"
 #include "weights/iq_grids.h"
-#include "models/common/spill/host.h"
-#include "seppia/weights.h"
+#include "models/common/spill/cpu.h"
 #include "seppia/weights.h"
 
 #include <algorithm>

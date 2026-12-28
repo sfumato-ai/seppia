@@ -1,4 +1,4 @@
-#include "models/common/logprob_math.h"
+#include "models/common/logprob.h"
 
 #include "test_support.h"
 

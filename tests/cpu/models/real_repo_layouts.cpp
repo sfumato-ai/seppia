@@ -2,10 +2,10 @@
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "weights/qcache.h"
 #include "models/common/registry.h"
-#include "models/common/vision/probe.h"
+#include "vision/probe.h"
 #include "plan_fixtures.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -265,9 +265,9 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
         const auto* fam = models::find_family(det.family);
         SEPPIA_TEST_CHECK(fam != nullptr);
         SEPPIA_TEST_CHECK(
-            !models::vision::find_compatible_mmproj(child_gguf, det.config).has_value());
+            !vision::find_compatible_mmproj(child_gguf, det.config).has_value());
         SEPPIA_TEST_CHECK(
-            !dflash2::discover_checkpoint(child_gguf, &det.config, fam->matches_arch).has_value());
+            !spec::dflash2::discover_checkpoint(child_gguf, &det.config, fam->matches_arch).has_value());
     }
 }
 

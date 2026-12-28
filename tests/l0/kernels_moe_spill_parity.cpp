@@ -5,7 +5,7 @@
 #include "core/os.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
-#include "models/common/spill/host.h"
+#include "models/common/spill/cpu.h"
 #include "models/common/spill_moe.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"

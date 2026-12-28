@@ -20,15 +20,15 @@
 #include "engine/memory_map.h"
 #include "engine/options.h"
 #include "engine/plan.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "kernels/blas/blas.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/elastic.h"
-#include "models/common/hybrid.h"
+#include "kernels/control/spec.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/policy.h"
+#include "spec/gate.h"
 #include "nn/embedding.h"
 #include "seppia/engine.h"
 #include "mem/layout.h"
@@ -111,7 +111,7 @@ PlanHardware probe_live_hardware(const Options& opt) {
                 ? os::windows_dxgi_non_local_budget_bytes(primary.luid, primary.luid_node_mask)
                 : std::nullopt,
     };
-    hw.measure_drafter = &dflash2::measure_placements;
+    hw.measure_drafter = &spec::dflash2::measure_placements;
     return hw;
 }
 
@@ -462,16 +462,16 @@ class LiveEngine final : public Engine {
                 if (use_graphs && drafter_ != nullptr && committed_plan_.pool.max_slots > 1) {
                     const int max_verify_rows =
                         models::floor_verify_bucket_rows(committed_plan_.pool.max_spec_verify_rows);
-                    const draft::WarmVerifyCaps off_caps = draft::compute_warm_verify_caps(
+                    const spec::WarmVerifyCaps off_caps = spec::plan_warm_verify_caps(
                         committed_plan_.pool.max_slots, max_verify_rows, true);
-                    const draft::WarmVerifyCaps res_caps = draft::compute_warm_verify_caps(
+                    const spec::WarmVerifyCaps res_caps = spec::plan_warm_verify_caps(
                         committed_plan_.pool.max_slots, max_verify_rows, false);
                     for (int bucket : models::k_slot_buckets) {
                         const int slots = std::min(bucket, committed_plan_.pool.max_slots);
                         if (slots > 1) {
                             for (int rows : models::k_verify_bucket_rows) {
                                 if (rows > off_caps.batch_rows && rows <= res_caps.batch_rows &&
-                                    rows <= slots * models::hybrid_ops::k_max_decode_m) {
+                                    rows <= slots * kernels::control::k_max_decode_m) {
                                     ++extra_resident_verify_pairs;
                                 }
                             }
@@ -479,8 +479,8 @@ class LiveEngine final : public Engine {
                         if (slots == committed_plan_.pool.max_slots) break;
                     }
                 }
-                const model::StartupElasticFillPlan fill_plan = model::plan_startup_elastic_fill(
-                    model::StartupElasticFillInput{
+                const models::StartupElasticFillPlan fill_plan = models::plan_startup_elastic_fill(
+                    models::StartupElasticFillInput{
                         .use_cuda_graphs = use_graphs,
                         .can_become_direct = cache->can_become_direct(),
                         .num_layers = runtime_->config().num_layers,
@@ -527,8 +527,8 @@ class LiveEngine final : public Engine {
                                         ? std::max(dev_retry->account.owned_bytes,
                                                    dev_retry->account.observed_used_bytes)
                                         : 0;
-                                const model::ElasticFillCeilings retry_ceilings =
-                                    model::compute_elastic_fill_ceilings(
+                                const models::ElasticFillCeilings retry_ceilings =
+                                    models::compute_elastic_fill_ceilings(
                                         steady_primary_floor, budget_cap, retry_free, retry_owned,
                                         vram::k_min_safety_bytes);
                                 fill_budget = std::make_unique<admission::Ledger::Budget>(
@@ -1380,7 +1380,7 @@ class LiveEngine final : public Engine {
             if (drafter_ != nullptr && pool.neural_slots > 0 && max_verify_rows > 1) {
                 for (int count : {4, 3, 2, 1, 8}) {
                     if (count > pool.neural_slots) continue;
-                    const int eff_cap = draft::effective_verify_row_cap(
+                    const int eff_cap = spec::effective_verify_row_cap(
                         count, max_verify_rows, bspec.has_offloaded_experts);
                     const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
                     if (neural_cap <= count) continue;
@@ -1388,7 +1388,7 @@ class LiveEngine final : public Engine {
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
-            const draft::WarmVerifyCaps verify_caps = draft::compute_warm_verify_caps(
+            const spec::WarmVerifyCaps verify_caps = spec::plan_warm_verify_caps(
                 pool.max_slots, max_verify_rows, bspec.has_offloaded_experts);
             auto build_verify_buckets = [](int cap) {
                 std::vector<int> out;
@@ -1546,7 +1546,7 @@ class LiveEngine final : public Engine {
 }  // namespace
 
 std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path) {
-    return dflash2::discover_checkpoint(model_path);
+    return spec::dflash2::discover_checkpoint(model_path);
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {

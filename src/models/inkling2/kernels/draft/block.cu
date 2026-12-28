@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 namespace {
 
 constexpr int k_row_threads = k_hidden / 8;
@@ -432,8 +432,8 @@ __device__ __forceinline__ void mma_i4_pair128(float (&c)[4], const uint8_t* wa,
                                                std::size_t boff, int pair, uint64_t wpol,
                                                const uint4& x0, const uint4& x1, const uint4& x2,
                                                const uint4& x3) {
-    const uint4 av = l2::ld_stream<l2::Evict::first>(wa + boff, wpol);
-    const uint4 bv = l2::ld_stream<l2::Evict::first>(wb + boff, wpol);
+    const uint4 av = seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(wa + boff, wpol);
+    const uint4 bv = seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(wb + boff, wpol);
     const float2 sa = unpack_f16x2(seppia::kernels::ld_ro_weight_u32(sa_ptr + pair));
     const float2 sb = unpack_f16x2(seppia::kernels::ld_ro_weight_u32(sb_ptr + pair));
     mma_i4_group64(c, av.x, av.y, bv.x, bv.y, x0, x1, sa.x, sb.x);
@@ -578,7 +578,7 @@ __global__ void __launch_bounds__(32 * SplitK)
     const uint32_t* sb_ptr =
         reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(rb) * k_groups);
 
-    const uint64_t wpol = l2::policy<l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
     const int p0 = warp * k_pairs_per_warp;
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -648,7 +648,7 @@ __global__ void __launch_bounds__(32 * SplitK)
     const uint32_t* sub_ptr =
         reinterpret_cast<const uint32_t*>(scales_f16 + std::size_t(ub) * k_groups);
 
-    const uint64_t wpol = l2::policy<l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
     const int p0 = warp * k_pairs_per_warp;
     float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -984,7 +984,7 @@ void gemv_int4_g64_m7(const uint16_t* x_bf16, const Int4Matrix& w, const int32_t
                out_stride_cols, out_f32);
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels
 
 #include "models/inkling2/kernels/ops.cuh"
 #include "models/inkling2/kernels/draft/ops_dyn.cuh"

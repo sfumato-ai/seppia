@@ -28,12 +28,10 @@ struct Table;
 }
 
 namespace seppia::models {
+
 class Model;
 class SpillMoe;
 struct ElasticCacheState;
-}
-
-namespace seppia::model {
 
 struct MoeCacheView {
     std::vector<gpu::CacheLayer> layers;
@@ -76,7 +74,7 @@ struct MoeCache {
     int live_slots = 0;
     int floor_slots = 0;
     std::size_t runtime_headroom_bytes = 0;
-    models::SpillMoe* spill = nullptr;
+    SpillMoe* spill = nullptr;
     bool partial = false;
 
     bool has_planes() const noexcept { return !planes.empty(); }
@@ -98,8 +96,8 @@ struct MoeCache {
                           weights::Expert& weights, kernels::moe::cache::Table& table,
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
-    void bind_spill(models::SpillMoe& owner);
-    void bind_dispatch_owner(models::Model* owner) noexcept { dispatch_owner_ = owner; }
+    void bind_spill(SpillMoe& owner);
+    void bind_dispatch_owner(Model* owner) noexcept { dispatch_owner_ = owner; }
     int direct_experts() const noexcept;
     void report(std::span<gpu::LayerExpertPlan> placement) const;
     template <typename BindDispatchFn>
@@ -116,7 +114,7 @@ struct MoeCache {
     void restore_vram(Stream stream) { restore_vram(0, stream); }
 
   private:
-    struct FillPassResult {
+    struct FillPass {
         std::vector<int> counts;
         bool ready_for_direct = false;
         bool partial = false;
@@ -124,7 +122,7 @@ struct MoeCache {
         int req_min = 0;
     };
     bool fill_prepare(int device, Stream stream);
-    FillPassResult fill_pass(int device, Stream stream, bool remap_only);
+    FillPass fill_pass(int device, Stream stream, bool remap_only);
     void fill_verify_device(int device, Stream stream);
     void fill_rollback_direct(int device, Stream stream);
     void fill_finalize_counts(std::span<const int> counts, bool partial, int kept_min, int req_min);
@@ -132,7 +130,7 @@ struct MoeCache {
     std::size_t mapped_bytes() const noexcept;
     void sync_slot_summary() noexcept;
 
-    models::Model* dispatch_owner_ = nullptr;
+    Model* dispatch_owner_ = nullptr;
     std::vector<int> desired_live_slots_{};
     std::size_t initial_vmm_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
@@ -149,7 +147,7 @@ void MoeCache::fill(int device, Stream stream, BindDispatchFn&& bind_dispatch, b
     int kept_min = 0;
     int req_min = 0;
     for (;;) {
-        FillPassResult pass = fill_pass(device, stream, remap_only);
+        FillPass pass = fill_pass(device, stream, remap_only);
         counts = std::move(pass.counts);
         partial = pass.partial;
         kept_min = pass.kept_min;
@@ -183,9 +181,9 @@ static_assert(std::is_trivially_copyable_v<KvVmmPlane>);
 struct ElasticVmmContext {
     std::span<const KvVmmPlane> kv_planes;
     cuda::VmmReservoir* reservoir = nullptr;
-    MoeCache* moe_bank = nullptr;
-    models::SpillMoe* spill_moe = nullptr;
-    models::Model* model = nullptr;
+    MoeCache* moe_cache = nullptr;
+    SpillMoe* spill_moe = nullptr;
+    Model* model = nullptr;
     draft::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
     Stream stream = nullptr;
@@ -203,29 +201,28 @@ struct ElasticVmmContext {
     bool invalidate_before_remap = false;
     const char* log_prefix = "vmm";
 };
-static_assert(!std::is_polymorphic_v<ElasticVmmContext>);
 
-struct ElasticVmmResult {
+struct ElasticVmmOutcome {
     int mapped_pages = 0;
     int prev_moe_slots = 0;
     int next_moe_slots = 0;
     bool graphs_invalidated = false;
     bool oom_clamped = false;
 };
-static_assert(std::is_trivially_copyable_v<ElasticVmmResult>);
+static_assert(std::is_trivially_copyable_v<ElasticVmmOutcome>);
 
-ElasticVmmResult elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages);
-ElasticVmmResult elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages);
-ElasticApplyResult elastic_restore_moe_view(const MoeCacheView& view, int device,
-                                            cuda::VmmReservoir* reservoir, Stream stream,
-                                            models::SpillMoe* spill_moe = nullptr);
+ElasticVmmOutcome elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages);
+ElasticVmmOutcome elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages);
+ElasticOutcome elastic_restore_moe_view(const MoeCacheView& view, int device,
+                                        cuda::VmmReservoir* reservoir, Stream stream,
+                                        SpillMoe* spill_moe = nullptr);
 
-models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
-                                                        const models::SpillMoe* spill) noexcept;
-SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
+ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
+                                                const SpillMoe* spill) noexcept;
+SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept;
 void report_moe_cache_stats(std::string_view tag,
                             std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
                             Stream stream) noexcept;
 
-}  // namespace seppia::model
+}  // namespace seppia::models

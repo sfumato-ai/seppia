@@ -1,12 +1,11 @@
 #include "models/inkling2/probe.h"
-#include "models/inkling2/vision_layout.h"
 
 #include "kernels/dense/dense.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/load_host.h"
+#include "models/inkling2/names.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
@@ -116,7 +115,7 @@ std::vector<bool> read_sliding_pattern(const weights::gguf::File& file, std::str
 
 void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const std::string_view arch = file.kv_string("general.architecture").value_or("");
-    seppia::model::validate_gguf_arch(arch);
+    validate_gguf_arch(arch);
 
     cfg.q_heads = read_uniform_layer_int(file, pfx, "attention.head_count", cfg.num_layers,
                                          cfg.q_heads);
@@ -248,7 +247,7 @@ constexpr TensorNamingSchema k_inkling2_schema{
 };
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
     if (path.empty()) return draft::Kind::none;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
@@ -297,7 +296,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     };
     const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         const ArchParams resolved = resolve_arch(bundle, eff.config);
-        const auto& embed = require_tensor(bundle, model::TensorRole::embed, -1, resolved);
+        const auto& embed = require_tensor(bundle, TensorRole::embed, -1, resolved);
         return open_adapters(bundle, embedding_shape(embed, resolved).rows, eff.loras, resolved);
     };
     gpu::ModelFootprint fp =
@@ -373,7 +372,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
                decode_out_bytes);
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
-        vram::sat_add(decode_base_est, kernels::dense::q8_workspace_bytes()));
+        vram::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
     return fp;
 }
 
@@ -387,13 +386,13 @@ void validate_gguf_metadata(const weights::gguf::File& file) {
     parse_gguf(file, pfx, cfg);
 }
 
-static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
+static vision::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
     const int expected_hidden = in.config.hidden > 0 ? in.config.hidden : k_hidden;
     const std::optional<VisionArch> va = detect_vision_arch(bundle, expected_hidden);
     if (!va.has_value()) return {};
     const auto fmt = in.profile.precision.vision;
-    return plan_vision_weights(fmt.value_or(weights::QuantFormat::int8), *va).footprint();
+    return plan_vision_weights(fmt.value_or(weights::QuantFormat::int8), *va).tower.footprint();
 }
 
 const Family& family() noexcept {

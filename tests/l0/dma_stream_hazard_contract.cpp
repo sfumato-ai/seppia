@@ -7,9 +7,9 @@
 #include "l0_harness.h"
 #include "matrix_ledger.h"
 #include "models/common/kv_resident.h"
-#include "models/common/logprob_capture.h"
+#include "models/common/logprob.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/suffix_drafter.h"
+#include "spec/suffix.h"
 
 #include <atomic>
 #include <cstdint>
@@ -334,13 +334,13 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
     DeviceArray<uint64_t> sink = DeviceArray<uint64_t>::uninit(1);
 
     {
-        const std::array<model::KvResidentPlaneSpec, 2> planes{{
+        const std::array<models::KvResidentPlaneSpec, 2> planes{{
             {.k_page_stride_bytes = 2048, .v_page_stride_bytes = 2048, .aux_page_stride_bytes = 0,
              .sparse_block_tokens = 4},
             {.k_page_stride_bytes = 2048, .v_page_stride_bytes = 2048, .aux_page_stride_bytes = 0,
              .sparse_block_tokens = 4},
         }};
-        model::KvResidentConfig cfg{};
+        models::KvResidentConfig cfg{};
         cfg.num_layers = 2;
         cfg.max_pages = 128;
         cfg.resident_pages = 1024;
@@ -352,7 +352,7 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
         cfg.planes = planes;
 
         launch_clock_delay(k_delay_cycles / 2, sink.get(), compute_stream.get());
-        model::KvResident kv;
+        models::KvResident kv;
         kv.init(cfg, compute_stream.get());
         SEPPIA_TEST_CHECK(kv.is_active());
         (void)kv.ensure_pages(64, compute_stream.get());
@@ -387,13 +387,10 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
         launch_clock_delay(k_delay_cycles / 2, sink.get(), compute_stream.get());
         cap.capture(logits_dev.get(), compute_stream.get());
         const std::array<int32_t, 1> toks{7};
-        int emitted = 0;
-        cap.drain(toks, [&](std::span<const TokenLogprob> stats) {
-            emitted = static_cast<int>(stats.size());
-            SEPPIA_TEST_EQ(stats[0].token_id, 7);
-            SEPPIA_TEST_CHECK(stats[0].logprob < 0.0f && stats[0].logprob > -1.0f);
-        });
-        SEPPIA_TEST_EQ(emitted, 1);
+        const auto stats = cap.drain(toks);
+        SEPPIA_TEST_EQ(static_cast<int>(stats.size()), 1);
+        SEPPIA_TEST_EQ(stats[0].token_id, 7);
+        SEPPIA_TEST_CHECK(stats[0].logprob < 0.0f && stats[0].logprob > -1.0f);
     }
 
     {
@@ -427,7 +424,7 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
     {
         draft::Settings ds{};
         ds.max_tokens = 8;
-        auto drafter = draft::make_suffix_drafter(ds, 1024, compute_stream.get(), 1024);
+        auto drafter = spec::make_suffix_drafter(ds, 1024, compute_stream.get(), 1024);
         const std::vector<int32_t> prompt{10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
         launch_clock_delay(k_delay_cycles / 2, sink.get(), compute_stream.get());
         drafter->note_prompt(prompt, nullptr, 0, compute_stream.get());

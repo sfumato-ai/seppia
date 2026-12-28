@@ -113,7 +113,7 @@ class ContractRuntime final : public models::Model {
         caps.supports_logprobs = supports_logprobs_.load(std::memory_order_acquire);
         return caps;
     }
-    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&, const std::function<bool(std::span<const int32_t>)>&, CancelToken, std::span<const int32_t>, const models::SpecRoundHook*) override { return {}; }
+    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&, const std::function<bool(std::span<const int32_t>)>&, CancelToken, std::span<const int32_t>, models::SpecRoundSink*) override { return {}; }
     void copy_logits_to_host(const float*, std::span<float> out) const override { std::fill(out.begin(), out.end(), 0.0f); }
     void clear_caches() override {}
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }

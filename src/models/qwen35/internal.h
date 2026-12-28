@@ -16,17 +16,13 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
-#include "models/common/hybrid.h"
+#include "kernels/control/spec.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/pending_commits.h"
-#include "models/common/spec/policy.h"
-#include "models/common/spec/verify.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
-#include "models/common/vision/vit_merger.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
 #include "nn/ctx.h"
@@ -38,6 +34,10 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
+#include "spec/gate.h"
+#include "spec/pending_commits.h"
+#include "spec/verify.h"
+#include "vision/vit_merger.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -57,7 +57,7 @@ namespace seppia::models::qwen35 {
 inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
-inline constexpr int k_evict_tree_m = draft::DraftCostModel::k_evict_tree_rows;
+inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr std::array<uint8_t, 19> k_step_row_buckets = {
     1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
@@ -86,7 +86,7 @@ inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 3;
 inline constexpr uint8_t k_step_flag_solo_tree = 1u << 4;
 inline constexpr uint8_t k_step_flag_prefill_last = 1u << 5;
 
-constexpr bool has_step_flag(const model::StepKey& k, uint8_t bit) noexcept {
+constexpr bool has_step_flag(const models::StepKey& k, uint8_t bit) noexcept {
     return (k.flags & bit) != 0u;
 }
 
@@ -100,7 +100,7 @@ struct StepInDev {
     int32_t prev_slot_accepted[k_max_active_slots]{};
     kernels::SlotTreeCommit prev_slot_commits[k_max_active_slots]{};
     kernels::TreeCommit prev_tree_commit{};
-    hybrid_ops::SoloStepArgs solo_args{};
+    kernels::control::SoloStepArgs solo_args{};
     const int32_t* dev_draft_tokens = nullptr;
     const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int32_t dev_draft_stride = 0;
@@ -108,15 +108,13 @@ struct StepInDev {
     int64_t slot_rope_deltas[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
-static_assert(!std::is_polymorphic_v<StepInDev>);
 
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};
-    hybrid_ops::SoloStepOut solo_out{};
+    kernels::control::SoloStepOut solo_out{};
     kernels::TreeCommit tree_commit{};
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
-static_assert(!std::is_polymorphic_v<StepOutDev>);
 
 struct PrefillSlotSlice {
     int32_t slot_id = 0;
@@ -126,7 +124,6 @@ struct PrefillSlotSlice {
     const int32_t* block_table = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<PrefillSlotSlice>);
-static_assert(!std::is_polymorphic_v<PrefillSlotSlice>);
 
 struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
@@ -193,7 +190,7 @@ struct Weights {
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCache moe_cache;
+    models::MoeCache moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -258,7 +255,7 @@ class Model final : public models::Model {
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
     image::GridSpec vision_grid() const noexcept override {
-        return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
+        return vision_ ? vision_->config().grid : vision::Config::standard_27l().grid;
     }
     std::size_t vision_encode_scratch_bytes(
         std::span<const PromptImage> images) const override;
@@ -289,6 +286,17 @@ class Model final : public models::Model {
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
+    bool slot_has_modifiers(int32_t slot_id) const noexcept override {
+        return batch_pool_initialized_ && sampler_.slot_has_modifiers(slot_id);
+    }
+    void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
+        if (!batch_pool_initialized_ || tokens.empty()) return;
+        if (slot_id == 0 && spec_last_step_committed_modifiers_) {
+            spec_last_step_committed_modifiers_ = false;
+            return;
+        }
+        sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
+    }
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
@@ -323,7 +331,7 @@ class Model final : public models::Model {
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                              const SpecRoundHook* hook = nullptr) override;
+                              SpecRoundSink* sink = nullptr) override;
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     bool can_sleep_to_ram() const noexcept override {
         return weights_ != nullptr && weights_->heap.can_park_to_host();
@@ -337,12 +345,12 @@ class Model final : public models::Model {
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
-    model::MoeCache* expert_cache() noexcept override {
+    models::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
-        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
-                                                               weights_->spill_moe.get())
+        return weights_ ? models::summarize_elastic_cache_state(weights_->moe_cache,
+                                                                weights_->spill_moe.get())
                         : ElasticCacheState{};
     }
     int effective_prefill_chunk_tokens() const noexcept override { return prefill_chunk_cap(); }
@@ -350,7 +358,7 @@ class Model final : public models::Model {
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }
     const __nv_bfloat16* final_hidden_dev() const noexcept { return dev_final_h_; }
-    const model::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
+    const models::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
     const cuda::DeviceBuffer& q8_workspace() const noexcept { return q8_workspace_; }
     std::span<const int64_t> rope_pos_delta() const noexcept { return rope_pos_delta_; }
 
@@ -372,10 +380,10 @@ class Model final : public models::Model {
     int prefill_chunk_cap() const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;
     uint8_t current_step_flags(bool paged, bool draft_ctx_proj = false) const noexcept;
-    model::StepKey make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
-                                 model::StepHeadKind head_kind, model::StepKind step_kind,
-                                 uint8_t flags) const noexcept;
-    model::ElasticKvArgs elastic_kv_args(bool invalidate_graphs);
+    models::StepKey make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
+                                  models::StepHeadKind head_kind, models::StepKind step_kind,
+                                  uint8_t flags) const noexcept;
+    models::ElasticKvArgs elastic_kv_args(bool invalidate_graphs);
     void clear_all_graphs() noexcept;
     void set_l2_window_suspended(bool suspend) noexcept;
     void drain_prefill_tok_ring();
@@ -398,15 +406,12 @@ class Model final : public models::Model {
                                int next_gdn_bank, Stream stream);
     spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
     void reset_spec_session_state(draft::Drafter* d) noexcept;
-    PrefillResult spec_prefill_forced(std::span<const int32_t> feed_tokens, int pos0,
-                                      bool record_taps, bool wants_logits, CancelToken c,
-                                      draft::Drafter* d);
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req,
                                              draft::Drafter& drafter);
     void spec_commit_or_rollback(const spec::StateCommit& sc);
-    model::GraphCaptureResult run_step_graph(const model::StepKey& key, bool allow_graph,
-                                             const BatchStepSlots* bs,
-                                             const BatchRequest* sample_req);
+    models::GraphCaptureResult run_step_graph(const models::StepKey& key, bool allow_graph,
+                                              const BatchStepSlots* bs,
+                                              const BatchRequest* sample_req);
     void run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
                           nn::Tensor<const __nv_bfloat16> x_norm, nn::Tensor<__nv_bfloat16> h,
                           nn::Tensor<__nv_bfloat16> post_norm_out, bool is_prefill,
@@ -422,7 +427,7 @@ class Model final : public models::Model {
                              const kernels::TreeSpec* solo_tree_spec,
                              const int32_t* mrope_thw_dev, bool x_q8_ready, bool& post_q8_ready,
                              std::span<const PrefillSlotSlice> pf_slices = {}) const;
-    void forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepSlots* bs);
+    void forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStepSlots* bs);
     void run_prefill_chunk(std::span<const int32_t> tokens, std::span<const PrefillSlotSlice> slices,
                            const uint16_t* vision_embeds_dev,
                            std::span<const int32_t> vision_dst_rows,
@@ -438,12 +443,12 @@ class Model final : public models::Model {
     draft::Drafter* drafter_ = nullptr;
     nn::LmHead lm_head_{};
 
-    model::PagedKv kv_;
-    model::KvSlots slots_{};
-    model::StepIo<StepInDev, StepOutDev> step_io_{};
-    model::PrunedHead pruned_head_{};
+    models::PagedKv kv_;
+    models::KvSlots slots_{};
+    models::StepIo<StepInDev, StepOutDev> step_io_{};
+    models::PrunedHead pruned_head_{};
     models::Sampler sampler_{};
-    model::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_{};
+    models::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_{};
 
     int num_full_ = 0;
     int num_gdn_ = 0;
@@ -518,11 +523,9 @@ class Model final : public models::Model {
     bool prefill_embed_in_flight_ = false;
     std::size_t prefill_embed_cap_bytes_ = 0;
     cuda::PinnedHost spec_io_pinned_;
-    int32_t* host_draft_count_ = nullptr;
-    int32_t* host_draft_tokens_ = nullptr;
     kernels::TreeSpec* host_batch_trees_ = nullptr;
-    draft::TreeDraftMeta* host_tree_meta_ = nullptr;
     int32_t* host_page_updates_ = nullptr;
+    spec::DraftHostIo spec_host_io_{};
     std::vector<uint32_t> host_spec_bitmask_;
     std::array<int64_t, k_max_total_slots> rope_pos_delta_{};
     int32_t solo_linear_token_ = 0;
@@ -535,8 +538,7 @@ class Model final : public models::Model {
     int spec_last_batch_armed_rows_ = 0;
     bool spec_last_used_deferred_ = false;
     bool spec_last_step_committed_modifiers_ = false;
-    bool spec_tree_meta_queued_ = false;
-    bool spec_has_before_round_hook_ = false;
+    bool spec_has_before_round_sink_ = false;
 
     cuda::Arena decode_scratch_;
     cuda::Arena prefill_scratch_;
@@ -565,7 +567,7 @@ class Model final : public models::Model {
     bool graphs_enabled_ = true;
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
-    draft::DraftCostModel solo_draft_policy_{};
+    spec::DraftCostModel solo_draft_cost_{};
 };
 
 }  // namespace seppia::models::qwen35

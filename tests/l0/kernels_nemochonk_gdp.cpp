@@ -27,7 +27,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace knc = seppia::models::nemochonk::kernels_nc;
+namespace knc = seppia::models::nemochonk::kernels;
 
 template <class T>
 cuda::DeviceBuffer upload(const std::vector<T>& v) {

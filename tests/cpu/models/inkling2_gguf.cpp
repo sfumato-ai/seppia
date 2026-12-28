@@ -6,7 +6,7 @@
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
 #include "weights/nvfp4_reorder.h"
-#include "models/inkling2/load_host.h"
+#include "models/inkling2/names.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/probe.h"
 #include "test_support.h"
@@ -28,7 +28,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::models::inkling2;
-using seppia::model::TensorRole;
+using seppia::models::inkling2::TensorRole;
 
 constexpr uint64_t u64(int v) noexcept { return static_cast<uint64_t>(v); }
 constexpr std::size_t sz(int v) noexcept { return static_cast<std::size_t>(v); }
@@ -416,7 +416,7 @@ void test_dspark_dynamic_ctx_sizing() {
     SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(131072, 0, k_bpt, 8), 131072);
 
     SEPPIA_TEST_EQ(k_max_prefill_chunk_tokens,
-                   kernels::attn::k_prefill_max_tiles * kernels::attn::k_prefill_key_tile -
+                   seppia::kernels::attn::k_prefill_max_tiles * seppia::kernels::attn::k_prefill_key_tile -
                        k_window);
     SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(0), k_default_prefill_chunk_tokens);
     SEPPIA_TEST_EQ(resolve_prefill_chunk_tokens(1024), 1024);

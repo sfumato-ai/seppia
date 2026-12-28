@@ -1,5 +1,5 @@
 #include "engine/grammar_async.h"
-#include "models/common/spec/round.h"
+#include "spec/round.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"
@@ -177,7 +177,7 @@ void test_clip_constrained_draft_exact_rollback() {
     mixed_draft.push_back(valid_json[3]);
 
     const int mark_before = constraint->checkpoint();
-    const int clipped = models::clip_constrained_draft(constraint.get(), mixed_draft);
+    const int clipped = spec::clip_constrained_draft(constraint.get(), mixed_draft);
     SEPPIA_TEST_EQ(clipped, 3);
     SEPPIA_TEST_EQ(constraint->checkpoint(), mark_before);
     for (int32_t tok : valid_json) {
@@ -190,7 +190,7 @@ void test_clip_constrained_draft_exact_rollback() {
     const std::array<int32_t, 3> draft_ids{10, 20, 30};
     bool threw = false;
     try {
-        (void)models::clip_constrained_draft(&throwing, draft_ids);
+        (void)spec::clip_constrained_draft(&throwing, draft_ids);
     } catch (const std::runtime_error&) {
         threw = true;
     }

@@ -2,6 +2,7 @@
 
 #include "weights/io/gguf.h"
 #include "models/common/registry.h"
+#include "vision/probe.h"
 #include "weights/layout.h"
 
 #include <nlohmann/json.hpp>
@@ -128,4 +129,10 @@ inline void finalize_standard_transformer(const JsonProbeView* view, ModelConfig
     cfg.rope_kind = RopeKind::neox;
 }
 
+inline vision::Layout probe_vision_merger(const weights::checkpoint::Bundle& bundle,
+                                          const FootprintProbeInput& in) {
+    return vision::probe_merger(bundle, in.config.hidden, in.profile.precision.vision,
+                                in.facts.has_fp8);
 }
+
+}  // namespace seppia::models

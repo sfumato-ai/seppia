@@ -1519,7 +1519,12 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, weights::Q8Workspac
         std::array<std::size_t, k_max_m + 1> per_m{};
         for (int m = 1; m <= k_max_m; ++m) {
             nn::Ctx mc = nn::Ctx::measure();
-            moe_layer.prefill(mc, {nullptr, m, k_mh}, d_rlog.get(), {nullptr, m, k_mh}, mws);
+            moe_layer.prefill(mc, nn::MoePrefillArgs{
+                                      .x = {nullptr, m, k_mh},
+                                      .router_logits = d_rlog.get(),
+                                      .out = {nullptr, m, k_mh},
+                                      .ws = mws,
+                                  });
             per_m[sz(m)] = std::max<std::size_t>(mc.total_bytes(), 256);
             peak = std::max(peak, per_m[sz(m)]);
         }
@@ -1529,9 +1534,12 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, weights::Q8Workspac
         for (int m : k_moe_exec_ms) {
             nn::Ctx exec = nn::Ctx::over(arena.data(), per_m[sz(m)], ctx.stream.get(), {}, q8_ws);
             moe_layer.prefill(
-                exec,
-                {reinterpret_cast<const __nv_bfloat16*>(d_mx.get()), m, k_mh}, d_rlog.get(),
-                {reinterpret_cast<__nv_bfloat16*>(d_my.get()), m, k_mh}, mws);
+                exec, nn::MoePrefillArgs{
+                          .x = {reinterpret_cast<const __nv_bfloat16*>(d_mx.get()), m, k_mh},
+                          .router_logits = d_rlog.get(),
+                          .out = {reinterpret_cast<__nv_bfloat16*>(d_my.get()), m, k_mh},
+                          .ws = mws,
+                      });
             SEPPIA_TEST_CHECK(exec.total_bytes() <= per_m[sz(m)]);
         }
         ctx.sync();

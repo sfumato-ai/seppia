@@ -7,8 +7,9 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "models/common/batch.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "seppia/engine.h"
 #include "seppia/types.h"
 
@@ -67,7 +68,7 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
                          TokenConstraint* constraint, Stream stream);
 
 struct SamplerGraphKey {
-    HeadPath head_path = HeadPath::dense_logits;
+    nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
     uint16_t pruned_top_k = 0;
     bool has_bitmask = false;
     bool has_modifiers = false;
@@ -91,6 +92,20 @@ class Sampler {
     void init(int vocab_size, int max_slots, int max_rows, Stream stream,
               float default_softcap = 0.0f, int pruned_max_m = kernels::head::pruned::k_max_rows,
               int pruned_max_k = kernels::head::pruned::k_max_top_k);
+
+    template <class ClearGraphsFn>
+    bool ensure_spec_rows(int vocab_size, int max_slots, int needed_rows, Stream stream,
+                          float default_softcap, int pruned_max_k, ClearGraphsFn&& clear_graphs) {
+        const int want_slots = std::max(1, max_slots);
+        const int want_rows = std::max(want_slots, needed_rows);
+        if (is_initialized() && vocab_size_ == vocab_size && max_slots_ >= want_slots &&
+            max_rows_ >= want_rows) {
+            return false;
+        }
+        clear_graphs();
+        grow_spec_rows(vocab_size, want_slots, want_rows, stream, default_softcap, pruned_max_k);
+        return true;
+    }
 
     bool is_initialized() const noexcept { return vocab_size_ > 0 && max_slots_ > 0; }
     bool using_pinned_staging() const noexcept { return host_pinned_.data() != nullptr; }
@@ -157,6 +172,9 @@ class Sampler {
         std::size_t ring_head = 0;
     };
 
+    void resize_head_workspace(int max_rows, Stream stream);
+    void grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stream stream,
+                        float default_softcap, int pruned_max_k);
     bool slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept;
     uint32_t* slot_counts_dev(int slot_id) noexcept {
         return dev_penalty_counts_ + static_cast<std::size_t>(slot_id) *
@@ -173,6 +191,7 @@ class Sampler {
     int bitmask_stride_words_ = 0;
 
     cuda::Arena dev_arena_;
+    cuda::Arena head_ws_arena_;
     cuda::PinnedHost host_pinned_;
     std::vector<std::byte> host_pageable_;
     std::byte* host_base_ = nullptr;

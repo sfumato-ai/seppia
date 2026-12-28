@@ -226,7 +226,7 @@ void test_rope_yarn_and_pos_stride(const GpuContext& ctx) {
         qa.max_pages = max_pages;
         attn::qsa_index_append(qa, ctx.stream.get());
 
-        models::qwen4::kernels_q4::qsa_idx_prep_bf16(
+        models::qwen4::kernels::qsa_idx_prep_bf16(
             reinterpret_cast<const __nv_bfloat16*>(d_kraw.get()), k_qsa_hd, d_nw.get(),
             reinterpret_cast<__nv_bfloat16*>(d_qout.get()), nullptr, 1, 1, 0, k_qsa_hd, k_qsa_rot,
             1e-6f, k_qsa_theta, pos, nullptr, true, false, ctx.stream.get());
@@ -693,7 +693,7 @@ void test_quant_q8_exl3_scale_and_norm_bombs(const GpuContext& ctx) {
 }
 
 void test_gdp_wy_outlier(const GpuContext& ctx) {
-    namespace nc = models::nemochonk::kernels_nc;
+    namespace nc = models::nemochonk::kernels;
     nc::GdpShape shape{};
     shape.heads = 4;
     shape.qk_dim = 128;

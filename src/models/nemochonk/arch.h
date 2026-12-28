@@ -5,6 +5,7 @@
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
+#include "vision/image.h"
 
 #include <cmath>
 #include <cstddef>
@@ -384,9 +385,9 @@ constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
     const int hd = cfg.head_dim > 0 ? cfg.head_dim : k_head_dim;
     const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_dim;
     const int ratio = cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
-    return {kernels::attn::gqa_k_bytes(fmt, tokens, kvh, hd),
-            kernels::attn::gqa_v_bytes(fmt, tokens, kvh, hd),
-            kernels::attn::gqa_aux_bytes(fmt, tokens, kvh, hd),
+    return {seppia::kernels::attn::gqa_k_bytes(fmt, tokens, kvh, hd),
+            seppia::kernels::attn::gqa_v_bytes(fmt, tokens, kvh, hd),
+            seppia::kernels::attn::gqa_aux_bytes(fmt, tokens, kvh, hd),
             static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
                 static_cast<std::size_t>(idx_hd)};
 }
@@ -430,20 +431,20 @@ constexpr PrefillChunkDecision resolve_prefill_chunk_decision(int profile_chunk_
     };
 }
 
-constexpr image::GridSpec vision_grid_spec(const VisionConfig& vc = {}) noexcept {
+constexpr vision::GridSpec vision_grid_spec(const VisionConfig& vc = {}) noexcept {
     const int tile_px = vc.patch_size * vc.spatial_merge;
     const int max_side = vc.max_image_size;
     const int max_grid = tile_px > 0 ? (max_side / tile_px) : 0;
     const int max_toks = max_grid * (max_grid + 1);
-    return image::GridSpec{
+    return vision::GridSpec{
         .tile_px = tile_px,
         .row_extra_tokens = 1,
         .image_extra_tokens = 0,
         .min_pixels = 0,
         .max_tokens = max_toks > 0 ? max_toks : 3080,
         .max_side_px = max_side,
-        .resize_policy = image::ResizePolicy::max_side_deferred_f32,
-        .alpha_bg = image::AlphaBg::white,
+        .resize_policy = vision::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = vision::AlphaBg::white,
     };
 }
 
@@ -509,7 +510,7 @@ inline void validate_arch_config(const ArchConfig& arch) {
             throw std::invalid_argument("nemochonk: DSA blocks require head_dim == 256");
         }
         if (cfg.indexer_q_heads <= 0 || cfg.indexer_head_dim != k_idx_dim ||
-            cfg.indexer_budget <= 0 || cfg.indexer_budget > kernels::attn::k_qsa_max_top_blocks) {
+            cfg.indexer_budget <= 0 || cfg.indexer_budget > seppia::kernels::attn::k_qsa_max_top_blocks) {
             throw std::invalid_argument("nemochonk: invalid DSA indexer geometry");
         }
     }

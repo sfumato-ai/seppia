@@ -84,7 +84,7 @@ struct DSparkStepMeta {
 };
 static_assert(std::is_trivially_copyable_v<DSparkStepMeta>);
 
-namespace dk {
+namespace kernels {
 
 void fill_block_tokens(const int32_t* anchor_dev, int32_t noise_token, int block_size,
                        int32_t* out_tokens_dev, Stream stream);
@@ -113,7 +113,7 @@ void copy_ring_to_linear(const __nv_bfloat16* ring_buf, __nv_bfloat16* dst_buf, 
 void remap_expert_indices(const int32_t* local_idx, const int32_t* active_map, int count,
                           int32_t* global_idx, Stream stream);
 
-}  // namespace dk
+}  // namespace kernels
 
 std::vector<int32_t> load_expert_profile(const std::filesystem::path& path, int max_experts,
                                          int max_active, uint64_t& out_hash);
@@ -123,15 +123,15 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
                                                    const draft::Settings& settings,
                                                    const gpu::Facts& facts, Stream stream);
 
-class DeepSeekDSpark final : public draft::Drafter {
+class Dspark final : public draft::Drafter {
   public:
-    DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
+    Dspark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
                    const draft::Settings& settings, const gpu::Facts& facts,
                    const gpu::Paths& paths, Stream stream);
-    ~DeepSeekDSpark() noexcept override;
+    ~Dspark() noexcept override;
 
-    DeepSeekDSpark(const DeepSeekDSpark&) = delete;
-    DeepSeekDSpark& operator=(const DeepSeekDSpark&) = delete;
+    Dspark(const Dspark&) = delete;
+    Dspark& operator=(const Dspark&) = delete;
 
     draft::Kind kind() const noexcept override { return draft::Kind::dspark; }
     std::string_view display_name() const noexcept override { return "deepseek-dspark"; }
@@ -234,7 +234,7 @@ class DeepSeekDSpark final : public draft::Drafter {
     int ckpt_committed_pos_ = 0;
 };
 
-static_assert(std::is_same_v<decltype(&DeepSeekDSpark::clear_caches), void (DeepSeekDSpark::*)()>);
+static_assert(std::is_same_v<decltype(&Dspark::clear_caches), void (Dspark::*)()>);
 
 std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
                                                    const draft::SharedWeights& shared,

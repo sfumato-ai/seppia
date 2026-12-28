@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace seppia::model {
+namespace seppia::models {
 
 namespace {
 
@@ -141,8 +141,11 @@ void KvResident::release() noexcept {
     plan_dev_ = nullptr;
     stage_arena_ = cuda::Arena{};
     map_arena_ = cuda::Arena{};
-    mirror_.reset();
-    slabs_.clear();
+    {
+        std::lock_guard<std::mutex> lock(slabs_mu_);
+        slabs_.clear();
+        layout_ = {};
+    }
     d_chunks_stage_.reset();
     inv_stage_.reset();
     slot_stage_.reset();
@@ -193,9 +196,9 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     prefill_stage_pages_ = std::max(1, cfg.prefill_stage_pages);
     headroom_bytes_ = cfg.headroom_bytes > 0 ? cfg.headroom_bytes : os::host_pin_headroom_bytes();
 
-    const KvMirrorLayout layout =
-        plan_kv_mirror_layout(cfg.max_pages, cfg.planes, k_kv_resident_slab_pages,
-                                 k_kv_resident_plane_align_bytes);
+    const KvSlabLayout layout =
+        plan_kv_slabs(cfg.max_pages, cfg.planes, k_kv_resident_slab_pages,
+                      k_kv_resident_plane_align_bytes);
 
     const std::size_t used_words = static_cast<std::size_t>(math::ceil_div(cfg.resident_pages, 32));
     struct LayerOffsets {
@@ -328,14 +331,15 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
                                cudaMemcpyHostToDevice, compute_stream));
     cuda::sync_setup(compute_stream);
 
-    slabs_.reserve(static_cast<std::size_t>(layout.max_slabs));
-    mirror_ = KvMirror(cfg.max_pages, cfg.planes, k_kv_resident_slab_pages,
-                       k_kv_resident_plane_align_bytes);
+    {
+        std::lock_guard<std::mutex> lock(slabs_mu_);
+        layout_ = layout;
+        slabs_.clear();
+        slabs_.reserve(static_cast<std::size_t>(layout_.max_slabs));
+    }
     const int init_pages =
         std::clamp(cfg.initial_pages > 0 ? cfg.initial_pages : 1, 1, cfg.max_pages);
     (void)grow_slabs_locked(init_pages, compute_stream);
-    SEPPIA_CHECK(static_cast<int>(mirror_.device_addrs_snapshot().size()) == mirror_.slab_count(),
-                 "kv_resident::init: host slab address table mismatch");
     active_ = true;
     reset_maps(compute_stream);
     rollback.self = nullptr;
@@ -359,73 +363,91 @@ void KvResident::publish_device_addrs(int start_slab, std::span<const std::uint6
     drain.disarm();
 }
 
-int KvResident::grow_slabs_locked(int target_pages, Stream compute_stream) {
-    const KvSlabGrowPlan plan = mirror_.admit_grow(target_pages);
-    if (plan.new_slabs == 0) return 0;
+int KvResident::slab_count() const noexcept {
+    std::lock_guard<std::mutex> lock(slabs_mu_);
+    return static_cast<int>(slabs_.size());
+}
 
-    std::vector<models::detail::KvSlabStorage> staged_storage;
-    std::vector<KvSlab> staged_descs;
+const KvResidentLayerLayout& KvResident::layer_layout(int layer) const {
+    SEPPIA_CHECK(layer >= 0 && layer < static_cast<int>(layout_.layers.size()),
+                 "kv_resident: layer index out of bounds");
+    return layout_.layers[static_cast<std::size_t>(layer)];
+}
+
+std::byte* KvResident::host_plane_ptr(int layer, int hpid, KvPlaneKind kind) const {
+    const KvPageOffset off = kv_page_offset(layout_, layer, hpid, kind);
+    std::lock_guard<std::mutex> lock(slabs_mu_);
+    SEPPIA_CHECK(off.slab_index >= 0 && off.slab_index < static_cast<int>(slabs_.size()),
+                 "kv_resident: slab not yet mapped for hpid");
+    return slabs_[static_cast<std::size_t>(off.slab_index)].host_ptr + off.byte_offset;
+}
+
+int KvResident::grow_slabs_locked(int target_pages, Stream compute_stream) {
+    std::lock_guard<std::mutex> lock(slabs_mu_);
+    const int start_slab = static_cast<int>(slabs_.size());
+    const int new_slabs = needed_kv_slabs(layout_, start_slab, target_pages);
+    if (new_slabs == 0) return 0;
+
+    const std::size_t slab_bytes = layout_.slab_bytes;
+    std::vector<KvSlabEntry> staged;
     std::vector<std::uint64_t> staged_addrs;
-    staged_storage.reserve(static_cast<std::size_t>(plan.new_slabs));
-    staged_descs.reserve(static_cast<std::size_t>(plan.new_slabs));
-    staged_addrs.reserve(static_cast<std::size_t>(plan.new_slabs));
+    staged.reserve(static_cast<std::size_t>(new_slabs));
+    staged_addrs.reserve(static_cast<std::size_t>(new_slabs));
 
     try {
-        for (int i = 0; i < plan.new_slabs; ++i) {
-            const int global_slab = plan.start_slab + i;
+        for (int i = 0; i < new_slabs; ++i) {
+            const int global_slab = start_slab + i;
             if (fail_slab_index_ >= 0 && global_slab == fail_slab_index_) {
                 throw admission::Exhausted(admission::Resource{admission::ResourceKind::ram},
                                            "kv_resident: injected slab allocation failure",
-                                           plan.slab_bytes, plan.slab_bytes);
+                                           slab_bytes, slab_bytes);
             }
             const std::size_t avail_ram = cuda::available_ram_above_floor(headroom_bytes_);
-            if (avail_ram < plan.slab_bytes) {
+            if (avail_ram < slab_bytes) {
                 throw admission::Exhausted(admission::Resource{admission::ResourceKind::ram},
                                            "kv_resident: insufficient host RAM for mapped slab",
-                                           plan.slab_bytes - avail_ram, plan.slab_bytes);
+                                           slab_bytes - avail_ram, slab_bytes);
             }
-            KvSlab desc{};
+            KvSlabEntry entry{};
             if (os::is_wsl()) {
-                desc = models::detail::alloc_wsl_kv_slab(plan.slab_bytes, headroom_bytes_,
-                                                         staged_storage);
+                entry = detail::alloc_wsl_kv_slab(slab_bytes, headroom_bytes_);
             } else {
-                cuda::MappedHost host(plan.slab_bytes, headroom_bytes_);
-                desc = KvSlab{
-                    .host_ptr = static_cast<std::byte*>(host.data()),
-                    .device_addr = reinterpret_cast<std::uint64_t>(host.device_ptr()),
-                    .bytes = host.bytes(),
+                cuda::MappedHost host(slab_bytes, headroom_bytes_);
+                std::byte* const hptr = static_cast<std::byte*>(host.data());
+                const auto daddr = reinterpret_cast<std::uint64_t>(host.device_ptr());
+                const std::size_t sz = host.bytes();
+                entry = KvSlabEntry{
+                    .storage = std::move(host),
+                    .host_ptr = hptr,
+                    .device_addr = daddr,
+                    .bytes = sz,
                 };
-                staged_storage.emplace_back(std::move(host));
             }
-            staged_descs.push_back(desc);
-            staged_addrs.push_back(desc.device_addr);
+            staged_addrs.push_back(entry.device_addr);
+            staged.emplace_back(std::move(entry));
         }
 
-        slabs_.reserve(slabs_.size() + staged_storage.size());
-        publish_device_addrs(plan.start_slab, staged_addrs, compute_stream);
-        mirror_.commit_grow(staged_descs);
-
-        for (auto& storage : staged_storage) {
-            slabs_.emplace_back(std::move(storage));
+        slabs_.reserve(slabs_.size() + staged.size());
+        publish_device_addrs(start_slab, staged_addrs, compute_stream);
+        for (auto& entry : staged) {
+            slabs_.emplace_back(std::move(entry));
         }
-        return plan.new_slabs;
+        return new_slabs;
     } catch (...) {
-        {
-            cuda::NothrowDeviceGuard guard(device_);
-            if (chunks_h2d_pending_ && chunks_h2d_ev_) {
-                cuda::drain_teardown(chunks_h2d_ev_);
-                chunks_h2d_pending_ = false;
-            }
+        cuda::NothrowDeviceGuard guard(device_);
+        if (chunks_h2d_pending_ && chunks_h2d_ev_) {
+            cuda::drain_teardown(chunks_h2d_ev_);
+            chunks_h2d_pending_ = false;
         }
-        mirror_.rollback_grow();
         throw;
     }
 }
 
 bool KvResident::uses_pinned_slabs() const noexcept {  // dead-wiring-ok: test-hook
+    std::lock_guard<std::mutex> lock(slabs_mu_);
     return !slabs_.empty() &&
-           std::all_of(slabs_.begin(), slabs_.end(), [](const auto& slab) noexcept {
-               return std::holds_alternative<cuda::PinnedHost>(slab);
+           std::all_of(slabs_.begin(), slabs_.end(), [](const KvSlabEntry& slab) noexcept {
+               return std::holds_alternative<cuda::PinnedHost>(slab.storage);
            });
 }
 
@@ -491,17 +513,17 @@ void KvResident::drain_d2h_host() {
 }
 
 int KvResident::layer_sparse_block_tokens(int layer) const {
-    const int sbt = mirror_.layer_layout(layer).sparse_block_tokens;
+    const int sbt = layer_layout(layer).sparse_block_tokens;
     return sbt > 0 ? sbt : sparse_block_tokens_;
 }
 
 KvResidentPackView KvResident::pack_view(int layer) const {
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     return KvResidentPackView{
         .res_table = map(layer).page_table,
         .res_table_pages = max_pages_,
         .host_chunks = d_chunks_dev_,
-        .host_slab_pages = mirror_.slab_pages(),
+        .host_slab_pages = layout_.slab_pages,
         .host_k_slab_offset_bytes = lay.k_slab_offset_bytes,
         .host_v_slab_offset_bytes = lay.v_slab_offset_bytes,
         .host_aux_slab_offset_bytes = lay.aux_slab_offset_bytes,
@@ -558,9 +580,9 @@ void KvResident::resolve_and_copy(int layer, const kernels::SlotInput* slots_dev
     kernels::attn::KvResidentCopy cp{
         .map = m,
         .d_chunks = d_chunks_dev_,
-        .slab_pages = mirror_.slab_pages(),
+        .slab_pages = layout_.slab_pages,
     };
-    build_copy_runs(mirror_.layer_layout(layer), vram_k, vram_v, vram_aux, cp);
+    build_copy_runs(layer_layout(layer), vram_k, vram_v, vram_aux, cp);
     kernels::attn::kv_resident_copy(cp, compute_stream);
 }
 
@@ -587,26 +609,26 @@ void KvResident::resolve_and_copy_solo(int layer, int pos0, int tokens, const in
 
 void KvResident::flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, int count,
                                       int first_hpid) {
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     const StageView& sv = stage_views_[buf_idx];
     const std::size_t ss = static_cast<std::size_t>(stage_start);
     const std::size_t n = static_cast<std::size_t>(count);
     Stream cs = copy_stream_.get();
     if (lay.k_page_stride_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
-            mirror_.host_k_ptr(layer, first_hpid),
+            host_plane_ptr(layer, first_hpid, KvPlaneKind::k),
             static_cast<const std::byte*>(sv.k) + ss * lay.k_page_stride_bytes,
             n * lay.k_page_stride_bytes, cudaMemcpyDeviceToHost, cs));
     }
     if (lay.v_page_stride_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
-            mirror_.host_v_ptr(layer, first_hpid),
+            host_plane_ptr(layer, first_hpid, KvPlaneKind::v),
             static_cast<const std::byte*>(sv.v) + ss * lay.v_page_stride_bytes,
             n * lay.v_page_stride_bytes, cudaMemcpyDeviceToHost, cs));
     }
     if (lay.aux_page_stride_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
-            mirror_.host_aux_ptr(layer, first_hpid),
+            host_plane_ptr(layer, first_hpid, KvPlaneKind::aux),
             static_cast<const std::byte*>(sv.aux) + ss * lay.aux_page_stride_bytes,
             n * lay.aux_page_stride_bytes, cudaMemcpyDeviceToHost, cs));
     }
@@ -632,7 +654,7 @@ KvResidentStageTarget KvResident::start_prefill_stage(
         d2h_pending_compute_[b] = false;
     }
 
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     const StageView& sv = stage_views_[b];
     if (preserve_first_page) {
         wait_d2h_on_compute(compute_stream);
@@ -642,7 +664,7 @@ KvResidentStageTarget KvResident::start_prefill_stage(
             .res_table = map(layer).page_table,
             .reserved_max_pages = max_pages_,
             .d_chunks = d_chunks_dev_,
-            .slab_pages = mirror_.slab_pages(),
+            .slab_pages = layout_.slab_pages,
         };
         build_stage_runs(lay, vram_k, vram_v, vram_aux, sv.k, sv.v, sv.aux, stg);
         kernels::attn::kv_resident_stage_prefill(stg, compute_stream);
@@ -669,7 +691,7 @@ void KvResident::commit_prefill_stage(int layer, int first_page, int num_pages,
     stage_ready_ev_[b].record(compute_stream);
     stage_ready_ev_[b].wait(copy_stream_.get());
 
-    const int sp = mirror_.slab_pages();
+    const int sp = layout_.slab_pages;
     bool d2h_queued = false;
     try {
         int i = 0;
@@ -716,7 +738,7 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
     const int p_first = pos0 / pt;
     const int p_last = (pos0 + tokens - 1) / pt;
     const int n_pages = p_last - p_first + 1;
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     prefill_stage_and_d2h(
         layer, p_first, n_pages, (pos0 % pt) != 0, block_table_dev, host_slot_pages, vram_k, vram_v,
         vram_aux, compute_stream, [&](const KvResidentStageTarget& target) {
@@ -743,7 +765,7 @@ int KvResident::transient_stage_cap_pages(int layer, std::size_t budget_bytes) c
     if (!active_ || layer < 0 || layer >= static_cast<int>(maps_.size()) || budget_bytes == 0) {
         return 0;
     }
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     const std::size_t per_page = lay.page_bytes();
     if (per_page == 0) return 0;
     const std::size_t pad_overhead = 3u * weights::k_align_bytes;
@@ -756,7 +778,7 @@ std::size_t KvResident::transient_stage_bytes(int layer, int num_pages) const no
     if (!active_ || num_pages <= 0 || layer < 0 || layer >= static_cast<int>(maps_.size())) {
         return 0;
     }
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     const std::size_t n = static_cast<std::size_t>(num_pages);
     Bump b = Bump::measure();
     if (lay.k_page_stride_bytes > 0) (void)bump_off(b, n * lay.k_page_stride_bytes);
@@ -771,7 +793,7 @@ KvResident::StageView KvResident::stage_prefill_into_scratch(
     Stream compute_stream) {
     SEPPIA_CHECK(active_ && num_pages > 0 && num_pages <= max_pages_ && scratch_ptr != nullptr,
                  "kv_resident::stage_prefill_into_scratch: invalid args");
-    const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
+    const KvResidentLayerLayout& lay = layer_layout(layer);
     const std::size_t n = static_cast<std::size_t>(num_pages);
     Bump b = Bump::measure();
     const std::size_t k_off =
@@ -796,7 +818,7 @@ KvResident::StageView KvResident::stage_prefill_into_scratch(
         .res_table = map(layer).page_table,
         .reserved_max_pages = max_pages_,
         .d_chunks = d_chunks_dev_,
-        .slab_pages = mirror_.slab_pages(),
+        .slab_pages = layout_.slab_pages,
     };
     build_stage_runs(lay, vram_k, vram_v, vram_aux, sv.k, sv.v, sv.aux, stg);
     kernels::attn::kv_resident_stage_prefill(stg, compute_stream);
@@ -819,9 +841,9 @@ KvResident::StageView KvResident::stage_prefill_dense(int layer, const int32_t* 
         .res_table = map(layer).page_table,
         .reserved_max_pages = max_pages_,
         .d_chunks = d_chunks_dev_,
-        .slab_pages = mirror_.slab_pages(),
+        .slab_pages = layout_.slab_pages,
     };
-    build_stage_runs(mirror_.layer_layout(layer), vram_k, vram_v, vram_aux, sv.k, sv.v, sv.aux, stg);
+    build_stage_runs(layer_layout(layer), vram_k, vram_v, vram_aux, sv.k, sv.v, sv.aux, stg);
     kernels::attn::kv_resident_stage_prefill(stg, compute_stream);
     return sv;
 }
@@ -959,21 +981,24 @@ void KvResident::copy_pages(std::span<const int32_t> dst_pages, std::span<const 
     ensure_pages(max_pid + 1, compute_stream);
     const int nl = num_layers();
     for (int f = 0; f < nl; ++f) {
-        const KvResidentLayerLayout& lay = mirror_.layer_layout(f);
+        const KvResidentLayerLayout& lay = layer_layout(f);
         for (std::size_t i = 0; i < dst_pages.size(); ++i) {
             const int32_t dst_pid = dst_pages[i];
             const int32_t src_pid = src_pages[i];
             if (dst_pid == src_pid) continue;
             if (lay.k_page_stride_bytes > 0) {
-                std::memcpy(mirror_.host_k_ptr(f, dst_pid), mirror_.host_k_ptr(f, src_pid),
+                std::memcpy(host_plane_ptr(f, dst_pid, KvPlaneKind::k),
+                            host_plane_ptr(f, src_pid, KvPlaneKind::k),
                             lay.k_page_stride_bytes);
             }
             if (lay.v_page_stride_bytes > 0) {
-                std::memcpy(mirror_.host_v_ptr(f, dst_pid), mirror_.host_v_ptr(f, src_pid),
+                std::memcpy(host_plane_ptr(f, dst_pid, KvPlaneKind::v),
+                            host_plane_ptr(f, src_pid, KvPlaneKind::v),
                             lay.v_page_stride_bytes);
             }
             if (lay.aux_page_stride_bytes > 0) {
-                std::memcpy(mirror_.host_aux_ptr(f, dst_pid), mirror_.host_aux_ptr(f, src_pid),
+                std::memcpy(host_plane_ptr(f, dst_pid, KvPlaneKind::aux),
+                            host_plane_ptr(f, src_pid, KvPlaneKind::aux),
                             lay.aux_page_stride_bytes);
             }
         }
@@ -986,7 +1011,7 @@ std::size_t KvResident::host_pages_bytes(std::span<const int32_t> page_ids) cons
     std::size_t total = 0;
     const int nl = num_layers();
     for (int f = 0; f < nl; ++f) {
-        total += page_ids.size() * mirror_.layer_layout(f).page_bytes();
+        total += page_ids.size() * layer_layout(f).page_bytes();
     }
     return total;
 }
@@ -1011,20 +1036,20 @@ std::size_t KvResident::visit_host_page_slice(std::span<const int32_t> page_ids,
     };
     const int nl = num_layers();
     for (int f = 0; f < nl; ++f) {
-        const KvResidentLayerLayout& lay = mirror_.layer_layout(f);
+        const KvResidentLayerLayout& lay = layer_layout(f);
         if (lay.k_page_stride_bytes > 0) {
             for (int32_t pid : page_ids) {
-                visit_plane(mirror_.host_k_ptr(f, pid), lay.k_page_stride_bytes);
+                visit_plane(host_plane_ptr(f, pid, KvPlaneKind::k), lay.k_page_stride_bytes);
             }
         }
         if (lay.v_page_stride_bytes > 0) {
             for (int32_t pid : page_ids) {
-                visit_plane(mirror_.host_v_ptr(f, pid), lay.v_page_stride_bytes);
+                visit_plane(host_plane_ptr(f, pid, KvPlaneKind::v), lay.v_page_stride_bytes);
             }
         }
         if (lay.aux_page_stride_bytes > 0) {
             for (int32_t pid : page_ids) {
-                visit_plane(mirror_.host_aux_ptr(f, pid), lay.aux_page_stride_bytes);
+                visit_plane(host_plane_ptr(f, pid, KvPlaneKind::aux), lay.aux_page_stride_bytes);
             }
         }
     }
@@ -1131,7 +1156,7 @@ KvResidentStats KvResident::cached_stats() const noexcept {
     return out;
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models
 
 namespace seppia::models::detail {
 
@@ -1141,4 +1166,4 @@ std::optional<cuda::PinnedHost> default_try_pin_silent(std::size_t bytes,
     return cuda::try_pin(bytes, headroom_bytes, error_out, nullptr);
 }
 
-}  // namespace seppia::models::detail
+}  // namespace seppia::modelss::detail

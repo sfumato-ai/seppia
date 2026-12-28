@@ -294,6 +294,20 @@ class Drafter {
 
     virtual int wide_draft_tokens(std::span<int32_t>, float) const noexcept { return 0; }
     virtual void on_wide_round(int, int) noexcept {}
+    virtual Proposal override_proposal(std::span<const int32_t> /*tokens*/, Stream /*stream*/) {
+        return {};
+    }
+    virtual void commit_pending_kv(int32_t /*anchor_token*/, int /*abs_pos0*/, Stream /*stream*/) {}
+    virtual void commit_verified_kv(std::span<const int32_t> /*verified_tokens*/,
+                                    const uint16_t* /*verified_taps_bf16_dev*/, int /*abs_pos0*/,
+                                    Stream /*stream*/) {}
+    virtual void commit_taps_only(const uint16_t* /*taps_bf16_dev*/, int /*rows*/,
+                                  int /*start_pos*/, Stream /*stream*/) {}
+    virtual bool graft_suffix(std::span<const int32_t> /*tokens*/, int /*match_len*/,
+                              Stream /*stream*/) {
+        return false;
+    }
+    virtual int draft_length() const noexcept { return 0; }
     virtual int cascade_draft_tokens(int32_t /*anchor_token*/, int /*base_pos*/,
                                      int /*rope_offset*/, float /*temperature*/, uint64_t /*seed*/,
                                      std::span<int32_t> /*out_tokens*/,

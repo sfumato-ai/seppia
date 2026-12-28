@@ -2,10 +2,11 @@
 #include "models/qwen35/prompt.h"
 
 #include "core/bump.h"
-#include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "spec/suffix_hybrid.h"
 #include "weights/layout.h"
 
 #include <cuda_runtime.h>
@@ -35,6 +36,7 @@ MtpBackend::MtpBackend(Model& rt, const draft::Settings& settings)
     : rt_(rt),
       kv_fmt_(rt.runtime_config().facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       max_steps_(resolve_mtp_steps(settings)),
+      vocab_override_(settings.vocab_override),
       graphs_enabled_(rt.runtime_config().use_cuda_graphs) {
     weights_ = load_mtp_weights(rt_.runtime_config(), rt_.config(), rt_.stream());
     uint64_t fp = math::fnv1a64("seppia.qwen35.mtp.v1");
@@ -44,6 +46,7 @@ MtpBackend::MtpBackend(Model& rt, const draft::Settings& settings)
 
     sampling_stage_done_ = cuda::Event::create();
     allocate_fixed_buffers();
+    refresh_buffers();
 }
 
 MtpBackend::~MtpBackend() noexcept {
@@ -58,8 +61,8 @@ int32_t MtpBackend::image_token_id() const noexcept {
                                                : k_image_placeholder_token_id;
 }
 
-spec::MtpConfig MtpBackend::config() const noexcept {
-    return spec::MtpConfig{
+void MtpBackend::refresh_buffers() noexcept {
+    buffers_.cfg = spec::MtpConfig{
         .hidden_row_elems = rt_.config().hidden,
         .max_steps = max_steps_,
         .kv_chunk_tokens = k_mtp_kv_chunk,
@@ -76,10 +79,35 @@ spec::MtpConfig MtpBackend::config() const noexcept {
         .fingerprint_hash = fingerprint_hash_,
         .requested_tap_layers = {},
     };
+    buffers_.vram_floor_bytes = rt_.runtime_config().vram_floor_bytes;
+    buffers_.extra_workspace_bytes =
+        fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
+    buffers_.slot_rope_deltas = rt_.rope_pos_delta();
+    buffers_.dev_draft_tokens = dev_draft_tokens_;
+    buffers_.dev_sparse_ids = dev_sparse_ids_;
+    buffers_.dev_sparse_probs = dev_sparse_probs_;
+    buffers_.sparse_stride_elems = k_mtp_sparse_k;
+    buffers_.dev_h_cur = reinterpret_cast<nn::TapScalar*>(dev_h_cur_);
+    buffers_.dev_embed_stage = reinterpret_cast<nn::TapScalar*>(dev_embed_stage_);
+    buffers_.stable_taps_ptr = rt_.final_hidden_dev();
+    buffers_.scratch_base = scratch_arena_.data();
+    buffers_.scratch_bytes = scratch_arena_.capacity_bytes();
+    buffers_.q8_workspace = rt_.q8_workspace().data();
+    buffers_.q8_workspace_bytes = rt_.q8_workspace().bytes();
+    buffers_.can_batch_observe = true;
 }
 
-MtpSlotPoolSpec MtpBackend::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
-                                           int requested_slots) const noexcept {
+spec::MtpSlotPoolSpec MtpBackend::configure_pool(int slot0_ctx, std::size_t usable_vram_bytes,
+                                                 int requested_slots,
+                                                 const spec::MtpSlotPool* rebuilt) {
+    if (rebuilt != nullptr) {
+        pool_ = rebuilt;
+        max_ctx_tokens_ = rebuilt->spec().slot0_ctx_tokens;
+        allocate_scratch(*rebuilt);
+        refresh_buffers();
+        return rebuilt->spec();
+    }
+
     const int page_toks = kernels::attn::k_kv_page_tokens;
     const int kv_heads = rt_.config().kv_heads;
     const int head_dim = rt_.config().head_dim;
@@ -90,24 +118,24 @@ MtpSlotPoolSpec MtpBackend::make_pool_spec(int slot0_ctx, std::size_t usable_vra
     const std::size_t pending_h_bytes =
         static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
     const int target_extra =
-        requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
-    const MtpRingSizing ring =
-        plan_mtp_ring_ctx(slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes,
-                          rt_.runtime_config().facts.vram_bytes, target_extra, pending_h_bytes,
-                          sizeof(int32_t));
+        requested_slots > 1 ? (requested_slots - 1) : (spec::k_mtp_max_batch_slots - 1);
+    const spec::MtpRingSizing ring = spec::plan_mtp_ring_ctx(
+        slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes,
+        rt_.runtime_config().facts.vram_bytes, target_extra, pending_h_bytes, sizeof(int32_t));
 
-    MtpSlotPoolSpec spec{};
-    spec.max_slots = k_mtp_max_neural_slots;
+    spec::MtpSlotPoolSpec spec{};
+    spec.max_slots = spec::k_mtp_max_neural_slots;
     spec.min_slots = 2;
     spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
     spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
-    spec.slot0_planes = MtpPlaneBytes{
+    spec.slot0_planes = spec::MtpPlaneBytes{
         .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
         .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
-        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
+        .aux_bytes =
+            kernels::attn::gqa_aux_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
         .extra_plane_bytes = 0,
     };
-    spec.extra_planes = MtpPlaneBytes{
+    spec.extra_planes = spec::MtpPlaneBytes{
         .k_bytes =
             kernels::attn::gqa_k_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, kv_heads, head_dim),
         .v_bytes =
@@ -125,14 +153,14 @@ MtpSlotPoolSpec MtpBackend::make_pool_spec(int slot0_ctx, std::size_t usable_vra
 
 void MtpBackend::allocate_fixed_buffers() {
     const int hidden = rt_.config().hidden;
-    const int draft_cap = std::max(k_max_mtp_steps, draft::k_suffix_max_tokens);
+    const int draft_cap = std::max(k_max_mtp_steps, spec::k_suffix_max_tokens);
     Bump b = Bump::measure();
     const std::size_t o_h_cur = weights::bump_offset(
-        b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hidden) *
-               sizeof(__nv_bfloat16));
+        b, static_cast<std::size_t>(spec::k_mtp_max_batch_slots) *
+               static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
     const std::size_t o_emb = weights::bump_offset(
-        b, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(hidden) *
-               sizeof(__nv_bfloat16));
+        b, static_cast<std::size_t>(spec::k_mtp_max_batch_slots) *
+               static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
     const std::size_t o_draft_tok =
         weights::bump_offset(b, static_cast<std::size_t>(draft_cap) * sizeof(int32_t));
     const std::size_t sparse_elems =
@@ -159,37 +187,48 @@ void MtpBackend::allocate_fixed_buffers() {
     host_sampling_stage_ = reinterpret_cast<MtpSoloSamplingStage*>(sampling_pinned_.data());
 }
 
-void MtpBackend::allocate_scratch(const MtpSlotPool& pool) {
+void MtpBackend::allocate_scratch(const spec::MtpSlotPool& pool) {
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.config().vocab_size;
 
     nn::Ctx m_greedy = nn::Ctx::measure();
-    emit_step(m_greedy, 1, 0, nullptr, nullptr, {nullptr, 1, hidden}, nullptr, nullptr, nullptr,
-              vocab, false);
+    emit_step(m_greedy, spec::MtpStepArgs{.exec_slots = 1,
+                                          .step_idx = 0,
+                                          .h_in = {nullptr, 1, hidden},
+                                          .draft_vocab = vocab,
+                                          .stochastic = false});
 
     nn::Ctx m_stoch = nn::Ctx::measure();
-    emit_step(m_stoch, 1, 0, nullptr, nullptr, {nullptr, 1, hidden}, nullptr, nullptr, nullptr,
-              vocab, true);
+    emit_step(m_stoch, spec::MtpStepArgs{.exec_slots = 1,
+                                         .step_idx = 0,
+                                         .h_in = {nullptr, 1, hidden},
+                                         .draft_vocab = vocab,
+                                         .stochastic = true});
 
     std::size_t bytes =
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
     const int slots_n = std::max(1, pool.slot_count());
-    const int max_exec = bucket_mtp_batch_slots(std::min(slots_n, k_mtp_max_batch_slots));
+    const int max_exec =
+        spec::bucket_mtp_batch_slots(std::min(slots_n, spec::k_mtp_max_batch_slots));
     const kernels::SlotInput dummy_slot{};
-    for (int exec_m : k_mtp_batch_slot_buckets) {
+    for (int exec_m : spec::k_mtp_batch_slot_buckets) {
         if (exec_m > max_exec) continue;
         for (bool stoch : {false, true}) {
             nn::Ctx m_b = nn::Ctx::measure();
             auto sc = m_b.scope();
             auto first_h = m_b.alloc<nn::TapScalar>(exec_m, hidden);
-            emit_step(m_b, exec_m, 0, nullptr, nullptr, first_h, nullptr, &dummy_slot, nullptr,
-                      vocab, stoch);
+            emit_step(m_b, spec::MtpStepArgs{.exec_slots = exec_m,
+                                             .step_idx = 0,
+                                             .h_in = first_h,
+                                             .slots_dev = &dummy_slot,
+                                             .draft_vocab = vocab,
+                                             .stochastic = stoch});
             bytes = std::max(bytes, m_b.total_bytes());
         }
     }
     if (slots_n > 1) {
-        const int obs_slots = std::min(slots_n, k_mtp_max_batch_slots);
-        for (int obs_m : spec::mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows)) {
+        const int obs_slots = std::min(slots_n, spec::k_mtp_max_batch_slots);
+        for (int obs_m : spec::mtp_kv_scratch_probe_tokens(spec::k_mtp_max_batch_observe_rows)) {
             nn::Ctx m_obs = nn::Ctx::measure();
             auto sc = m_obs.scope();
             auto h_in = m_obs.alloc<nn::TapScalar>(obs_m, hidden);
@@ -205,107 +244,15 @@ void MtpBackend::allocate_scratch(const MtpSlotPool& pool) {
     scratch_arena_.resize(bytes, rt_.stream());
 }
 
-void MtpBackend::on_pool_rebuilt(const MtpSlotPool& pool) {
-    pool_ = &pool;
-    max_ctx_tokens_ = pool.spec().slot0_ctx_tokens;
-    allocate_scratch(pool);
+spec::MtpGraphPlan MtpBackend::plan_graph(int, bool, int) {
+    return {.flags = 0, .draft_vocab = active_draft_vocab(), .extra_bucket = 0};
 }
 
-void MtpBackend::set_sampling(int32_t top_k, float top_p) noexcept {
-    sampling_top_k_ = top_k;
-    sampling_top_p_ = top_p;
-}
-
-void MtpBackend::on_reset() noexcept {
+void MtpBackend::on_reset(Stream) noexcept {
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;
     obs_gt_t2_ = 0;
-}
-
-spec::MtpOps MtpBackend::make_ops() noexcept {
-    spec::MtpOps ops{};
-    ops.self = this;
-    ops.config = [](const void* p) noexcept {
-        return static_cast<const MtpBackend*>(p)->config();
-    };
-    ops.make_pool_spec = [](const void* p, int ctx, std::size_t usable, int target_slots) {
-        return static_cast<const MtpBackend*>(p)->make_pool_spec(ctx, usable, target_slots);
-    };
-    ops.vram_floor_bytes = [](const void* p) noexcept {
-        return static_cast<const MtpBackend*>(p)->rt().runtime_config().vram_floor_bytes;
-    };
-    ops.slot_rope_deltas = [](const void* p) noexcept {
-        return static_cast<const MtpBackend*>(p)->rt().rope_pos_delta();
-    };
-    ops.on_pool_rebuilt = [](void* p, const MtpSlotPool& pool) {
-        static_cast<MtpBackend*>(p)->on_pool_rebuilt(pool);
-    };
-    ops.observe_tokens_hook = [](void* p, std::span<const int32_t> tokens) noexcept {
-        static_cast<MtpBackend*>(p)->observe_tokens(tokens);
-    };
-    ops.can_batch_observe = [](const void*) noexcept { return true; };
-    ops.graph_flags_for = [](void* p, int, bool, int, int& out_draft_vocab,
-                             uint8_t& out_extra_bucket) -> uint64_t {
-        out_draft_vocab = static_cast<const MtpBackend*>(p)->active_draft_vocab();
-        out_extra_bucket = 0;
-        return 0;
-    };
-    ops.emit_kv_only_slot = [](void* p, nn::Ctx& c, int32_t slot_id, int tokens,
-                               const int32_t* tok_dev, std::span<const int32_t> host_tokens,
-                               nn::Tensor<const nn::TapScalar> h_in, int cell0, int rope_pos0,
-                               const int64_t* pos_dev) {
-        static_cast<const MtpBackend*>(p)->emit_kv_only_slot(c, slot_id, tokens, tok_dev,
-                                                             host_tokens, h_in, cell0, rope_pos0,
-                                                             pos_dev);
-    };
-    ops.emit_kv_only_slots = [](void* p, nn::Ctx& c, int total_rows, int bucket_slots,
-                                const int32_t* tok_dev, nn::Tensor<const nn::TapScalar> h_in,
-                                const kernels::SlotInput* slots_dev,
-                                const int64_t* rope_off_dev) {
-        static_cast<const MtpBackend*>(p)->emit_kv_only_slots(c, total_rows, bucket_slots, tok_dev,
-                                                              h_in, slots_dev, rope_off_dev);
-    };
-    ops.emit_step = [](void* p, nn::Ctx& c, int exec_slots, int step_idx, const int32_t* tok_dev,
-                       const nn::TapScalar* host_embed_dev, nn::Tensor<const nn::TapScalar> h_in,
-                       const int64_t* solo_pos_dev, const kernels::SlotInput* slots_dev,
-                       const int64_t* rope_off_dev, int draft_vocab, bool stochastic, uint64_t) {
-        static_cast<const MtpBackend*>(p)->emit_step(c, exec_slots, step_idx, tok_dev,
-                                                     host_embed_dev, h_in, solo_pos_dev, slots_dev,
-                                                     rope_off_dev, draft_vocab, stochastic);
-    };
-    ops.scratch_ctx = [](void* p, Stream s) {
-        return static_cast<MtpBackend*>(p)->scratch_ctx(s);
-    };
-    ops.stage_host_embed = [](void* p, nn::Ctx& c, std::span<const int32_t> toks,
-                              nn::TapScalar* dst_dev) {
-        static_cast<const MtpBackend*>(p)->stage_host_embed(c, toks, dst_dev);
-    };
-    ops.dev_draft_tokens = [](void* p) noexcept {
-        return static_cast<MtpBackend*>(p)->dev_draft_tokens();
-    };
-    ops.dev_h_cur = [](void* p) noexcept { return static_cast<MtpBackend*>(p)->dev_h_cur(); };
-    ops.dev_embed_stage = [](void* p) noexcept {
-        return static_cast<MtpBackend*>(p)->dev_embed_stage();
-    };
-    ops.stable_taps_ptr = [](const void* p) noexcept -> const void* {
-        return static_cast<const MtpBackend*>(p)->rt().final_hidden_dev();
-    };
-    ops.make_proposal = [](const void* p, int count, bool stochastic, int draft_vocab) noexcept {
-        return static_cast<const MtpBackend*>(p)->make_proposal(count, stochastic, draft_vocab);
-    };
-    ops.stage_solo_sampling = [](void* p, float temperature, uint64_t seed, int, Stream s) {
-        static_cast<MtpBackend*>(p)->stage_solo_sampling(temperature, seed, s);
-    };
-    ops.set_sampling = [](void* p, int32_t top_k, float top_p) noexcept {
-        static_cast<MtpBackend*>(p)->set_sampling(top_k, top_p);
-    };
-    ops.extra_workspace_bytes = [](const void* p) noexcept {
-        return static_cast<const MtpBackend*>(p)->extra_workspace_bytes();
-    };
-    ops.on_reset = [](void* p, Stream) noexcept { static_cast<MtpBackend*>(p)->on_reset(); };
-    ops.destroy_self = [](void* p) noexcept { delete static_cast<MtpBackend*>(p); };
-    return ops;
 }
 
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
@@ -313,38 +260,26 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                                  int max_ctx_tokens) {
     const int eff_ctx = std::max({16, max_ctx_tokens, rt.max_ctx_tokens()});
     auto backend = std::make_unique<MtpBackend>(rt, settings);
-    MtpBackend* raw = backend.get();
-    spec::MtpOps ops = raw->make_ops();
-    const auto destroy_fn = ops.destroy_self;
-    ops.destroy_self = nullptr;
-
+    auto mtp = std::make_unique<spec::MtpDrafter>(std::move(backend), eff_ctx, rt.stream());
     if (kind == draft::Kind::hybrid) {
         const int steps = resolve_mtp_steps(settings);
         const int32_t placeholder_id = rt.config().ple_image_token_id > 0
                                            ? rt.config().ple_image_token_id
                                            : k_image_placeholder_token_id;
         const spec::HybridConfig hcfg{
+            .override_mode = spec::HybridOverride::strong_or_cost,
             .allow_stochastic_suffix = true,
             .min_t1_suffix_len = k_mtp_suffix_t1_min_len,
             .suffix_max_tokens = settings.max_tokens_explicit
-                                     ? std::min(steps, draft::k_suffix_max_tokens)
-                                     : draft::k_suffix_max_tokens,
+                                     ? std::min(steps, spec::k_suffix_max_tokens)
+                                     : spec::k_suffix_max_tokens,
             .kind = kind,
         };
-        auto hybrid = std::make_unique<spec::SuffixHybridDrafter<spec::MtpHost>>(
-            "Qwen3.5 MTP + Suffix drafter", "seppia.qwen35.hybrid_mtp.v1", hcfg, settings, eff_ctx,
-            placeholder_id, ops, eff_ctx, rt.stream());
-        hybrid->inner().ops().destroy_self = destroy_fn;
-        backend.release();
-        raw->bind_host(&hybrid->inner());
-        return hybrid;
+        return std::make_unique<spec::SuffixHybridDrafter>(
+            std::move(mtp), "Qwen3.5 MTP + Suffix drafter", "seppia.qwen35.hybrid_mtp.v1", hcfg,
+            settings, eff_ctx, placeholder_id);
     }
-
-    auto host = std::make_unique<spec::MtpHost>(ops, eff_ctx, rt.stream());
-    host->ops().destroy_self = destroy_fn;
-    backend.release();
-    raw->bind_host(host.get());
-    return host;
+    return mtp;
 }
 
 }  // namespace seppia::models::qwen35

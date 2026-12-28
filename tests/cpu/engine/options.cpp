@@ -2590,7 +2590,7 @@ void test_dense_native_policy_resolution() {
     }
 }
 
-std::vector<draft::Placement> measure_fixture_drafter(const dflash2::PlacementInput& in) {
+std::vector<draft::Placement> measure_fixture_drafter(const spec::dflash2::PlacementInput& in) {
     using weights::QuantFormat;
     const std::size_t base_mib = in.format == QuantFormat::bf16 ? 384u :
                                  in.format == QuantFormat::int8 ? 192u : 96u;
@@ -2611,7 +2611,7 @@ std::vector<draft::Placement> measure_fixture_drafter(const dflash2::PlacementIn
                           static_cast<uint64_t>(in.vocab_override) * 32u}};
 }
 
-std::vector<draft::Placement> measure_compact_drafter(const dflash2::PlacementInput& in) {
+std::vector<draft::Placement> measure_compact_drafter(const spec::dflash2::PlacementInput& in) {
     auto choices = measure_fixture_drafter(in);
     auto& compact = choices.front();
     compact.compact_tier = 1;
@@ -2700,7 +2700,7 @@ void test_planned_drafter_runtime_contract() {
             if (planned.footprint.lm_head_q6_bytes > 0) {
                 ++repacked_heads;
                 auto q6 = hw;
-                q6.measure_drafter = [](const dflash2::PlacementInput& in) {
+                q6.measure_drafter = [](const spec::dflash2::PlacementInput& in) {
                     SEPPIA_TEST_EQ(in.unembed.format, weights::QuantFormat::q6_k);
                     SEPPIA_TEST_EQ(in.unembed.layout, weights::DenseLayout::row_major);
                     SEPPIA_TEST_EQ(in.unembed.rows, in.target_vocab);
@@ -2932,7 +2932,7 @@ void test_drafter_candidate_boundaries() {
                     const auto shorter = plan_model_memory(auto_ctx, detected, tiered);
                     SEPPIA_TEST_CHECK(shorter.plan.is_feasible);
                     SEPPIA_TEST_CHECK(shorter.plan.fitted_ctx_tokens < 1024);
-                    tiered.measure_drafter = [](const dflash2::PlacementInput& in) {
+                    tiered.measure_drafter = [](const spec::dflash2::PlacementInput& in) {
                         auto choices = measure_compact_drafter(in);
                         choices.push_back(measure_fixture_drafter(in).front());
                         return choices;
@@ -3031,7 +3031,7 @@ void test_drafter_candidate_boundaries() {
     }
     {
         PlanHardware drift = hw;
-        drift.measure_drafter = [](const dflash2::PlacementInput& in) {
+        drift.measure_drafter = [](const spec::dflash2::PlacementInput& in) {
             auto choices = measure_fixture_drafter(in);
             choices.front().format = QuantFormat::int4;
             return choices;
@@ -3045,7 +3045,7 @@ void test_drafter_candidate_boundaries() {
     SEPPIA_TEST_CHECK(!deferred.plan.drafter_placement);
     SEPPIA_TEST_THROWS((void)build_runtime_config(deferred, false), std::runtime_error);
     PlanHardware unavailable = hw;
-    unavailable.measure_drafter = [](const dflash2::PlacementInput&) {
+    unavailable.measure_drafter = [](const spec::dflash2::PlacementInput&) {
         return std::vector<draft::Placement>{};
     };
     const auto rejected = plan_model_memory(opts, detected, unavailable);
@@ -3244,7 +3244,7 @@ void test_safetensors_drafter_diagnostics() {
         write_drafter_config(valid_dir, detected.config);
         const auto renamed = valid_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
         write_dummy_safetensors(renamed);
-        SEPPIA_TEST_CHECK(dflash2::is_dflash2_checkpoint(renamed));
+        SEPPIA_TEST_CHECK(spec::dflash2::is_dflash2_checkpoint(renamed));
         const auto meta = weights::checkpoint::try_read_meta(renamed);
         SEPPIA_TEST_CHECK(meta.has_value());
         const auto resolved = std::visit([](const auto& m) { return m.path; }, *meta);
@@ -3267,7 +3267,7 @@ void test_safetensors_drafter_diagnostics() {
         const auto upper = missing_dir / "Qwen4-35B-A3B-Dflash2.SAFETENSORS";
         write_dummy_safetensors(standalone);
         write_dummy_safetensors(upper);
-        SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(standalone));
+        SEPPIA_TEST_CHECK(!spec::dflash2::is_dflash2_checkpoint(standalone));
         SEPPIA_TEST_CHECK(!weights::checkpoint::try_read_meta(standalone).has_value());
         for (const std::optional<draft::Kind> mode :
              {std::optional<draft::Kind>{draft::Kind::hybrid},
@@ -3289,7 +3289,7 @@ void test_safetensors_drafter_diagnostics() {
             R"({"architectures":["Qwen4MoeForCausalLM"],"hidden_size":2048})");
         const auto st = non_dflash_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
         write_dummy_safetensors(st);
-        SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(st));
+        SEPPIA_TEST_CHECK(!spec::dflash2::is_dflash2_checkpoint(st));
         for (const std::optional<draft::Kind> mode :
              {std::optional<draft::Kind>{draft::Kind::hybrid},
               std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {

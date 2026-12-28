@@ -5,10 +5,10 @@
 #include "core/os.h"
 #include "core/json.h"
 #include "engine/plan.h"
-#include "models/common/dflash2_config.h"
-#include "models/common/spec/policy.h"
-#include "models/common/spec/window.h"
-#include "models/common/spill/host.h"
+#include "spec/dflash2/config.h"
+#include "spec/gate.h"
+#include "spec/window.h"
+#include "models/common/spill/cpu.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1026,9 +1026,9 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     const bool allow_dflash2 = !requested.has_value() || *requested == draft::Kind::dflash2 ||
                                *requested == draft::Kind::hybrid;
     if (allow_dflash2) {
-        const dflash2::ArchMatcherFn arch_matcher = fam != nullptr ? fam->matches_arch : nullptr;
-        if (auto path = dflash2::discover_checkpoint(options.model_path, &detected.config,
-                                                     arch_matcher);
+        const spec::dflash2::ArchMatcherFn arch_matcher = fam != nullptr ? fam->matches_arch : nullptr;
+        if (auto path = spec::dflash2::discover_checkpoint(options.model_path, &detected.config,
+                                                           arch_matcher);
             path.has_value()) {
             return path;
         }
@@ -1062,8 +1062,9 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
     return models::FootprintProbeInput{
         .model_path = options.model_path,
         .vision_path = options.vision_path,
-        .ple_path = options.ple_path,
+        .host_table_path = options.ple_path,
         .drafter_path = std::move(drafter_path),
+        .probe_draft_footprint = &spec::dflash2::probe_draft_footprint,
         .extra_weights = options.extra_weights,
         .loras = std::move(probe_loras),
         .config = detected.config,
@@ -1204,7 +1205,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
-    cfg.ple_path = resolved.options.ple_path;
+    cfg.host_table_path = resolved.options.ple_path;
     cfg.drafter_path = resolved.options.drafter.weights_path;
     cfg.ple_io = (memory_plan.resolved_ple_io != PleIoPreference::auto_pick)
                      ? memory_plan.resolved_ple_io
@@ -1216,7 +1217,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     }
     cfg.vision_mode = memory_plan.vision_mode;
     if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
-        cfg.vision_layout = models::vision_host::Layout{selection.footprint.vision_bytes,
+        cfg.vision_layout = vision::Layout{selection.footprint.vision_bytes,
                                                        selection.footprint.vision_dynamic_peak_bytes,
                                                        resolved.profile.precision.vision};
     }
@@ -1279,9 +1280,9 @@ bool requires_drafter(const Options& options) {
 
 gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
                              const gpu::PlanRequest& req, const draft::Settings& settings,
-                             int target_vocab, const dflash2::Config& config) {
+                             int target_vocab, const spec::dflash2::Config& config) {
     const auto limit = req.context_limit(fp, hw.devices.front().total_vram_bytes);
-    dflash2::PlacementInput input{
+    spec::dflash2::PlacementInput input{
         .drafter_path = *settings.weights_path,
         .facts = hw.devices.front().facts,
         .unembed = fp.drafter.unembed,
@@ -1299,7 +1300,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
     fp.drafter.storage = {};
     const int cap = std::min(limit.tokens, input.full_ring_cap);
     gpu::MemoryPlan rejected{};
-    for (const auto format : draft::dflash2_formats(settings.weight_format,
+    for (const auto format : spec::dflash2_formats(settings.weight_format,
                                                    settings.weight_format_explicit)) {
         input.format = format;
         auto choices = hw.measure_drafter(input);
@@ -1314,7 +1315,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
             const auto best_tokens = gpu::largest_fitting({&span, 1}, [&](int tokens) {
                 trial.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens};
                 for (auto& choice : fp.drafter.choices) {
-                    choice = dflash2::resize_placement(config, choice, tokens);
+                    choice = spec::dflash2::resize_placement(config, choice, tokens);
                 }
                 auto resized = mem::plan(hw.devices, hw.host, fp, trial);
                 if (resized.is_feasible && resized.fitted_ctx_tokens == tokens) {
@@ -1434,10 +1435,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     out.sources = Sources::capture(resolved, probe, vision);
     out.edit = weights::edit::parse(resolved.options.edit, model);
     out.has_dflash2_path = settings.weights_path &&
-                           dflash2::is_dflash2_checkpoint(*settings.weights_path);
-    std::optional<dflash2::Config> dflash2_cfg;
+                           spec::dflash2::is_dflash2_checkpoint(*settings.weights_path);
+    std::optional<spec::dflash2::Config> dflash2_cfg;
     if (out.has_dflash2_path) {
-        dflash2_cfg = dflash2::load_config(*settings.weights_path);
+        dflash2_cfg = spec::dflash2::load_config(*settings.weights_path);
         probe.drafter_tap_count = dflash2_cfg->num_taps();
     }
     if (out.has_dflash2_path && hardware.measure_drafter) {
@@ -1536,7 +1537,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
             .recommended_max_slots = batch.recommended_max_slots,
             .checkpoint_slots = batch.checkpoint_slots,
             .max_spec_verify_rows =
-                std::min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+                std::min(batch.max_spec_verify_rows, spec::k_batch_max_verify_rows),
             .requested_max_batch_slots = resolved.options.max_batch_slots,
             .requested_checkpoint_slots = resolved.options.checkpoint_slots,
             .cache_isolation_enabled = resolved.options.cache_isolation != tier::CacheIsolation::off,
@@ -1547,7 +1548,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
             if (choice.kind != draft::Kind::suffix) {
                 lim_in.max_neural_slots =
-                    mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
+                    mtp ? spec::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
                 lim_in.use_drafter_placement_neural_cap = true;
             }
             if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
@@ -1562,10 +1563,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     const auto req = request(out.has_drafter());
     int block_size = 0;
     if (dflash) {
-        const dflash2::Config& config =
+        const spec::dflash2::Config& config =
             dflash2_cfg ? *dflash2_cfg
-                        : dflash2_cfg.emplace(dflash2::load_config(*settings.weights_path));
-        if (!dflash2::is_compatible(config, model, family ? family->matches_arch : nullptr)) {
+                        : dflash2_cfg.emplace(spec::dflash2::load_config(*settings.weights_path));
+        if (!spec::dflash2::is_compatible(config, model, family ? family->matches_arch : nullptr)) {
             throw std::invalid_argument("DFlash2 checkpoint incompatible with target model");
         }
         block_size = config.block_size;
@@ -1646,12 +1647,12 @@ DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
     return {draft::Kind::none, reason};
 }
 
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
-                                   const models::DetectedModel& detected,
-                                   const DrafterResolution& choice, int dflash2_block_size) {
+spec::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
+                                  const models::DetectedModel& detected,
+                                  const DrafterResolution& choice, int dflash2_block_size) {
     const auto* family = models::find_family(detected.family);
     const auto& settings = resolved.options.drafter;
-    draft::AutoSpecInput in{};
+    spec::AutoSpecInput in{};
     in.drafter_kind = choice.kind;
     in.has_dflash2_checkpoint = dflash2_block_size > 0;
     in.checkpoint_block_size = dflash2_block_size;
@@ -1666,7 +1667,7 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
     in.max_tokens_explicit = settings.max_tokens_explicit;
     in.explicit_max_tokens = settings.max_tokens;
     in.off_reason = choice.off_reason;
-    return draft::solve_auto_spec_budget(in);
+    return spec::plan_auto_spec_budget(in);
 }
 
 }  // namespace seppia

@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 namespace {
 
 constexpr int k_topk_threads = 256;
@@ -1265,4 +1265,4 @@ void tree_publish_linear(const int32_t* m_dev, const int32_t* accepted_dev,
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

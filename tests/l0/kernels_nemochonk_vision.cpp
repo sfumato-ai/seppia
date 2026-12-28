@@ -22,7 +22,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::test::l0;
 namespace nc = seppia::models::nemochonk;
-namespace knc = seppia::models::nemochonk::kernels_nc;
+namespace knc = seppia::models::nemochonk::kernels;
 
 template <class T>
 cuda::DeviceBuffer upload(const std::vector<T>& v) {
@@ -350,11 +350,11 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
     SEPPIA_TEST_CHECK(enc_res.is_resident());
     const std::size_t scratch_res_112 = enc_res.measure_image(112, 112).temporary_bytes;
     const std::size_t naive_112_no_stage =
-        models::vision_host::k_blas_ws_bytes + (112u * 112u * 3u * sizeof(float)) +
+        vision::k_blas_ws_bytes + (112u * 112u * 3u * sizeof(float)) +
         (6u * 64u * static_cast<std::size_t>(vcfg.hidden) * sizeof(uint16_t)) +
         (2u * 64u * static_cast<std::size_t>(vcfg.ffn_hidden) * sizeof(uint16_t)) +
         (16u * static_cast<std::size_t>(merge_in + vcfg.hidden + llm_hidden) * sizeof(uint16_t));
-    SEPPIA_TEST_CHECK(scratch_res_112 > models::vision_host::k_blas_ws_bytes);
+    SEPPIA_TEST_CHECK(scratch_res_112 > vision::k_blas_ws_bytes);
     SEPPIA_TEST_CHECK(scratch_res_112 < naive_112_no_stage);
 
     {
@@ -378,12 +378,12 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
     for (std::size_t i = 0; i < rgb.size(); ++i) {
         rgb[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
     }
-    const nc::EncodedVisionImage out = enc.encode(rgb.data(), 56, 56);
+    const vision::EncodedImage out = enc.encode(rgb.data(), 56, 56);
     SEPPIA_TEST_EQ(out.merged_h, 2);
     SEPPIA_TEST_EQ(out.merged_w, 2);
     SEPPIA_TEST_EQ(out.total_tokens, 6);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
-    const auto emb = download<uint16_t>(out.patch_embeddings, 4u * llm_hidden);
+    const auto emb = download<uint16_t>(out.embeddings, 4u * llm_hidden);
     double l2 = 0.0;
     for (uint16_t u : emb) {
         const float f = seppia::bf16_to_f32(u);
@@ -497,17 +497,17 @@ void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& fac
         rgb[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
     }
 
-    const nc::EncodedVisionImage ref_out = enc_res.encode(rgb.data(), k_img, k_img);
+    const vision::EncodedImage ref_out = enc_res.encode(rgb.data(), k_img, k_img);
     const std::size_t elems =
         static_cast<std::size_t>(ref_out.merged_h) * ref_out.merged_w * llm_hidden;
-    const auto ref_emb = download<uint16_t>(ref_out.patch_embeddings, elems);
+    const auto ref_emb = download<uint16_t>(ref_out.embeddings, elems);
 
     const int iters = fast_mode ? 1 : 4;
     for (int iter = 0; iter < iters; ++iter) {
-        const nc::EncodedVisionImage got_out = enc_stream.encode(rgb.data(), k_img, k_img);
+        const vision::EncodedImage got_out = enc_stream.encode(rgb.data(), k_img, k_img);
         SEPPIA_TEST_EQ(got_out.merged_h, ref_out.merged_h);
         SEPPIA_TEST_EQ(got_out.merged_w, ref_out.merged_w);
-        const auto got_emb = download<uint16_t>(got_out.patch_embeddings, elems);
+        const auto got_emb = download<uint16_t>(got_out.embeddings, elems);
         float max_diff = 0.0f;
         std::size_t mismatches = 0;
         for (std::size_t i = 0; i < elems; ++i) {

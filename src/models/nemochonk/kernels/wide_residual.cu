@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::nemochonk::kernels_nc {
+namespace seppia::models::nemochonk::kernels {
 namespace {
 
 constexpr int k_wr_nt = 256;
@@ -66,7 +66,7 @@ __device__ __forceinline__ void emit_norm_from_smem(const float* s_mix,
     const std::size_t tok_blk_base = static_cast<std::size_t>(tok) * static_cast<std::size_t>(nblocks);
     for (int blk = warp; blk < nblocks; blk += k_wr_nw) {
         const int c = (blk << 5) + lane;
-        const float w = kernels::ld_ro_weight_f32(norm_w + c);
+        const float w = seppia::kernels::ld_ro_weight_f32(norm_w + c);
         const __nv_bfloat16 bf = __float2bfloat16_rn(s_mix[c] * inv_rms * w);
         out_row[c] = bf;
         if constexpr (EmitQ8) {
@@ -74,7 +74,7 @@ __device__ __forceinline__ void emit_norm_from_smem(const float* s_mix,
             const std::size_t gblk = tok_blk_base + static_cast<std::size_t>(blk);
             float d = 0.0f;
             float s = 0.0f;
-            kernels::q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + gblk * 8u, d, &s, lane);
+            seppia::kernels::q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + gblk * 8u, d, &s, lane);
             if (lane == 0) q8_ds[gblk] = make_float2(d, s);
         }
     }
@@ -86,7 +86,7 @@ wide_res_init_kernel(const uint2* __restrict__ emb, float4* __restrict__ streams
     const int v = static_cast<int>(blockIdx.y) * k_wr_nt + static_cast<int>(threadIdx.x);
     if (v >= n_vec) return;
     const float4 x =
-        bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(emb + static_cast<std::size_t>(tok) * n_vec + v));
+        bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(emb + static_cast<std::size_t>(tok) * n_vec + v));
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     streams[base + static_cast<std::size_t>(v)] = x;
     streams[base + static_cast<std::size_t>(n_vec) + static_cast<std::size_t>(v)] = x;
@@ -113,17 +113,17 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
     const int lane = tid & 31;
     const int n_vec = dim >> 2;
 
-    const float r00 = kernels::ld_ro_weight_f32(read0_w3);
-    const float r01 = kernels::ld_ro_weight_f32(read0_w3 + 1);
-    const float r02 = kernels::ld_ro_weight_f32(read0_w3 + 2);
+    const float r00 = seppia::kernels::ld_ro_weight_f32(read0_w3);
+    const float r01 = seppia::kernels::ld_ro_weight_f32(read0_w3 + 1);
+    const float r02 = seppia::kernels::ld_ro_weight_f32(read0_w3 + 2);
 
     float r10 = 0.0f;
     float r11 = 0.0f;
     float r12 = 0.0f;
     if constexpr (DualOut) {
-        r10 = kernels::ld_ro_weight_f32(read1_w3);
-        r11 = kernels::ld_ro_weight_f32(read1_w3 + 1);
-        r12 = kernels::ld_ro_weight_f32(read1_w3 + 2);
+        r10 = seppia::kernels::ld_ro_weight_f32(read1_w3);
+        r11 = seppia::kernels::ld_ro_weight_f32(read1_w3 + 1);
+        r12 = seppia::kernels::ld_ro_weight_f32(read1_w3 + 2);
     }
 
     float m0 = 0.0f;
@@ -133,15 +133,15 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
     float w1 = 0.0f;
     float w2 = 0.0f;
     if constexpr (HasWrite) {
-        m0 = kernels::ld_ro_weight_f32(mix_w3);
-        m1 = kernels::ld_ro_weight_f32(mix_w3 + 1);
-        m2 = kernels::ld_ro_weight_f32(mix_w3 + 2);
-        w0 = kernels::ld_ro_weight_f32(write_w3);
-        w1 = kernels::ld_ro_weight_f32(write_w3 + 1);
-        w2 = kernels::ld_ro_weight_f32(write_w3 + 2);
+        m0 = seppia::kernels::ld_ro_weight_f32(mix_w3);
+        m1 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 1);
+        m2 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 2);
+        w0 = seppia::kernels::ld_ro_weight_f32(write_w3);
+        w1 = seppia::kernels::ld_ro_weight_f32(write_w3 + 1);
+        w2 = seppia::kernels::ld_ro_weight_f32(write_w3 + 2);
     }
 
-    kernels::pdl_wait_fenced(zero_opaque);
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
 
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     float4* const s0 = streams + base;
@@ -154,22 +154,22 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
     float ss0 = 0.0f;
     float ss1 = 0.0f;
     for (int v = tid; v < n_vec; v += k_wr_nt) {
-        float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
-        float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
-        float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+        float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+        float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+        float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
 
         if constexpr (HasWrite) {
             const std::size_t off = static_cast<std::size_t>(tok) * n_vec + v;
-            float4 u = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(update + off));
+            float4 u = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(update + off));
             if (extra_update != nullptr) {
-                const float4 e = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
+                const float4 e = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
                 u.x += e.x;
                 u.y += e.y;
                 u.z += e.z;
                 u.w += e.w;
             }
             if (steer_f32 != nullptr) {
-                const float4 sv = kernels::ld_ro_weight_f32x4(steer_f32 + v);
+                const float4 sv = seppia::kernels::ld_ro_weight_f32x4(steer_f32 + v);
                 u.x += sv.x;
                 u.y += sv.y;
                 u.z += sv.z;
@@ -241,7 +241,7 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
                                           inv_rms1, warp, lane);
     }
 
-    kernels::pdl_trigger();
+    seppia::kernels::pdl_trigger();
 }
 
 template <bool HasWrite, bool DualOut>
@@ -267,20 +267,20 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
     const int lane = tid & 31;
     const int v = cta * k_wr_c4_nt + tid;
 
-    const float r00 = kernels::ld_ro_weight_f32(read0_w3);
-    const float r01 = kernels::ld_ro_weight_f32(read0_w3 + 1);
-    const float r02 = kernels::ld_ro_weight_f32(read0_w3 + 2);
-    const float4 nw0 = kernels::ld_ro_weight_f32x4(norm0_w + v);
+    const float r00 = seppia::kernels::ld_ro_weight_f32(read0_w3);
+    const float r01 = seppia::kernels::ld_ro_weight_f32(read0_w3 + 1);
+    const float r02 = seppia::kernels::ld_ro_weight_f32(read0_w3 + 2);
+    const float4 nw0 = seppia::kernels::ld_ro_weight_f32x4(norm0_w + v);
 
     float r10 = 0.0f;
     float r11 = 0.0f;
     float r12 = 0.0f;
     float4 nw1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (DualOut) {
-        r10 = kernels::ld_ro_weight_f32(read1_w3);
-        r11 = kernels::ld_ro_weight_f32(read1_w3 + 1);
-        r12 = kernels::ld_ro_weight_f32(read1_w3 + 2);
-        nw1 = kernels::ld_ro_weight_f32x4(norm1_w + v);
+        r10 = seppia::kernels::ld_ro_weight_f32(read1_w3);
+        r11 = seppia::kernels::ld_ro_weight_f32(read1_w3 + 1);
+        r12 = seppia::kernels::ld_ro_weight_f32(read1_w3 + 2);
+        nw1 = seppia::kernels::ld_ro_weight_f32x4(norm1_w + v);
     }
 
     float m0 = 0.0f;
@@ -291,16 +291,16 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
     float w2 = 0.0f;
     float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (HasWrite) {
-        m0 = kernels::ld_ro_weight_f32(mix_w3);
-        m1 = kernels::ld_ro_weight_f32(mix_w3 + 1);
-        m2 = kernels::ld_ro_weight_f32(mix_w3 + 2);
-        w0 = kernels::ld_ro_weight_f32(write_w3);
-        w1 = kernels::ld_ro_weight_f32(write_w3 + 1);
-        w2 = kernels::ld_ro_weight_f32(write_w3 + 2);
-        if (steer_f32 != nullptr) sv = kernels::ld_ro_weight_f32x4(steer_f32 + v);
+        m0 = seppia::kernels::ld_ro_weight_f32(mix_w3);
+        m1 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 1);
+        m2 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 2);
+        w0 = seppia::kernels::ld_ro_weight_f32(write_w3);
+        w1 = seppia::kernels::ld_ro_weight_f32(write_w3 + 1);
+        w2 = seppia::kernels::ld_ro_weight_f32(write_w3 + 2);
+        if (steer_f32 != nullptr) sv = seppia::kernels::ld_ro_weight_f32x4(steer_f32 + v);
     }
 
-    kernels::pdl_wait_fenced(zero_opaque);
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
 
     const std::size_t base =
         static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(k_wr_c4_n_vec);
@@ -308,17 +308,17 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
     float4* const s1 = s0 + k_wr_c4_n_vec;
     float4* const s2 = s1 + k_wr_c4_n_vec;
 
-    float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
-    float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
-    float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+    float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+    float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+    float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
 
     if constexpr (HasWrite) {
         const std::size_t off =
             static_cast<std::size_t>(tok) * static_cast<std::size_t>(k_wr_c4_n_vec) +
             static_cast<std::size_t>(v);
-        float4 u = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(update + off));
+        float4 u = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(update + off));
         if (extra_update != nullptr) {
-            const float4 e = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
+            const float4 e = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
             u.x += e.x;
             u.y += e.y;
             u.z += e.z;
@@ -381,7 +381,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
     if (warp == 0) {
         float val0 = 0.0f;
         if (lane < 4) {
-            const uint32_t local_p0 = kernels::smem_addr(&s_part[0]);
+            const uint32_t local_p0 = seppia::kernels::smem_addr(&s_part[0]);
             uint32_t remote_p0 = 0u;
             asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
                          : "=r"(remote_p0)
@@ -395,7 +395,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
         if (warp == 1) {
             float val1 = 0.0f;
             if (lane < 4) {
-                const uint32_t local_p1 = kernels::smem_addr(&s_part[1]);
+                const uint32_t local_p1 = seppia::kernels::smem_addr(&s_part[1]);
                 uint32_t remote_p1 = 0u;
                 asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
                              : "=r"(remote_p1)
@@ -424,7 +424,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
         out1_row[v] = f4_to_bf16x4(make_float4(a1.x * inv_rms1 * nw1.x, a1.y * inv_rms1 * nw1.y,
                                                a1.z * inv_rms1 * nw1.z, a1.w * inv_rms1 * nw1.w));
     }
-    kernels::pdl_trigger();
+    seppia::kernels::pdl_trigger();
 #else
     (void)streams;
     (void)mix_w3;
@@ -451,16 +451,16 @@ wide_res_read_norm_2pass_kernel(const float4* __restrict__ streams,
                                 const float4* __restrict__ norm_w, uint2* __restrict__ out,
                                 int n_vec, float inv_dim, float eps) {
     __shared__ float s_w[k_wr_nw];
-    kernels::pdl_wait();
+    seppia::kernels::pdl_wait();
 
     const int tok = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const float r0 = kernels::ld_ro_weight_f32(read_w3);
-    const float r1 = kernels::ld_ro_weight_f32(read_w3 + 1);
-    const float r2 = kernels::ld_ro_weight_f32(read_w3 + 2);
+    const float r0 = seppia::kernels::ld_ro_weight_f32(read_w3);
+    const float r1 = seppia::kernels::ld_ro_weight_f32(read_w3 + 1);
+    const float r2 = seppia::kernels::ld_ro_weight_f32(read_w3 + 2);
 
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     const float4* const s0 = streams + base;
@@ -469,9 +469,9 @@ wide_res_read_norm_2pass_kernel(const float4* __restrict__ streams,
 
     float ss = 0.0f;
     for (int v = tid; v < n_vec; v += k_wr_nt) {
-        const float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
-        const float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
-        const float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+        const float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+        const float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+        const float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
         const float ax = fmaf(r2, h2.x, fmaf(r1, h1.x, r0 * h0.x));
         const float ay = fmaf(r2, h2.y, fmaf(r1, h1.y, r0 * h0.y));
         const float az = fmaf(r2, h2.z, fmaf(r1, h1.z, r0 * h0.z));
@@ -492,10 +492,10 @@ wide_res_read_norm_2pass_kernel(const float4* __restrict__ streams,
 
     uint2* const out_row = out + static_cast<std::size_t>(tok) * n_vec;
     for (int v = tid; v < n_vec; v += k_wr_nt) {
-        const float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
-        const float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
-        const float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
-        const float4 w = kernels::ld_ro_weight_f32x4(norm_w + v);
+        const float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+        const float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+        const float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+        const float4 w = seppia::kernels::ld_ro_weight_f32x4(norm_w + v);
         const float ax = fmaf(r2, h2.x, fmaf(r1, h1.x, r0 * h0.x));
         const float ay = fmaf(r2, h2.y, fmaf(r1, h1.y, r0 * h0.y));
         const float az = fmaf(r2, h2.z, fmaf(r1, h1.z, r0 * h0.z));
@@ -503,7 +503,7 @@ wide_res_read_norm_2pass_kernel(const float4* __restrict__ streams,
         out_row[v] = f4_to_bf16x4(make_float4(ax * inv_rms * w.x, ay * inv_rms * w.y,
                                              az * inv_rms * w.z, aw * inv_rms * w.w));
     }
-    kernels::pdl_trigger();
+    seppia::kernels::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(k_wr_nt, 4)
@@ -511,43 +511,43 @@ wide_res_write_mix_kernel(float4* __restrict__ streams, const float* __restrict_
                           const float* __restrict__ write_w3, const uint2* __restrict__ update,
                           const uint2* __restrict__ extra_update,
                           const float4* __restrict__ steer_f32, int n_vec) {
-    kernels::pdl_wait();
+    seppia::kernels::pdl_wait();
     const int tok = static_cast<int>(blockIdx.x);
     const int v = static_cast<int>(blockIdx.y) * k_wr_nt + static_cast<int>(threadIdx.x);
     if (v >= n_vec) return;
 
     const std::size_t off = static_cast<std::size_t>(tok) * n_vec + v;
-    float4 u = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(update + off));
+    float4 u = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(update + off));
     if (extra_update != nullptr) {
-        const float4 e = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
+        const float4 e = bf16x4_to_f4(seppia::kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
         u.x += e.x;
         u.y += e.y;
         u.z += e.z;
         u.w += e.w;
     }
     if (steer_f32 != nullptr) {
-        const float4 sv = kernels::ld_ro_weight_f32x4(steer_f32 + v);
+        const float4 sv = seppia::kernels::ld_ro_weight_f32x4(steer_f32 + v);
         u.x += sv.x;
         u.y += sv.y;
         u.z += sv.z;
         u.w += sv.w;
     }
 
-    const float m0 = kernels::ld_ro_weight_f32(mix_w3);
-    const float m1 = kernels::ld_ro_weight_f32(mix_w3 + 1);
-    const float m2 = kernels::ld_ro_weight_f32(mix_w3 + 2);
-    const float w0 = kernels::ld_ro_weight_f32(write_w3);
-    const float w1 = kernels::ld_ro_weight_f32(write_w3 + 1);
-    const float w2 = kernels::ld_ro_weight_f32(write_w3 + 2);
+    const float m0 = seppia::kernels::ld_ro_weight_f32(mix_w3);
+    const float m1 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 1);
+    const float m2 = seppia::kernels::ld_ro_weight_f32(mix_w3 + 2);
+    const float w0 = seppia::kernels::ld_ro_weight_f32(write_w3);
+    const float w1 = seppia::kernels::ld_ro_weight_f32(write_w3 + 1);
+    const float w2 = seppia::kernels::ld_ro_weight_f32(write_w3 + 2);
 
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     float4* const s0 = streams + base + v;
     float4* const s1 = s0 + n_vec;
     float4* const s2 = s1 + n_vec;
 
-    const float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0);
-    const float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1);
-    const float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2);
+    const float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0);
+    const float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1);
+    const float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2);
 
     *s0 = make_float4(fmaf(m0, h0.x, w0 * u.x), fmaf(m0, h0.y, w0 * u.y),
                       fmaf(m0, h0.z, w0 * u.z), fmaf(m0, h0.w, w0 * u.w));
@@ -555,7 +555,7 @@ wide_res_write_mix_kernel(float4* __restrict__ streams, const float* __restrict_
                       fmaf(m1, h1.z, w1 * u.z), fmaf(m1, h1.w, w1 * u.w));
     *s2 = make_float4(fmaf(m2, h2.x, w2 * u.x), fmaf(m2, h2.y, w2 * u.y),
                       fmaf(m2, h2.z, w2 * u.z), fmaf(m2, h2.w, w2 * u.w));
-    kernels::pdl_trigger();
+    seppia::kernels::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(k_wr_nt, 4)
@@ -567,9 +567,9 @@ concat_bf16_rows_kernel(const uint2* __restrict__ a, const uint2* __restrict__ b
     const std::size_t src_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(n_vec) +
                                 static_cast<std::size_t>(v);
     const std::size_t dst_row = static_cast<std::size_t>(row) * 2u * static_cast<std::size_t>(n_vec);
-    dst[dst_row + static_cast<std::size_t>(v)] = kernels::pdl_load_gpu_relaxed_u2(a + src_off);
+    dst[dst_row + static_cast<std::size_t>(v)] = seppia::kernels::pdl_load_gpu_relaxed_u2(a + src_off);
     dst[dst_row + static_cast<std::size_t>(n_vec) + static_cast<std::size_t>(v)] =
-        kernels::pdl_load_gpu_relaxed_u2(b + src_off);
+        seppia::kernels::pdl_load_gpu_relaxed_u2(b + src_off);
 }
 
 template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum, bool HasTap>
@@ -581,10 +581,10 @@ void dispatch_wide_res_fused_one(dim3 grid, dim3 block, std::size_t dyn_smem, cu
                                  const float* n1, __nv_bfloat16* o1, uint2* tap2,
                                  int tap_stride_vec, int dim, float inv_dim, float eps) {
     if (dyn_smem + 64u > 49152u) {
-        kernels::set_dynamic_smem_once(
+        seppia::kernels::set_dynamic_smem_once(
             wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>, dyn_smem);
     }
-    CUDA_CHECK(kernels::pdl_launch(
+    CUDA_CHECK(seppia::kernels::pdl_launch(
         wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>, grid, block, dyn_smem,
         s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4, r0, n0, o0, q8_qs, ds2, r1,
         n1, o1, tap2, tap_stride_vec, dim, inv_dim, eps, 0u));
@@ -618,7 +618,7 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
         !has_tap) {
         const dim3 cgrid(4u, static_cast<unsigned>(tokens));
         const dim3 cblock(k_wr_c4_nt);
-        const cudaError_t cerr = kernels::pdl_cluster_launch(
+        const cudaError_t cerr = seppia::kernels::pdl_cluster_launch(
             wide_res_fused_c4_kernel<HasWrite, DualOut>, cgrid, cblock, 4u, 0u, s, enable_pdl,
             streams4, mix_w3, write_w3, upd2, ext2, steer4, out0.read_w3,
             reinterpret_cast<const float4*>(out0.norm_w), static_cast<uint2*>(out0.out_bf16), r1,
@@ -662,11 +662,11 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
 __global__ void __launch_bounds__(k_wr_nt)
 wide_res_read_bf16_kernel(const float4* __restrict__ streams, const float* __restrict__ read_w3,
                           uint2* __restrict__ tap_out, int tap_stride_vec, int n_vec) {
-    kernels::pdl_wait();
+    seppia::kernels::pdl_wait();
     const int tok = static_cast<int>(blockIdx.x);
-    const float r0 = kernels::ld_ro_weight_f32(read_w3);
-    const float r1 = kernels::ld_ro_weight_f32(read_w3 + 1);
-    const float r2 = kernels::ld_ro_weight_f32(read_w3 + 2);
+    const float r0 = seppia::kernels::ld_ro_weight_f32(read_w3);
+    const float r1 = seppia::kernels::ld_ro_weight_f32(read_w3 + 1);
+    const float r2 = seppia::kernels::ld_ro_weight_f32(read_w3 + 2);
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     const float4* const s0 = streams + base;
     const float4* const s1 = s0 + n_vec;
@@ -674,21 +674,21 @@ wide_res_read_bf16_kernel(const float4* __restrict__ streams, const float* __res
     uint2* const dst =
         tap_out + static_cast<std::size_t>(tok) * static_cast<std::size_t>(tap_stride_vec);
     for (int v = static_cast<int>(threadIdx.x); v < n_vec; v += k_wr_nt) {
-        const float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
-        const float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
-        const float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+        const float4 h0 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+        const float4 h1 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+        const float4 h2 = seppia::kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
         const float4 a = make_float4(fmaf(r2, h2.x, fmaf(r1, h1.x, r0 * h0.x)),
                                      fmaf(r2, h2.y, fmaf(r1, h1.y, r0 * h0.y)),
                                      fmaf(r2, h2.z, fmaf(r1, h1.z, r0 * h0.z)),
                                      fmaf(r2, h2.w, fmaf(r1, h1.w, r0 * h0.w)));
         dst[v] = f4_to_bf16x4(a);
     }
-    kernels::pdl_trigger();
+    seppia::kernels::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256)
 compact_taps_rows_bf16_kernel(const uint2* __restrict__ src_taps, uint2* __restrict__ dst_taps,
-                              const kernels::TreeCommit* __restrict__ commit_dev, int row_vec) {
+                              const seppia::kernels::TreeCommit* __restrict__ commit_dev, int row_vec) {
     const int step = static_cast<int>(blockIdx.x);
     const int count = static_cast<int>(commit_dev->count);
     if (step >= count) return;
@@ -704,12 +704,12 @@ struct CompactQsaPoolsArg {
     uint8_t* pools[kv::k_max_full_visits];
 };
 
-static_assert(kernels::attn::k_kv_page_tokens == 16);
+static_assert(seppia::kernels::attn::k_kv_page_tokens == 16);
 
 __global__ void __launch_bounds__(128)
 compact_qsa_idx_pool_kernel(CompactQsaPoolsArg pools_arg, int64_t pos0, int head_dim,
                             const int32_t* __restrict__ block_table, int max_pages,
-                            const kernels::TreeCommit* __restrict__ commit_dev) {
+                            const seppia::kernels::TreeCommit* __restrict__ commit_dev) {
     const int layer = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int count = static_cast<int>(commit_dev->count);
@@ -757,7 +757,7 @@ __device__ __forceinline__ uint32_t f32_to_e2m1_nib_sw(float x) {
 
 __device__ __forceinline__ uint32_t quant_bf16x8_e2m1(const uint4& v, float inv_q) {
     float f[8];
-    kernels::unpack_bf16x8(v, f);
+    seppia::kernels::unpack_bf16x8(v, f);
     uint32_t out = 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -776,14 +776,14 @@ bf16_global_amax_kernel(const uint4* __restrict__ src8, std::size_t n_vec8,
     float local = 0.0f;
     for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + tid; idx < n_vec8;
          idx += stride) {
-        local = fmaxf(local, kernels::nvfp4::bf16x8_finite_amax(src8[idx]));
+        local = fmaxf(local, seppia::kernels::nvfp4::bf16x8_finite_amax(src8[idx]));
     }
-    local = kernels::warp_reduce_max(local);
+    local = seppia::kernels::warp_reduce_max(local);
     if ((tid & 31) == 0) sm[tid >> 5] = local;
     __syncthreads();
     if (tid < 32) {
         float best = (tid < 8) ? sm[tid] : 0.0f;
-        best = kernels::warp_reduce_max(best);
+        best = seppia::kernels::warp_reduce_max(best);
         if (tid == 0) atomicMax(amax_bits, __float_as_uint(best));
     }
 }
@@ -796,11 +796,11 @@ pack_bf16_to_nvfp4_kernel(const uint4* __restrict__ src8, std::size_t n_blk16,
     if (idx >= n_blk16) return;
     const uint4 v0 = src8[2u * idx];
     const uint4 v1 = src8[2u * idx + 1u];
-    const float blk_amax = fmaxf(kernels::nvfp4::bf16x8_finite_amax(v0),
-                                 kernels::nvfp4::bf16x8_finite_amax(v1));
-    const float raw_sc = (blk_amax * inv_global_scale) * (1.0f / kernels::nvfp4::k_e2m1_max);
-    const uint8_t sc = kernels::nvfp4::f32_to_ue4m3_rn(raw_sc);
-    const float denom = kernels::fp8x::e4m3_pos_to_f32(sc) * global_scale;
+    const float blk_amax = fmaxf(seppia::kernels::nvfp4::bf16x8_finite_amax(v0),
+                                 seppia::kernels::nvfp4::bf16x8_finite_amax(v1));
+    const float raw_sc = (blk_amax * inv_global_scale) * (1.0f / seppia::kernels::nvfp4::k_e2m1_max);
+    const uint8_t sc = seppia::kernels::nvfp4::f32_to_ue4m3_rn(raw_sc);
+    const float denom = seppia::kernels::fp8x::e4m3_pos_to_f32(sc) * global_scale;
     const float raw_inv_q = (sc > 0u && denom > 0.0f) ? __frcp_rn(denom) : 0.0f;
     const float inv_q = isfinite(raw_inv_q) ? raw_inv_q : 0.0f;
     out_codes[idx] = make_uint2(quant_bf16x8_e2m1(v0, inv_q), quant_bf16x8_e2m1(v1, inv_q));
@@ -843,7 +843,7 @@ void wide_res_read_norm(const float* streams_f32, const float* read_w3, const fl
                  "wide_res_read_norm: Q8 emit requires dim <= 6144 and dim % 32 == 0");
     const int n_vec = dim / 4;
     const float inv_dim = 1.0f / static_cast<float>(dim);
-    CUDA_CHECK(kernels::pdl_launch(
+    CUDA_CHECK(seppia::kernels::pdl_launch(
         wide_res_read_norm_2pass_kernel, dim3(static_cast<unsigned>(tokens)), dim3(k_wr_nt), 0,
         static_cast<cudaStream_t>(stream), enable_pdl,
         reinterpret_cast<const float4*>(streams_f32), read_w3,
@@ -885,7 +885,7 @@ void wide_res_write_mix(float* streams_f32, const float* mix_w3, const float* wr
     const int n_vec = dim / 4;
     const dim3 grid(static_cast<unsigned>(tokens),
                     static_cast<unsigned>((n_vec + k_wr_nt - 1) / k_wr_nt));
-    CUDA_CHECK(kernels::pdl_launch(
+    CUDA_CHECK(seppia::kernels::pdl_launch(
         wide_res_write_mix_kernel, grid, dim3(k_wr_nt), 0, static_cast<cudaStream_t>(stream),
         enable_pdl, reinterpret_cast<float4*>(streams_f32), mix_w3, write_w3,
         static_cast<const uint2*>(update_bf16), static_cast<const uint2*>(extra_update_bf16),
@@ -943,7 +943,7 @@ void wide_res_read_bf16(const float* streams_f32, const float* read_w3, void* ta
                  "wide_res_read_bf16: invalid dim or tap_stride_elems");
     SEPPIA_CHECK(streams_f32 != nullptr && read_w3 != nullptr && tap_bf16 != nullptr,
                  "wide_res_read_bf16: null pointer");
-    CUDA_CHECK(kernels::pdl_launch(
+    CUDA_CHECK(seppia::kernels::pdl_launch(
         wide_res_read_bf16_kernel, dim3(static_cast<unsigned>(tokens)), dim3(k_wr_nt), 0,
         static_cast<cudaStream_t>(stream), enable_pdl,
         reinterpret_cast<const float4*>(streams_f32), read_w3, static_cast<uint2*>(tap_bf16),
@@ -951,7 +951,7 @@ void wide_res_read_bf16(const float* streams_f32, const float* read_w3, void* ta
 }
 
 void compact_taps_rows_bf16(const void* src_taps_bf16, void* dst_taps_bf16,
-                            const kernels::TreeCommit* commit_dev, int row_elems, Stream stream) {
+                            const seppia::kernels::TreeCommit* commit_dev, int row_elems, Stream stream) {
     SEPPIA_CHECK(src_taps_bf16 != nullptr && dst_taps_bf16 != nullptr && commit_dev != nullptr,
                  "compact_taps_rows_bf16: null pointer");
     SEPPIA_CHECK(row_elems > 0 && (row_elems % 4) == 0,
@@ -966,7 +966,7 @@ void compact_taps_rows_bf16(const void* src_taps_bf16, void* dst_taps_bf16,
 
 void compact_qsa_idx_pool(uint8_t* const* pools_host, int layers, int64_t pos0, int head_dim,
                           const int32_t* block_table, int max_pages,
-                          const kernels::TreeCommit* commit_dev, Stream stream) {
+                          const seppia::kernels::TreeCommit* commit_dev, Stream stream) {
     if (layers <= 0 || commit_dev == nullptr) return;
     SEPPIA_CHECK(pools_host != nullptr && layers <= kv::k_max_full_visits && head_dim > 0 &&
                      head_dim <= 128,
@@ -1018,10 +1018,10 @@ void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_c
     float amax = 0.0f;
     static_assert(sizeof(amax) == sizeof(amax_bits));
     std::memcpy(&amax, &amax_bits, sizeof(amax));
-    const bool valid = std::isfinite(amax) && amax > kernels::nvfp4::k_amax_floor;
+    const bool valid = std::isfinite(amax) && amax > seppia::kernels::nvfp4::k_amax_floor;
     const float global_scale =
-        valid ? std::max(amax / (kernels::nvfp4::k_e2m1_max * kernels::nvfp4::k_e4m3_max),
-                         kernels::nvfp4::k_amax_floor)
+        valid ? std::max(amax / (seppia::kernels::nvfp4::k_e2m1_max * seppia::kernels::nvfp4::k_e4m3_max),
+                         seppia::kernels::nvfp4::k_amax_floor)
               : 1.0f;
     const float inv_global_scale = valid ? (1.0f / global_scale) : 0.0f;
     *out_global_scale_host = global_scale;
@@ -1032,4 +1032,4 @@ void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_c
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::nemochonk::kernels_nc
+}  // namespace seppia::models::nemochonk::kernels

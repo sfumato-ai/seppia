@@ -17,6 +17,7 @@
 using namespace seppia;
 using namespace seppia::models::deepseek;
 using namespace seppia::test::l0;
+namespace dk = seppia::models::deepseek::kernels;
 
 namespace {
 
@@ -75,7 +76,7 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     DeviceArray<float> conf_pre_dev(static_cast<std::size_t>(n_out));
     DeviceArray<float> conf_post_dev(static_cast<std::size_t>(n_out));
 
-    kernels::norm::rms_norm(reinterpret_cast<const __nv_bfloat16*>(hpre_dev.get()),
+    seppia::kernels::norm::rms_norm(reinterpret_cast<const __nv_bfloat16*>(hpre_dev.get()),
                             norm_w_dev.get(), n_out, hidden, 1e-6f,
                             reinterpret_cast<__nv_bfloat16*>(hpost_dev.get()), ctx.stream.get());
     dk::eval_conf_pre_norm(reinterpret_cast<const __nv_bfloat16*>(hpre_dev.get()),
@@ -155,27 +156,25 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
     DeviceArray<float> scratch_sc(1u);
     DeviceArray<int32_t> scratch_v(1u);
 
-    kernels::attn::mla::CompressState csa{st_kv_a.get(), st_sc_a.get(), st_v_a.get(), dim};
-    kernels::attn::mla::CompressState csb{st_kv_b.get(), st_sc_b.get(), st_v_b.get(), dim};
+    seppia::kernels::attn::mla::CompressState csa{st_kv_a.get(), st_sc_a.get(), st_v_a.get(), dim};
+    seppia::kernels::attn::mla::CompressState csb{st_kv_b.get(), st_sc_b.get(), st_v_b.get(), dim};
 
-    kernels::attn::mla::compress_window_commit(seq_dev.get(), 5, nullptr, 2, gate_dev.get(),
-                                               norm_dev.get(), 1e-6f, csa, 0, nullptr, nullptr,
-                                               comp_a.get(), nullptr, 64,
-                                               kernels::attn::mla::LatentKvFormat::fp8_fp4,
-                                               ctx.stream.get());
-
-    kernels::attn::mla::compress_window(seq_dev.get(), 8, 2, gate_dev.get(), norm_dev.get(), 1e-6f,
-                                        csb, scratch_out.get(), scratch_kv.get(), scratch_sc.get(),
-                                        scratch_v.get(), ctx.stream.get());
-    kernels::attn::mla::compress_window_commit(seq_dev.get(), 3, nullptr, 2, gate_dev.get(),
-                                               norm_dev.get(), 1e-6f, csb, 0, nullptr, nullptr,
-                                               comp_b.get(), nullptr, 64,
-                                               kernels::attn::mla::LatentKvFormat::fp8_fp4,
-                                               ctx.stream.get());
-    kernels::attn::mla::compress_window_commit(
-        seq_dev.get() + 3u * dim, 2, nullptr, 2, gate_dev.get(), norm_dev.get(), 1e-6f, csb, 1,
-        nullptr, nullptr, comp_b.get(), nullptr, 64, kernels::attn::mla::LatentKvFormat::fp8_fp4,
+    seppia::kernels::attn::mla::compress_window_commit(
+        seq_dev.get(), 5, nullptr, 2, gate_dev.get(), norm_dev.get(), 1e-6f, csa, 0, nullptr,
+        nullptr, comp_a.get(), nullptr, 64, seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4,
         ctx.stream.get());
+
+    seppia::kernels::attn::mla::compress_window(
+        seq_dev.get(), 8, 2, gate_dev.get(), norm_dev.get(), 1e-6f, csb, scratch_out.get(),
+        scratch_kv.get(), scratch_sc.get(), scratch_v.get(), ctx.stream.get());
+    seppia::kernels::attn::mla::compress_window_commit(
+        seq_dev.get(), 3, nullptr, 2, gate_dev.get(), norm_dev.get(), 1e-6f, csb, 0, nullptr,
+        nullptr, comp_b.get(), nullptr, 64, seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4,
+        ctx.stream.get());
+    seppia::kernels::attn::mla::compress_window_commit(
+        seq_dev.get() + 3u * dim, 2, nullptr, 2, gate_dev.get(), norm_dev.get(), 1e-6f, csb, 1,
+        nullptr, nullptr, comp_b.get(), nullptr, 64,
+        seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4, ctx.stream.get());
     ctx.sync();
 
     SEPPIA_TEST_CHECK(comp_a.download() == comp_b.download());
@@ -224,22 +223,22 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
 }
 
 void test_r6b_graph_key_source_mask() {
-    model::StepKey a{};
+    models::StepKey a{};
     a.bucket_rows = 4;
     a.bucket_slots = 1;
     a.kv_format = static_cast<uint8_t>(kv::Format::fp8);
     a.flags = 1u;
     a.family_bits = 0x155u | (uint64_t{1} << 32u);
 
-    model::StepKey b = a;
+    models::StepKey b = a;
     b.flags |= 2u;
     SEPPIA_TEST_CHECK(!(a == b));
 
-    model::StepKey c = a;
+    models::StepKey c = a;
     c.family_bits = 0x154u | (uint64_t{1} << 32u);
     SEPPIA_TEST_CHECK(!(a == c));
 
-    model::StepGraphCache<int, 4> cache;
+    models::StepGraphCache<int, 4> cache;
     cache.entries.emplace_back().key = a;
     cache.entries.emplace_back().key = b;
     cache.entries.emplace_back().key = c;

@@ -6,7 +6,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "nn/embedding.h"
 
 #include <cuda_runtime.h>
@@ -20,10 +20,10 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
+constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 constexpr std::array<uint8_t, 12> k_row_buckets{1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
 
-bool record_batch_pages(model::KvSlots& slots, const BatchRequest& req) {
+bool record_batch_pages(models::KvSlots& slots, const BatchRequest& req) {
     bool any_draft = false;
     for (int i = 0; i < req.active_slots; ++i) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
@@ -50,7 +50,7 @@ void fill_device_draft_step_in(StepInDev& in, const spec::BatchStepPlan& plan,
     std::copy_n(req.dev_drafts.slot_src_idx.data(), k_max_active_slots, in.draft_src_idx);
 }
 
-void advance_batch_slot_positions(model::KvSlots& slots, int& cur_pos, const BatchRequest& req,
+void advance_batch_slot_positions(models::KvSlots& slots, int& cur_pos, const BatchRequest& req,
                                   const BatchResult& res) noexcept {
     for (int i = 0; i < req.active_slots; ++i) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
@@ -93,7 +93,7 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
                                            int bitmask_stride_words) {
     SEPPIA_CHECK(batch_pool_initialized_,
                  "muse_glimmer::sample_slot_logits: init_batch_pool not called");
-    return model::sample_slot_logits(batch_sampler_, slot_id, slots_.max_slots, dev_batch_logits_,
+    return models::sample_slot_logits(sampler_, slot_id, slots_.max_slots, dev_batch_logits_,
                                      batch_logits_rows_, dev_logits_, model_.vocab_size, sampling,
                                      bitmask_host, bitmask_stride_words, stream_.get());
 }
@@ -105,7 +105,7 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
     SEPPIA_CHECK(batch_pool_initialized_,
                  "muse_glimmer::sample_logits_row: init_batch_pool not called");
     flush_pending_swa_if_needed(stream_.get());
-    return model::sample_logits_row(batch_sampler_, slot_id, slots_.max_slots, logits_dev,
+    return models::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
                                     dev_batch_logits_, logits_stride_elems, model_.vocab_size,
                                     row_idx, sampling, bitmask_host, bitmask_stride_words,
                                     stream_.get());
@@ -126,21 +126,21 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const bool any_draft = record_batch_pages(slots_, req);
     const bool has_pruned = pruned_unembed_.ready && plan.exec_rows <= k_max_step_rows;
-    const bool has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(lm_head_, plan.exec_rows, 1);
+    const bool has_s8tc_q6k = seppia::kernels::dense::supports_s8tc_q6k_topk(lm_head_, plan.exec_rows, 1);
     const models::SamplerGraphKey sk =
-        batch_sampler_.select_graph_key(plan.effective_req, has_pruned, has_s8tc_q6k);
-    const HeadPath head_path = sk.head_path;
+        sampler_.select_graph_key(plan.effective_req, has_pruned, has_s8tc_q6k);
+    const nn::HeadSamplePath head_path = sk.head_path;
     const int head_top_k =
-        head_path == HeadPath::dense_logits ? 0
-                                            : (head_path == HeadPath::pruned_argmax ? 1
+        head_path == nn::HeadSamplePath::dense_logits ? 0
+                                            : (head_path == nn::HeadSamplePath::pruned_argmax ? 1
                                                                                     : k_graph_top_k);
 
-    batch_sampler_.stage_request(plan.effective_req, stream);
-    kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
-                                      batch_sampler_.slot_inputs_dev(), plan.capture_slots, stream);
+    sampler_.stage_request(plan.effective_req, stream);
+    seppia::kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
+                                      sampler_.slot_inputs_dev(), plan.capture_slots, stream);
 
     const spec::BatchStepStage stage{
-        .sampler = &batch_sampler_,
+        .sampler = &sampler_,
         .stream = stream,
         .host_tokens_pinned = host_batch_tokens_pinned_,
         .dev_tokens = dev_batch_tokens_,
@@ -150,7 +150,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         .dev_src_stride = &step_in_dev_->dev_draft_stride,
         .dev_src_trees_ptr = &step_in_dev_->dev_draft_slot_trees,
         .dev_src_slot_idx = step_in_dev_->draft_src_idx,
-        .max_tree_nodes = kernels::k_max_tree_nodes,
+        .max_tree_nodes = seppia::kernels::k_max_tree_nodes,
     };
     spec::stage_batch_step_inputs(plan, stage);
     if (plan.use_device_trees || plan.use_device_drafts) {
@@ -168,11 +168,11 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const bool defer_swa = any_draft;
     const bool record_dflash_taps = req.record_taps && num_taps_ > 0 && dev_taps_ != nullptr;
-    const kernels::TreeSpec* const trees_dev = plan.use_batch_tree ? dev_batch_slot_trees_ : nullptr;
+    const seppia::kernels::TreeSpec* const trees_dev = plan.use_batch_tree ? dev_batch_slot_trees_ : nullptr;
     const uint8_t flags = make_batch_step_flags(edit_plan_.is_active(), defer_swa,
                                                 record_dflash_taps, plan.use_batch_tree);
-    const model::StepKey key = make_step_key(
-        plan.exec_rows, plan.capture_slots, head_path, model::StepKind::batch_verify, flags,
+    const models::StepKey key = make_step_key(
+        plan.exec_rows, plan.capture_slots, head_path, models::StepKind::batch_verify, flags,
         head_top_k > 1 ? uint64_t{1} : uint64_t{0});
     if (!req.allow_graph && graphs_enabled_) {
         perf::state().note("batch_graph_bypass", "muse_glimmer: disabled by batch request");
@@ -181,32 +181,32 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const LmHeadEmitArgs head_args{
         .path = head_path,
         .top_k = std::max(1, head_top_k),
-        .slots_dev = batch_sampler_.slot_inputs_dev(),
+        .slots_dev = sampler_.slot_inputs_dev(),
         .capture_slots = plan.capture_slots,
         .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
         .logits_dev = dev_batch_logits_,
         .solo_ids_out = head_top_k > 1 ? dev_topk_ids_ : dev_argmax_,
         .solo_vals_out = head_top_k > 1 ? dev_topk_vals_ : nullptr,
     };
-    const model::GraphCaptureResult replay =
-        run_or_replay_step(key, req.allow_graph, [&](nn::Ctx& c) {
+    const models::GraphCaptureResult replay =
+        run_or_replay_step(key, req.allow_graph, false, [&](nn::Ctx& c) {
             forward_step(c, flags, plan.exec_rows, 0, nullptr, dev_batch_tokens_,
                          embed_on_host_ ? dev_embed_stage_ : nullptr,
-                         batch_sampler_.slot_inputs_dev(), plan.capture_slots, false, defer_swa,
+                         sampler_.slot_inputs_dev(), plan.capture_slots, false, defer_swa,
                          slots_.dev_block_tables, slots_.max_pages_per_slot, false, false,
                          head_args, dev_y_final_, 0, record_dflash_taps ? dev_taps_ : nullptr,
                          trees_dev);
         });
 
     BatchResult res = spec::finalize_batch_step(
-        plan, batch_sampler_, head_path, dev_argmax_, dev_topk_ids_, dev_topk_vals_, k_graph_top_k,
+        plan, sampler_, head_path, dev_argmax_, dev_topk_ids_, dev_topk_vals_, k_graph_top_k,
         dev_batch_logits_, model_.vocab_size, sk.has_modifiers, dev_batch_slot_trees_, stream);
-    res.was_graph_capture = (replay.status == model::GraphReplay::captured);
+    res.was_graph_capture = (replay.status == models::GraphReplay::captured);
 
     if (kv_.num_layers > 0) {
-        spec::commit_gqa_batch(make_gqa_commit_target(), batch_sampler_.slot_inputs_dev(),
-                               batch_sampler_.slot_accepted_tokens_dev(),
-                               batch_sampler_.slot_tree_commits_dev(), plan.capture_slots,
+        spec::commit_gqa_batch(make_gqa_commit_target(), sampler_.slot_inputs_dev(),
+                               sampler_.slot_accepted_tokens_dev(),
+                               sampler_.slot_tree_commits_dev(), plan.capture_slots,
                                plan.use_batch_tree, slots_.dev_block_tables,
                                slots_.max_pages_per_slot, stream);
     }

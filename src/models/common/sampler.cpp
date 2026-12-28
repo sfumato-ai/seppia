@@ -3,7 +3,7 @@
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/footprint.h"
-#include "models/common/logprob_math.h"
+#include "models/common/logprob.h"
 #include "models/common/model.h"
 
 #include <algorithm>
@@ -263,7 +263,6 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     bitmask_words_ = (vocab_size_ + 31) / 32;
     bitmask_stride_words_ = math::align_up(bitmask_words_, 64);
 
-    const auto head_wb = kernels::head::workspace_bytes(max_rows_);
     BumpCalc dev{};
     const std::size_t off_in = dev.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotInput));
     const std::size_t off_samp =
@@ -294,8 +293,6 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     const std::size_t off_bvals =
         dev.add(static_cast<std::size_t>(max_slots_) * k_max_logit_bias * sizeof(float));
     const std::size_t off_single = dev.add(static_cast<std::size_t>(vocab_size_) * sizeof(float));
-    const std::size_t off_hws = dev.add(head_wb.scratch_bytes);
-    const std::size_t off_hzero = dev.add(head_wb.counter_bytes);
 
     dev_arena_.resize(dev.bytes, stream);
     auto* dbase = static_cast<std::byte*>(dev_arena_.data());
@@ -314,19 +311,13 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     dev_bias_ids_ = reinterpret_cast<int32_t*>(dbase + off_bids);
     dev_bias_vals_ = reinterpret_cast<float*>(dbase + off_bvals);
     dev_single_logits_scratch_ = reinterpret_cast<float*>(dbase + off_single);
-    head_ws_.scratch = dbase + off_hws;
-    head_ws_.scratch_bytes = head_wb.scratch_bytes;
-    head_ws_.counters = reinterpret_cast<uint32_t*>(dbase + off_hzero);
-    head_ws_.counter_bytes = head_wb.counter_bytes;
     CUDA_CHECK(cudaMemsetAsync(dev_slot_modifiers_, 0,
                                static_cast<std::size_t>(k_max_active_slots) *
                                    sizeof(kernels::head::SlotModifierArgs),
                                stream));
     CUDA_CHECK(cudaMemsetAsync(dbase + off_out, 0, off_bm - off_out, stream));
     dev_modifiers_dirty_slots_ = 0;
-    if (head_wb.counter_bytes > 0) {
-        CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
-    }
+    resize_head_workspace(max_rows_, stream);
 
     BumpCalc host{};
     const std::size_t hoff_in =
@@ -400,6 +391,82 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_logprobs_.clear();
     logprob_row_pinned_ = cuda::PinnedHost{};
     host_logprob_row_.clear();
+}
+
+void Sampler::resize_head_workspace(int max_rows, Stream stream) {
+    const auto head_wb = kernels::head::workspace_bytes(max_rows);
+    BumpCalc hws{};
+    const std::size_t off_hws = hws.add(head_wb.scratch_bytes);
+    const std::size_t off_hzero = hws.add(head_wb.counter_bytes);
+    head_ws_arena_.resize(hws.bytes, stream);
+    auto* const hbase = static_cast<std::byte*>(head_ws_arena_.data());
+    head_ws_.scratch = hbase + off_hws;
+    head_ws_.scratch_bytes = head_wb.scratch_bytes;
+    head_ws_.counters = reinterpret_cast<uint32_t*>(hbase + off_hzero);
+    head_ws_.counter_bytes = head_wb.counter_bytes;
+    if (head_wb.counter_bytes > 0) {
+        CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
+    }
+}
+
+void Sampler::grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stream stream,
+                             float default_softcap, int pruned_max_k) {
+    if (!is_initialized() || vocab_size_ != vocab_size) {
+        const int clamped_pruned_m =
+            std::min(want_rows, kernels::head::pruned::k_max_batch_rows);
+        init(vocab_size, want_slots, want_rows, stream, default_softcap, clamped_pruned_m,
+             pruned_max_k);
+        return;
+    }
+
+    const int target_slots = std::max(max_slots_, want_slots);
+    const int target_rows = std::max(max_rows_, want_rows);
+    if (target_slots == max_slots_) {
+        SEPPIA_CHECK(target_rows <= k_max_spec_verify_rows,
+                     "models::Sampler::grow_spec_rows: target_rows out of range");
+        resize_head_workspace(target_rows, stream);
+        max_rows_ = target_rows;
+        return;
+    }
+
+    const int old_slots = max_slots_;
+    const float old_softcap = default_softcap_;
+    const int old_pruned_m = pruned_max_m_;
+    const int old_pruned_k = pruned_max_k_;
+    std::vector<SlotPenalty> old_penalties = std::move(slot_penalties_);
+    cuda::Arena old_dev_arena = std::move(dev_arena_);
+    const uint32_t* const old_counts = dev_penalty_counts_;
+    const int32_t* const old_bias_ids = dev_bias_ids_;
+    const float* const old_bias_vals = dev_bias_vals_;
+
+    init(vocab_size, target_slots, target_rows, stream, old_softcap, old_pruned_m, old_pruned_k);
+
+    bool copied = false;
+    for (int slot_id = 0; slot_id < old_slots; ++slot_id) {
+        const auto idx = static_cast<std::size_t>(slot_id);
+        const auto& src = old_penalties[idx];
+        if (!src.active) continue;
+        slot_penalties_[idx] = src;
+        if (src.has_penalties && old_counts != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                slot_counts_dev(slot_id),
+                old_counts + idx * static_cast<std::size_t>(vocab_size_),
+                static_cast<std::size_t>(vocab_size_) * sizeof(uint32_t),
+                cudaMemcpyDeviceToDevice, stream));
+            copied = true;
+        }
+        if (src.num_biases > 0 && old_bias_ids != nullptr && old_bias_vals != nullptr) {
+            const std::size_t off = idx * k_max_logit_bias;
+            CUDA_CHECK(cudaMemcpyAsync(dev_bias_ids_ + off, old_bias_ids + off,
+                                       static_cast<std::size_t>(src.num_biases) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dev_bias_vals_ + off, old_bias_vals + off,
+                                       static_cast<std::size_t>(src.num_biases) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+            copied = true;
+        }
+    }
+    if (copied) cuda::sync_setup(stream);
 }
 
 void Sampler::reset_slot(int slot_id, Stream stream) {
@@ -560,18 +627,18 @@ SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_prun
         !key.has_logprobs) {
         const int total_rows =
             req.verify_bucket_rows > 0 ? req.verify_bucket_rows : req.bucket_slots;
-        HeadQuery query{};
+        nn::HeadSampleQuery query{};
         query.m = total_rows;
         query.top_k = max_top_k;
         query.pruned_max_m = pruned_max_m_;
         query.pruned_max_k = pruned_max_k_;
         query.has_pruned = has_pruned;
         query.has_s8tc_q6k = has_s8tc_q6k;
-        key.head_path = select_head_path(query);
+        key.head_path = nn::pick_head_path(query);
         key.pruned_top_k = static_cast<uint16_t>(
-            key.head_path == HeadPath::dense_logits ? 0 : max_top_k);
+            key.head_path == nn::HeadSamplePath::dense_logits ? 0 : max_top_k);
     } else {
-        key.head_path = HeadPath::dense_logits;
+        key.head_path = nn::HeadSamplePath::dense_logits;
         key.pruned_top_k = 0;
     }
     return key;

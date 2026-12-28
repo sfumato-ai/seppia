@@ -21,13 +21,10 @@ namespace seppia::draft {
 class Drafter;
 }
 
-namespace seppia::model {
-struct MoeCache;
-}
-
 namespace seppia::models {
 
 class Model;
+struct MoeCache;
 class SpillMoe;
 
 enum class ReclaimMode : uint8_t {
@@ -98,7 +95,7 @@ struct ReclaimTargets {
     ReclaimMode mode = ReclaimMode::advisory;
     cuda::VmmReservoir* reservoir = nullptr;
     std::array<cuda::Arena*, 4> scratch_arenas{};
-    model::MoeCache* moe_bank = nullptr;
+    MoeCache* moe_cache = nullptr;
     SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     Model* model = nullptr;
@@ -124,7 +121,7 @@ class [[nodiscard]] VramLoan {
   private:
     friend VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes);
 
-    model::MoeCache* moe_bank_ = nullptr;
+    MoeCache* moe_cache_ = nullptr;
     SpillMoe* spill_moe_ = nullptr;
     Stream stream_ = nullptr;
     std::size_t prev_lent_bytes_ = 0;
@@ -137,36 +134,5 @@ class [[nodiscard]] VramLoan {
 
 [[nodiscard]] VramLoan grow_arena(cuda::Arena& arena, std::size_t need_bytes,
                                   const ReclaimTargets& targets);
-
-template <class Encoder>
-class VisionScratchGuard {
-  public:
-    VisionScratchGuard(Encoder* encoder, Stream stream, bool release_on_exit = true) noexcept
-        : encoder_(encoder), stream_(stream), release_on_exit_(release_on_exit) {}
-    ~VisionScratchGuard() noexcept {
-        if (release_on_exit_) release();
-    }
-    VisionScratchGuard(const VisionScratchGuard&) = delete;
-    VisionScratchGuard& operator=(const VisionScratchGuard&) = delete;
-
-    void release() noexcept;
-
-  private:
-    Encoder* encoder_ = nullptr;
-    Stream stream_ = nullptr;
-    bool release_on_exit_ = true;
-};
-
-void drain_reclaim_teardown(Stream stream) noexcept;
-
-template <class Encoder>
-void VisionScratchGuard<Encoder>::release() noexcept {
-    if (encoder_ == nullptr) return;
-    if (stream_ != nullptr) drain_reclaim_teardown(stream_);
-    if constexpr (requires(Encoder& e) { e.release_scratch(); }) {
-        encoder_->release_scratch();
-    }
-    encoder_ = nullptr;
-}
 
 }  // namespace seppia::models

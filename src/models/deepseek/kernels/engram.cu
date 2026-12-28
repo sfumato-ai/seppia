@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::deepseek::ek {
+namespace seppia::models::deepseek::kernels {
 namespace {
 
 __global__ void __launch_bounds__(256)
@@ -44,7 +44,7 @@ dequant_engram_fp8_e8m0_kernel(const uint8_t* __restrict__ src, int total_rows, 
     for (int d = tid; d < head_dim; d += 256) {
         const uint8_t exp_b = __ldg(rptr + head_dim + (d >> 5));
         const float sc = seppia::ue8m0_to_f32(exp_b);
-        const float v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(__ldg(rptr + d))).x * sc;
+        const float v = seppia::kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(__ldg(rptr + d))).x * sc;
         optr[d] = __float2bfloat16_rn(v);
     }
 }
@@ -76,17 +76,17 @@ dequant_engram_iq4_nl_kernel(const uint8_t* __restrict__ src, int total_rows, in
     if (row >= total_rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const std::size_t n_blk = static_cast<std::size_t>(head_dim / 32);
-    const auto* blocks = reinterpret_cast<const kernels::BlockIQ4_NL*>(
-        src + static_cast<std::size_t>(row) * (n_blk * sizeof(kernels::BlockIQ4_NL)));
+    const auto* blocks = reinterpret_cast<const seppia::kernels::BlockIQ4_NL*>(
+        src + static_cast<std::size_t>(row) * (n_blk * sizeof(seppia::kernels::BlockIQ4_NL)));
     __nv_bfloat16* optr = dst + static_cast<std::size_t>(row) * head_dim;
     for (int d = tid; d < head_dim; d += 256) {
         const int blk = d >> 5;
         const int sub = d & 31;
         const auto& b = blocks[blk];
-        const float sc = kernels::quant_f16_to_f32(b.d);
+        const float sc = seppia::kernels::quant_f16_to_f32(b.d);
         const uint8_t packed = b.qs[sub & 15];
         const uint8_t nib = (sub < 16) ? (packed & 0x0Fu) : (packed >> 4);
-        optr[d] = __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * sc);
+        optr[d] = __float2bfloat16_rn(static_cast<float>(seppia::kernels::iq4nl_value(nib)) * sc);
     }
 }
 
@@ -97,18 +97,18 @@ dequant_engram_q5_k_kernel(const uint8_t* __restrict__ src, int total_rows, int 
     if (row >= total_rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const std::size_t n_blk = static_cast<std::size_t>(head_dim / 256);
-    const uint8_t* rptr = src + static_cast<std::size_t>(row) * (n_blk * sizeof(kernels::BlockQ5_K));
+    const uint8_t* rptr = src + static_cast<std::size_t>(row) * (n_blk * sizeof(seppia::kernels::BlockQ5_K));
     __nv_bfloat16* optr = dst + static_cast<std::size_t>(row) * head_dim;
     for (int d = tid; d < head_dim; d += 256) {
         const int blk_idx = d >> 8;
         const int sub = d & 255;
-        const uint8_t* bp = rptr + static_cast<std::size_t>(blk_idx) * sizeof(kernels::BlockQ5_K);
-        const float d_all = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
-        const float dmin = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
+        const uint8_t* bp = rptr + static_cast<std::size_t>(blk_idx) * sizeof(seppia::kernels::BlockQ5_K);
+        const float d_all = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp));
+        const float dmin = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp + 2));
         const int j = sub >> 5;
         uint8_t sc = 0;
         uint8_t mn = 0;
-        kernels::decode_k4_scale_min(j, bp + 4, sc, mn);
+        seppia::kernels::decode_k4_scale_min(j, bp + 4, sc, mn);
         const int pair = sub >> 6;
         const int in_pair = sub & 63;
         const int lo_hi = in_pair >> 5;
@@ -130,13 +130,13 @@ dequant_engram_q6_k_kernel(const uint8_t* __restrict__ src, int total_rows, int 
     if (row >= total_rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const std::size_t n_blk = static_cast<std::size_t>(head_dim / 256);
-    const uint8_t* rptr = src + static_cast<std::size_t>(row) * (n_blk * sizeof(kernels::BlockQ6_K));
+    const uint8_t* rptr = src + static_cast<std::size_t>(row) * (n_blk * sizeof(seppia::kernels::BlockQ6_K));
     __nv_bfloat16* optr = dst + static_cast<std::size_t>(row) * head_dim;
     for (int d = tid; d < head_dim; d += 256) {
         const int blk_idx = d >> 8;
         const int sub = d & 255;
-        const uint8_t* bp = rptr + static_cast<std::size_t>(blk_idx) * sizeof(kernels::BlockQ6_K);
-        const float d_all = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 208));
+        const uint8_t* bp = rptr + static_cast<std::size_t>(blk_idx) * sizeof(seppia::kernels::BlockQ6_K);
+        const float d_all = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp + 208));
         const int half = sub >> 7;
         const int in_half = sub & 127;
         const int quad = in_half >> 5;
@@ -197,9 +197,9 @@ fuse_engram_gate_kernel(StreamT* __restrict__ x_stream, const __nv_bfloat16* __r
         sdot = fmaf(xv * wv, kv, sdot);
     }
 
-    sx = kernels::warp_reduce_sum(sx);
-    sk = kernels::warp_reduce_sum(sk);
-    sdot = kernels::warp_reduce_sum(sdot);
+    sx = seppia::kernels::warp_reduce_sum(sx);
+    sk = seppia::kernels::warp_reduce_sum(sk);
+    sdot = seppia::kernels::warp_reduce_sum(sdot);
     if (lane == 0) {
         sm_x[warp] = sx;
         sm_k[warp] = sk;
@@ -288,10 +288,10 @@ write_tap_slice_bf16_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16
 void dequant_rows(const void* raw_dev, int tokens, int total_heads, int head_dim,
                   weights::Storage storage, void* out_bf16, Stream stream) {
     SEPPIA_CHECK(tokens >= 0 && total_heads > 0 && head_dim > 0,
-                 "deepseek::ek::dequant_rows: invalid shape");
+                 "deepseek::kernels::dequant_rows: invalid shape");
     if (tokens == 0) return;
     SEPPIA_CHECK(raw_dev != nullptr && out_bf16 != nullptr,
-                 "deepseek::ek::dequant_rows: null pointer");
+                 "deepseek::kernels::dequant_rows: null pointer");
     const int total_rows = tokens * total_heads;
     const unsigned grid = static_cast<unsigned>(total_rows);
     auto* dst = static_cast<__nv_bfloat16*>(out_bf16);
@@ -323,7 +323,7 @@ void dequant_rows(const void* raw_dev, int tokens, int total_heads, int head_dim
                 static_cast<const uint8_t*>(raw_dev), total_rows, head_dim, dst);
             break;
         default:
-            SEPPIA_CHECK(false, "deepseek::ek::dequant_rows: unsupported storage");
+            SEPPIA_CHECK(false, "deepseek::kernels::dequant_rows: unsupported storage");
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -332,10 +332,10 @@ void fuse_gate(float* x_f32, const void* kv_proj_bf16, const float* wg_f32,
                const uint8_t* image_mask, int tokens, int hc_count, int hidden, float rms_eps,
                Stream stream) {
     SEPPIA_CHECK(tokens >= 0 && hc_count > 0 && hidden > 0,
-                 "deepseek::ek::fuse_gate: invalid shape");
+                 "deepseek::kernels::fuse_gate: invalid shape");
     if (tokens == 0) return;
     SEPPIA_CHECK(x_f32 != nullptr && kv_proj_bf16 != nullptr,
-                 "deepseek::ek::fuse_gate: null pointer");
+                 "deepseek::kernels::fuse_gate: null pointer");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(hc_count));
     fuse_engram_gate_kernel<float><<<grid, 256, 0, stream>>>(
         x_f32, static_cast<const __nv_bfloat16*>(kv_proj_bf16), wg_f32, image_mask, tokens,
@@ -347,10 +347,10 @@ void fuse_gate_bf16(void* x_bf16, const void* kv_proj_bf16, const float* wg_f32,
                     const uint8_t* image_mask, int tokens, int hc_count, int hidden, float rms_eps,
                     Stream stream) {
     SEPPIA_CHECK(tokens >= 0 && hc_count > 0 && hidden > 0,
-                 "deepseek::ek::fuse_gate_bf16: invalid shape");
+                 "deepseek::kernels::fuse_gate_bf16: invalid shape");
     if (tokens == 0) return;
     SEPPIA_CHECK(x_bf16 != nullptr && kv_proj_bf16 != nullptr,
-                 "deepseek::ek::fuse_gate_bf16: null pointer");
+                 "deepseek::kernels::fuse_gate_bf16: null pointer");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(hc_count));
     fuse_engram_gate_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
         static_cast<__nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(kv_proj_bf16),
@@ -391,4 +391,4 @@ void write_tap_slice_bf16(const void* src_bf16, void* dst_taps_bf16, int tokens,
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::deepseek::ek
+}  // namespace seppia::models::deepseek::kernels

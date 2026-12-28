@@ -20,7 +20,7 @@ using namespace seppia;
 using namespace seppia::test::l0;
 namespace dense = seppia::kernels::dense;
 namespace q4 = seppia::models::qwen4;
-namespace q4k = seppia::models::qwen4::kernels_q4;
+namespace q4k = seppia::models::qwen4::kernels;
 
 namespace {
 

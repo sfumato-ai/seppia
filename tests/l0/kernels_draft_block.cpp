@@ -12,7 +12,7 @@
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace kd = seppia::kernels::draft;
+namespace kd = seppia::models::inkling2::kernels;
 
 namespace {
 

@@ -49,11 +49,11 @@ void test_m5_m6_physical_vram_conservation(const GpuContext& ctx) {
         cuda::Heap kv_heap;
         kv_heap.reserve(static_cast<std::size_t>(k_max_pages) * page_stride + 2u * gran);
         cuda::VmmReservoir reservoir(16u * gran);
-        const std::array<model::KvVmmPlane, 1> planes{{
+        const std::array<models::KvVmmPlane, 1> planes{{
             {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = page_stride},
         }};
 
-        const model::ElasticVmmContext init_ctx{
+        const models::ElasticVmmContext init_ctx{
             .kv_planes = planes,
             .reservoir = &reservoir,
             .stream = ctx.stream.get(),
@@ -63,19 +63,19 @@ void test_m5_m6_physical_vram_conservation(const GpuContext& ctx) {
             .is_initial_map = true,
             .log_prefix = "m5_m6",
         };
-        const model::ElasticVmmResult r_init = model::elastic_vmm_grow(init_ctx, k_init_pages);
+        const models::ElasticVmmOutcome r_init = models::elastic_vmm_grow(init_ctx, k_init_pages);
         SEPPIA_TEST_EQ(r_init.mapped_pages, k_init_pages);
         ctx.sync();
 
         const std::size_t mapped_at_init = kv_heap.mapped_bytes();
         const std::size_t free_at_init = query_physical_free_vram();
 
-        model::ElasticVmmContext step_ctx = init_ctx;
+        models::ElasticVmmContext step_ctx = init_ctx;
         step_ctx.is_initial_map = false;
         step_ctx.current_mapped_pages = r_init.mapped_pages;
         step_ctx.is_wddm = ctx.facts.is_wddm;
 
-        const model::ElasticVmmResult r_grow = model::elastic_vmm_grow(step_ctx, k_peak_pages);
+        const models::ElasticVmmOutcome r_grow = models::elastic_vmm_grow(step_ctx, k_peak_pages);
         SEPPIA_TEST_EQ(r_grow.mapped_pages, k_peak_pages);
         const std::size_t mapped_at_peak = kv_heap.mapped_bytes();
         SEPPIA_TEST_CHECK(mapped_at_peak > mapped_at_init);
@@ -87,14 +87,14 @@ void test_m5_m6_physical_vram_conservation(const GpuContext& ctx) {
 
         step_ctx.current_mapped_pages = r_grow.mapped_pages;
         step_ctx.release_to_driver = false;
-        const model::ElasticVmmResult r_mid_shrink = model::elastic_vmm_shrink(step_ctx, 24);
+        const models::ElasticVmmOutcome r_mid_shrink = models::elastic_vmm_shrink(step_ctx, 24);
         SEPPIA_TEST_EQ(r_mid_shrink.mapped_pages, 24);
         SEPPIA_TEST_CHECK(kv_heap.mapped_bytes() < mapped_at_peak);
 
         step_ctx.current_mapped_pages = r_mid_shrink.mapped_pages;
         step_ctx.release_to_driver = true;
-        const model::ElasticVmmResult r_full_shrink =
-            model::elastic_vmm_shrink(step_ctx, k_init_pages);
+        const models::ElasticVmmOutcome r_full_shrink =
+            models::elastic_vmm_shrink(step_ctx, k_init_pages);
         SEPPIA_TEST_EQ(r_full_shrink.mapped_pages, k_init_pages);
         SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), mapped_at_init);
         SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
@@ -109,7 +109,7 @@ void test_m5_m6_physical_vram_conservation(const GpuContext& ctx) {
 
         step_ctx.current_mapped_pages = r_full_shrink.mapped_pages;
         step_ctx.release_to_driver = false;
-        const model::ElasticVmmResult r_regrow = model::elastic_vmm_grow(step_ctx, k_peak_pages);
+        const models::ElasticVmmOutcome r_regrow = models::elastic_vmm_grow(step_ctx, k_peak_pages);
         SEPPIA_TEST_EQ(r_regrow.mapped_pages, k_peak_pages);
         SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), mapped_at_peak);
 
@@ -161,7 +161,7 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
         cache::seed(table, ctx.stream.get());
         ctx.sync();
 
-        model::MoeCache moe_bank;
+        models::MoeCache moe_bank;
         moe_bank.layers.push_back({0, 1, k_experts, 1});
         moe_bank.tables.push_back(&table);
         moe_bank.layer_live_slots.push_back(1);
@@ -188,13 +188,13 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
         tight_budget.emplace(ledger,
                              std::vector<admission::Ledger::Ceiling>{{dev_res, 0, owned_before}});
 
-        const std::array<model::KvVmmPlane, 1> planes{{
+        const std::array<models::KvVmmPlane, 1> planes{{
             {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = page_stride},
         }};
-        model::ElasticVmmContext step_ctx{};
+        models::ElasticVmmContext step_ctx{};
         step_ctx.kv_planes = planes;
         step_ctx.reservoir = &reservoir;
-        step_ctx.moe_bank = &moe_bank;
+        step_ctx.moe_cache = &moe_bank;
         step_ctx.stream = ctx.stream.get();
         step_ctx.init_mapped_pages = k_init_pages;
         step_ctx.max_pages = k_max_pages;
@@ -202,7 +202,7 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
         step_ctx.release_to_driver = false;
         step_ctx.log_prefix = "m5_bisect";
 
-        const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(step_ctx, k_init_pages);
+        const models::ElasticVmmOutcome shrunk = models::elastic_vmm_shrink(step_ctx, k_init_pages);
         SEPPIA_TEST_EQ(shrunk.mapped_pages, k_init_pages);
         SEPPIA_TEST_CHECK(shrunk.next_moe_slots > 1);
         SEPPIA_TEST_CHECK(shrunk.next_moe_slots < k_experts);

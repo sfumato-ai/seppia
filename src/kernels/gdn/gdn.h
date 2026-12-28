@@ -71,6 +71,10 @@ void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* 
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
                    cudaStream_t stream, bool a_is_neg_exp = false);
 
+void compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
+                           const float* dt_bias, int tokens, int v_heads, float* g_out,
+                           float* beta_out, cudaStream_t stream, bool a_is_neg_exp = false);
+
 void recurrent_step(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                     const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                     const float* g, const float* beta, const float* state_in, float* state_out,

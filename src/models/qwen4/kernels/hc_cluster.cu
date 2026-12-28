@@ -17,7 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace seppia::models::qwen4::kernels_q4 {
+namespace seppia::models::qwen4::kernels {
 namespace {
 
 namespace fp8 = seppia::kernels::dense::fp8_a16;
@@ -704,7 +704,7 @@ void dispatch_fused_evict(const __nv_bfloat16* hc_state, int tokens, const float
 
 template <bool HasAdd, bool HasBias, bool DstIsF32>
 void launch_hc_write_impl(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense& w_proj,
-                          const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
+                          const HcWriteSpec& spec, const seppia::kernels::dense::Fp8A16Workspace& ws,
                           const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream) {
     const fp8::WeightView wv{
         .w0 = static_cast<const uint8_t*>(w_proj.data),
@@ -715,11 +715,11 @@ void launch_hc_write_impl(const __nv_bfloat16* x_bf16, int tokens, const weights
         .rows = w_proj.rows,
         .cols = w_proj.cols,
     };
-    if (tokens > kernels::dense::k_fp8_a16_max_m) {
+    if (tokens > seppia::kernels::dense::k_fp8_a16_max_m) {
         fp8::note_fallback_once("hc_write_m_gt_32_chunked");
     }
-    for (int off = 0; off < tokens; off += kernels::dense::k_fp8_a16_max_m) {
-        const int cur = std::min(kernels::dense::k_fp8_a16_max_m, tokens - off);
+    for (int off = 0; off < tokens; off += seppia::kernels::dense::k_fp8_a16_max_m) {
+        const int cur = std::min(seppia::kernels::dense::k_fp8_a16_max_m, tokens - off);
         HcWriteSpec slice = spec;
         const std::size_t state_stride =
             static_cast<std::size_t>(k_hc_count) * static_cast<std::size_t>(w_proj.rows);
@@ -1569,7 +1569,7 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                       const float* hc_norm, const weights::Dense& down,
                       const weights::Dense* inject, float eps, __nv_bfloat16* xn_out,
                       __nv_bfloat16* lo_out, float* inject_out,
-                      const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                      const seppia::kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
                       const gpu::Paths& paths, cudaStream_t stream,
                       weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(hc_state != nullptr && hc_norm != nullptr && xn_out != nullptr && lo_out != nullptr &&
@@ -1613,24 +1613,24 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
     const int hc_dim = k_hc_count * hidden;
     const bool merged = (inject == nullptr || inject->data == nullptr) &&
                         (down.rows == hc_lowrank + k_hc_count);
-    kernels::dense::SiluQ8Spec sspec{};
+    seppia::kernels::dense::SiluQ8Spec sspec{};
     sspec.silu_rows = hc_lowrank;
     sspec.tail_rows = (merged && inject_out != nullptr) ? k_hc_count : 0;
     sspec.pre_scale = 1.0f / static_cast<float>(k_hc_count);
     sspec.tail_scale = 2.0f;
-    kernels::dense::fp8_a16_silu_tail(xn_out, tokens, down, sspec, lo_out,
+    seppia::kernels::dense::fp8_a16_silu_tail(xn_out, tokens, down, sspec, lo_out,
                                       (merged && inject_out != nullptr) ? inject_out : nullptr, ws,
                                       facts, paths, stream);
     if (!merged && inject_out != nullptr && inject != nullptr && inject->data != nullptr) {
         SEPPIA_CHECK(inject->rows == k_hc_count && inject->cols == hc_dim,
                      "qwen4::hc_norm_down_fp8: invalid separate inject shape");
         if (inject->format == weights::QuantFormat::fp8) {
-            kernels::dense::fp8_a16_f32(xn_out, tokens, *inject, inject_out, k_hc_count, false,
+            seppia::kernels::dense::fp8_a16_f32(xn_out, tokens, *inject, inject_out, k_hc_count, false,
                                         0.0f, ws, facts, paths, stream);
         } else {
-            for (int off = 0; off < tokens; off += kernels::dense::k_max_decode_m) {
-                const int cur = std::min(kernels::dense::k_max_decode_m, tokens - off);
-                kernels::dense::gemv(xn_out + static_cast<std::size_t>(off) * hc_dim, cur, hc_dim,
+            for (int off = 0; off < tokens; off += seppia::kernels::dense::k_max_decode_m) {
+                const int cur = std::min(seppia::kernels::dense::k_max_decode_m, tokens - off);
+                seppia::kernels::dense::gemv(xn_out + static_cast<std::size_t>(off) * hc_dim, cur, hc_dim,
                                      *inject, inject_out + static_cast<std::size_t>(off) * k_hc_count,
                                      facts, paths, stream, q8_ws);
             }
@@ -1645,7 +1645,7 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
 
 void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int tokens,
                 const weights::Dense& w_up, __nv_bfloat16* mixed_out,
-                const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                const seppia::kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
                 const gpu::Paths& paths, cudaStream_t stream, uint16_t* taps, int num_taps,
                 int tap_slot) {
     SEPPIA_CHECK(lo_bf16 != nullptr && xn_bf16 != nullptr && mixed_out != nullptr && tokens > 0 &&
@@ -1663,11 +1663,11 @@ void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int 
         .rows = w_up.rows,
         .cols = w_up.cols,
     };
-    if (tokens > kernels::dense::k_fp8_a16_max_m) {
+    if (tokens > seppia::kernels::dense::k_fp8_a16_max_m) {
         fp8::note_fallback_once("hc_mix_m_gt_32_chunked");
     }
-    for (int off = 0; off < tokens; off += kernels::dense::k_fp8_a16_max_m) {
-        const int cur = std::min(kernels::dense::k_fp8_a16_max_m, tokens - off);
+    for (int off = 0; off < tokens; off += seppia::kernels::dense::k_fp8_a16_max_m) {
+        const int cur = std::min(seppia::kernels::dense::k_fp8_a16_max_m, tokens - off);
         uint16_t* tap_slice =
             (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps)
                 ? (taps + static_cast<std::size_t>(off) * static_cast<std::size_t>(num_taps) *
@@ -1682,7 +1682,7 @@ void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int 
 }
 
 void hc_write_fp8(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense& w_proj,
-                  const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
+                  const HcWriteSpec& spec, const seppia::kernels::dense::Fp8A16Workspace& ws,
                   const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream) {
     SEPPIA_CHECK(x_bf16 != nullptr && spec.hc_state != nullptr && spec.inject_w != nullptr &&
                      tokens > 0 && w_proj.format == weights::QuantFormat::fp8 &&
@@ -1901,4 +1901,4 @@ void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::D
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}  // namespace seppia::models::qwen4::kernels

@@ -11,7 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace seppia::model {
+namespace seppia::models {
 namespace {
 
 template <class Plane>
@@ -300,7 +300,7 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
     return out;
 }
 
-ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
+ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
                                   std::span<const MoePlaneSpec> moe_planes) {
     ElasticStepPlan out;
@@ -509,7 +509,7 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
 }
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
-    const ElasticStepInput& base, int min_pages, int max_pages,
+    const ElasticRequest& base, int min_pages, int max_pages,
     std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes) {
     if (min_pages > max_pages) return std::nullopt;
     std::optional<ElasticStepPlan> best;
@@ -517,7 +517,7 @@ std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     int hi = max_pages;
     while (lo <= hi) {
         const int mid = lo + (hi - lo) / 2;
-        ElasticStepInput probe = base;
+        ElasticRequest probe = base;
         probe.target_pages = mid;
         ElasticStepPlan cand = plan_elastic_step(probe, kv_planes, moe_planes);
         if (cand.fit && !cand.is_noop) {
@@ -530,98 +530,99 @@ std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     return best;
 }
 
-ElasticStepper::ElasticStepper(ElasticStepInput input) : input_(std::move(input)) {}
+namespace {
 
-bool ElasticStepper::is_partial_full_restore(
-    std::span<const KvPlaneSpec> kv_planes) const noexcept {
-    if (!input_.shrink || input_.layers.empty() || !outcome_.plan.fit) return false;
-    if (!kv_planes.empty() &&
-        outcome_.plan.clamped_target_pages > std::max(1, input_.init_mapped_pages)) {
+bool is_partial_full_restore(const ElasticRequest& req, const ElasticState& state) noexcept {
+    if (!req.shrink || req.layers.empty() || !state.outcome.plan.fit) return false;
+    if (!state.kv_planes.empty() &&
+        state.outcome.plan.clamped_target_pages > std::max(1, req.init_mapped_pages)) {
         return false;
     }
-    for (std::size_t i = 0; i < input_.layers.size(); ++i) {
+    for (std::size_t i = 0; i < req.layers.size(); ++i) {
         const int planned =
-            i < outcome_.plan.counts.size() ? outcome_.plan.counts[i] : input_.live[i];
-        if (planned < input_.layers[i].max_slots) return true;
+            i < state.outcome.plan.counts.size() ? state.outcome.plan.counts[i] : req.live[i];
+        if (planned < req.layers[i].max_slots) return true;
     }
     return false;
 }
 
-ElasticCmd ElasticStepper::finish_done(bool release_donated) noexcept {
-    phase_ = Phase::finished;
+ElasticCmd finish_elastic(const ElasticRequest& req, ElasticState& state,
+                          bool release_donated) noexcept {
+    state.phase = ElasticPhase::finished;
     ElasticCmd cmd{};
     cmd.kind = ElasticCmdKind::done;
     cmd.release_donated = release_donated;
     cmd.release_all_pool =
         release_donated &&
-        (input_.release_to_driver ||
-         (input_.shrink &&
-          outcome_.plan.clamped_target_pages <= std::max(1, input_.init_mapped_pages)));
-    cmd.trim_pools = cmd.release_all_pool && !pools_trimmed_;
-    if (cmd.trim_pools) pools_trimmed_ = true;
+        (req.release_to_driver ||
+         (req.shrink &&
+          state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages)));
+    cmd.trim_pools = cmd.release_all_pool && !state.pools_trimmed;
+    if (cmd.trim_pools) state.pools_trimmed = true;
     return cmd;
 }
 
-ElasticCmd ElasticStepper::start_bisect_moe_restore(int mapped_pages_now,
-                                                    const ElasticObservation& obs) {
-    if (obs.moe_planes.empty() || input_.layers.empty()) {
-        return finish_done(true);
-    }
-    const gpu::CacheSchedule schedule(input_.layers);
-    std::size_t live_prefix = 0;
-    for (std::size_t i = 0; i < input_.layers.size(); ++i) {
-        live_prefix = checked::add(live_prefix, input_.live[i] - input_.layers[i].floor_slots);
-    }
-    bisect_mapped_pages_ = mapped_pages_now;
-    bisect_lo_ = checked::narrow<int>(live_prefix);
-    bisect_hi_ = checked::narrow<int>(schedule.extra_slots());
-    bisect_committed_counts_.assign(input_.live.begin(), input_.live.end());
-    phase_ = Phase::bisect_moe_restore;
-    return step_bisect_moe_restore(obs);
-}
-
-ElasticCmd ElasticStepper::step_bisect_moe_restore(const ElasticObservation& obs) {
-    const gpu::CacheSchedule schedule(input_.layers);
-    while (bisect_hi_ > bisect_lo_) {
-        const int mid = bisect_lo_ + (bisect_hi_ - bisect_lo_ + 1) / 2;
-        std::vector<gpu::CacheLayer> capped_layers(input_.layers.begin(), input_.layers.end());
+ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& state) {
+    const gpu::CacheSchedule schedule(req.layers);
+    while (state.bisect_hi > state.bisect_lo) {
+        const int mid = state.bisect_lo + (state.bisect_hi - state.bisect_lo + 1) / 2;
+        std::vector<gpu::CacheLayer> capped_layers(req.layers.begin(), req.layers.end());
         const auto cand_counts = schedule.prefix(static_cast<std::size_t>(mid));
         for (std::size_t i = 0; i < capped_layers.size(); ++i) {
             capped_layers[i].max_slots = cand_counts[i];
         }
-        ElasticStepInput retry_in = input_;
-        retry_in.current_mapped_pages = bisect_mapped_pages_;
-        retry_in.target_pages = bisect_mapped_pages_;
+        ElasticRequest retry_in = req;
+        retry_in.current_mapped_pages = state.bisect_mapped_pages;
+        retry_in.target_pages = state.bisect_mapped_pages;
         retry_in.layers = capped_layers;
-        retry_in.budget = obs.budget;
-        retry_in.reservoir = obs.pool;
-        std::vector<MoePlaneSpec> capped_moe(obs.moe_planes.begin(), obs.moe_planes.end());
+        retry_in.budget = state.budget;
+        retry_in.reservoir = state.pool;
+        std::vector<MoePlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
         for (auto& mp : capped_moe) {
             mp.max_slots = capped_layers[mp.layer_index].max_slots;
         }
-        ElasticStepPlan retry_plan = plan_elastic_step(retry_in, obs.kv_planes, capped_moe);
+        ElasticStepPlan retry_plan = plan_elastic_step(retry_in, state.kv_planes, capped_moe);
         if (!retry_plan.fit || retry_plan.is_noop) {
-            bisect_hi_ = mid - 1;
+            state.bisect_hi = mid - 1;
             continue;
         }
-        bisect_pending_mid_ = mid;
-        bisect_pending_counts_ = std::move(retry_plan.counts);
+        state.bisect_pending_mid = mid;
+        state.bisect_pending_counts = std::move(retry_plan.counts);
         ElasticCmd cmd{};
         cmd.kind = ElasticCmdKind::commit_vmm;
         cmd.targets = std::move(retry_plan.targets);
         return cmd;
     }
-    outcome_.plan.counts = std::move(bisect_committed_counts_);
-    return finish_done(true);
+    state.outcome.plan.counts = std::move(state.bisect_committed_counts);
+    return finish_elastic(req, state, true);
 }
 
-ElasticCmd ElasticStepper::evaluate_plan(const ElasticObservation& obs) {
-    const int cur = std::max(0, input_.current_mapped_pages);
-    if (!outcome_.plan.fit && !obs.pool.empty() && !tried_drop_unborrowed_) {
-        tried_drop_unborrowed_ = true;
-        auto unborrowed = collect_unborrowed_pool_indices(obs.pool.size(), outcome_.plan.targets);
+ElasticCmd start_bisect_moe_restore(const ElasticRequest& req, ElasticState& state,
+                                    int mapped_pages_now) {
+    if (state.moe_planes.empty() || req.layers.empty()) {
+        return finish_elastic(req, state, true);
+    }
+    const gpu::CacheSchedule schedule(req.layers);
+    std::size_t live_prefix = 0;
+    for (std::size_t i = 0; i < req.layers.size(); ++i) {
+        live_prefix = checked::add(live_prefix, req.live[i] - req.layers[i].floor_slots);
+    }
+    state.bisect_mapped_pages = mapped_pages_now;
+    state.bisect_lo = checked::narrow<int>(live_prefix);
+    state.bisect_hi = checked::narrow<int>(schedule.extra_slots());
+    state.bisect_committed_counts.assign(req.live.begin(), req.live.end());
+    state.phase = ElasticPhase::bisect_moe_restore;
+    return step_bisect_moe_restore(req, state);
+}
+
+ElasticCmd evaluate_elastic_plan(const ElasticRequest& req, ElasticState& state) {
+    const int cur = std::max(0, req.current_mapped_pages);
+    if (!state.outcome.plan.fit && !state.pool.empty() && !state.tried_drop_unborrowed) {
+        state.tried_drop_unborrowed = true;
+        auto unborrowed =
+            collect_unborrowed_pool_indices(state.pool.size(), state.outcome.plan.targets);
         if (!unborrowed.empty()) {
-            phase_ = Phase::after_reclaim_or_settle;
+            state.phase = ElasticPhase::after_reclaim_or_settle;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::reclaim;
             cmd.drop_pool_indices = std::move(unborrowed);
@@ -630,225 +631,232 @@ ElasticCmd ElasticStepper::evaluate_plan(const ElasticObservation& obs) {
     }
 
     const bool is_noop_shrink =
-        !outcome_.plan.fit && input_.shrink && outcome_.plan.clamped_target_pages == cur;
-    if (!input_.is_initial_map && !outcome_.plan.fit && !is_noop_shrink) {
-        if (input_.invalidate_before_remap && !remap_prepared_ && !tried_before_remap_) {
-            tried_before_remap_ = true;
-            remap_prepared_ = true;
-            outcome_.graphs_invalidated = true;
-            phase_ = Phase::after_reclaim_or_settle;
+        !state.outcome.plan.fit && req.shrink && state.outcome.plan.clamped_target_pages == cur;
+    if (!req.is_initial_map && !state.outcome.plan.fit && !is_noop_shrink) {
+        if (req.invalidate_before_remap && !state.remap_prepared && !state.tried_before_remap) {
+            state.tried_before_remap = true;
+            state.remap_prepared = true;
+            state.outcome.graphs_invalidated = true;
+            state.phase = ElasticPhase::after_reclaim_or_settle;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::reclaim;
             cmd.invalidate_before_remap = true;
             return cmd;
         }
-        if (!input_.shrink && !tried_soft_reclaim_) {
-            tried_soft_reclaim_ = true;
+        if (!req.shrink && !state.tried_soft_reclaim) {
+            state.tried_soft_reclaim = true;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::reclaim;
-            if (!pools_trimmed_) {
+            if (!state.pools_trimmed) {
                 cmd.trim_pools = true;
-                pools_trimmed_ = true;
+                state.pools_trimmed = true;
             }
-            if (!obs.pool.empty()) {
-                cmd.drop_pool_indices.resize(obs.pool.size());
+            if (!state.pool.empty()) {
+                cmd.drop_pool_indices.resize(state.pool.size());
                 std::iota(cmd.drop_pool_indices.begin(), cmd.drop_pool_indices.end(),
                           std::size_t{0});
             }
-            cmd.retry_floor_bytes = input_.retry_vram_floor_bytes;
+            cmd.retry_floor_bytes = req.retry_vram_floor_bytes;
             if (cmd.trim_pools || !cmd.drop_pool_indices.empty() || cmd.retry_floor_bytes) {
-                phase_ = Phase::after_reclaim_or_settle;
+                state.phase = ElasticPhase::after_reclaim_or_settle;
                 return cmd;
             }
         }
-        if (!input_.shrink && !tried_cache_reclaim_) {
-            tried_cache_reclaim_ = true;
-            outcome_.caches_reclaimed = true;
-            phase_ = Phase::after_reclaim_or_settle;
+        if (!req.shrink && !state.tried_cache_reclaim) {
+            state.tried_cache_reclaim = true;
+            state.outcome.caches_reclaimed = true;
+            state.phase = ElasticPhase::after_reclaim_or_settle;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::reclaim;
             cmd.reclaim_caches = true;
             return cmd;
         }
-        if (input_.is_wddm && !tried_wddm_settle_) {
-            tried_wddm_settle_ = true;
-            outcome_.wddm_settled = true;
-            phase_ = Phase::after_reclaim_or_settle;
+        if (req.is_wddm && !state.tried_wddm_settle) {
+            state.tried_wddm_settle = true;
+            state.outcome.wddm_settled = true;
+            state.phase = ElasticPhase::after_reclaim_or_settle;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::settle_wddm;
             return cmd;
         }
     }
 
-    if (!input_.shrink && !outcome_.plan.fit) {
-        const int target_clamped = outcome_.plan.clamped_target_pages;
+    if (!req.shrink && !state.outcome.plan.fit) {
+        const int target_clamped = state.outcome.plan.clamped_target_pages;
         const int min_pages =
-            input_.min_target_pages > 0
-                ? std::clamp(input_.min_target_pages, cur, std::max(cur, input_.max_pages))
+            req.min_target_pages > 0
+                ? std::clamp(req.min_target_pages, cur, std::max(cur, req.max_pages))
                 : target_clamped;
         if (min_pages > cur && min_pages < target_clamped) {
+            ElasticRequest grow_req = req;
+            grow_req.budget = state.budget;
+            grow_req.reservoir = state.pool;
             if (auto partial = plan_largest_fitting_grow(
-                    input_, min_pages, target_clamped - 1, obs.kv_planes, obs.moe_planes)) {
-                outcome_.plan = std::move(*partial);
-                outcome_.oom_clamped = true;
+                    grow_req, min_pages, target_clamped - 1, state.kv_planes, state.moe_planes)) {
+                state.outcome.plan = std::move(*partial);
+                state.outcome.oom_clamped = true;
             }
         }
     }
 
-    if (!outcome_.plan.fit) {
-        if (input_.is_initial_map) {
-            if (outcome_.plan.fit.shortfall_bytes > 0) {
-                outcome_.shortfall_bytes = outcome_.plan.fit.shortfall_bytes;
+    if (!state.outcome.plan.fit) {
+        if (req.is_initial_map) {
+            if (state.outcome.plan.fit.shortfall_bytes > 0) {
+                state.outcome.shortfall_bytes = state.outcome.plan.fit.shortfall_bytes;
             }
-            phase_ = Phase::finished;
+            state.phase = ElasticPhase::finished;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::fail_oom;
             return cmd;
         }
-        if (input_.shrink) {
-            if (outcome_.plan.clamped_target_pages < cur) {
+        if (req.shrink) {
+            if (state.outcome.plan.clamped_target_pages < cur) {
                 auto kv_only_targets = build_kv_only_shrink_targets(
-                    outcome_.plan.clamped_target_pages, obs.kv_planes, obs.moe_planes);
-                outcome_.plan.counts.assign(input_.live.begin(), input_.live.end());
-                outcome_.plan.targets = kv_only_targets;
-                const bool prep = input_.invalidate_before_remap && !remap_prepared_;
+                    state.outcome.plan.clamped_target_pages, state.kv_planes, state.moe_planes);
+                state.outcome.plan.counts.assign(req.live.begin(), req.live.end());
+                state.outcome.plan.targets = kv_only_targets;
+                const bool prep = req.invalidate_before_remap && !state.remap_prepared;
                 if (prep) {
-                    remap_prepared_ = true;
-                    outcome_.graphs_invalidated = true;
+                    state.remap_prepared = true;
+                    state.outcome.graphs_invalidated = true;
                 }
-                phase_ = Phase::kv_only_shrink_committed;
+                state.phase = ElasticPhase::kv_only_shrink_committed;
                 ElasticCmd cmd{};
                 cmd.kind = ElasticCmdKind::commit_vmm;
                 cmd.prepare_remap = prep;
                 cmd.targets = std::move(kv_only_targets);
                 return cmd;
             }
-            return start_bisect_moe_restore(cur, obs);
+            return start_bisect_moe_restore(req, state, cur);
         }
-        outcome_.oom_clamped = true;
-        if (outcome_.plan.fit.shortfall_bytes > 0) {
-            outcome_.shortfall_bytes = outcome_.plan.fit.shortfall_bytes;
+        state.outcome.oom_clamped = true;
+        if (state.outcome.plan.fit.shortfall_bytes > 0) {
+            state.outcome.shortfall_bytes = state.outcome.plan.fit.shortfall_bytes;
         }
-        phase_ = Phase::finished;
+        state.phase = ElasticPhase::finished;
         ElasticCmd cmd{};
         cmd.kind = ElasticCmdKind::fail_oom;
         return cmd;
     }
 
-    const bool prep = input_.invalidate_before_remap && !remap_prepared_;
+    const bool prep = req.invalidate_before_remap && !state.remap_prepared;
     if (prep) {
-        remap_prepared_ = true;
-        outcome_.graphs_invalidated = true;
+        state.remap_prepared = true;
+        state.outcome.graphs_invalidated = true;
     }
-    phase_ = Phase::primary_vmm_committed;
+    state.phase = ElasticPhase::primary_vmm_committed;
     ElasticCmd cmd{};
     cmd.kind = ElasticCmdKind::commit_vmm;
     cmd.prepare_remap = prep;
-    cmd.targets = outcome_.plan.targets;
+    cmd.targets = state.outcome.plan.targets;
     return cmd;
 }
 
-ElasticCmd ElasticStepper::advance(const ElasticObservation& obs) {
-    const int cur = std::max(0, input_.current_mapped_pages);
+}  // namespace
+
+ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
+    const int cur = std::max(0, req.current_mapped_pages);
     auto refresh_and_plan = [&]() {
-        input_.budget = obs.budget;
-        input_.reservoir = obs.pool;
-        outcome_.plan = plan_elastic_step(input_, obs.kv_planes, obs.moe_planes);
+        ElasticRequest active = req;
+        active.budget = state.budget;
+        active.reservoir = state.pool;
+        state.outcome.plan = plan_elastic_step(active, state.kv_planes, state.moe_planes);
     };
 
-    switch (phase_) {
-        case Phase::initial: {
+    switch (state.phase) {
+        case ElasticPhase::initial: {
             refresh_and_plan();
-            if (outcome_.plan.is_noop) {
+            if (state.outcome.plan.is_noop) {
                 const bool full_shrink_release =
-                    input_.release_to_driver ||
-                    (input_.shrink &&
-                     outcome_.plan.clamped_target_pages <= std::max(1, input_.init_mapped_pages));
-                return finish_done(full_shrink_release);
+                    req.release_to_driver ||
+                    (req.shrink &&
+                     state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages));
+                return finish_elastic(req, state, full_shrink_release);
             }
-            if (!input_.is_initial_map && is_partial_full_restore(obs.kv_planes)) {
+            if (!req.is_initial_map && is_partial_full_restore(req, state)) {
                 ElasticCmd cmd{};
                 cmd.kind = ElasticCmdKind::reclaim;
                 cmd.trim_pools = true;
-                pools_trimmed_ = true;
-                if (!obs.pool.empty()) {
-                    cmd.drop_pool_indices =
-                        collect_unborrowed_pool_indices(obs.pool.size(), outcome_.plan.targets);
+                state.pools_trimmed = true;
+                if (!state.pool.empty()) {
+                    cmd.drop_pool_indices = collect_unborrowed_pool_indices(
+                        state.pool.size(), state.outcome.plan.targets);
                 }
-                cmd.retry_floor_bytes = input_.retry_vram_floor_bytes;
-                phase_ = Phase::after_partial_restore_reclaim;
+                cmd.retry_floor_bytes = req.retry_vram_floor_bytes;
+                state.phase = ElasticPhase::after_partial_restore_reclaim;
                 return cmd;
             }
-            return evaluate_plan(obs);
+            return evaluate_elastic_plan(req, state);
         }
-        case Phase::after_partial_restore_reclaim:
-        case Phase::after_reclaim_or_settle: {
+        case ElasticPhase::after_partial_restore_reclaim:
+        case ElasticPhase::after_reclaim_or_settle: {
             refresh_and_plan();
-            if (outcome_.plan.is_noop) {
+            if (state.outcome.plan.is_noop) {
                 const bool full_shrink_release =
-                    input_.release_to_driver ||
-                    (input_.shrink &&
-                     outcome_.plan.clamped_target_pages <= std::max(1, input_.init_mapped_pages));
-                return finish_done(full_shrink_release);
+                    req.release_to_driver ||
+                    (req.shrink &&
+                     state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages));
+                return finish_elastic(req, state, full_shrink_release);
             }
-            return evaluate_plan(obs);
+            return evaluate_elastic_plan(req, state);
         }
-        case Phase::primary_vmm_committed: {
-            if (!obs.vmm_commit_failed) {
-                outcome_.applied = true;
-                outcome_.graphs_invalidated = true;
-                return finish_done(input_.shrink || input_.release_to_driver);
+        case ElasticPhase::primary_vmm_committed: {
+            if (!state.vmm_commit_failed) {
+                state.outcome.applied = true;
+                state.outcome.graphs_invalidated = true;
+                return finish_elastic(req, state, req.shrink || req.release_to_driver);
             }
-            outcome_.shortfall_bytes = obs.failed_shortfall_bytes;
-            outcome_.plan.fit = {.status = gpu::FitStatus::exhausted,
-                                .resource = obs.failed_resource,
-                                .shortfall_bytes = obs.failed_shortfall_bytes.value_or(1)};
-            if (input_.shrink) {
-                if (outcome_.plan.clamped_target_pages < cur) {
+            state.outcome.shortfall_bytes = state.failed_shortfall_bytes;
+            state.outcome.plan.fit = {.status = gpu::FitStatus::exhausted,
+                                      .resource = state.failed_resource,
+                                      .shortfall_bytes = state.failed_shortfall_bytes.value_or(1)};
+            if (req.shrink) {
+                if (state.outcome.plan.clamped_target_pages < cur) {
                     auto kv_only_targets = build_kv_only_shrink_targets(
-                        outcome_.plan.clamped_target_pages, obs.kv_planes, obs.moe_planes);
-                    outcome_.plan.counts.assign(input_.live.begin(), input_.live.end());
-                    outcome_.plan.targets = kv_only_targets;
-                    phase_ = Phase::kv_only_shrink_committed;
+                        state.outcome.plan.clamped_target_pages, state.kv_planes, state.moe_planes);
+                    state.outcome.plan.counts.assign(req.live.begin(), req.live.end());
+                    state.outcome.plan.targets = kv_only_targets;
+                    state.phase = ElasticPhase::kv_only_shrink_committed;
                     ElasticCmd cmd{};
                     cmd.kind = ElasticCmdKind::commit_vmm;
                     cmd.targets = std::move(kv_only_targets);
                     return cmd;
                 }
-                return start_bisect_moe_restore(cur, obs);
+                return start_bisect_moe_restore(req, state, cur);
             }
-            outcome_.oom_clamped = !input_.is_initial_map;
-            phase_ = Phase::finished;
+            state.outcome.oom_clamped = !req.is_initial_map;
+            state.phase = ElasticPhase::finished;
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::fail_oom;
             return cmd;
         }
-        case Phase::kv_only_shrink_committed: {
-            if (obs.vmm_commit_failed) {
-                outcome_.shortfall_bytes = obs.failed_shortfall_bytes;
-                outcome_.plan.fit = {.status = gpu::FitStatus::exhausted,
-                                     .resource = obs.failed_resource,
-                                     .shortfall_bytes = obs.failed_shortfall_bytes.value_or(1)};
-                phase_ = Phase::finished;
+        case ElasticPhase::kv_only_shrink_committed: {
+            if (state.vmm_commit_failed) {
+                state.outcome.shortfall_bytes = state.failed_shortfall_bytes;
+                state.outcome.plan.fit = {
+                    .status = gpu::FitStatus::exhausted,
+                    .resource = state.failed_resource,
+                    .shortfall_bytes = state.failed_shortfall_bytes.value_or(1)};
+                state.phase = ElasticPhase::finished;
                 ElasticCmd cmd{};
                 cmd.kind = ElasticCmdKind::fail_oom;
                 return cmd;
             }
-            outcome_.applied = true;
-            outcome_.graphs_invalidated = true;
-            return start_bisect_moe_restore(outcome_.plan.clamped_target_pages, obs);
+            state.outcome.applied = true;
+            state.outcome.graphs_invalidated = true;
+            return start_bisect_moe_restore(req, state, state.outcome.plan.clamped_target_pages);
         }
-        case Phase::bisect_moe_restore: {
-            if (!obs.vmm_commit_failed) {
-                outcome_.plan.counts = std::move(bisect_pending_counts_);
-                outcome_.applied = true;
-                outcome_.graphs_invalidated = true;
-                return finish_done(true);
+        case ElasticPhase::bisect_moe_restore: {
+            if (!state.vmm_commit_failed) {
+                state.outcome.plan.counts = std::move(state.bisect_pending_counts);
+                state.outcome.applied = true;
+                state.outcome.graphs_invalidated = true;
+                return finish_elastic(req, state, true);
             }
-            bisect_hi_ = bisect_pending_mid_ - 1;
-            return step_bisect_moe_restore(obs);
+            state.bisect_hi = state.bisect_pending_mid - 1;
+            return step_bisect_moe_restore(req, state);
         }
-        case Phase::finished: {
+        case ElasticPhase::finished: {
             ElasticCmd cmd{};
             cmd.kind = ElasticCmdKind::done;
             return cmd;
@@ -859,7 +867,7 @@ ElasticCmd ElasticStepper::advance(const ElasticObservation& obs) {
     return cmd;
 }
 
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& bank,
+SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
                                       const gpu::MemoryPlan& plan) noexcept {
     int elastic = 0;
@@ -877,25 +885,25 @@ SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& bank,
         return s;
     }
     SpillStats s{};
-    const bool bank_spilled = plan.has_spilled_experts || bank.is_degraded;
-    s.is_active = bank_spilled;
+    const bool cache_spilled = plan.has_spilled_experts || cache.is_degraded;
+    s.is_active = cache_spilled;
     s.mode = SpillMode::gpu;
     s.elastic_layers = elastic;
-    if (bank.is_degraded) {
-        s.spilled_layers = std::max(planned_spilled, bank.table_count);
+    if (cache.is_degraded) {
+        s.spilled_layers = std::max(planned_spilled, cache.table_count);
     } else if (plan.has_spilled_experts) {
-        s.spilled_layers = planned_spilled > 0 ? planned_spilled : bank.table_count;
+        s.spilled_layers = planned_spilled > 0 ? planned_spilled : cache.table_count;
     }
-    if (bank.has_planes || bank.table_count > 0) {
-        s.min_layer_live_slots = bank.live_slots;
-        s.max_layer_slots = bank.max_slots;
-        s.direct_experts = bank.direct_experts;
+    if (cache.has_planes || cache.table_count > 0) {
+        s.min_layer_live_slots = cache.live_slots;
+        s.max_layer_slots = cache.max_slots;
+        s.direct_experts = cache.direct_experts;
     }
     if (s.is_active) {
-        s.off_gpu_expert_bytes = bank.off_gpu_expert_bytes > 0 ? bank.off_gpu_expert_bytes
-                                                               : plan.expert_disjoint_host_bytes;
+        s.off_gpu_expert_bytes = cache.off_gpu_expert_bytes > 0 ? cache.off_gpu_expert_bytes
+                                                                : plan.expert_disjoint_host_bytes;
     }
     return s;
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models

@@ -1379,11 +1379,11 @@ void test_host_table_layout() {
             SEPPIA_TEST_EQ(fp.supports_ple_ram, (width % 32) == 0);
             SEPPIA_TEST_EQ(fp.static_dense_bytes, 0u);
             const weights::checkpoint::Bundle bundle(in.model_path);
-            qwen4::PleHostTable actual;
+            qwen4::PleTable actual;
             const auto pp = qwen4::PleParams::dimensions(in.config);
-            SEPPIA_TEST_CHECK(actual.load_from_bundle(pp, bundle, false));
-            SEPPIA_TEST_EQ(actual.total_bytes(), bytes);
-            SEPPIA_TEST_EQ(actual.total_rows(), static_cast<uint64_t>(rows));
+            SEPPIA_TEST_CHECK(qwen4::load_ple_table(actual, pp, bundle, false));
+            SEPPIA_TEST_EQ(actual.host.total_bytes(), bytes);
+            SEPPIA_TEST_EQ(actual.host.total_rows(), static_cast<uint64_t>(rows));
             for (const std::size_t page : {1u, 3u, 256u, 4096u, 16384u, 65536u}) {
                 SEPPIA_TEST_EQ(vram::pin_charge(fp.aux_mmap_bytes, page),
                                ((bytes - 1) / page + 1) * page);
@@ -2063,7 +2063,7 @@ void test_overlaid_weight_stream() {
     test::TempDir tmp("overlaid_weights");
     FootprintProbeInput in{};
     in.model_path = tmp.child("base.safetensors");
-    in.ple_path = tmp.child("override.safetensors");
+    in.host_table_path = tmp.child("override.safetensors");
     in.config.num_layers = 4097;
     in.config.experts = 2;
     in.config.top_k = 1;
@@ -2088,7 +2088,7 @@ void test_overlaid_weight_stream() {
     }};
     const weights::safetensors::WriteTensor overlay{"a.weight", Storage::bf16, {129, 1}, two};
     weights::safetensors::write_file(in.model_path, base);
-    weights::safetensors::write_file(*in.ple_path, std::span{&overlay, 1u});
+    weights::safetensors::write_file(*in.host_table_path, std::span{&overlay, 1u});
     weights::checkpoint::Bundle bundle;
     const auto fp = probe_standard_footprint(in, {}, &bundle);
     SEPPIA_TEST_EQ(bundle.tensors().size(), base.size());

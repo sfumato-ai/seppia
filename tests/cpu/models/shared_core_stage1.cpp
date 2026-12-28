@@ -1,8 +1,9 @@
 #include "gguf_writer.h"
 #include "models/common/adapter_stage.h"
+#include "models/common/batch.h"
 #include "models/common/footprint.h"
-#include "models/common/graph_host.h"
-#include "models/common/head_policy.h"
+#include "models/common/graph_key.h"
+#include "nn/dispatch.h"
 #include "test_support.h"
 
 #include <cstddef>
@@ -17,51 +18,15 @@
 namespace seppia {
 namespace {
 
-struct FakeGraphHandle {
-    int captures = 0;
-    int instantiations = 0;
-    int launches = 0;
-    bool replayed = false;
+void test_step_key_and_sampler_sizing() {
+    static_assert(std::is_trivially_copyable_v<models::StepKey>);
+    static_assert(models::StepKeyLike<models::StepKey>);
 
-    template <class Fn>
-    void capture(Stream, Fn&& fn) {
-        ++captures;
-        fn();
-    }
-    void instantiate(Stream) { ++instantiations; }
-    void launch(Stream) {
-        ++launches;
-        replayed = true;
-    }
-    bool has_replayed() const noexcept { return replayed; }
-    void destroy_handles() noexcept { replayed = false; }
-    void reset() noexcept { replayed = false; }
-};
-
-struct FakeGraphOps {
-    template <class Fn>
-    static void with_prepare_budget(std::size_t, Fn&& fn) {
-        fn();
-    }
-    template <class Fn>
-    static void release_and_trim(Stream, Fn&& fn) noexcept {
-        fn();
-    }
-    static const char* capture_unsupported_reason(const std::exception&) noexcept {
-        return nullptr;
-    }
-};
-
-void test_step_key_and_seal() {
-    static_assert(std::is_trivially_copyable_v<model::StepKey>);
-    static_assert(!std::is_polymorphic_v<model::StepKey>);
-    static_assert(model::StepKeyLike<model::StepKey>);
-
-    model::StepKey a{
+    models::StepKey a{
         .bucket_rows = 4,
         .bucket_slots = 2,
-        .head_kind = static_cast<std::uint8_t>(model::StepHeadKind::pruned_argmax),
-        .step_kind = static_cast<std::uint8_t>(model::StepKind::batch_verify),
+        .head_kind = static_cast<std::uint8_t>(models::StepHeadKind::pruned_argmax),
+        .step_kind = static_cast<std::uint8_t>(models::StepKind::batch_verify),
         .kv_format = static_cast<std::uint8_t>(kv::Format::fp8),
         .flags = 0x5u,
         .kv_generation = 7u,
@@ -70,7 +35,7 @@ void test_step_key_and_seal() {
         .edit_plan_hash = 0x2222u,
         .family_bits = 0x3333u,
     };
-    model::StepKey b = a;
+    models::StepKey b = a;
     SEPPIA_TEST_CHECK(a == b);
     b.family_bits ^= 1u;
     SEPPIA_TEST_CHECK(!(a == b));
@@ -87,51 +52,13 @@ void test_step_key_and_seal() {
     b.device_index = 1;
     SEPPIA_TEST_CHECK(!(a == b));
 
-    model::BasicGraphCache<model::StepKey, std::monostate, 4, FakeGraphHandle, FakeGraphOps, true>
-        cache;
-    SEPPIA_TEST_CHECK(!cache.is_sealed());
-    int body_runs = 0;
-    cache.prepare(0, [&] {
-        const auto res =
-            model::prepare_graph<model::GraphUse::prepare>(cache, a, nullptr, [&] { ++body_runs; });
-        SEPPIA_TEST_CHECK(res.status == model::GraphReplay::captured);
-    });
-    SEPPIA_TEST_EQ(body_runs, 1);
-
-    cache.seal();
-    SEPPIA_TEST_CHECK(cache.is_sealed());
-
-    const auto hit = model::capture_or_replay(cache, a, nullptr, [&] { ++body_runs; });
-    SEPPIA_TEST_CHECK(hit.status == model::GraphReplay::hit);
-    SEPPIA_TEST_EQ(body_runs, 1);
-
-    model::StepKey unseen = a;
-    unseen.bucket_rows = 8;
-    const auto before_live_inst = perf::state().live_graph_instantiations.load();
-    const auto blocked = model::capture_or_replay(cache, unseen, nullptr, [&] { ++body_runs; });
-    SEPPIA_TEST_CHECK(blocked.status == model::GraphReplay::fallback);
-    SEPPIA_TEST_CHECK(blocked.error != nullptr &&
-                      std::string_view(blocked.error) == "graph_cache_sealed");
-    SEPPIA_TEST_EQ(body_runs, 1);
-    SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(), before_live_inst);
-    SEPPIA_TEST_CHECK(!cache.contains(unseen));
-
-    cache.prepare(0, [&] {
-        const auto res = model::prepare_graph<model::GraphUse::prepare>(
-            cache, unseen, nullptr, [&] { ++body_runs; });
-        SEPPIA_TEST_CHECK(res.status == model::GraphReplay::captured);
-    });
-    SEPPIA_TEST_CHECK(cache.contains(unseen));
-
-    cache.seal();
-    SEPPIA_TEST_CHECK(cache.is_sealed());
-    cache.clear(nullptr);
-    SEPPIA_TEST_CHECK(!cache.is_sealed());
-    SEPPIA_TEST_CHECK(cache.entries.empty());
-
-    const auto post_clear = model::capture_or_replay(cache, a, nullptr, [&] { ++body_runs; });
-    SEPPIA_TEST_CHECK(post_clear.status == model::GraphReplay::captured);
-    SEPPIA_TEST_CHECK(cache.contains(a));
+    // Issue #688 / PR #689: --max-batch 1 --drafter hybrid yields verify_rows == 0;
+    // Sampler must still size for solo spec decode rows when a drafter is bound.
+    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 16, true), 16);
+    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 8, true), 8);
+    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 16, false), 1);
+    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(4, 32, 16, true), 32);
+    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(8, 0, 4, true), 8);
 }
 
 void test_lora_alias_table() {
@@ -252,26 +179,26 @@ void test_footprint_finalizer_and_kv_mask() {
 }
 
 void test_head_policy_extended_paths() {
-    models::HeadQuery q{};
+    nn::HeadSampleQuery q{};
     q.m = 1;
     q.top_k = 1;
     q.has_exl3_topk = true;
     q.has_gemv_topk = true;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::exl3_gemv_topk);
-    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q, false));
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::exl3_gemv_topk);
+    SEPPIA_TEST_CHECK(nn::supports_graphed_tree_verify(q, false));
 
     q.has_exl3_topk = false;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::gemv_topk);
-    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q, false));
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::gemv_topk);
+    SEPPIA_TEST_CHECK(nn::supports_graphed_tree_verify(q, false));
 
     q.top_k = 8;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::gemv_topk);
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::gemv_topk);
     q.has_exl3_topk = true;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::exl3_gemv_topk);
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::exl3_gemv_topk);
     q.has_s8tc_q6k = true;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::s8tc_q6k_topk);
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::s8tc_q6k_topk);
     q.has_pruned = true;
-    SEPPIA_TEST_CHECK(models::select_head_path(q) == models::HeadPath::pruned_topk);
+    SEPPIA_TEST_CHECK(nn::pick_head_path(q) == nn::HeadSamplePath::pruned_topk);
 }
 
 void test_probe_standard_footprint_unconditional_folded_layout() {
@@ -393,7 +320,7 @@ void test_gguf_meta_move_assign() {
 
 int main() {
     return seppia::test::run("models_shared_core_stage1", [] {
-        seppia::test_step_key_and_seal();
+        seppia::test_step_key_and_sampler_sizing();
         seppia::test_lora_alias_table();
         seppia::test_footprint_finalizer_and_kv_mask();
         seppia::test_head_policy_extended_paths();

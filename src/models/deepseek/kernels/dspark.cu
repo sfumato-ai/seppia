@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::deepseek::dk {
+namespace seppia::models::deepseek::kernels {
 namespace {
 
 __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
@@ -105,7 +105,7 @@ eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
                        sum);
         }
     }
-    sum = kernels::warp_reduce_sum(sum);
+    sum = seppia::kernels::warp_reduce_sum(sum);
     if (lane == 0) sm[warp] = sum;
     __syncthreads();
     if (warp == 0) {
@@ -351,4 +351,4 @@ void remap_expert_indices(const int32_t* local_idx, const int32_t* active_map, i
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::deepseek::dk
+}  // namespace seppia::models::deepseek::kernels

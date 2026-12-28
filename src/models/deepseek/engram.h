@@ -3,7 +3,7 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "models/deepseek/arch.h"
-#include "models/deepseek/engram_host.h"
+#include "models/deepseek/engram_table.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -25,7 +25,7 @@ struct EngramGpuWeights {
     float rms_eps = k_rms_norm_eps;
 };
 
-namespace ek {
+namespace kernels {
 
 void dequant_rows(const void* raw_dev, int tokens, int total_heads, int head_dim,
                   weights::Storage storage, void* out_bf16, Stream stream);
@@ -48,7 +48,7 @@ void add_steer_bf16(void* x_bf16, const float* steer_f32, int tokens, int hidden
 void write_tap_slice_bf16(const void* src_bf16, void* dst_taps_bf16, int tokens, int hidden,
                           int tap_idx, int num_taps, Stream stream);
 
-}  // namespace ek
+}  // namespace kernels
 
 class EngramStageBuffer {
   public:
@@ -79,7 +79,7 @@ class EngramStageBuffer {
     bool noted_unpinned_ = false;
 };
 
-void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeights& weights,
+void execute_engram_layer(const EngramTable& host_table, const EngramGpuWeights& weights,
                           EngramStageBuffer& stage, std::span<const int32_t> tokens,
                           std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                           float* x_f32, void* embed_bf16_ws, void* kv_proj_bf16_ws,
@@ -87,7 +87,7 @@ void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeig
                           const gpu::Paths& paths, Stream stream,
                           weights::Q8WorkspaceView q8_ws = {});
 
-void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGpuWeights& weights,
+void execute_engram_layer_bf16(const EngramTable& host_table, const EngramGpuWeights& weights,
                                EngramStageBuffer& stage, std::span<const int32_t> tokens,
                                std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                                void* x_bf16, void* embed_bf16_ws, void* kv_proj_bf16_ws,
@@ -95,7 +95,7 @@ void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGp
                                const gpu::Paths& paths, Stream stream,
                                weights::Q8WorkspaceView q8_ws = {});
 
-void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
+void execute_engram_layer_preuploaded_bf16(const EngramTable& host_table,
                                            const EngramGpuWeights& weights, const void* raw_dev,
                                            int n_tok, const uint8_t* image_mask_dev, void* x_bf16,
                                            void* embed_bf16_ws, void* kv_proj_bf16_ws,

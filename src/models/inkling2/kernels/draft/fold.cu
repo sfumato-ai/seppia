@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 namespace {
 
 constexpr int k_fold_m = 16;
@@ -210,4 +210,4 @@ void fold_head(const void* unembed, const float* unembed_scales, int rows,
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

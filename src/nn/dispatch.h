@@ -199,4 +199,49 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
                               const gpu::Facts& facts, const gpu::Paths& paths,
                               bool allow_block_scaled_lt = true) noexcept;
 
+enum class HeadSamplePath : std::uint8_t {
+    dense_logits = 0,
+    pruned_argmax,
+    pruned_topk,
+    s8tc_q6k_topk,
+    exl3_gemv_topk,
+    gemv_topk,
+};
+
+struct HeadSampleQuery {
+    int m = 1;
+    int top_k = 0;
+    int pruned_max_m = 8;
+    int pruned_max_k = 64;
+    bool has_pruned = false;
+    bool has_s8tc_q6k = false;
+    bool has_exl3_topk = false;
+    bool has_gemv_topk = false;
+};
+
+constexpr HeadSamplePath pick_head_path(const HeadSampleQuery& q) noexcept {
+    if (q.m <= 0 || q.top_k <= 0) return HeadSamplePath::dense_logits;
+    const bool pruned_ok = q.has_pruned && q.m <= q.pruned_max_m && q.top_k <= q.pruned_max_k;
+    if (q.top_k == 1) {
+        if (pruned_ok) return HeadSamplePath::pruned_argmax;
+        if (q.has_s8tc_q6k) return HeadSamplePath::s8tc_q6k_topk;
+        if (q.has_exl3_topk) return HeadSamplePath::exl3_gemv_topk;
+        if (q.has_gemv_topk) return HeadSamplePath::gemv_topk;
+        return HeadSamplePath::dense_logits;
+    }
+    if (q.has_s8tc_q6k && q.m > 1) return HeadSamplePath::s8tc_q6k_topk;
+    if (pruned_ok) return HeadSamplePath::pruned_topk;
+    if (q.has_s8tc_q6k) return HeadSamplePath::s8tc_q6k_topk;
+    if (q.has_exl3_topk) return HeadSamplePath::exl3_gemv_topk;
+    if (q.has_gemv_topk) return HeadSamplePath::gemv_topk;
+    return HeadSamplePath::dense_logits;
+}
+
+constexpr bool supports_graphed_tree_verify(const HeadSampleQuery& q,
+                                            bool has_dense_logits) noexcept {
+    if (q.m <= 0) return false;
+    if (has_dense_logits) return true;
+    return pick_head_path(q) != HeadSamplePath::dense_logits;
+}
+
 }  // namespace seppia::nn

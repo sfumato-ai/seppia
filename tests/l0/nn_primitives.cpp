@@ -766,11 +766,21 @@ void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContex
         DeviceArray<__nv_bfloat16> d_out(std::size_t(k_m) * k_h);
 
         nn::Ctx mcm = nn::Ctx::measure();
-        moe.prefill(mcm, {nullptr, k_m, k_h}, d_rlog.get(), {nullptr, k_m, k_h}, mws);
+        moe.prefill(mcm, nn::MoePrefillArgs{
+                             .x = {nullptr, k_m, k_h},
+                             .router_logits = d_rlog.get(),
+                             .out = {nullptr, k_m, k_h},
+                             .ws = mws,
+                         });
         cuda::Arena sc_moe(std::max<std::size_t>(mcm.total_bytes(), 256));
         {
             nn::Ctx cm = nn::Ctx::over(sc_moe.at(0), sc_moe.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
-            moe.prefill(cm, {d_x.get(), k_m, k_h}, d_rlog.get(), {d_out.get(), k_m, k_h}, mws);
+            moe.prefill(cm, nn::MoePrefillArgs{
+                                .x = {d_x.get(), k_m, k_h},
+                                .router_logits = d_rlog.get(),
+                                .out = {d_out.get(), k_m, k_h},
+                                .ws = mws,
+                            });
         }
         gpu.sync();
 
@@ -971,15 +981,15 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     gpu.sync();
     const auto eager_out = d_eager.download();
 
-    model::GraphCache<int, int, 2> cache;
-    const auto r1 = model::capture_or_replay(
+    models::GraphCache<int, int, 2> cache;
+    const auto r1 = models::capture_or_replay(
         cache, 1, gpu.stream.get(),
         [&] {
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
             run_body(c, d_graph.get());
         },
         [] { return 42; });
-    SEPPIA_TEST_EQ(r1.status, model::GraphReplay::captured);
+    SEPPIA_TEST_EQ(r1.status, models::GraphReplay::captured);
     SEPPIA_TEST_CHECK(cache.contains(1));
     gpu.sync();
     const auto graph_out_1 = d_graph.download();
@@ -989,10 +999,10 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     }
 
     d_graph.upload(h_init);
-    const auto r2 = model::capture_or_replay(
+    const auto r2 = models::capture_or_replay(
         cache, 1, gpu.stream.get(), [&] { throw std::logic_error("must hit cache"); },
         [] { return 99; });
-    SEPPIA_TEST_EQ(r2.status, model::GraphReplay::hit);
+    SEPPIA_TEST_EQ(r2.status, models::GraphReplay::hit);
     gpu.sync();
     const auto graph_out_2 = d_graph.download();
     for (std::size_t i = 0; i < eager_out.size(); ++i) {
@@ -1000,11 +1010,11 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     }
 
     for (const int key : {2, 3}) {
-        const auto res = model::capture_or_replay(cache, key, gpu.stream.get(), [&] {
+        const auto res = models::capture_or_replay(cache, key, gpu.stream.get(), [&] {
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
             run_body(c, d_graph.get());
         });
-        SEPPIA_TEST_EQ(res.status, model::GraphReplay::captured);
+        SEPPIA_TEST_EQ(res.status, models::GraphReplay::captured);
     }
     gpu.sync();
     SEPPIA_TEST_CHECK(!cache.contains(1));
@@ -1547,12 +1557,22 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
         DeviceArray<__nv_bfloat16> d_x(x), d_out(std::size_t(r) * shape.hidden);
 
         nn::Ctx mc = nn::Ctx::measure();
-        moe.prefill(mc, {nullptr, r, shape.hidden}, d_rlog.get(), {nullptr, r, shape.hidden}, mws,
-                    nullptr, RouterScore::softmax);
+        moe.prefill(mc, nn::MoePrefillArgs{
+                            .x = {nullptr, r, shape.hidden},
+                            .router_logits = d_rlog.get(),
+                            .out = {nullptr, r, shape.hidden},
+                            .ws = mws,
+                            .score = RouterScore::softmax,
+                        });
         cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
-        moe.prefill(c, {d_x.get(), r, shape.hidden}, d_rlog.get(), {d_out.get(), r, shape.hidden},
-                    mws, nullptr, RouterScore::softmax);
+        moe.prefill(c, nn::MoePrefillArgs{
+                           .x = {d_x.get(), r, shape.hidden},
+                           .router_logits = d_rlog.get(),
+                           .out = {d_out.get(), r, shape.hidden},
+                           .ws = mws,
+                           .score = RouterScore::softmax,
+                       });
         gpu.sync();
 
         const auto got = d_out.download();
@@ -1585,11 +1605,18 @@ void test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(const GpuCont
     SEPPIA_TEST_CHECK(backed_inactive.is_backed() && !backed_inactive.active());
 
     nn::Ctx mc_none = nn::Ctx::measure();
-    moe.prefill(mc_none, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
-                nullptr, RouterScore::softmax);
+    moe.prefill(mc_none, nn::MoePrefillArgs{
+                             .x = {nullptr, 16, shape.hidden},
+                             .out = {nullptr, 16, shape.hidden},
+                             .score = RouterScore::softmax,
+                         });
     nn::Ctx mc_backed = nn::Ctx::measure();
-    moe.prefill(mc_backed, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
-                &backed_inactive, RouterScore::softmax);
+    moe.prefill(mc_backed, nn::MoePrefillArgs{
+                               .x = {nullptr, 16, shape.hidden},
+                               .out = {nullptr, 16, shape.hidden},
+                               .cache = &backed_inactive,
+                               .score = RouterScore::softmax,
+                           });
     SEPPIA_TEST_CHECK(mc_backed.total_bytes() > mc_none.total_bytes());
 
     weights::Dense w_mx{};

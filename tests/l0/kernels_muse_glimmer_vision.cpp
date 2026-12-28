@@ -114,7 +114,7 @@ void test_pos_emb_ij_nonsquare(Stream stream) {
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.bytes(), cudaMemcpyHostToDevice, stream));
 
-    kernels_mg::vit_add_pos_emb_bilinear_bf16(d_x.data(), d_table.data(), k_gh, k_gw, k_side, k_d,
+    models::muse_glimmer::kernels::vit_add_pos_emb_bilinear_bf16(d_x.data(), d_table.data(), k_gh, k_gw, k_side, k_d,
                                               stream);
     CUDA_CHECK(cudaMemcpyAsync(h_x.data(), d_x.data(), d_x.bytes(), cudaMemcpyDeviceToHost, stream));
     cuda::sync_download(stream);
@@ -183,7 +183,7 @@ void test_attn_fp16_overflow_stress(Stream stream) {
     CUDA_CHECK(cudaMemcpyAsync(d_v.data(), h_v.data(), d_v.bytes(), cudaMemcpyHostToDevice, stream));
 
     for (const int win : {0, 2}) {
-        kernels_mg::vit_attn_bf16_f32accum(d_q.data(), d_k.data(), d_v.data(), d_out.data(), k_gh,
+        models::muse_glimmer::kernels::vit_attn_bf16_f32accum(d_q.data(), d_k.data(), d_v.data(), d_out.data(), k_gh,
                                            k_gw, k_heads, k_hd, win, stream);
         std::vector<uint16_t> h_out(static_cast<std::size_t>(k_n * k_d));
         CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out.data(), d_out.bytes(),
@@ -265,7 +265,7 @@ void test_pixel_shuffle_and_rope(Stream stream) {
     cuda::DeviceBuffer d_dst(h_src.size() * sizeof(uint16_t));
     CUDA_CHECK(cudaMemcpyAsync(d_src.data(), h_src.data(), d_src.bytes(), cudaMemcpyHostToDevice,
                                stream));
-    kernels_mg::vit_pixel_shuffle_2x2_bf16(d_src.data(), d_dst.data(), k_gh, k_gw, k_d, stream);
+    models::muse_glimmer::kernels::vit_pixel_shuffle_2x2_bf16(d_src.data(), d_dst.data(), k_gh, k_gw, k_d, stream);
     std::vector<uint16_t> h_dst(h_src.size());
     CUDA_CHECK(cudaMemcpyAsync(h_dst.data(), d_dst.data(), d_dst.bytes(), cudaMemcpyDeviceToHost,
                                stream));
@@ -301,7 +301,7 @@ void test_pixel_shuffle_and_rope(Stream stream) {
     cuda::DeviceBuffer d_k(h_k.size() * sizeof(uint16_t));
     CUDA_CHECK(cudaMemcpyAsync(d_q.data(), h_q.data(), d_q.bytes(), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_k.data(), h_k.data(), d_k.bytes(), cudaMemcpyHostToDevice, stream));
-    kernels_mg::vit_rope_2d_axial_bf16(d_q.data(), d_k.data(), k_gh, k_gw, k_heads, k_hd, 10000.0f,
+    models::muse_glimmer::kernels::vit_rope_2d_axial_bf16(d_q.data(), d_k.data(), k_gh, k_gw, k_heads, k_hd, 10000.0f,
                                        false, stream);
     std::vector<uint16_t> h_q_out(h_q.size());
     std::vector<uint16_t> h_k_out(h_k.size());
@@ -424,12 +424,12 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
         img[i] = static_cast<uint8_t>((i * 29u + 17u) & 255u);
     }
 
-    const image::GridDims gd = vision_grid_spec(vcfg).dims(k_h, k_w);
+    const vision::GridDims gd = vision_grid_spec(vcfg).dims(k_h, k_w);
     SEPPIA_TEST_CHECK(gd.rows == 3 && gd.cols == 5 && gd.tokens == 15);
 
     std::vector<uint16_t> res_emb(static_cast<std::size_t>(15 * k_llm_hidden));
     {
-        EncodedVisionImage e1 = enc.encode(img.data(), k_h, k_w);
+        vision::EncodedImage e1 = enc.encode(img.data(), k_h, k_w);
         SEPPIA_TEST_CHECK(e1.merged_h == 3 && e1.merged_w == 5 && e1.total_tokens == 15);
         CUDA_CHECK(cudaMemcpyAsync(res_emb.data(), e1.embeddings.data(), e1.embeddings.bytes(),
                                    cudaMemcpyDeviceToHost, stream));
@@ -447,7 +447,7 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
         VisionEncoder enc_stream(tmp_dir, vcfg, k_llm_hidden, facts, paths, stream, false);
         SEPPIA_TEST_CHECK(!enc_stream.is_resident());
         for (int iter = 0; iter < 2; ++iter) {
-            EncodedVisionImage es = enc_stream.encode(img.data(), k_h, k_w);
+            vision::EncodedImage es = enc_stream.encode(img.data(), k_h, k_w);
             SEPPIA_TEST_CHECK(es.merged_h == 3 && es.merged_w == 5 && es.total_tokens == 15);
             std::vector<uint16_t> got_emb(res_emb.size());
             CUDA_CHECK(cudaMemcpyAsync(got_emb.data(), es.embeddings.data(), es.embeddings.bytes(),
@@ -459,14 +459,14 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
 
     std::size_t cap_after_2 = 0;
     {
-        EncodedVisionImage e2 = enc.encode(img.data(), k_h, k_w);
+        vision::EncodedImage e2 = enc.encode(img.data(), k_h, k_w);
         SEPPIA_TEST_CHECK(e2.total_tokens == 15);
     }
     cap_after_2 = enc.scratch_capacity_bytes();
     SEPPIA_TEST_CHECK(cap_after_2 > 0);
     seppia::test::VramScope steady_vram;
     {
-        EncodedVisionImage e3 = enc.encode(img.data(), k_h, k_w);
+        vision::EncodedImage e3 = enc.encode(img.data(), k_h, k_w);
         SEPPIA_TEST_CHECK(e3.total_tokens == 15);
     }
     SEPPIA_TEST_CHECK(enc.scratch_capacity_bytes() == cap_after_2);
@@ -509,7 +509,7 @@ void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
     const double scale = 1.0 / std::sqrt(static_cast<double>(k_hd));
 
     for (const int win : {0, 16}) {
-        kernels_mg::vit_attn_bf16_f32accum(d_q, d_k, d_v, d_out.data(), k_gh, k_gw, k_heads, k_hd,
+        models::muse_glimmer::kernels::vit_attn_bf16_f32accum(d_q, d_k, d_v, d_out.data(), k_gh, k_gw, k_heads, k_hd,
                                            win, stream, k_fused_stride);
         std::vector<uint16_t> h_out(static_cast<std::size_t>(k_n * k_d));
         CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out.data(), d_out.bytes(),

@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace seppia::models::muse_glimmer::kernels_mg {
+namespace seppia::models::muse_glimmer::kernels {
 
 void swa_ring_write_one(const void* k_src_bf16, const void* v_src_bf16, void* k_ring_bf16,
                         void* v_ring_bf16, int64_t pos0, const int64_t* pos_dev, int window,
@@ -21,7 +21,7 @@ void swa_ring_stage_tail_and_new(const void* k_ring_bf16, const void* v_ring_bf1
 
 void swa_ring_commit_range(const void* k_new_bf16, const void* v_new_bf16, void* k_ring_bf16,
                            void* v_ring_bf16, int64_t pos0, const int64_t* pos_dev, int count,
-                           const kernels::TreeCommit* commit_dev, int window, int kv_heads,
+                           const seppia::kernels::TreeCommit* commit_dev, int window, int kv_heads,
                            int head_dim, Stream stream);
 
 struct SwaLayerRingArgs {
@@ -33,19 +33,19 @@ struct SwaLayerRingArgs {
 
 void swa_ring_commit_layers(const SwaLayerRingArgs* descs_dev, int num_layers, int64_t pos0,
                             const int64_t* pos_dev, int count,
-                            const kernels::TreeCommit* commit_dev, int window, int kv_heads,
+                            const seppia::kernels::TreeCommit* commit_dev, int window, int kv_heads,
                             int head_dim, Stream stream);
 
 void swa_ring_write_slots(const void* k_src_bf16, const void* v_src_bf16, void* k_ring_base_bf16,
                           void* v_ring_base_bf16, int64_t ring_slot_stride_bytes,
-                          const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                          const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                           int window, int kv_heads, int head_dim, Stream stream);
 
 void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_layers,
                                   int64_t ring_slot_stride_bytes,
-                                  const kernels::SlotInput* slots_dev,
+                                  const seppia::kernels::SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev,
-                                  const kernels::SlotTreeCommit* slot_commits_dev,
+                                  const seppia::kernels::SlotTreeCommit* slot_commits_dev,
                                   int bucket_slots, int max_rows, int window, int kv_heads,
                                   int head_dim, Stream stream);
 
@@ -73,4 +73,4 @@ void vit_attn_bf16_f32accum(const void* q_bf16, const void* k_bf16, const void* 
 void vit_pixel_shuffle_2x2_bf16(const void* src_bf16, void* dst_bf16, int grid_h, int grid_w,
                                 int hidden, Stream stream);
 
-}  // namespace seppia::models::muse_glimmer::kernels_mg
+}  // namespace seppia::models::muse_glimmer::kernels

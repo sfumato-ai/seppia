@@ -14,9 +14,12 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "models/common/footprint.h"
-#include "models/common/head_policy.h"
-#include "models/common/hybrid.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/control/spec.h"
+#include "kernels/norm/norm.h"
+#include "kernels/rope/rope.h"
 #include "weights/layout.h"
+#include "nn/dispatch.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -371,7 +374,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
     if (!c.is_measuring()) {
         const auto post_q8 = q8_scratch_if(c, want_post_q8);
-        post_q8_ready = hybrid_ops::hc_post_combine(
+        post_q8_ready = kernels::norm::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
             post_q8.ds, nullptr);
@@ -469,13 +472,13 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
         if (is_prefill) {
             if (pf_slices.empty()) {
                 const int64_t rope_pos0 = pos0 + rope_pos_delta_[0];
-                hybrid_ops::qsa_qkv_prep_bf16(
+                kernels::attn::qsa_qkv_prep_bf16(
                     qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                     q_out.data, k_out.data, v_out.data, tokens, q_heads, kv_heads, head_dim,
                     rotary_dim, model_.rms_norm_eps, model_.rope_theta, rope_pos0, nullptr,
                     !use_mrope, c.stream);
                 if (use_mrope) {
-                    hybrid_ops::apply_imrope_neox_bf16(q_out.data, k_out.data, mrope_thw_dev,
+                    kernels::rope::apply_imrope_neox_bf16(q_out.data, k_out.data, mrope_thw_dev,
                                                        tokens, q_heads, kv_heads, head_dim,
                                                        rotary_dim, model_.rope_theta, c.stream);
                 }
@@ -544,13 +547,13 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
                     const int64_t slice_rope_pos0 =
                         static_cast<int64_t>(sl.start_pos) +
                         rope_pos_delta_[static_cast<std::size_t>(sl.slot_id)];
-                    hybrid_ops::qsa_qkv_prep_bf16(
+                    kernels::attn::qsa_qkv_prep_bf16(
                         sqg, qg_stride, sk, k_stride, sv, v_stride, aw.q_norm, aw.k_norm, dq, dk,
                         dv, sl.tokens, q_heads, kv_heads, head_dim, rotary_dim,
                         model_.rms_norm_eps, model_.rope_theta, slice_rope_pos0, nullptr,
                         !use_mrope, c.stream);
                     if (use_mrope) {
-                        hybrid_ops::apply_imrope_neox_bf16(
+                        kernels::rope::apply_imrope_neox_bf16(
                             dq, dk, mrope_thw_dev + static_cast<std::size_t>(sl.offset) * 3u,
                             sl.tokens, q_heads, kv_heads, head_dim, rotary_dim, model_.rope_theta,
                             c.stream);
@@ -619,9 +622,9 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
                 }
             }
         } else if (bs != nullptr) {
-            hybrid_ops::QsaDirectKvStore dks{};
+            kernels::attn::QsaDirectKvStore dks{};
             if (direct_store) {
-                dks = hybrid_ops::QsaDirectKvStore{
+                dks = kernels::attn::QsaDirectKvStore{
                     .k_cache = kv_.k_ptrs[fi],
                     .v_cache = kv_.v_ptrs[fi],
                     .aux_cache = kv_.aux_ptrs[fi],
@@ -633,7 +636,7 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
                     .aux_page_stride_bytes = aux_stride_b,
                 };
             }
-            hybrid_ops::qsa_qkv_prep_slots_bf16(
+            kernels::attn::qsa_qkv_prep_slots_bf16(
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                 q_out.data, k_out.data, v_out.data, bs->slots_dev, bs->bucket_slots, tokens,
                 q_heads, kv_heads, head_dim, rotary_dim, model_.rms_norm_eps, model_.rope_theta,
@@ -701,9 +704,9 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
                 c.stream);
         } else {
             const int32_t* bt = block_table != nullptr ? block_table : dev_block_tables_;
-            hybrid_ops::QsaDirectKvStore dks{};
+            kernels::attn::QsaDirectKvStore dks{};
             if (direct_store) {
-                dks = hybrid_ops::QsaDirectKvStore{
+                dks = kernels::attn::QsaDirectKvStore{
                     .k_cache = kv_.k_ptrs[fi],
                     .v_cache = kv_.v_ptrs[fi],
                     .aux_cache = kv_.aux_ptrs[fi],
@@ -719,7 +722,7 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
             }
             const int64_t rope_pos0 =
                 pos_dev != nullptr ? int64_t{0} : (pos0 + rope_pos_delta_[0]);
-            hybrid_ops::qsa_qkv_prep_bf16(
+            kernels::attn::qsa_qkv_prep_bf16(
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm,
                 q_out.data, k_out.data, v_out.data, tokens, q_heads, kv_heads, head_dim, rotary_dim,
                 model_.rms_norm_eps, model_.rope_theta, rope_pos0,
@@ -817,7 +820,7 @@ void Model::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
     if (!c.is_measuring()) {
         const auto post_q8 = q8_scratch_if(c, want_post_q8);
-        post_q8_ready = hybrid_ops::hc_post_combine(
+        post_q8_ready = kernels::norm::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
             post_q8.ds, nullptr);
@@ -934,7 +937,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
             if (!fork_shared) run_shared(c, piggyback_gate);
             if (!can_s8tc && !can_nvfp4) {
                 auto dec_sc = c.scope();
-                moe.decode_chunked(c, x, nullptr, nullptr, nullptr, mws);
+                moe.decode_chunked(c, {.x = x, .ws = mws});
             }
             if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
                 !fits_moe_decode_cache(true, weights_->moe_cache.floor_slots,
@@ -942,7 +945,10 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
                                        shape.top_k)) {
                 auto pf_sc = c.scope();
                 auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-                moe.prefill(c, x, nullptr, moe_bf16, {}, &cache, RouterScore::softmax);
+                moe.prefill(c, {.x = x,
+                                .out = moe_bf16,
+                                .cache = &cache,
+                                .score = RouterScore::softmax});
             }
             return;
         }
@@ -992,7 +998,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
                 cfg_.facts, cfg_.profile.precision.paths, c.stream);
         }
         if (active_rows_dev != nullptr && tokens > 1) {
-            hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
+            kernels::control::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
         }
         const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
@@ -1036,8 +1042,12 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
                     launch_forked_shared();
                 }
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
-                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
-                                   moe_acc.data + x_off, mws, top_idx.data + k_off);
+                moe.decode_chunked(c, {.x = x_wave,
+                                       .idx = slot_idx.data + k_off,
+                                       .wts = top_wts.data + k_off,
+                                       .out_f32 = moe_acc.data + x_off,
+                                       .ws = mws,
+                                       .lora_idx = top_idx.data + k_off});
                 if (row0 == 0 && !fork_shared) {
                     run_shared(c, piggyback_gate);
                     shared_ran = true;
@@ -1056,7 +1066,12 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
             moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
         } else {
-            moe.decode_chunked(c, x, exec_idx, top_wts.data, moe_acc.data, mws, top_idx.data);
+            moe.decode_chunked(c, {.x = x,
+                                   .idx = exec_idx,
+                                   .wts = top_wts.data,
+                                   .out_f32 = moe_acc.data,
+                                   .ws = mws,
+                                   .lora_idx = top_idx.data});
             if (use_spill_moe) {
                 if (!fork_shared) {
                     run_shared(c, piggyback_gate);
@@ -1082,11 +1097,11 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
                                            tokens <= kernels::dense::k_max_batch_decode_m);
         next_q8_ready =
             moe_slots_f32 != nullptr
-                ? hybrid_ops::hc_post_combine_moe_slots(
+                ? kernels::norm::hc_post_combine_moe_slots(
                       h.data, moe_slots_f32, exec_idx, shape.top_k, shape.experts, shared_out.data,
                       shared_gate_logit.data, nullptr, next_norm_w, next_norm_out.data, tokens,
                       hidden, 1, model_.rms_norm_eps, c.stream, next_q8.qs, next_q8.ds, cvec_dir)
-                : hybrid_ops::hc_post_combine(
+                : kernels::norm::hc_post_combine(
                       h.data, moe_acc.data, nullptr, shared_out.data, shared_gate_logit.data,
                       nullptr, next_norm_w, next_norm_out.data, tokens, hidden, 1,
                       model_.rms_norm_eps, c.stream, next_q8.qs, next_q8.ds, cvec_dir);
@@ -1110,30 +1125,34 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
         spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
     }
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr,
-                spill_stage_ptr, use_spill_moe ? spill_top_idx.data : nullptr);
+    moe.prefill(c, {.x = x,
+                    .out = moe_bf16,
+                    .cache = cache_ptr,
+                    .score = RouterScore::softmax,
+                    .prefill_miss_stage = spill_stage_ptr,
+                    .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr});
     if (!c.is_measuring() && spill_staged_prefill) {
         active_spill_prefill_->record_pe128(mw.spill_index, tokens, spill_top_idx.data, c.stream);
     }
     if (!c.is_measuring()) {
-        next_q8_ready = hybrid_ops::hc_post_combine(
+        next_q8_ready = kernels::norm::hc_post_combine(
             h.data, nullptr, moe_bf16.data, shared_out.data, shared_gate_logit.data, nullptr,
             next_norm_w, next_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream,
             nullptr, nullptr, cvec_dir);
     }
 }
 
-void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepSlots* bs) {
+void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStepSlots* bs) {
     auto sc = c.scope();
     const int tokens = static_cast<int>(key.bucket_rows);
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
-    const auto mode = static_cast<model::StepKind>(key.step_kind);
-    const auto head_kind = static_cast<model::StepHeadKind>(key.head_kind);
+    const auto mode = static_cast<models::StepKind>(key.step_kind);
+    const auto head_kind = static_cast<models::StepHeadKind>(key.head_kind);
     const bool prefill_last = has_step_flag(key, k_step_flag_prefill_last);
     const bool is_solo_deferred =
-        (mode == model::StepKind::solo_verify_only || mode == model::StepKind::solo_drafter_mega);
-    const bool is_solo_mega = (mode == model::StepKind::solo_drafter_mega);
+        (mode == models::StepKind::solo_verify_only || mode == models::StepKind::solo_drafter_mega);
+    const bool is_solo_mega = (mode == models::StepKind::solo_drafter_mega);
     const bool use_solo_tree =
         (is_solo_mega || (is_solo_deferred && has_step_flag(key, k_step_flag_solo_tree))) &&
         tokens <= k_qwen35_max_tree_nodes;
@@ -1181,7 +1200,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
             emb.forward(c, tok_dev, tokens, h);
         }
         if (bs != nullptr) {
-            hybrid_ops::zero_inactive_rows_bf16(h.data, bs->slots_dev, bs->bucket_slots, tokens,
+            kernels::norm::zero_inactive_rows_bf16(h.data, bs->slots_dev, bs->bucket_slots, tokens,
                                                 hidden, c.stream);
         }
     }
@@ -1189,13 +1208,13 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
     bool x_q8_ready = false;
     if (!c.is_measuring()) {
         const auto q8 = q8_scratch_if(c, layer_wants_input_q8(weights_->layers[0], tokens));
-        x_q8_ready = hybrid_ops::grouped_rms_norm_bf16(
+        x_q8_ready = kernels::norm::grouped_rms_norm_bf16(
             h.data, weights_->layers[0].input_norm, x_norm.data, tokens, 1, hidden,
             model_.rms_norm_eps, c.stream, q8.qs, q8.ds);
     }
 
     const int32_t* active_rows_dev =
-        (mode == model::StepKind::batch_verify && bs != nullptr && dev_step_in_ != nullptr)
+        (mode == models::StepKind::batch_verify && bs != nullptr && dev_step_in_ != nullptr)
             ? &dev_step_in_->active_rows
             : nullptr;
     const int bg_proj_after_layer =
@@ -1264,11 +1283,11 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
             cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    const int want_k = (head_kind == model::StepHeadKind::pruned_topk) ? k_graph_top_k : 1;
-    models::HeadPath head_path = models::HeadPath::dense_logits;
-    if (!prefill_last && (head_kind == model::StepHeadKind::pruned_argmax ||
-                          head_kind == model::StepHeadKind::pruned_topk)) {
-        head_path = models::select_head_path(models::HeadQuery{
+    const int want_k = (head_kind == models::StepHeadKind::pruned_topk) ? k_graph_top_k : 1;
+    nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
+    if (!prefill_last && (head_kind == models::StepHeadKind::pruned_argmax ||
+                          head_kind == models::StepHeadKind::pruned_topk)) {
+        head_path = nn::pick_head_path(nn::HeadSampleQuery{
             .m = tokens,
             .top_k = want_k,
             .pruned_max_m = std::max(tokens, kernels::head::pruned::k_max_batch_rows),
@@ -1280,7 +1299,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
         });
     }
 
-    const bool is_batch_verify = (mode == model::StepKind::batch_verify && !prefill_last);
+    const bool is_batch_verify = (mode == models::StepKind::batch_verify && !prefill_last);
     BatchRequest eff_req{};
     if (is_batch_verify) {
         eff_req.bucket_slots = static_cast<int>(key.bucket_slots);
@@ -1326,12 +1345,12 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
 
     if (!c.is_measuring() && is_solo_mega && solo_tree_spec != nullptr) {
         auto* out_dev = dev_step_out_;
-        if (head_kind == model::StepHeadKind::pruned_argmax) {
+        if (head_kind == models::StepHeadKind::pruned_argmax) {
             kernels::head::verify_accept_tree_greedy(
                 out_dev->argmax_tokens, solo_tree_spec, &out_dev->solo_out.accept,
                 &out_dev->tree_commit, out_dev->solo_out.emitted, c.stream);
         } else {
-            hybrid_ops::verify_accept_tree_topk_dev(
+            kernels::control::verify_accept_tree_topk_dev(
                 dev_topk_ids_, dev_topk_vals_, k_graph_top_k, solo_tree_spec,
                 &dev_step_in_->solo_args, &out_dev->solo_out.accept, &out_dev->tree_commit,
                 out_dev->solo_out.emitted, c.stream);
@@ -1341,7 +1360,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
             bg_proj_launched = false;
         }
         if (num_taps_ > 0 && dev_taps_ != nullptr) {
-            hybrid_ops::compact_rows_u16(dev_taps_, num_taps_ * hidden, &out_dev->tree_commit,
+            kernels::control::compact_rows_u16(dev_taps_, num_taps_ * hidden, &out_dev->tree_commit,
                                          c.stream);
         }
         if (num_full_ > 0 && !kv::is_sealed(kv_.format)) {
@@ -1491,7 +1510,7 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
         }
     }
 
-    hybrid_ops::grouped_rms_norm_bf16(h.data, weights_->layers[0].input_norm, x_norm.data, n_tok, 1,
+    kernels::norm::grouped_rms_norm_bf16(h.data, weights_->layers[0].input_norm, x_norm.data, n_tok, 1,
                                       hidden, model_.rms_norm_eps, stream);
 
     for (int il = 0; il < model_.num_layers; ++il) {
@@ -1566,7 +1585,7 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
     if (wants_logits) {
         if (slices.size() <= 1) {
             auto last_x = c.alloc<__nv_bfloat16>(1, hidden);
-            hybrid_ops::select_row_bf16(x_norm.data, n_tok - 1, hidden, last_x.data, stream);
+            kernels::norm::select_row_bf16(x_norm.data, n_tok - 1, hidden, last_x.data, stream);
             const int slot_id = slices.empty() ? 0 : slices[0].slot_id;
             float* dst = dev_batch_logits_ + static_cast<std::size_t>(slot_id) * model_.vocab_size;
             lm_head_.forward(c, last_x, nn::Tensor<float>{dst, 1, model_.vocab_size});
@@ -1577,7 +1596,7 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
             for (int i = 0; i < n_sl; ++i) {
                 const auto& sl = slices[static_cast<std::size_t>(i)];
                 const int last_idx = sl.offset + std::max(0, sl.tokens - 1);
-                hybrid_ops::select_row_bf16(x_norm.data, last_idx, hidden,
+                kernels::norm::select_row_bf16(x_norm.data, last_idx, hidden,
                                             last_rows.data + static_cast<std::size_t>(i) * hidden,
                                             stream);
             }
@@ -1600,15 +1619,15 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
     const int eff_slots = std::max(1, slots_.max_slots);
     const int64_t* const rope_deltas =
         dev_step_in_ != nullptr ? dev_step_in_->slot_rope_deltas : nullptr;
-    const auto probe = [&](int rows, model::StepHeadKind hk, model::StepKind mode,
+    const auto probe = [&](int rows, models::StepHeadKind hk, models::StepKind mode,
                            uint8_t extra_flags = 0) {
         if (rows <= 0 || rows > cap_rows) return;
         nn::Ctx m = nn::Ctx::measure();
-        const bool is_batch = (mode == model::StepKind::batch_verify);
+        const bool is_batch = (mode == models::StepKind::batch_verify);
         const uint16_t b_slots = static_cast<uint16_t>(is_batch ? std::min(eff_slots, rows) : 1);
-        const model::StepKey key = make_step_key(static_cast<uint16_t>(rows), b_slots, hk, mode,
-                                                 static_cast<uint8_t>(current_step_flags(true) |
-                                                                      extra_flags));
+        const models::StepKey key = make_step_key(static_cast<uint16_t>(rows), b_slots, hk, mode,
+                                                  static_cast<uint8_t>(current_step_flags(true) |
+                                                                       extra_flags));
         const BatchStepSlots dummy_bs{dev_batch_slots_, static_cast<int>(b_slots), nullptr,
                                       rope_deltas};
         forward_step(m, key, is_batch ? &dummy_bs : nullptr);
@@ -1620,19 +1639,19 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
     const auto probe_row = [&](int rows) {
         if (rows <= 0 || rows > cap_rows) return;
         if (rows <= k_max_decode_m) {
-            probe(rows, model::StepHeadKind::dense_logits, model::StepKind::linear_decode);
-            probe(rows, model::StepHeadKind::dense_logits, model::StepKind::linear_decode,
+            probe(rows, models::StepHeadKind::dense_logits, models::StepKind::linear_decode);
+            probe(rows, models::StepHeadKind::dense_logits, models::StepKind::linear_decode,
                   k_step_flag_prefill_last);
             if (has_fast_head) {
-                probe(rows, model::StepHeadKind::pruned_topk, model::StepKind::linear_decode);
-                probe(rows, model::StepHeadKind::pruned_topk, model::StepKind::solo_drafter_mega);
+                probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::linear_decode);
+                probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::solo_drafter_mega);
             }
         }
-        probe(rows, model::StepHeadKind::dense_logits, model::StepKind::batch_verify);
-        probe(rows, model::StepHeadKind::dense_logits, model::StepKind::solo_verify_only);
+        probe(rows, models::StepHeadKind::dense_logits, models::StepKind::batch_verify);
+        probe(rows, models::StepHeadKind::dense_logits, models::StepKind::solo_verify_only);
         if (has_fast_head && rows <= kernels::head::pruned::k_max_batch_rows) {
-            probe(rows, model::StepHeadKind::pruned_topk, model::StepKind::batch_verify);
-            probe(rows, model::StepHeadKind::pruned_topk, model::StepKind::solo_verify_only);
+            probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::batch_verify);
+            probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::solo_verify_only);
         }
     };
     for (uint8_t b : k_step_row_buckets) probe_row(static_cast<int>(b));

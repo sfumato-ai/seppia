@@ -30,7 +30,7 @@ constexpr uint32_t k_qwen4_bundle_magic = 0x51573430u;
 constexpr uint32_t k_qwen4_bundle_schema_version = 1u;
 constexpr std::size_t k_qwen4_slot_meta_header_words = 5u;
 
-std::optional<int> try_resolve_phys_slot(const model::KvSlots& slots, SlotRef ref) noexcept {
+std::optional<int> try_resolve_phys_slot(const models::KvSlots& slots, SlotRef ref) noexcept {
     if (ref.kind == SlotKind::active) {
         if (ref.id < 0 || ref.id >= slots.max_slots) return std::nullopt;
         return ref.id;
@@ -46,7 +46,7 @@ std::optional<int> try_resolve_phys_slot(const model::KvSlots& slots, SlotRef re
 
 std::size_t Model::kv_page_bytes_total() const noexcept {
     const KvLayerBytes pb =
-        single_layer_kv_bytes(state_->kv.format, kernels::attn::k_kv_page_tokens, model_);
+        single_layer_kv_bytes(state_->kv.format, seppia::kernels::attn::k_kv_page_tokens, model_);
     return static_cast<std::size_t>(state_->kv.num_layers) * pb.sum();
 }
 
@@ -66,8 +66,8 @@ BatchSpec Model::batch_spec() const noexcept {
     const bool has_rec =
         state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv.format);
     s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
-    s.page_tokens = kernels::attn::k_kv_page_tokens;
-    s.min_prefix_align_tokens = kernels::attn::k_kv_page_tokens;
+    s.page_tokens = seppia::kernels::attn::k_kv_page_tokens;
+    s.min_prefix_align_tokens = seppia::kernels::attn::k_kv_page_tokens;
     s.max_slots = state_->batch_pool_initialized ? state_->slots.max_slots : k_max_active_slots;
     s.recommended_max_slots = 32;
     s.max_kv_pages = state_->kv.max_pages;
@@ -173,14 +173,14 @@ void Model::allocate_gdn_stash(int max_rows) {
     const std::size_t qsa_ptrs_off =
         qsa_ptrs_b > 0 ? weights::bump_offset(sb, qsa_ptrs_b, k_align) : 0;
     const std::size_t desc_b =
-        static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerArgs);
+        static_cast<std::size_t>(state_->num_gdn) * sizeof(seppia::kernels::gdn::CommitLayerArgs);
     std::array<std::size_t, 2> desc_off{};
     for (int bank = 0; bank < 2; ++bank) {
         desc_off[static_cast<std::size_t>(bank)] =
             desc_b > 0 ? weights::bump_offset(sb, desc_b, k_align) : 0;
     }
-    const std::size_t flush_tc_off = weights::bump_offset(sb, sizeof(kernels::TreeCommit), k_align);
-    const std::size_t flush_slots_off = weights::bump_offset(sb, sizeof(kernels::SlotInput), k_align);
+    const std::size_t flush_tc_off = weights::bump_offset(sb, sizeof(seppia::kernels::TreeCommit), k_align);
+    const std::size_t flush_slots_off = weights::bump_offset(sb, sizeof(seppia::kernels::SlotInput), k_align);
     const std::size_t flush_acc_off = weights::bump_offset(sb, sizeof(int32_t), k_align);
 
     state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
@@ -203,7 +203,7 @@ void Model::allocate_gdn_stash(int max_rows) {
                 reinterpret_cast<__nv_bfloat16*>(state_->gdn_stash_arena.at(b_off[bu][gi]));
         }
         state_->dev_gdn_commit_descs[bu] =
-            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerArgs*>(
+            desc_b > 0 ? reinterpret_cast<seppia::kernels::gdn::CommitLayerArgs*>(
                              state_->gdn_stash_arena.at(desc_off[bu]))
                        : nullptr;
     }
@@ -222,9 +222,9 @@ void Model::allocate_gdn_stash(int max_rows) {
         qsa_ptrs_b > 0 ? reinterpret_cast<uint16_t**>(state_->gdn_stash_arena.at(qsa_ptrs_off))
                        : nullptr;
     state_->dev_flush_tree_commit =
-        reinterpret_cast<kernels::TreeCommit*>(state_->gdn_stash_arena.at(flush_tc_off));
+        reinterpret_cast<seppia::kernels::TreeCommit*>(state_->gdn_stash_arena.at(flush_tc_off));
     state_->dev_flush_gdn_slots =
-        reinterpret_cast<kernels::SlotInput*>(state_->gdn_stash_arena.at(flush_slots_off));
+        reinterpret_cast<seppia::kernels::SlotInput*>(state_->gdn_stash_arena.at(flush_slots_off));
     state_->dev_flush_gdn_accepted =
         reinterpret_cast<int32_t*>(state_->gdn_stash_arena.at(flush_acc_off));
     if (num_full > 0 && state_->dev_qsa_k_idx_ptrs != nullptr) {
@@ -247,7 +247,7 @@ void Model::populate_gdn_commit_descs() {
     const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int qkv_dim = (2 * k_heads + v_heads) * head_dim;
     const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-    std::vector<kernels::gdn::CommitLayerArgs> descs;
+    std::vector<seppia::kernels::gdn::CommitLayerArgs> descs;
     descs.reserve(static_cast<std::size_t>(state_->num_gdn));
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -256,7 +256,7 @@ void Model::populate_gdn_commit_descs() {
             const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
             if (lw.full_attn) continue;
             const auto gi = static_cast<std::size_t>(gdn_index(il, full_iv));
-            kernels::gdn::CommitLayerArgs d{};
+            seppia::kernels::gdn::CommitLayerArgs d{};
             d.qkv_conv = state_->gdn_qkv_stash[bu][gi];
             d.conv_in = state_->gdn_conv_in_stash[bu][gi];
             d.a = state_->gdn_a_stash[bu][gi];
@@ -273,7 +273,7 @@ void Model::populate_gdn_commit_descs() {
             descs.push_back(d);
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_gdn_commit_descs[bu], descs.data(),
-                                   descs.size() * sizeof(kernels::gdn::CommitLayerArgs),
+                                   descs.size() * sizeof(seppia::kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
     cuda::sync_setup(stream_.get());
@@ -284,23 +284,19 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
     Stream s = stream != nullptr ? stream : stream_.get();
     const bool l2_persist_on =
         cfg_.profile.precision.paths.l2_persist_state;
-    const kernels::gdn::HeadMap head_map = first_gdn_head_map(*weights_);
+    const seppia::kernels::gdn::HeadMap head_map = first_gdn_head_map(*weights_);
     const std::size_t conv_b =
         static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
 
-    state_->pending_gdn.flush(
-        s,
-        [&](const spec::PendingSoloUpload& up) {
-            const int bank = up.bank & 1;
-            const auto bu = static_cast<std::size_t>(bank);
-            if (state_->num_gdn <= 0 || up.count <= 0 ||
-                state_->dev_gdn_commit_descs[bu] == nullptr) {
-                return;
-            }
-            const kernels::gdn::Shape shape = make_gdn_shape(
+    if (const auto up = state_->pending_gdn.take_solo(s)) {
+        const int bank = up->bank & 1;
+        const auto bu = static_cast<std::size_t>(bank);
+        if (state_->num_gdn > 0 && up->count > 0 &&
+            state_->dev_gdn_commit_descs[bu] != nullptr) {
+            const seppia::kernels::gdn::Shape shape = make_gdn_shape(
                 model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map, 1, l2_persist_on);
-            kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs[bu],
-                                            state_->num_gdn, up.commit_dev, 0, s);
+            seppia::kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs[bu],
+                                                    state_->num_gdn, up->commit_dev, 0, s);
             if (bank == 1) {
                 for (int g = 0; g < state_->num_gdn; ++g) {
                     const auto gi = static_cast<std::size_t>(g);
@@ -308,22 +304,20 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
                                                conv_b, cudaMemcpyDeviceToDevice, s));
                 }
             }
-        },
-        [&](const spec::PendingBatchUpload& up) {
-            const int bank = up.bank & 1;
-            const auto bu = static_cast<std::size_t>(bank);
-            if (state_->num_gdn <= 0 || up.bucket_slots <= 0 ||
-                state_->dev_gdn_commit_descs[bu] == nullptr) {
-                return;
-            }
-            const kernels::gdn::Shape shape =
+        }
+    } else if (const auto up = state_->pending_gdn.take_batch(s)) {
+        const int bank = up->bank & 1;
+        const auto bu = static_cast<std::size_t>(bank);
+        if (state_->num_gdn > 0 && up->bucket_slots > 0 &&
+            state_->dev_gdn_commit_descs[bu] != nullptr) {
+            const seppia::kernels::gdn::Shape shape =
                 make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map,
-                               std::max(1, up.active_count), l2_persist_on);
-            kernels::gdn::commit_all_layers_slots(
-                shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, up.slots_dev,
-                up.accepted_dev, up.bucket_slots, s, up.has_trees ? up.commits_dev : nullptr);
+                               std::max(1, up->active_count), l2_persist_on);
+            seppia::kernels::gdn::commit_all_layers_slots(
+                shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, up->slots_dev,
+                up->accepted_dev, up->bucket_slots, s, up->has_trees ? up->commits_dev : nullptr);
             if (bank == 1) {
-                for (const kernels::SlotInput& sl : up.host_slots) {
+                for (const seppia::kernels::SlotInput& sl : up->host_slots) {
                     if (sl.slot_id < 0) continue;
                     const std::size_t off =
                         static_cast<std::size_t>(sl.slot_id) *
@@ -336,7 +330,8 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
                     }
                 }
             }
-        });
+        }
+    }
 
     if (state_->step_in_dev != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->prev_tree_commit.count, 0, sizeof(int32_t),
@@ -381,7 +376,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t o_toks =
             weights::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
         const std::size_t o_trees = weights::bump_offset(
-            b, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
+            b, static_cast<std::size_t>(k_max_active_slots) * sizeof(seppia::kernels::TreeSpec), k_align);
         const std::size_t o_emb =
             weights_->embed_on_host
                 ? weights::bump_offset(b, static_cast<std::size_t>(max_rows) *
@@ -406,7 +401,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
             reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_ple_prev));
         state_->dev_batch_tokens = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_toks));
         state_->dev_batch_slot_trees =
-            reinterpret_cast<kernels::TreeSpec*>(state_->slot_meta_arena.at(o_trees));
+            reinterpret_cast<seppia::kernels::TreeSpec*>(state_->slot_meta_arena.at(o_trees));
         state_->dev_batch_embed_stage =
             weights_->embed_on_host
                 ? reinterpret_cast<__nv_bfloat16*>(state_->slot_meta_arena.at(o_emb))
@@ -454,14 +449,14 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
                                              sizeof(__nv_bfloat16),
                                      k_align)
                 : 0;
-        const std::size_t flush_slots_b = sizeof(kernels::SlotInput);
+        const std::size_t flush_slots_b = sizeof(seppia::kernels::SlotInput);
         const std::size_t flush_acc_b = sizeof(int32_t);
         const std::size_t batch_trees_b =
-            static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec);
+            static_cast<std::size_t>(k_max_active_slots) * sizeof(seppia::kernels::TreeSpec);
         const std::size_t ho_flush_slots = weights::bump_offset(hb, flush_slots_b, k_align);
         const std::size_t ho_flush_acc = weights::bump_offset(hb, flush_acc_b, k_align);
         const std::size_t ho_batch_trees = weights::bump_offset(hb, batch_trees_b, k_align);
-        const std::size_t ho_flush_tc = weights::bump_offset(hb, sizeof(kernels::TreeCommit), k_align);
+        const std::size_t ho_flush_tc = weights::bump_offset(hb, sizeof(seppia::kernels::TreeCommit), k_align);
         const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
         const std::size_t prefill_ple_bytes = static_cast<std::size_t>(slots) *
                                               static_cast<std::size_t>(k_max_ple_ngram) *
@@ -484,12 +479,12 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         state_->host_batch_embed_stage_pinned =
             weights_->embed_on_host ? reinterpret_cast<__nv_bfloat16*>(hbase + ho_emb) : nullptr;
         state_->host_flush_gdn_slots_pinned =
-            reinterpret_cast<kernels::SlotInput*>(hbase + ho_flush_slots);
+            reinterpret_cast<seppia::kernels::SlotInput*>(hbase + ho_flush_slots);
         state_->host_flush_gdn_accepted_pinned = reinterpret_cast<int32_t*>(hbase + ho_flush_acc);
         state_->host_batch_slot_trees_pinned =
-            reinterpret_cast<kernels::TreeSpec*>(hbase + ho_batch_trees);
+            reinterpret_cast<seppia::kernels::TreeSpec*>(hbase + ho_batch_trees);
         state_->host_flush_tree_commit_pinned =
-            reinterpret_cast<kernels::TreeCommit*>(hbase + ho_flush_tc);
+            reinterpret_cast<seppia::kernels::TreeCommit*>(hbase + ho_flush_tc);
         state_->host_prefill_tokens_pinned[0] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok0);
         state_->host_prefill_tokens_pinned[1] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok1);
         state_->host_prefill_ple_prev_pinned[0] =
@@ -506,7 +501,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
     }
 
     if (state_->has_ple) {
-        const PleParams& pp = weights_->ple_table.params();
+        const PleParams& pp = weights_->ple_table.params;
         state_->batch_ple_row_ids.assign(
             static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(std::max(1, pp.n_heads)),
             0);
@@ -519,8 +514,13 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->rope_pos_delta.fill(0);
 
-    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, stream_.get(), 0.0f, max_rows,
-                               k_graph_top_k);
+    const int sampler_rows = std::max(
+        max_rows,
+        models::resolve_sampler_max_rows(slots, state_->fitted_spec_verify_rows,
+                                         state_->gdn_stash_max_rows,
+                                         cfg_.enable_spec || drafter_ != nullptr));
+    sampler_.init(model_.vocab_size, slots, sampler_rows, stream_.get(), 0.0f, sampler_rows,
+                  k_graph_top_k);
 }
 
 void Model::init_batch_pool(const PoolConfig& cfg) {
@@ -534,7 +534,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
             std::clamp(cfg.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     }
     const ElasticCtxBounds bounds =
-        resolve_elastic_ctx_bounds(cfg, kernels::attn::k_kv_page_tokens);
+        resolve_elastic_ctx_bounds(cfg, seppia::kernels::attn::k_kv_page_tokens);
     state_->slots.max_slots = cfg.max_slots;
     state_->slots.checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     state_->slots.max_pages_per_slot = bounds.reserved_kv_pages;
@@ -570,45 +570,41 @@ void Model::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "qwen4::reset_slot: invalid slot");
     sync_pending_draft_prompt();
-    model::reset_slot_lifecycle(
-        state_->kv, state_->slots, state_->batch_sampler, slot_id, stream_.get(),
-        [this](Stream s) { flush_pending_gdn_if_needed(s); },
-        [this](int32_t sid, Stream s) {
-            const auto su = static_cast<std::size_t>(sid);
-            for (int bank = 0; bank < 2; ++bank) {
-                const auto bu = static_cast<std::size_t>(bank);
-                for (int g = 0; g < state_->num_gdn; ++g) {
-                    const auto gi = static_cast<std::size_t>(g);
-                    CUDA_CHECK(cudaMemsetAsync(
-                        state_->gdn_conv[bu][gi] +
-                            su * static_cast<std::size_t>(state_->gdn_conv_slot_stride),
-                        0, static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float),
-                        s));
-                }
-            }
-            if (state_->gdn_rec_base != nullptr && state_->gdn_rec_slot_stride > 0) {
-                CUDA_CHECK(cudaMemsetAsync(
-                    state_->gdn_rec_base +
-                        su * static_cast<std::size_t>(state_->gdn_rec_slot_stride),
-                    0, static_cast<std::size_t>(state_->gdn_rec_slot_stride) * sizeof(float), s));
-            }
-            if (state_->has_ple && state_->ple_conv != nullptr) {
-                CUDA_CHECK(cudaMemsetAsync(
-                    state_->ple_conv + su * static_cast<std::size_t>(state_->ple_conv_slot_stride),
-                    0, static_cast<std::size_t>(state_->ple_conv_slot_stride) * sizeof(float), s));
-            }
-            for (int f = 0; f < state_->kv.num_layers; ++f) {
-                if (state_->qsa_k_tail[f] != nullptr) {
-                    CUDA_CHECK(cudaMemsetAsync(
-                        state_->qsa_k_tail[f] +
-                            su * static_cast<std::size_t>(state_->qsa_tail_slot_stride),
-                        0, static_cast<std::size_t>(state_->qsa_tail_slot_stride) * sizeof(float),
-                        s));
-                }
-            }
-            if (su < state_->host_slot_ple_prev.size()) state_->host_slot_ple_prev[su].fill(-1);
-            state_->rope_pos_delta[su] = 0;
-        });
+    Stream s = stream_.get();
+    flush_pending_gdn_if_needed(s);
+    const auto su = static_cast<std::size_t>(slot_id);
+    for (int bank = 0; bank < 2; ++bank) {
+        const auto bu = static_cast<std::size_t>(bank);
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            CUDA_CHECK(cudaMemsetAsync(
+                state_->gdn_conv[bu][gi] +
+                    su * static_cast<std::size_t>(state_->gdn_conv_slot_stride),
+                0, static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float), s));
+        }
+    }
+    if (state_->gdn_rec_base != nullptr && state_->gdn_rec_slot_stride > 0) {
+        CUDA_CHECK(cudaMemsetAsync(
+            state_->gdn_rec_base + su * static_cast<std::size_t>(state_->gdn_rec_slot_stride), 0,
+            static_cast<std::size_t>(state_->gdn_rec_slot_stride) * sizeof(float), s));
+    }
+    if (state_->has_ple && state_->ple_conv != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(
+            state_->ple_conv + su * static_cast<std::size_t>(state_->ple_conv_slot_stride), 0,
+            static_cast<std::size_t>(state_->ple_conv_slot_stride) * sizeof(float), s));
+    }
+    for (int f = 0; f < state_->kv.num_layers; ++f) {
+        if (state_->qsa_k_tail[f] != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(
+                state_->qsa_k_tail[f] + su * static_cast<std::size_t>(state_->qsa_tail_slot_stride),
+                0, static_cast<std::size_t>(state_->qsa_tail_slot_stride) * sizeof(float), s));
+        }
+    }
+    if (su < state_->host_slot_ple_prev.size()) state_->host_slot_ple_prev[su].fill(-1);
+    state_->rope_pos_delta[su] = 0;
+    state_->kv.reset_seal_slot(slot_id, s);
+    state_->slots.clear_slot(slot_id);
+    if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
 void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -617,8 +613,7 @@ void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    model::set_slot_modifiers(state_->batch_sampler, slot_id, sampling, history_tokens,
-                              stream_.get());
+    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
@@ -672,8 +667,8 @@ void Model::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     state_->host_slot_ple_prev[du] = state_->host_slot_ple_prev[su];
     state_->rope_pos_delta[du] = state_->rope_pos_delta[su];
     if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
-        state_->batch_sampler.is_initialized()) {
-        state_->batch_sampler.copy_slot(dst_ref.id, src_ref.id, s);
+        sampler_.is_initialized()) {
+        sampler_.copy_slot(dst_ref.id, src_ref.id, s);
     }
 }
 
@@ -701,8 +696,8 @@ void Model::unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t 
     }
 }
 
-KvResidentRuntimeStats Model::kv_resident_stats() const noexcept {
-    return state_ ? state_->kv.kv_resident_stats() : KvResidentRuntimeStats{};
+KvResidentStats Model::kv_resident_stats() const noexcept {
+    return state_ ? state_->kv.kv_resident_stats() : KvResidentStats{};
 }
 
 void Model::recover() {
@@ -718,10 +713,10 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     wait_step_in_consumed();
-    return model::sample_slot_logits(state_->batch_sampler, slot_id, state_->slots.max_slots,
-                                     state_->dev_batch_logits, state_->batch_logits_rows,
-                                     state_->dev_logits, model_.vocab_size, sampling, bitmask_host,
-                                     bitmask_stride_words, stream_.get());
+    return models::sample_slot_logits(sampler_, slot_id, state_->slots.max_slots,
+                                      state_->dev_batch_logits, state_->batch_logits_rows,
+                                      state_->dev_logits, model_.vocab_size, sampling, bitmask_host,
+                                      bitmask_stride_words, stream_.get());
 }
 
 SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
@@ -731,10 +726,10 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     wait_step_in_consumed();
-    return model::sample_logits_row(state_->batch_sampler, slot_id, state_->slots.max_slots,
-                                    logits_dev, state_->dev_batch_logits, logits_stride_elems,
-                                    model_.vocab_size, row_idx, sampling, bitmask_host,
-                                    bitmask_stride_words, stream_.get());
+    return models::sample_logits_row(sampler_, slot_id, state_->slots.max_slots, logits_dev,
+                                     state_->dev_batch_logits, logits_stride_elems,
+                                     model_.vocab_size, row_idx, sampling, bitmask_host,
+                                     bitmask_stride_words, stream_.get());
 }
 
 void Model::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {

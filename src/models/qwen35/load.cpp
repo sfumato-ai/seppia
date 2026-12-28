@@ -1,5 +1,5 @@
 #include "models/qwen35/probe.h"
-#include "models/qwen35/adapters.h"
+#include "models/qwen35/names.h"
 #include "models/qwen35/internal.h"
 #include "models/qwen35/mtp.h"
 
@@ -150,7 +150,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       allow_nvfp4_lt, lora_stack.get());
 
     if (cfg.policy.is_embed_host) {
-        model::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
+        models::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
                                      [&](const weights::checkpoint::TensorInfo& t, void* dst) {
                                          ld.queue_host_slice(t, dst);
                                      });

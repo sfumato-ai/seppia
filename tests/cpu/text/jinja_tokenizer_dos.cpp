@@ -22,7 +22,7 @@
 #include "weights/io/safetensors.h"
 #include "engine/options.h"
 #include "inkling2_chat_fixture.h"
-#include "models/common/spec/suffix.h"
+#include "spec/suffix.h"
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
@@ -1025,7 +1025,7 @@ void test_f4e_json_checked_jinja_pyjson_tokenizer_and_zdr_cache() {
     }
 
     {
-        draft::SuffixIndex idx(64);
+        spec::SuffixIndex idx(64);
         const std::array<int32_t, 12> seq{10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15};
         idx.append(0, seq);
         idx.save_checkpoint();

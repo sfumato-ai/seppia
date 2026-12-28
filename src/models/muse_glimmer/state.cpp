@@ -1,6 +1,6 @@
 #include "models/muse_glimmer/internal.h"
-#include "models/common/vision/layout.h"
 #include "models/muse_glimmer/vision.h"
+#include "vision/layout.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -33,14 +33,14 @@ constexpr std::size_t k_slot_metadata_words = 6u;
 
 }  // namespace
 
-model::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_streams) {
+models::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_streams) {
     const bool is_wddm = cfg_.facts.is_wddm;
     const std::optional<std::size_t> retry_floor =
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{
                   vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
-    return model::ElasticKvArgs{
+    return models::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
         .model = this,
@@ -80,31 +80,28 @@ void Model::upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_hos
 
 void Model::flush_pending_swa_if_needed(Stream s) {
     if (!pending_swa_.has_pending()) return;
-    pending_swa_.flush(
-        s,
-        [this, s](const spec::PendingSoloUpload& up) {
-            if (num_swa_ <= 0 || up.count <= 0) return;
-            const bool use_tree_path =
-                up.commit_dev != nullptr && up.count <= kernels::k_max_tree_nodes;
-            kernels_mg::swa_ring_commit_layers(
-                dev_swa_descs_, num_swa_, up.pos0, nullptr, up.count,
-                use_tree_path ? up.commit_dev : nullptr, arch_.sliding_window_tokens,
-                arch_.kv_heads, arch_.head_dim, s);
-        },
-        [this, s](const spec::PendingBatchUpload& up) {
-            if (num_swa_ <= 0 || up.bucket_slots <= 0) return;
-            kernels_mg::swa_ring_commit_slots_layers(
-                dev_swa_descs_, num_swa_, swa_ring_slot_stride_bytes_, up.slots_dev,
-                up.accepted_dev, up.commits_dev, up.bucket_slots, up.max_rows,
-                arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim, s);
-        });
+    if (const auto up = pending_swa_.take_solo(s)) {
+        if (num_swa_ <= 0 || up->count <= 0) return;
+        const bool use_tree_path =
+            up->commit_dev != nullptr && up->count <= seppia::kernels::k_max_tree_nodes;
+        kernels::swa_ring_commit_layers(
+            dev_swa_descs_, num_swa_, up->pos0, nullptr, up->count,
+            use_tree_path ? up->commit_dev : nullptr, arch_.sliding_window_tokens,
+            arch_.kv_heads, arch_.head_dim, s);
+    } else if (const auto up = pending_swa_.take_batch(s)) {
+        if (num_swa_ <= 0 || up->bucket_slots <= 0) return;
+        kernels::swa_ring_commit_slots_layers(
+            dev_swa_descs_, num_swa_, swa_ring_slot_stride_bytes_, up->slots_dev,
+            up->accepted_dev, up->commits_dev, up->bucket_slots, up->max_rows,
+            arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim, s);
+    }
 }
 
 spec::GqaCommitTarget Model::make_gqa_commit_target() const noexcept {
     return spec::GqaCommitTarget{
         .format = kv_.format,
         .num_full_layers = kv_.num_layers,
-        .shape = kernels::attn::GqaShape{arch_.q_heads, arch_.kv_heads, arch_.head_dim},
+        .shape = seppia::kernels::attn::GqaShape{arch_.q_heads, arch_.kv_heads, arch_.head_dim},
         .kv_k = kv_.k_ptrs.data(),
         .kv_v = kv_.v_ptrs.data(),
         .kv_aux = kv_.aux_ptrs.data(),
@@ -124,7 +121,7 @@ spec::GqaCommitTarget Model::make_gqa_commit_target() const noexcept {
 void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                                 int initial_kv_pages, int checkpoint_slots, int max_verify_rows) {
     const kv::Format fmt = cfg_.profile.precision.kv;
-    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
 
     num_swa_ = arch_.num_sliding_layers();
     const int num_full = arch_.num_full_layers();
@@ -218,12 +215,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     kv_.mapped_pages = kv_.init_mapped_pages;
     kv_.mapped_ctx = std::min(kv_.max_ctx, kv_.mapped_pages * pt);
 
-    if (!q8_workspace_.data()) {
-        q8_workspace_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(q8_workspace_.data(), q8_workspace_.bytes(),
-                                          stream_.get());
-    }
-
     kv_.k_sink_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
     kv_.v_sink_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
     kv_.k_win_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
@@ -233,9 +224,9 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
 
     if (kv::is_sealed(fmt) && num_full > 0) {
         const std::size_t sink_b =
-            kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim);
+            seppia::kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim);
         const std::size_t win_b =
-            kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim);
+            seppia::kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim);
         kv_.sink_slot_stride_bytes = math::align_up(sink_b, k_align);
         kv_.win_slot_stride_bytes = math::align_up(win_b, k_align);
         const std::size_t sb =
@@ -302,7 +293,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                 static_cast<std::size_t>(arch_.kv_dim()) * sizeof(uint16_t),
             k_align);
         const std::size_t desc_b = math::align_up(
-            static_cast<std::size_t>(num_swa_) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
+            static_cast<std::size_t>(num_swa_) * sizeof(kernels::SwaLayerRingArgs), k_align);
         const std::size_t stash_total = estimate_swa_stash_arena_bytes(arch_);
         SEPPIA_CHECK(stash_total == static_cast<std::size_t>(num_swa_) * 2u * stash_plane_b +
                                         desc_b,
@@ -318,12 +309,12 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             swa_v_stash_[static_cast<std::size_t>(s)] = sp;
             sp += stash_plane_b;
         }
-        dev_swa_descs_ = reinterpret_cast<kernels_mg::SwaLayerRingArgs*>(sp);
+        dev_swa_descs_ = reinterpret_cast<kernels::SwaLayerRingArgs*>(sp);
 
-        std::vector<kernels_mg::SwaLayerRingArgs> h_descs(static_cast<std::size_t>(num_swa_));
+        std::vector<kernels::SwaLayerRingArgs> h_descs(static_cast<std::size_t>(num_swa_));
         for (int s = 0; s < num_swa_; ++s) {
             const auto si = static_cast<std::size_t>(s);
-            h_descs[si] = kernels_mg::SwaLayerRingArgs{
+            h_descs[si] = kernels::SwaLayerRingArgs{
                 .k_stash = swa_k_stash_[si],
                 .v_stash = swa_v_stash_[si],
                 .k_ring_base = swa_k_ring_[si],
@@ -331,7 +322,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             };
         }
         CUDA_CHECK(cudaMemcpyAsync(dev_swa_descs_, h_descs.data(),
-                                   h_descs.size() * sizeof(kernels_mg::SwaLayerRingArgs),
+                                   h_descs.size() * sizeof(kernels::SwaLayerRingArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
 
@@ -342,7 +333,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
         const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t btree_off =
-            weights::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
+            weights::bump_offset(mb, seppia::kernels::k_max_batch_tree_slots * sizeof(seppia::kernels::TreeSpec));
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
             std::clamp(std::max({clamped_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
                        k_max_spec_verify_rows)));
@@ -354,7 +345,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         auto* base = static_cast<std::byte*>(slot_meta_arena_.data());
         auto* const dev_bt = reinterpret_cast<int32_t*>(base + bt_off);
         dev_batch_tokens_ = reinterpret_cast<int32_t*>(base + btok_off);
-        dev_batch_slot_trees_ = reinterpret_cast<kernels::TreeSpec*>(base + btree_off);
+        dev_batch_slot_trees_ = reinterpret_cast<seppia::kernels::TreeSpec*>(base + btree_off);
         dev_batch_logits_ = reinterpret_cast<float*>(base + blog_off);
         batch_logits_rows_ = bl_rows;
         slots_.init(clamped_slots, clamped_ckpts, max_pages_per_slot, dev_bt);
@@ -365,7 +356,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const int v = model_.vocab_size;
         bitmask_words_ = math::ceil_div(v, 32);
         bitmask_stride_words_ = math::align_up(bitmask_words_, 8);
-        const auto head_ws = kernels::head::workspace_bytes(k_max_step_rows);
+        const auto head_ws = seppia::kernels::head::workspace_bytes(k_max_step_rows);
         head_scratch_bytes_ = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
         head_counter_bytes_ = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
@@ -384,21 +375,21 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const std::size_t arg_off = weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
         const std::size_t topk_id_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                       kernels::head::pruned::k_max_top_k * sizeof(int32_t));
+                                       seppia::kernels::head::pruned::k_max_top_k * sizeof(int32_t));
         const std::size_t topk_val_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                       kernels::head::pruned::k_max_top_k * sizeof(float));
-        const std::size_t acc_off = weights::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+                                       seppia::kernels::head::pruned::k_max_top_k * sizeof(float));
+        const std::size_t acc_off = weights::bump_offset(fb, sizeof(seppia::kernels::head::AcceptResult));
         const std::size_t hws_off = weights::bump_offset(fb, head_scratch_bytes_);
         const std::size_t hcnt_off = weights::bump_offset(fb, head_counter_bytes_);
         const std::size_t bm_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(bitmask_stride_words_) *
                                        sizeof(uint32_t));
-        const std::size_t tspec_off = weights::bump_offset(fb, sizeof(kernels::TreeSpec));
-        const std::size_t tcom_off = weights::bump_offset(fb, sizeof(kernels::TreeCommit));
+        const std::size_t tspec_off = weights::bump_offset(fb, sizeof(seppia::kernels::TreeSpec));
+        const std::size_t tcom_off = weights::bump_offset(fb, sizeof(seppia::kernels::TreeCommit));
         const std::size_t temit_off =
-            weights::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
+            weights::bump_offset(fb, seppia::kernels::k_max_commit_tokens * sizeof(int32_t));
 
         SEPPIA_CHECK(fb.offset == estimate_fixed_io_arena_bytes(arch_),
                      "muse_glimmer: fixed_io_arena SSOT mismatch");
@@ -413,12 +404,12 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         dev_argmax_ = reinterpret_cast<int32_t*>(base + arg_off);
         dev_topk_ids_ = reinterpret_cast<int32_t*>(base + topk_id_off);
         dev_topk_vals_ = reinterpret_cast<float*>(base + topk_val_off);
-        dev_accept_ = reinterpret_cast<kernels::head::AcceptResult*>(base + acc_off);
+        dev_accept_ = reinterpret_cast<seppia::kernels::head::AcceptResult*>(base + acc_off);
         head_scratch_ = base + hws_off;
         head_counters_ = reinterpret_cast<uint32_t*>(base + hcnt_off);
         dev_bitmask_ = reinterpret_cast<uint32_t*>(base + bm_off);
-        dev_tree_spec_ = reinterpret_cast<kernels::TreeSpec*>(base + tspec_off);
-        dev_tree_commit_ = reinterpret_cast<kernels::TreeCommit*>(base + tcom_off);
+        dev_tree_spec_ = reinterpret_cast<seppia::kernels::TreeSpec*>(base + tspec_off);
+        dev_tree_commit_ = reinterpret_cast<seppia::kernels::TreeCommit*>(base + tcom_off);
         dev_tree_emitted_ = reinterpret_cast<int32_t*>(base + temit_off);
 
         step_io_.allocate(false, "muse_glimmer: StepIn/StepOut fell back to pageable host memory");
@@ -426,12 +417,12 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         Bump pb;
         const std::size_t out_tok_off = weights::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
         const std::size_t batch_tok_off = weights::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
-        const std::size_t h_acc_off = weights::bump_offset(pb, sizeof(kernels::head::AcceptResult));
-        const std::size_t h_tcom_off = weights::bump_offset(pb, sizeof(kernels::TreeCommit));
+        const std::size_t h_acc_off = weights::bump_offset(pb, sizeof(seppia::kernels::head::AcceptResult));
+        const std::size_t h_tcom_off = weights::bump_offset(pb, sizeof(seppia::kernels::TreeCommit));
         const std::size_t h_temit_off =
-            weights::bump_offset(pb, sizeof(int32_t) * kernels::k_max_commit_tokens);
+            weights::bump_offset(pb, sizeof(int32_t) * seppia::kernels::k_max_commit_tokens);
         const std::size_t h_btrees_off =
-            weights::bump_offset(pb, sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots);
+            weights::bump_offset(pb, sizeof(seppia::kernels::TreeSpec) * seppia::kernels::k_max_batch_tree_slots);
         const std::size_t h_solo_acc_off = weights::bump_offset(pb, sizeof(int32_t));
         const std::size_t h_solo_err_off = weights::bump_offset(pb, sizeof(SlotError));
         const std::size_t h_ring_off =
@@ -450,10 +441,10 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         auto* hp = static_cast<std::byte*>(io_pinned_.data());
         host_out_token_pinned_ = reinterpret_cast<int32_t*>(hp + out_tok_off);
         host_batch_tokens_pinned_ = reinterpret_cast<int32_t*>(hp + batch_tok_off);
-        host_accept_pinned_ = reinterpret_cast<kernels::head::AcceptResult*>(hp + h_acc_off);
-        host_tree_commit_pinned_ = reinterpret_cast<kernels::TreeCommit*>(hp + h_tcom_off);
+        host_accept_pinned_ = reinterpret_cast<seppia::kernels::head::AcceptResult*>(hp + h_acc_off);
+        host_tree_commit_pinned_ = reinterpret_cast<seppia::kernels::TreeCommit*>(hp + h_tcom_off);
         host_tree_emitted_pinned_ = reinterpret_cast<int32_t*>(hp + h_temit_off);
-        host_batch_slot_trees_pinned_ = reinterpret_cast<kernels::TreeSpec*>(hp + h_btrees_off);
+        host_batch_slot_trees_pinned_ = reinterpret_cast<seppia::kernels::TreeSpec*>(hp + h_btrees_off);
         host_solo_accepted_pinned_ = reinterpret_cast<int32_t*>(hp + h_solo_acc_off);
         host_solo_error_pinned_ = reinterpret_cast<SlotError*>(hp + h_solo_err_off);
         host_h2d_i32_ring_pinned_ = reinterpret_cast<int32_t*>(hp + h_ring_off);
@@ -461,9 +452,13 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         host_bitmask_pinned_ = reinterpret_cast<uint32_t*>(hp + h_bm_off);
     }
 
-    batch_sampler_.init(model_.vocab_size, slots_.max_slots, batch_logits_rows_, stream_.get(),
-                        0.0f, kernels::head::pruned::k_max_batch_rows,
-                        kernels::head::pruned::k_max_top_k);
+    const int sampler_rows = std::max(
+        batch_logits_rows_,
+        models::resolve_sampler_max_rows(slots_.max_slots, max_verify_rows, k_max_decode_m,
+                                         drafter_ != nullptr));
+    sampler_.init(model_.vocab_size, slots_.max_slots, sampler_rows, stream_.get(),
+                  0.0f, seppia::kernels::head::pruned::k_max_batch_rows,
+                  seppia::kernels::head::pruned::k_max_top_k);
 
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();
@@ -473,21 +468,21 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
 void Model::ensure_mapped_ctx(int needed_tokens) {
     if (needed_tokens <= kv_.mapped_ctx) return;
     SEPPIA_CHECK(needed_tokens <= kv_.max_ctx, "muse_glimmer: sequence exceeds max_ctx_tokens");
-    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
     const int target_pages = std::min(kv_.max_pages, math::ceil_div(needed_tokens, pt));
     (void)grow_kv_pages(target_pages);
 }
 
 BatchSpec Model::batch_spec() const noexcept {
-    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
     const std::size_t page_b =
         static_cast<std::size_t>(kv_.num_layers) *
         single_full_layer_kv_bytes(kv_.format, pt, arch_).sum();
     std::size_t ckpt_b = swa_ring_slot_bytes(arch_);
     if (kv::is_sealed(kv_.format)) {
         ckpt_b += static_cast<std::size_t>(kv_.num_layers) *
-                  (2u * kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim) +
-                   2u * kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim));
+                  (2u * seppia::kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim) +
+                   2u * seppia::kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim));
     }
     const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
     const std::size_t bt_b =
@@ -536,7 +531,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
     if (cfg.prefill_chunk_tokens > 0) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
     flush_pending_swa_if_needed(stream_.get());
     invalidate_step_graphs();
-    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
     const auto bounds = resolve_elastic_ctx_bounds(cfg, pt);
     allocate_state_core(bounds.reserved_ctx_tokens, cfg.max_slots, bounds.reserved_kv_pages,
                         bounds.initial_kv_pages, cfg.checkpoint_slots, cfg.max_spec_verify_rows);
@@ -596,22 +591,23 @@ void Model::reset_state() {
 }
 
 void Model::reset_slot(int32_t slot_id) {
-    model::reset_slot_lifecycle(
-        kv_, slots_, batch_sampler_, slot_id, stream_.get(),
-        [this](Stream s) { flush_pending_swa_if_needed(s); },
-        [this](int32_t sid, Stream s) {
-            if (num_swa_ > 0 && swa_ring_slot_stride_bytes_ > 0) {
-                const std::size_t ring_b = static_cast<std::size_t>(swa_ring_slot_stride_bytes_);
-                const int64_t off = static_cast<int64_t>(sid) * swa_ring_slot_stride_bytes_;
-                for (int swa = 0; swa < num_swa_; ++swa) {
-                    const auto si = static_cast<std::size_t>(swa);
-                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(swa_k_ring_[si]) + off, 0,
-                                               ring_b, s));
-                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(swa_v_ring_[si]) + off, 0,
-                                               ring_b, s));
-                }
-            }
-        });
+    const Stream s = stream_.get();
+    flush_pending_swa_if_needed(s);
+    if (slot_id < 0 || slot_id >= slots_.max_slots) return;
+    if (num_swa_ > 0 && swa_ring_slot_stride_bytes_ > 0) {
+        const std::size_t ring_b = static_cast<std::size_t>(swa_ring_slot_stride_bytes_);
+        const int64_t off = static_cast<int64_t>(slot_id) * swa_ring_slot_stride_bytes_;
+        for (int swa = 0; swa < num_swa_; ++swa) {
+            const auto si = static_cast<std::size_t>(swa);
+            CUDA_CHECK(
+                cudaMemsetAsync(static_cast<std::byte*>(swa_k_ring_[si]) + off, 0, ring_b, s));
+            CUDA_CHECK(
+                cudaMemsetAsync(static_cast<std::byte*>(swa_v_ring_[si]) + off, 0, ring_b, s));
+        }
+    }
+    kv_.reset_seal_slot(slot_id, s);
+    slots_.clear_slot(slot_id);
+    if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
 void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -620,7 +616,7 @@ void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    model::set_slot_modifiers(batch_sampler_, slot_id, sampling, history_tokens, stream_.get());
+    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(SlotRef dst, SlotRef src) {
@@ -644,7 +640,10 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
         }
     }
     kv_.copy_seal_slot(dst_id, src_id, s);
-    slots_.copy_slot_meta(dst_id, src_id);
+    if (dst.kind == SlotKind::active && src.kind == SlotKind::active) {
+        slots_.copy_slot_meta(dst.id, src.id);
+        if (sampler_.is_initialized()) sampler_.copy_slot(dst.id, src.id, s);
+    }
 }
 
 void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
@@ -720,36 +719,37 @@ bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> met
 }
 
 bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    return model::sleep_heap_to_ram(
-        weight_heap_, ram_floor_bytes, stream_.get(),
-        [this](Stream s) { flush_pending_swa_if_needed(s); },
-        [this] { clear_caches(); });
+    if (!weight_heap_.can_park_to_host()) return false;
+    const Stream s = stream_.get();
+    flush_pending_swa_if_needed(s);
+    clear_caches();
+    cuda::sync_setup(s);
+    return weight_heap_.park_to_host(s, ram_floor_bytes);
 }
 
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
-    return measure_vision_request(images, vision_.get());
+    return vision::measure_vision_request(images, vision_.get());
 }
 
 bool Model::wake_from_ram() {
-    return model::wake_heap_from_ram(weight_heap_, stream_.get());
+    if (!weight_heap_.is_parked()) return true;
+    const Stream s = stream_.get();
+    const bool ok = weight_heap_.restore_from_host(s);
+    if (ok) cuda::sync_setup(s);
+    return ok;
 }
 
 void Model::clear_caches() {
-    model::clear_runtime_caches(
-        [this] { invalidate_step_graphs(); },
-        [this] {
-            if (vision_) vision_->release_scratch();
-        },
-        drafter_,
-        [this] {
-            prefill_io_arena_.resize(0, stream_.get());
-            prefill_tok_dev_ = nullptr;
-            prefill_emb_dev_ = nullptr;
-            prefill_chunk_cap_ = 0;
-            prefill_taps_arena_.resize(0, stream_.get());
-            dev_prefill_taps_ = nullptr;
-            dev_prefill_taps_cap_rows_ = 0;
-        });
+    invalidate_step_graphs();
+    if (vision_) vision_->release_scratch();
+    if (drafter_ != nullptr) drafter_->clear_caches();
+    prefill_io_arena_.resize(0, stream_.get());
+    prefill_tok_dev_ = nullptr;
+    prefill_emb_dev_ = nullptr;
+    prefill_chunk_cap_ = 0;
+    prefill_taps_arena_.resize(0, stream_.get());
+    dev_prefill_taps_ = nullptr;
+    dev_prefill_taps_cap_rows_ = 0;
 }
 
 KvMemoryStats Model::kv_memory_stats() const noexcept {

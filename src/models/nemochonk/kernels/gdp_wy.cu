@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::nemochonk::kernels_nc {
+namespace seppia::models::nemochonk::kernels {
 namespace {
 
 constexpr int k_chunk = 10;
@@ -90,22 +90,22 @@ __device__ __forceinline__ int div3_u32(int u) {
 }
 
 __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_count) {
-    const uint32_t addr = kernels::smem_addr(bar);
+    const uint32_t addr = seppia::kernels::smem_addr(bar);
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
-    const uint32_t addr = kernels::smem_addr(bar);
+    const uint32_t addr = seppia::kernels::smem_addr(bar);
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_arrive(uint64_t* bar) {
-    const uint32_t addr = kernels::smem_addr(bar);
+    const uint32_t addr = seppia::kernels::smem_addr(bar);
     asm volatile("mbarrier.arrive.shared.b64 _, [%0];" :: "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t parity) {
-    const uint32_t addr = kernels::smem_addr(bar);
+    const uint32_t addr = seppia::kernels::smem_addr(bar);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n"
                  ".reg .pred p;\n"
@@ -153,37 +153,37 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
 }
 
 __device__ __forceinline__ void split_bf16_3(float x, uint16_t& b0, uint16_t& b1, uint16_t& b2) {
-    kernels::split_bf16_3_sat(x, b0, b1, b2);
+    seppia::kernels::split_bf16_3_sat(x, b0, b1, b2);
 }
 
 __device__ __forceinline__ void split_bf16x2_3(float x0, float x1, uint32_t& p0, uint32_t& p1,
                                                uint32_t& p2) {
-    kernels::split_bf16x2_3_sat(x0, x1, p0, p1, p2);
+    seppia::kernels::split_bf16x2_3_sat(x0, x1, p0, p1, p2);
 }
 
 __device__ __forceinline__ void pack_reg16x8_bf16_3(const float (&y)[4], uint32_t (&b0)[2],
                                                     uint32_t (&b1)[2], uint32_t (&b2)[2]) {
     uint32_t p0, p1, p2;
     split_bf16x2_3(y[0], y[1], p0, p1, p2);
-    b0[0] = kernels::movmatrix_x1(p0);
-    b1[0] = kernels::movmatrix_x1(p1);
-    b2[0] = kernels::movmatrix_x1(p2);
+    b0[0] = seppia::kernels::movmatrix_x1(p0);
+    b1[0] = seppia::kernels::movmatrix_x1(p1);
+    b2[0] = seppia::kernels::movmatrix_x1(p2);
     split_bf16x2_3(y[2], y[3], p0, p1, p2);
-    b0[1] = kernels::movmatrix_x1(p0);
-    b1[1] = kernels::movmatrix_x1(p1);
-    b2[1] = kernels::movmatrix_x1(p2);
+    b0[1] = seppia::kernels::movmatrix_x1(p0);
+    b1[1] = seppia::kernels::movmatrix_x1(p1);
+    b2[1] = seppia::kernels::movmatrix_x1(p2);
 }
 
 __device__ __forceinline__ void mma6_bf16(float (&c)[4], const uint32_t (&a0)[4],
                                           const uint32_t (&a1)[4], const uint32_t (&a2)[4],
                                           const uint32_t (&b0)[2], const uint32_t (&b1)[2],
                                           const uint32_t (&b2)[2]) {
-    kernels::mma_m16n8k16_bf16(c, a2, b0[0], b0[1]);
-    kernels::mma_m16n8k16_bf16(c, a1, b1[0], b1[1]);
-    kernels::mma_m16n8k16_bf16(c, a0, b2[0], b2[1]);
-    kernels::mma_m16n8k16_bf16(c, a1, b0[0], b0[1]);
-    kernels::mma_m16n8k16_bf16(c, a0, b1[0], b1[1]);
-    kernels::mma_m16n8k16_bf16(c, a0, b0[0], b0[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a2, b0[0], b0[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a1, b1[0], b1[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a0, b2[0], b2[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a1, b0[0], b0[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a0, b1[0], b1[1]);
+    seppia::kernels::mma_m16n8k16_bf16(c, a0, b0[0], b0[1]);
 }
 
 __global__ void __launch_bounds__(k_prep_threads, 4)
@@ -223,7 +223,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             const __nv_bfloat16* const src =
                 qkv + static_cast<std::size_t>(chunk_start + ct_safe) * channels +
                 static_cast<std::size_t>(hi) * k_dk + d8;
-            kernels::cp_async16(smem.q + kernels::swizzle_chunk<16>(vec, c8), src, ok ? 16 : 0);
+            seppia::kernels::cp_async16(smem.q + seppia::kernels::swizzle_chunk<16>(vec, c8), src, ok ? 16 : 0);
         } else {
             const int u = vec - k_q_pad;
             const int ct = div3_u32(u);
@@ -234,10 +234,10 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             const __nv_bfloat16* const src =
                 qkv + static_cast<std::size_t>(chunk_start + ct_safe) * channels + k_off_base +
                 static_cast<std::size_t>(j_safe * heads + hi) * k_dk + d8;
-            kernels::cp_async16(smem.k + kernels::swizzle_chunk<16>(u, c8), src, ok ? 16 : 0);
+            seppia::kernels::cp_async16(smem.k + seppia::kernels::swizzle_chunk<16>(u, c8), src, ok ? 16 : 0);
         }
     }
-    kernels::cp_async_commit();
+    seppia::kernels::cp_async_commit();
 
     if (wid == 0) {
         const float neg_exp_a_val = __ldg(neg_exp_a + hi);
@@ -282,14 +282,14 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
         smem.beta[tid] = 0.0f;
     }
 
-    kernels::cp_async_wait<0>();
+    seppia::kernels::cp_async_wait<0>();
     __syncthreads();
 
     for (int ct = wid; ct < k_q_pad; ct += 4) {
         float inv_q_val = 0.0f;
         if (ct < valid) {
             const int d = 4 * lane;
-            const int off = kernels::swizzle_chunk<16>(ct, d >> 3) + (d & 7);
+            const int off = seppia::kernels::swizzle_chunk<16>(ct, d >> 3) + (d & 7);
             const uint2 raw = *reinterpret_cast<const uint2*>(smem.q + off);
             const float2 lo =
                 __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
@@ -297,7 +297,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                 __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
             const float nsq = warp_sum(
                 fmaf(lo.x, lo.x, fmaf(lo.y, lo.y, fmaf(hi2.x, hi2.x, hi2.y * hi2.y))));
-            inv_q_val = kernels::safe_rmsnorm_inv(nsq, k_l2_eps) * k_q_scale;
+            inv_q_val = seppia::kernels::safe_rmsnorm_inv(nsq, k_l2_eps) * k_q_scale;
         }
         if (lane == 0) smem.inv_q[ct] = inv_q_val;
     }
@@ -315,12 +315,12 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
 #pragma unroll
         for (int kk = 0; kk < k_dk / 16; ++kk) {
             uint32_t a_f[4], b_f[4];
-            const int a_off = kernels::swizzle_chunk<16>(16 * mt + a_row_ld, 2 * kk + a_c2);
-            const int b_off = kernels::swizzle_chunk<16>(16 * np + b_row_ld, 2 * kk + b_c_ld);
-            kernels::ldmatrix_x4(a_f, smem.k + a_off);
-            kernels::ldmatrix_x4(b_f, smem.k + b_off);
-            kernels::mma_m16n8k16_bf16(c0, a_f, b_f[0], b_f[1]);
-            kernels::mma_m16n8k16_bf16(c1, a_f, b_f[2], b_f[3]);
+            const int a_off = seppia::kernels::swizzle_chunk<16>(16 * mt + a_row_ld, 2 * kk + a_c2);
+            const int b_off = seppia::kernels::swizzle_chunk<16>(16 * np + b_row_ld, 2 * kk + b_c_ld);
+            seppia::kernels::ldmatrix_x4(a_f, smem.k + a_off);
+            seppia::kernels::ldmatrix_x4(b_f, smem.k + b_off);
+            seppia::kernels::mma_m16n8k16_bf16(c0, a_f, b_f[0], b_f[1]);
+            seppia::kernels::mma_m16n8k16_bf16(c1, a_f, b_f[2], b_f[3]);
         }
         const float* cs[2] = {c0, c1};
 #pragma unroll
@@ -333,7 +333,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                     smem.a_mat[row][col] = cs[nt][q_i];
                 } else if (col == row) {
                     smem.inv_k[row] =
-                        (row < valid * k_r) ? kernels::safe_rmsnorm_inv(cs[nt][q_i], k_l2_eps)
+                        (row < valid * k_r) ? seppia::kernels::safe_rmsnorm_inv(cs[nt][q_i], k_l2_eps)
                                             : 0.0f;
                     smem.a_mat[row][col] = 0.0f;
                 } else {
@@ -348,12 +348,12 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
 #pragma unroll
             for (int kk = 0; kk < k_dk / 16; ++kk) {
                 uint32_t a_f[4], b_f[4];
-                const int a_off = kernels::swizzle_chunk<16>(a_row_ld, 2 * kk + a_c2);
-                const int b_off = kernels::swizzle_chunk<16>(16 * np + b_row_ld, 2 * kk + b_c_ld);
-                kernels::ldmatrix_x4(a_f, smem.q + a_off);
-                kernels::ldmatrix_x4(b_f, smem.k + b_off);
-                kernels::mma_m16n8k16_bf16(c0, a_f, b_f[0], b_f[1]);
-                kernels::mma_m16n8k16_bf16(c1, a_f, b_f[2], b_f[3]);
+                const int a_off = seppia::kernels::swizzle_chunk<16>(a_row_ld, 2 * kk + a_c2);
+                const int b_off = seppia::kernels::swizzle_chunk<16>(16 * np + b_row_ld, 2 * kk + b_c_ld);
+                seppia::kernels::ldmatrix_x4(a_f, smem.q + a_off);
+                seppia::kernels::ldmatrix_x4(b_f, smem.k + b_off);
+                seppia::kernels::mma_m16n8k16_bf16(c0, a_f, b_f[0], b_f[1]);
+                seppia::kernels::mma_m16n8k16_bf16(c1, a_f, b_f[2], b_f[3]);
             }
             const float* cs[2] = {c0, c1};
 #pragma unroll
@@ -514,13 +514,13 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             for (int idx = tid; idx < 6 * 16; idx += k_tot_threads) {
                 const int row = k_chunk + (idx >> 4);
                 const int c8 = idx & 15;
-                *reinterpret_cast<uint4*>(smem.stage[s].q + kernels::swizzle_chunk<16>(row, c8)) =
+                *reinterpret_cast<uint4*>(smem.stage[s].q + seppia::kernels::swizzle_chunk<16>(row, c8)) =
                     z4;
             }
             for (int idx = tid; idx < 2 * 16; idx += k_tot_threads) {
                 const int row = k_l + (idx >> 4);
                 const int c8 = idx & 15;
-                *reinterpret_cast<uint4*>(smem.stage[s].k + kernels::swizzle_chunk<16>(row, c8)) =
+                *reinterpret_cast<uint4*>(smem.stage[s].k + seppia::kernels::swizzle_chunk<16>(row, c8)) =
                     z4;
             }
             for (int idx = tid; idx < 2 * k_cons_warps; idx += k_tot_threads) {
@@ -563,7 +563,7 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
                     const __nv_bfloat16* const src =
                         qkv + static_cast<std::size_t>(cs + ct_safe) * channels +
                         static_cast<std::size_t>(hi) * k_dk + d8;
-                    kernels::cp_async16(dst.q + kernels::swizzle_chunk<16>(vec, c8), src,
+                    seppia::kernels::cp_async16(dst.q + seppia::kernels::swizzle_chunk<16>(vec, c8), src,
                                         ok ? 16 : 0);
                 } else {
                     const int u = vec - k_chunk;
@@ -574,7 +574,7 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
                     const __nv_bfloat16* const src =
                         qkv + static_cast<std::size_t>(cs + ct_safe) * channels + k_off_base +
                         static_cast<std::size_t>(j * heads + hi) * k_dk + d8;
-                    kernels::cp_async16(dst.k + kernels::swizzle_chunk<16>(u, c8), src,
+                    seppia::kernels::cp_async16(dst.k + seppia::kernels::swizzle_chunk<16>(u, c8), src,
                                         ok ? 16 : 0);
                 }
             }
@@ -589,7 +589,7 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
                 const __nv_bfloat16* const src =
                     qkv + static_cast<std::size_t>(cs + ct_safe) * channels + v_off_base +
                     static_cast<std::size_t>(j * heads + hi) * k_dv + j0 + v8;
-                kernels::cp_async16(&dst.v[u][v8], src, ok ? 16 : 0);
+                seppia::kernels::cp_async16(&dst.v[u][v8], src, ok ? 16 : 0);
             }
 
             const auto* ctrl_src = reinterpret_cast<const uint4*>(&ctrl_buf[ctrl_head_base + c]);
@@ -598,11 +598,11 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             constexpr int k_ctrl_rem = k_ctrl_u4s % 32;
 #pragma unroll
             for (int i = 0; i < k_ctrl_full; ++i) {
-                kernels::cp_async_ca16(ctrl_dst + i * 32 + lane, ctrl_src + i * 32 + lane);
+                seppia::kernels::cp_async_ca16(ctrl_dst + i * 32 + lane, ctrl_src + i * 32 + lane);
             }
             if constexpr (k_ctrl_rem > 0) {
                 if (lane < k_ctrl_rem) {
-                    kernels::cp_async_ca16(ctrl_dst + k_ctrl_full * 32 + lane,
+                    seppia::kernels::cp_async_ca16(ctrl_dst + k_ctrl_full * 32 + lane,
                                            ctrl_src + k_ctrl_full * 32 + lane);
                 }
             }
@@ -657,21 +657,21 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             pack_reg16x8_bf16_3(s[mt], sb0, sb1, sb2);
 
             uint32_t ak0[4], ak1[4], aq[4];
-            const int off0 = kernels::swizzle_chunk<16>(a_row_ld, 2 * mt + a_c2);
-            const int off1 = kernels::swizzle_chunk<16>(16 + a_row_ld, 2 * mt + a_c2);
-            kernels::ldmatrix_x4(ak0, cur.k + off0);
-            kernels::ldmatrix_x4(ak1, cur.k + off1);
-            kernels::ldmatrix_x4(aq, cur.q + off0);
+            const int off0 = seppia::kernels::swizzle_chunk<16>(a_row_ld, 2 * mt + a_c2);
+            const int off1 = seppia::kernels::swizzle_chunk<16>(16 + a_row_ld, 2 * mt + a_c2);
+            seppia::kernels::ldmatrix_x4(ak0, cur.k + off0);
+            seppia::kernels::ldmatrix_x4(ak1, cur.k + off1);
+            seppia::kernels::ldmatrix_x4(aq, cur.q + off0);
 
-            kernels::mma_m16n8k16_bf16(xt0, ak0, sb2[0], sb2[1]);
-            kernels::mma_m16n8k16_bf16(xt1, ak1, sb2[0], sb2[1]);
-            kernels::mma_m16n8k16_bf16(qs, aq, sb2[0], sb2[1]);
-            kernels::mma_m16n8k16_bf16(xt0, ak0, sb1[0], sb1[1]);
-            kernels::mma_m16n8k16_bf16(xt1, ak1, sb1[0], sb1[1]);
-            kernels::mma_m16n8k16_bf16(qs, aq, sb1[0], sb1[1]);
-            kernels::mma_m16n8k16_bf16(xt0, ak0, sb0[0], sb0[1]);
-            kernels::mma_m16n8k16_bf16(xt1, ak1, sb0[0], sb0[1]);
-            kernels::mma_m16n8k16_bf16(qs, aq, sb0[0], sb0[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt0, ak0, sb2[0], sb2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt1, ak1, sb2[0], sb2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(qs, aq, sb2[0], sb2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt0, ak0, sb1[0], sb1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt1, ak1, sb1[0], sb1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(qs, aq, sb1[0], sb1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt0, ak0, sb0[0], sb0[1]);
+            seppia::kernels::mma_m16n8k16_bf16(xt1, ak1, sb0[0], sb0[1]);
+            seppia::kernels::mma_m16n8k16_bf16(qs, aq, sb0[0], sb0[1]);
         }
 
         const float b00 = cur.ctrl.beta[gid];
@@ -704,9 +704,9 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         float dt0[4] = {};
         {
             uint32_t a0[4], a1[4], a2[4];
-            kernels::ldmatrix_x4(a0, &cur.ctrl.t00_b0[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(a1, &cur.ctrl.t00_b1[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(a2, &cur.ctrl.t00_b2[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a0, &cur.ctrl.t00_b0[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a1, &cur.ctrl.t00_b1[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a2, &cur.ctrl.t00_b2[a_row_ld][8 * a_c2]);
             mma6_bf16(dt0, a0, a1, a2, y0_b0, y0_b1, y0_b2);
         }
 
@@ -717,16 +717,16 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         float intra[4] = {};
         {
             uint32_t l0[4], l1[4], l2[4];
-            kernels::ldmatrix_x4(l0, &cur.ctrl.l10_b0[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(l1, &cur.ctrl.l10_b1[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(l2, &cur.ctrl.l10_b2[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(l0, &cur.ctrl.l10_b0[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(l1, &cur.ctrl.l10_b1[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(l2, &cur.ctrl.l10_b2[a_row_ld][8 * a_c2]);
             mma6_bf16(l10_d0, l0, l1, l2, d0_b0, d0_b1, d0_b2);
         }
         {
             uint32_t p0[4], p1[4], p2[4];
-            kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][8 * a_c2]);
             mma6_bf16(intra, p0, p1, p2, d0_b0, d0_b1, d0_b2);
         }
 #pragma unroll
@@ -738,9 +738,9 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         float dt1[4] = {};
         {
             uint32_t a0[4], a1[4], a2[4];
-            kernels::ldmatrix_x4(a0, &cur.ctrl.t11_b0[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(a1, &cur.ctrl.t11_b1[a_row_ld][8 * a_c2]);
-            kernels::ldmatrix_x4(a2, &cur.ctrl.t11_b2[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a0, &cur.ctrl.t11_b0[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a1, &cur.ctrl.t11_b1[a_row_ld][8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(a2, &cur.ctrl.t11_b2[a_row_ld][8 * a_c2]);
             mma6_bf16(dt1, a0, a1, a2, y1_b0, y1_b1, y1_b2);
         }
 
@@ -748,9 +748,9 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
         pack_reg16x8_bf16_3(dt1, d1_b0, d1_b1, d1_b2);
         {
             uint32_t p0[4], p1[4], p2[4];
-            kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][16 + 8 * a_c2]);
-            kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][16 + 8 * a_c2]);
-            kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][16 + 8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p0, &cur.ctrl.p_b0[a_row_ld][16 + 8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p1, &cur.ctrl.p_b1[a_row_ld][16 + 8 * a_c2]);
+            seppia::kernels::ldmatrix_x4(p2, &cur.ctrl.p_b2[a_row_ld][16 + 8 * a_c2]);
             mma6_bf16(intra, p0, p1, p2, d1_b0, d1_b1, d1_b2);
         }
 
@@ -787,27 +787,27 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
             float upd0[4] = {};
             float upd1[4] = {};
             uint32_t a0[4], a1[4];
-            kernels::ldmatrix_x4_trans(
-                a0, cur.k + kernels::swizzle_chunk<16>(b_row_ld, 2 * mt + b_c_ld));
-            kernels::ldmatrix_x4_trans(
-                a1, cur.k + kernels::swizzle_chunk<16>(b_row_ld, 2 * (mt + 1) + b_c_ld));
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b2[0], dd0_b2[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b2[0], dd0_b2[1]);
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b1[0], dd0_b1[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b1[0], dd0_b1[1]);
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b0[0], dd0_b0[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b0[0], dd0_b0[1]);
+            seppia::kernels::ldmatrix_x4_trans(
+                a0, cur.k + seppia::kernels::swizzle_chunk<16>(b_row_ld, 2 * mt + b_c_ld));
+            seppia::kernels::ldmatrix_x4_trans(
+                a1, cur.k + seppia::kernels::swizzle_chunk<16>(b_row_ld, 2 * (mt + 1) + b_c_ld));
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b2[0], dd0_b2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b2[0], dd0_b2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b1[0], dd0_b1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b1[0], dd0_b1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd0_b0[0], dd0_b0[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd0_b0[0], dd0_b0[1]);
 
-            kernels::ldmatrix_x4_trans(
-                a0, cur.k + kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * mt + b_c_ld));
-            kernels::ldmatrix_x4_trans(
-                a1, cur.k + kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * (mt + 1) + b_c_ld));
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b2[0], dd1_b2[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b2[0], dd1_b2[1]);
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b1[0], dd1_b1[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b1[0], dd1_b1[1]);
-            kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b0[0], dd1_b0[1]);
-            kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b0[0], dd1_b0[1]);
+            seppia::kernels::ldmatrix_x4_trans(
+                a0, cur.k + seppia::kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * mt + b_c_ld));
+            seppia::kernels::ldmatrix_x4_trans(
+                a1, cur.k + seppia::kernels::swizzle_chunk<16>(16 + b_row_ld, 2 * (mt + 1) + b_c_ld));
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b2[0], dd1_b2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b2[0], dd1_b2[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b1[0], dd1_b1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b1[0], dd1_b1[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd0, a0, dd1_b0[0], dd1_b0[1]);
+            seppia::kernels::mma_m16n8k16_bf16(upd1, a1, dd1_b0[0], dd1_b0[1]);
             state_decay_add4(s[mt], ch_dec, upd0);
             state_decay_add4(s[mt + 1], ch_dec, upd1);
         }
@@ -851,7 +851,7 @@ void launch_scan_ring(const __nv_bfloat16* qkv, const GdpChunkCtrl* ctrl_buf, fl
                       int num_chunks, cudaStream_t stream) {
     constexpr std::size_t k_smem = sizeof(GdpScanRingSmem<VTile, Stages>);
     auto* kernel = gdp_prefill_scan_ring_kernel<VTile, Stages>;
-    kernels::set_dynamic_smem_once(kernel, k_smem);
+    seppia::kernels::set_dynamic_smem_once(kernel, k_smem);
     const dim3 scan_grid(static_cast<unsigned>(heads), static_cast<unsigned>(k_dv / VTile));
     kernel<<<scan_grid, (VTile / 8 + 1) * 32, k_smem, stream>>>(
         qkv, ctrl_buf, rec_state, out, strip_tokens, heads, channels, num_chunks);
@@ -930,4 +930,4 @@ void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16
     }
 }
 
-}  // namespace seppia::models::nemochonk::kernels_nc
+}  // namespace seppia::models::nemochonk::kernels

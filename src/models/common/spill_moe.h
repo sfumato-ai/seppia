@@ -1,7 +1,7 @@
 #pragma once
 
 #include "seppia/weights.h"
-#include "models/common/spill/host.h"
+#include "models/common/spill/cpu.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/memory_plan.h"
@@ -17,20 +17,18 @@
 #include <type_traits>
 #include <vector>
 
+namespace seppia::os {
+class MappedFile;
+}
+
 namespace seppia::cuda {
 class PinnedHost;
 class VmmReservoir;
 }
 
-namespace seppia::model {
-struct MoeCacheView;
-}
-
-namespace seppia::os {
-class MappedFile;
-}  // namespace seppia::os
-
 namespace seppia::models {
+
+struct MoeCacheView;
 
 struct PrefillSpanPlan {
     int span_tokens = 0;
@@ -303,7 +301,7 @@ class SpillMoe {
     void recover(Stream compute_stream);
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
-    model::MoeCacheView cache_view(bool startup = false);
+    MoeCacheView cache_view(bool startup = false);
     void fill(Stream stream);
     void finalize_floor_slots();
     void fence_lending(Stream stream = nullptr);
@@ -323,12 +321,10 @@ class SpillMoe {
 
   private:
     void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
-    void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
+    void lend_slots(const MoeCacheView& view, std::span<const int> counts, Stream stream,
                     cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-
-static_assert(!std::is_polymorphic_v<SpillMoe>);
 
 }  // namespace seppia::models

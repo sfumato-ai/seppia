@@ -2,6 +2,7 @@
 
 #include "cuda/check.h"
 #include "seppia/draft.h"
+#include "spec/suffix_hybrid.h"
 
 #include <cuda_runtime.h>
 
@@ -173,6 +174,95 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     std::printf("PASS suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip\n");
 }
 
+void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
+    class StubNeuralDrafter final : public draft::Drafter {
+      public:
+        draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+        bool has_taps() const noexcept override { return false; }
+        int max_tokens() const noexcept override { return 4; }
+        uint64_t fingerprint_hash() const noexcept override { return 1ULL; }
+        draft::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                                float, uint64_t, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return false; }
+        void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream) override {
+            last_slot = slot_id;
+            last_prefix = prefix_tokens;
+        }
+        int32_t last_slot = -1;
+        int last_prefix = -1;
+    };
+
+    const auto verify_drafter = [&](draft::Drafter& d, const char* label) {
+        d.init_slots(1, 2, ctx.stream.get());
+        d.reset_slot(0, ctx.stream.get());
+        const std::array<int32_t, 16> req1 = {
+            10, 20, 30, 40, 50, 60, 70, 80,
+            101, 102, 103, 104, 105, 106, 107, 108,
+        };
+        d.observe_slot(0, 0, req1, nullptr, ctx.stream.get());
+        d.retain_slot_prefix(0, 8, ctx.stream.get());
+
+        const std::array<int32_t, 3> probe_tail = {101, 102, 103};
+        d.observe_slot(0, 8, probe_tail, nullptr, ctx.stream.get());
+        const draft::ProposeSlot req_tail{
+            .slot_id = 0,
+            .anchor_token_id = 103,
+            .token_pos = 11,
+            .max_draft_tokens = 4,
+        };
+        std::array<int32_t, 4> toks{};
+        std::array<float, 4> confs{};
+        std::array<int32_t, 1> cnt{-1};
+        d.propose_slots(draft::Source::suffix, std::span<const draft::ProposeSlot>(&req_tail, 1),
+                        toks, confs, cnt, 4, ctx.stream.get());
+        SEPPIA_TEST_EQ(cnt[0], 0);
+
+        const std::array<int32_t, 3> probe_pfx = {20, 30, 40};
+        d.observe_slot(0, 11, probe_pfx, nullptr, ctx.stream.get());
+        const draft::ProposeSlot req_pfx{
+            .slot_id = 0,
+            .anchor_token_id = 40,
+            .token_pos = 14,
+            .max_draft_tokens = 4,
+        };
+        d.propose_slots(draft::Source::suffix, std::span<const draft::ProposeSlot>(&req_pfx, 1),
+                        toks, confs, cnt, 4, ctx.stream.get());
+        SEPPIA_TEST_CHECK(cnt[0] >= 3);
+        SEPPIA_TEST_EQ(toks[0], 50);
+        SEPPIA_TEST_EQ(toks[1], 60);
+        SEPPIA_TEST_EQ(toks[2], 70);
+        std::printf("PASS retain_slot_prefix drops tail on %s\n", label);
+    };
+
+    draft::Settings settings{};
+    settings.max_tokens = 4;
+    auto suffix_only = draft::make(draft::Kind::suffix, settings, ctx.facts, false, {}, nullptr,
+                                   4096, ctx.stream.get());
+    SEPPIA_TEST_CHECK(suffix_only != nullptr);
+    verify_drafter(*suffix_only, "SuffixDrafter");
+
+    auto inner = std::make_unique<StubNeuralDrafter>();
+    auto* inner_ptr = inner.get();
+    spec::SuffixHybridDrafter hybrid(std::move(inner), "stub", "stub", spec::HybridConfig{},
+                                     settings, 4096, spec::k_suffix_placeholder_sentinel);
+    verify_drafter(hybrid, "SuffixHybridDrafter");
+    SEPPIA_TEST_EQ(inner_ptr->last_slot, 0);
+    SEPPIA_TEST_EQ(inner_ptr->last_prefix, 8);
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +272,7 @@ int main() {
         VramScope vram;
         test_draft_make_all_six_kinds(ctx);
         test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(ctx);
+        test_suffix_and_hybrid_retain_slot_prefix(ctx);
         ctx.sync();
         vram.check_clean("draft_suffix_and_ckpt");
     });

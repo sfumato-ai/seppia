@@ -2,8 +2,8 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "cuda/stream.h"
-#include "models/common/hybrid.h"
-#include "models/common/spec/mtp_pool.h"
+#include "kernels/control/spec.h"
+#include "spec/mtp_pool.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -20,6 +20,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::models;
+using namespace seppia::spec;
 
 void test_paged_pool_and_gather(cudaStream_t s) {
     MtpSlotPoolSpec spec{};
@@ -92,7 +93,7 @@ void test_paged_pool_and_gather(cudaStream_t s) {
     const std::array<int32_t, 4> gather_ids{5, 2, -1, 0};
     CUDA_CHECK(cudaMemcpyAsync(sid_arena.data(), gather_ids.data(), 4u * sizeof(int32_t),
                                cudaMemcpyHostToDevice, s));
-    hybrid_ops::mtp_gather_slot_hc(
+    kernels::control::mtp_gather_slot_hc(
         reinterpret_cast<const __nv_bfloat16*>(pool.pending_h_table_dev()),
         static_cast<const int32_t*>(sid_arena.data()), 4, dim,
         static_cast<__nv_bfloat16*>(gathered_arena.data()), s);
@@ -166,7 +167,7 @@ void test_nonpaged_pool_and_budget(cudaStream_t s) {
 
     MtpBatchStaging staging;
     staging.init(s);
-    model::GraphCache<int> cache;
+    models::GraphCache<int> cache;
     const std::array<int, 2> buckets{2, 4};
     cuda::DeviceBuffer marker(sizeof(int32_t));
     auto prepare = [&](std::size_t floor) {
@@ -262,7 +263,7 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
                                                static_cast<std::size_t>(fb.exec_slots) *
                                                    sizeof(int32_t),
                                                cudaMemcpyHostToDevice, s));
-                    hybrid_ops::mtp_scatter_draft_step_tokens(
+                    kernels::control::mtp_scatter_draft_step_tokens(
                         static_cast<const int32_t*>(step_tok_src.data()), fb.exec_slots,
                         MtpBatchStaging::k_max_steps, step,
                         moved.device_params()->out.draft_tokens, s);

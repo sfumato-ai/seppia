@@ -72,11 +72,11 @@ void test_ple_host_table_loads_q5_1_gguf() {
     pp.conv_k = 4;
     pp.total_rows = k_rows;
 
-    q4::PleHostTable tbl;
-    SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_EQ(tbl.storage(), weights::Storage::q5_1);
-    SEPPIA_TEST_EQ(tbl.row_bytes(), row_bytes);
-    SEPPIA_TEST_EQ(tbl.total_rows(), static_cast<std::size_t>(k_rows));
+    q4::PleTable tbl;
+    SEPPIA_TEST_CHECK(q4::load_ple_table(tbl, pp, bundle, false));
+    SEPPIA_TEST_EQ(tbl.storage, weights::Storage::q5_1);
+    SEPPIA_TEST_EQ(tbl.host.row_bytes(), row_bytes);
+    SEPPIA_TEST_EQ(tbl.host.total_rows(), static_cast<std::size_t>(k_rows));
 }
 
 void test_ple_hash_tree_parents_eos_image_and_corrupt_guards() {
@@ -212,12 +212,13 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
         const weights::checkpoint::Bundle bundle(p);
         q4::PleParams ok = q4::PleParams::from_bundle(cfg, bundle);
         SEPPIA_TEST_EQ(ok.total_rows, uint64_t{16});
-        q4::PleHostTable tbl;
-        SEPPIA_TEST_CHECK(tbl.load_from_bundle(ok, bundle, false));
+        q4::PleTable tbl;
+        SEPPIA_TEST_CHECK(q4::load_ple_table(tbl, ok, bundle, false));
 
         q4::PleParams bad_host = ok;
         bad_host.head_offsets[3] = 15;
-        SEPPIA_TEST_THROWS((void)tbl.load_from_bundle(bad_host, bundle, false), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)q4::load_ple_table(tbl, bad_host, bundle, false),
+                           std::runtime_error);
 
         const std::filesystem::path trunc_st = tmp.child("truncated_ple.safetensors");
         const std::vector<std::byte> trunc_payload(row_bytes * 12u, std::byte{0});
@@ -226,8 +227,8 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
             {12, k_head_dim}, trunc_payload};
         weights::safetensors::write_file(trunc_st, std::span(&wt, 1));
         const weights::checkpoint::Bundle trunc_bundle(trunc_st);
-        q4::PleHostTable trunc_tbl;
-        SEPPIA_TEST_THROWS((void)trunc_tbl.load_from_bundle(ok, trunc_bundle, false),
+        q4::PleTable trunc_tbl;
+        SEPPIA_TEST_THROWS((void)q4::load_ple_table(trunc_tbl, ok, trunc_bundle, false),
                            std::runtime_error);
     }
 
@@ -274,15 +275,15 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
              }) {
             const auto gp = write_fp8_ple_gguf(fname, bad_scale);
             const weights::checkpoint::Bundle b(gp);
-            q4::PleHostTable t;
-            SEPPIA_TEST_THROWS((void)t.load_from_bundle(pp, b, false), std::runtime_error);
+            q4::PleTable t;
+            SEPPIA_TEST_THROWS((void)q4::load_ple_table(t, pp, b, false), std::runtime_error);
         }
 
         const auto ok_gp = write_fp8_ple_gguf("ple_scale_ok.gguf", 0.25f);
         const weights::checkpoint::Bundle ok_b(ok_gp);
-        q4::PleHostTable ok_t;
-        SEPPIA_TEST_CHECK(ok_t.load_from_bundle(pp, ok_b, false));
-        SEPPIA_TEST_EQ(ok_t.fp8_scale(), 0.25f);
+        q4::PleTable ok_t;
+        SEPPIA_TEST_CHECK(q4::load_ple_table(ok_t, pp, ok_b, false));
+        SEPPIA_TEST_EQ(ok_t.fp8_scale, 0.25f);
     }
 }
 
@@ -319,29 +320,29 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     SEPPIA_TEST_EQ(q4::select_ple_cache_bytes(payload.size(), std::size_t{0}), std::size_t{0});
 
     const weights::checkpoint::Bundle bundle(st_path);
-    q4::PleHostTable mmap_tbl;
-    q4::PleHostTable dir_tbl;
-    q4::PleHostTable ram_tbl;
-    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(ram_tbl.load_from_bundle(pp, bundle, false));
+    q4::PleTable mmap_tbl;
+    q4::PleTable dir_tbl;
+    q4::PleTable ram_tbl;
+    SEPPIA_TEST_CHECK(q4::load_ple_table(mmap_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(dir_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(ram_tbl, pp, bundle, false));
 
-    std::vector<std::byte> ram_copy(ram_tbl.total_bytes());
-    ram_tbl.copy_all_shards_to(ram_copy.data());
-    ram_tbl.adopt_external_contiguous(ram_copy.data());
-    (void)dir_tbl.enable_direct_io(std::size_t{64} << 10);
+    std::vector<std::byte> ram_copy(ram_tbl.host.total_bytes());
+    ram_tbl.host.copy_all_shards_to(ram_copy.data());
+    ram_tbl.host.adopt_external_contiguous(ram_copy.data());
+    (void)dir_tbl.host.enable_direct_io(std::size_t{64} << 10, "ple_direct_io_fallback");
 
     const std::vector<int32_t> probe = {0, 1, 7, 63, 128, 255, 7, 0};
     std::vector<std::byte> got_mmap(probe.size() * row_bytes);
     std::vector<std::byte> got_dir(probe.size() * row_bytes);
     std::vector<std::byte> got_ram(probe.size() * row_bytes);
-    mmap_tbl.gather_rows_raw(probe, got_mmap.data());
-    dir_tbl.gather_rows_raw(probe, got_dir.data());
-    ram_tbl.gather_rows_raw(probe, got_ram.data());
+    mmap_tbl.host.gather_rows_raw(probe, got_mmap.data());
+    dir_tbl.host.gather_rows_raw(probe, got_dir.data());
+    ram_tbl.host.gather_rows_raw(probe, got_ram.data());
     SEPPIA_TEST_EQ(std::memcmp(got_mmap.data(), got_ram.data(), got_ram.size()), 0);
     SEPPIA_TEST_EQ(std::memcmp(got_dir.data(), got_ram.data(), got_ram.size()), 0);
 
-    q4::PlePrefetchWorker worker;
+    weights::HostTablePrefetchWorker worker;
     constexpr int k_threads = 8;
     std::barrier gate(k_threads);
     std::atomic<int> failures{0};
@@ -359,17 +360,17 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
                         ids[i] = static_cast<int32_t>((t * 17 + iter * 7 + static_cast<int>(i) * 5) %
                                                       k_rows);
                     }
-                    ram_tbl.gather_rows_raw(ids, ref.data());
+                    ram_tbl.host.gather_rows_raw(ids, ref.data());
                     if (t < 2) {
-                        q4::PlePrefetchJob job{};
+                        weights::HostTablePrefetchJob job{};
                         job.slot = t;
-                        job.table = &dir_tbl;
+                        job.table = &dir_tbl.host;
                         job.row_ids = ids;
                         job.host_dst = dst.data();
                         worker.submit(std::move(job));
                         worker.wait_slot(t);
                     } else {
-                        dir_tbl.gather_rows_raw(ids, dst.data());
+                        dir_tbl.host.gather_rows_raw(ids, dst.data());
                     }
                     if (std::memcmp(dst.data(), ref.data(), dst.size()) != 0) {
                         failures.fetch_add(1, std::memory_order_relaxed);
@@ -826,12 +827,12 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
     pp.total_rows = k_rows;
 
     const weights::checkpoint::Bundle bundle(st_path);
-    q4::PleHostTable mmap_tbl;
-    q4::PleHostTable sliced_tbl;
-    q4::PleHostTable dir_tbl;
-    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(sliced_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
+    q4::PleTable mmap_tbl;
+    q4::PleTable sliced_tbl;
+    q4::PleTable dir_tbl;
+    SEPPIA_TEST_CHECK(q4::load_ple_table(mmap_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(sliced_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(dir_tbl, pp, bundle, false));
 
     const weights::UvaSlicePlan plan = weights::plan_uva_slices(k_rows, row_bytes, 16384u);
     SEPPIA_TEST_CHECK(plan.valid && plan.slice_count >= 5u);
@@ -845,17 +846,18 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
         slice_rows[s] = static_cast<uint64_t>(plan.slice_rows[s]);
         ext_slices[s] = weights::HostTable::ExternalSlice{slice_backing[s].data(), slice_rows[s]};
     }
-    sliced_tbl.host_table().copy_all_shards_to_slices(
+    sliced_tbl.host.copy_all_shards_to_slices(
         std::span<std::byte* const>(slice_dsts.data(), plan.slice_count),
         std::span<const uint64_t>(slice_rows.data(), plan.slice_count));
-    sliced_tbl.host_table().adopt_external_slices(
+    sliced_tbl.host.adopt_external_slices(
         std::span<const weights::HostTable::ExternalSlice>(ext_slices.data(), plan.slice_count));
-    SEPPIA_TEST_EQ(sliced_tbl.io_mode(), weights::HostTableIoMode::ram);
+    SEPPIA_TEST_EQ(sliced_tbl.host.io_mode(), weights::HostTableIoMode::ram);
 
-    const bool direct_ok = dir_tbl.enable_direct_io(std::size_t{32} << 10);
-    if (direct_ok && dir_tbl.is_unbuffered_direct()) {
-        std::vector<std::byte> dummy(dir_tbl.total_bytes());
-        SEPPIA_TEST_THROWS(dir_tbl.copy_all_shards_to(dummy.data()), std::runtime_error);
+    const bool direct_ok =
+        dir_tbl.host.enable_direct_io(std::size_t{32} << 10, "ple_direct_io_fallback");
+    if (direct_ok && dir_tbl.host.is_unbuffered_direct()) {
+        std::vector<std::byte> dummy(dir_tbl.host.total_bytes());
+        SEPPIA_TEST_THROWS(dir_tbl.host.copy_all_shards_to(dummy.data()), std::runtime_error);
     }
 
     constexpr int k_threads = 8;
@@ -876,9 +878,9 @@ void test_host_table_sliced_adopt_and_direct_release_tsan() {
                         ids[i] = static_cast<uint64_t>(
                             (t * 29 + iter * 13 + static_cast<int>(i) * 11) % k_rows);
                     }
-                    mmap_tbl.gather_rows_u64(ids, ref.data());
-                    sliced_tbl.gather_rows_u64(ids, got_sliced.data());
-                    dir_tbl.gather_rows_u64(ids, got_dir.data());
+                    mmap_tbl.host.gather_rows_u64(ids, ref.data());
+                    sliced_tbl.host.gather_rows_u64(ids, got_sliced.data());
+                    dir_tbl.host.gather_rows_u64(ids, got_dir.data());
                     if (std::memcmp(ref.data(), got_sliced.data(), ref.size()) != 0 ||
                         std::memcmp(ref.data(), got_dir.data(), ref.size()) != 0) {
                         failures.fetch_add(1, std::memory_order_relaxed);

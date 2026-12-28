@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "gguf_writer.h"
-#include "models/common/vision/kernels.h"
+#include "vision/kernels.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
 #include "qwen4_chat_fixture.h"
@@ -20,7 +20,7 @@ namespace seppia::test::synthetic {
 namespace {
 
 namespace q4 = models::qwen4;
-namespace vk = models::vision_kernels;
+namespace vk = vision::kernels;
 
 constexpr int k_hidden = vk::k_llm_hidden;
 constexpr int k_vocab = 1024;

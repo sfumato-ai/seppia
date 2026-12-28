@@ -4,7 +4,8 @@
 #include "core/perf.h"
 #include "lora/lora.h"
 #include "models/common/batch.h"
-#include "models/common/vision/layout.h"
+#include "models/common/kv_slabs.h"
+#include "vision/layout.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
@@ -31,15 +32,13 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::model {
-struct MoeCache;
-}
-
-namespace seppia::draft {
+namespace seppia::spec {
 class SpecGate;
 }
 
 namespace seppia::models {
+
+struct MoeCache;
 
 enum class ArchFamily : uint8_t {
     unknown = 0,
@@ -137,7 +136,6 @@ struct FamilyCaps {
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);
-static_assert(!std::is_polymorphic_v<FamilyCaps>);
 
 struct DetectedModel {
     ArchFamily family = ArchFamily::unknown;
@@ -148,15 +146,15 @@ struct DetectedModel {
 struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
-    std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> host_table_path;
     std::optional<std::filesystem::path> drafter_path;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<lora::File> loras;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     bool is_vision_explicit = false;
-    std::optional<vision_host::Layout> vision_layout;
-    ModelConfig model = ModelConfig::inkling2_mini();
+    std::optional<vision::Layout> vision_layout;
+    ModelConfig model{};
     gpu::Facts facts{};
     gpu::Profile profile{};
     weights::Policy policy{};
@@ -203,11 +201,17 @@ struct PrefillRequest {
     bool wants_logits = true;
 };
 
-struct SpecRoundHook {
-    std::function<bool(int pos_tokens, int max_verify_tokens)> before_round;
-    std::function<bool(int new_pos_tokens, std::span<const int32_t> committed_tokens)> after_round;
-    draft::SpecGate* spec_policy = nullptr;
-    std::function<std::chrono::steady_clock::time_point()> clock;
+struct SpecRoundSink {
+    virtual ~SpecRoundSink() = default;
+    virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
+    virtual bool after_round(int /*new_pos_tokens*/,
+                             std::span<const int32_t> /*committed_tokens*/) {
+        return true;
+    }
+    virtual std::chrono::steady_clock::time_point now() {
+        return std::chrono::steady_clock::now();
+    }
+    virtual spec::SpecGate* gate() noexcept { return nullptr; }
 };
 
 struct PrefillResult {
@@ -216,23 +220,12 @@ struct PrefillResult {
     bool cancelled = false;
 };
 
-struct KvResidentRuntimeStats {
-    bool is_active = false;
-    int resident_pages = 0;
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    double hit_pct = 0.0;
-};
-static_assert(std::is_trivially_copyable_v<KvResidentRuntimeStats>);
-static_assert(!std::is_polymorphic_v<KvResidentRuntimeStats>);
-
 struct KvMemoryStats {
     std::size_t committed_bytes = 0;
     std::size_t reserved_bytes = 0;
 };
 
-static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
-              !std::is_polymorphic_v<KvMemoryStats>);
+static_assert(std::is_trivially_copyable_v<KvMemoryStats>);
 
 struct StateBundle {
     cuda::PackPlan vram_segments;
@@ -248,8 +241,6 @@ struct StateBundle {
     bool empty() const noexcept { return total_bytes() == 0; }
 };
 
-static_assert(!std::is_polymorphic_v<StateBundle>);
-
 struct ElasticCacheState {
     int live_slots = 0;
     int max_slots = 0;
@@ -262,8 +253,6 @@ struct ElasticCacheState {
         return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
     }
 };
-
-static_assert(!std::is_polymorphic_v<ElasticCacheState>);
 
 struct SpecStats {
     int generated_tokens = 0;
@@ -383,6 +372,9 @@ class Model {
     virtual void set_slot_pages(int32_t /*slot_id*/, std::span<const int32_t> /*page_ids*/) {}
     virtual void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                     std::span<const int32_t> history_tokens) = 0;
+    virtual bool slot_has_modifiers(int32_t /*slot_id*/) const noexcept { return false; }
+    virtual void commit_slot_tokens(int32_t /*slot_id*/,
+                                    std::span<const int32_t> /*tokens*/) {}
     virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
@@ -396,7 +388,7 @@ class Model {
     virtual void unpack_host_kv_pages(std::span<const int32_t> /*page_ids*/,
                                       std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
                                       const std::byte* /*src*/) {}
-    virtual KvResidentRuntimeStats kv_resident_stats() const noexcept { return {}; }
+    virtual KvResidentStats kv_resident_stats() const noexcept { return {}; }
     virtual SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                 const uint32_t* bitmask_host = nullptr,
                                                 int bitmask_stride_words = 0) = 0;
@@ -445,7 +437,7 @@ class Model {
                                       std::span<const int32_t> stop_ids, draft::Drafter& drafter,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
                                       CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                                      const SpecRoundHook* hook = nullptr) = 0;
+                                      SpecRoundSink* sink = nullptr) = 0;
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
 
@@ -456,7 +448,7 @@ class Model {
     virtual void invalidate_graphs() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
-    virtual model::MoeCache* expert_cache() noexcept { return nullptr; }
+    virtual MoeCache* expert_cache() noexcept { return nullptr; }
     virtual void bind_expert_dispatch(bool /*direct*/, bool /*trim_inactive*/ = false) {
         throw std::logic_error("no expert cache");
     }

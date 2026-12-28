@@ -1,8 +1,8 @@
 #include "gguf_writer.h"
 #include "models/common/reclaim.h"
-#include "models/deepseek/vision_layout.h"
-#include "models/muse_glimmer/vision_layout.h"
-#include "models/nemochonk/vision_layout.h"
+#include "models/deepseek/probe.h"
+#include "models/muse_glimmer/probe.h"
+#include "models/nemochonk/probe.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -21,7 +21,7 @@ using namespace seppia;
 namespace ds = models::deepseek;
 namespace mg = models::muse_glimmer;
 namespace nc = models::nemochonk;
-namespace vh = models::vision_host;
+namespace vh = vision;
 
 constexpr auto k_max_bytes = std::numeric_limits<std::size_t>::max();
 constexpr auto k_max_dim = std::numeric_limits<int>::max();
@@ -73,14 +73,14 @@ void test_request_order() {
                     trace.allocate((9 - h) * 131);
                     trace.live -= (9 - h) * 131;
                 }
-                SEPPIA_TEST_EQ(models::measure_vision_request(batch, &encoder),
+                SEPPIA_TEST_EQ(vision::measure_vision_request(batch, &encoder),
                                trace.peak - warm - cached);
             }
         }
     }
     Encoder encoder{};
-    SEPPIA_TEST_EQ(models::measure_vision_request({}, &encoder), 0u);
-    SEPPIA_TEST_EQ(models::measure_vision_request<Encoder>(batch, nullptr), 0u);
+    SEPPIA_TEST_EQ(vision::measure_vision_request({}, &encoder), 0u);
+    SEPPIA_TEST_EQ(vision::measure_vision_request<Encoder>(batch, nullptr), 0u);
 }
 
 constexpr std::size_t aligned(std::size_t n) { return (n + 255) & ~std::size_t{255}; }
@@ -180,7 +180,7 @@ void test_variable_towers() {
                     const auto mlp = aligned(2 * d * inter);
                     const auto final = aligned(2 * hidden * hidden);
                     const auto direct = ds::plan_vision_weights(deep, hidden);
-                    assert_layout(direct, patch, 2 * norm + aligned(6 * d * d) + self +
+                    assert_layout(direct.tower, patch, 2 * norm + aligned(6 * d * d) + self +
                                       aligned(4 * d * inter) + mlp, layers,
                                   norm + aligned(18 * hidden * d) + final + 3 * aligned(2 * hidden));
                     nc::VisionConfig nemo{};
@@ -192,7 +192,7 @@ void test_variable_towers() {
                     for (int merge : {1, 2, 3, 5}) {
                         nemo.spatial_merge = merge;
                         const auto layout = nc::plan_vision_weights(nemo, hidden);
-                        assert_layout(layout, patch + norm, 2 * norm + 4 * self + 3 * mlp, layers,
+                        assert_layout(layout.tower, patch + norm, 2 * norm + 4 * self + 3 * mlp, layers,
                                       norm + aligned(2 * d * d * merge * merge) +
                                           aligned(2 * hidden * d) + final);
                     }
@@ -235,7 +235,7 @@ void test_mixed_muse_layers() {
     const std::size_t epi = 2 * 256 + (128 * 32 + 32 * 32 + 32 * 64) * 2;
     const std::size_t bf16 = 4 * 256 + 6 * 2048;
     const std::size_t q8 = 4 * 256 + 6 * 1024 + 4 * 256;
-    assert_layout(packed.layout, pro, bf16, 2, epi);
+    assert_layout(packed.layout.tower, pro, bf16, 2, epi);
     SEPPIA_TEST_EQ(packed.layout.layers.at(0).layer_bytes, q8);
     SEPPIA_TEST_EQ(packed.layout.layers.at(1).layer_off, pro + bf16);
 }
@@ -268,12 +268,12 @@ void test_invalid_requests() {
         }
     } broken;
     std::array<PromptImage, 2> images{{{k_max_dim - 1, 128, 128, {}}, {0, 1, 1, {}}}};
-    const auto active = models::filter_active_prompt_images(images, {}, k_max_dim - 2, k_max_dim);
+    const auto active = vision::filter_active_prompt_images(images, {}, k_max_dim - 2, k_max_dim);
     SEPPIA_TEST_EQ(active.size(), 1u);
-    SEPPIA_TEST_EQ(models::measure_vision_request(active, &broken), k_max_bytes);
-    SEPPIA_TEST_THROWS((void)models::measure_vision_request(images, &broken), std::overflow_error);
+    SEPPIA_TEST_EQ(vision::measure_vision_request(active, &broken), k_max_bytes);
+    SEPPIA_TEST_THROWS((void)vision::measure_vision_request(images, &broken), std::overflow_error);
     images[1].width_px = 0;
-    SEPPIA_TEST_THROWS((void)models::measure_vision_request(images, &broken), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)vision::measure_vision_request(images, &broken), std::invalid_argument);
 }
 
 struct TestBuffer {

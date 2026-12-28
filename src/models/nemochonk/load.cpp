@@ -24,9 +24,9 @@
 #include "models/common/moe_lora.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/qcache.h"
-#include "models/common/spill/host.h"
+#include "models/common/spill/cpu.h"
 #include "weights/layout.h"
-#include "models/nemochonk/load_host.h"
+#include "models/nemochonk/names.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 #include "nn/linear.h"
@@ -121,36 +121,30 @@ void parallel_for_chunks(int total, int max_threads, Fn&& fn) {
     }
     std::mutex err_mu;
     std::exception_ptr first_err;
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(n_threads - 1));
-    struct JoinGuard {
-        std::vector<std::thread>& threads;
-        ~JoinGuard() noexcept {
-            for (std::thread& th : threads) {
-                if (th.joinable()) th.join();
-            }
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(static_cast<std::size_t>(n_threads - 1));
+        for (int t = 0; t < n_threads - 1; ++t) {
+            const int beg = static_cast<int>((static_cast<int64_t>(total) * t) / n_threads);
+            const int end = static_cast<int>((static_cast<int64_t>(total) * (t + 1)) / n_threads);
+            workers.emplace_back([&, beg, end]() noexcept {
+                try {
+                    fn(beg, end);
+                } catch (...) {
+                    std::lock_guard lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            });
         }
-    } join_guard{workers};
-    for (int t = 0; t < n_threads - 1; ++t) {
-        const int beg = static_cast<int>((static_cast<int64_t>(total) * t) / n_threads);
-        const int end = static_cast<int>((static_cast<int64_t>(total) * (t + 1)) / n_threads);
-        workers.emplace_back([&, beg, end]() noexcept {
-            try {
-                fn(beg, end);
-            } catch (...) {
-                std::lock_guard lk(err_mu);
-                if (!first_err) first_err = std::current_exception();
-            }
-        });
+        try {
+            const int beg =
+                static_cast<int>((static_cast<int64_t>(total) * (n_threads - 1)) / n_threads);
+            fn(beg, total);
+        } catch (...) {
+            std::lock_guard lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
+        }
     }
-    try {
-        const int beg = static_cast<int>((static_cast<int64_t>(total) * (n_threads - 1)) / n_threads);
-        fn(beg, total);
-    } catch (...) {
-        std::lock_guard lk(err_mu);
-        if (!first_err) first_err = std::current_exception();
-    }
-    for (std::thread& th : workers) th.join();
     if (first_err) std::rethrow_exception(first_err);
 }
 
@@ -380,10 +374,11 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     hdr.w2_layout = static_cast<uint32_t>(
         use_w2_col_g32 ? weights::ExpertLayout::mxfp4_col_g32 : weights::ExpertLayout::row_major);
     std::vector<std::filesystem::path> fp_extras = cfg.extra_weights;
-    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
-    if (has_ple_override) fp_extras.push_back(*cfg.ple_path);
+    const bool has_table_override =
+        cfg.host_table_path.has_value() && !cfg.host_table_path->empty();
+    if (has_table_override) fp_extras.push_back(*cfg.host_table_path);
     hdr.fingerprint =
-        hash_mix(weights::qcache::fingerprint(cfg.model_path, fp_extras, has_ple_override),
+        hash_mix(weights::qcache::fingerprint(cfg.model_path, fp_extras, has_table_override),
                  static_cast<uint64_t>(hdr.w2_layout));
     hdr.blocks_hash = bhash;
     hdr.w1_stride_bytes = w1_exp_bytes;
@@ -625,7 +620,7 @@ StackedProjGroup build_stacked_proj_group(
                 const auto& ls = mxfp8_linear_scales[static_cast<std::size_t>(i)];
                 if (!ls.empty()) {
                     const std::size_t swz_bytes =
-                        kernels::dense::mxfp8_swizzled_scale_bytes(w.rows, w.cols);
+                        seppia::kernels::dense::mxfp8_swizzled_scale_bytes(w.rows, w.cols);
                     std::vector<uint8_t> swz_all(swz_bytes);
                     swizzle_mxfp8_scales_host(ls.data(), swz_all.data(), w.rows, w.cols);
                     w.scales = upload_raw_bytes(heap, ls.data(), ls.size(), stream);
@@ -714,7 +709,7 @@ StackedProjGroup build_stacked_proj_group(
                 SEPPIA_CHECK(s_off == lin_all.size(),
                              "nemochonk::build_stacked_proj_group: mxfp8 scale size mismatch");
                 const std::size_t swz_bytes =
-                    kernels::dense::mxfp8_swizzled_scale_bytes(total_run_rows, w0.cols);
+                    seppia::kernels::dense::mxfp8_swizzled_scale_bytes(total_run_rows, w0.cols);
                 std::vector<uint8_t> swz_all(swz_bytes);
                 swizzle_mxfp8_scales_host(lin_all.data(), swz_all.data(), total_run_rows, w0.cols);
                 combined.scales = upload_raw_bytes(heap, lin_all.data(), lin_all.size(), stream);
@@ -736,7 +731,7 @@ StackedProjGroup build_stacked_proj_group(
 bool StackedProjGroup::any_run_uses_q8(int rows) const noexcept {
     if (rows <= 0 || rows > k_max_decode_m) return false;
     for (const weights::Dense& w : runs) {
-        if (kernels::dense::can_prepare_q8_1(w, rows)) return true;
+        if (seppia::kernels::dense::can_prepare_q8_1(w, rows)) return true;
     }
     return false;
 }
@@ -744,7 +739,7 @@ bool StackedProjGroup::any_run_uses_q8(int rows) const noexcept {
 bool StackedProjGroup::any_run_needs_sum(int rows) const noexcept {
     if (rows <= 0 || rows > k_max_decode_m) return false;
     for (const weights::Dense& w : runs) {
-        if (kernels::dense::can_prepare_q8_1(w, rows) && kernels::dense::q8_1_needs_sum(w.format)) {
+        if (seppia::kernels::dense::can_prepare_q8_1(w, rows) && seppia::kernels::dense::q8_1_needs_sum(w.format)) {
             return true;
         }
     }
@@ -755,7 +750,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                                const gpu::Facts& facts, const gpu::Paths& paths,
                                std::span<__nv_bfloat16*> out_slices,
                                int contiguous_prefix_slices,
-                               const kernels::dense::Q8Scratch* q8_in) const {
+                               const seppia::kernels::dense::Q8Scratch* q8_in) const {
     SEPPIA_CHECK(out_slices.size() == slices.size(),
                  "StackedProjGroup::forward: out_slices size mismatch");
     const int rows = x.rows;
@@ -765,9 +760,9 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         auto all_buf = c.alloc<__nv_bfloat16>(1, total_rows);
         for (std::size_t r = 0; r < runs.size(); ++r) {
             nn::Tensor<__nv_bfloat16> dst{all_buf.data + run_global_row_offset[r], 1, runs[r].rows};
-            if (have_q8 && kernels::dense::can_prepare_q8_1(runs[r], 1)) {
+            if (have_q8 && seppia::kernels::dense::can_prepare_q8_1(runs[r], 1)) {
                 if (!c.is_measuring()) {
-                    kernels::dense::gemv_bf16_prepared(x.data, 1, x.cols, runs[r], dst.data, *q8_in,
+                    seppia::kernels::dense::gemv_bf16_prepared(x.data, 1, x.cols, runs[r], dst.data, *q8_in,
                                                        facts, paths, c.stream);
                 }
             } else {
@@ -783,10 +778,10 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
 
     std::vector<nn::Tensor<__nv_bfloat16>> run_outs(runs.size());
     for (std::size_t r = 0; r < runs.size(); ++r) {
-        if (have_q8 && kernels::dense::can_prepare_q8_1(runs[r], rows)) {
+        if (have_q8 && seppia::kernels::dense::can_prepare_q8_1(runs[r], rows)) {
             run_outs[r] = c.alloc<__nv_bfloat16>(rows, runs[r].rows);
             if (!c.is_measuring()) {
-                kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, runs[r], run_outs[r].data,
+                seppia::kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, runs[r], run_outs[r].data,
                                                    *q8_in, facts, paths, c.stream);
             }
         } else {
@@ -854,7 +849,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         } else {
             auto dst = c.alloc<__nv_bfloat16>(rows, sl.rows);
             if (!c.is_measuring()) {
-                kernels_nc::strided_slice_rows_bf16(ro.data, ro.cols, dst.data,
+                kernels::strided_slice_rows_bf16(ro.data, ro.cols, dst.data,
                                                     sl.row_offset_in_run, sl.rows, rows, c.stream);
             }
             out_slices[s] = dst.data;
@@ -993,14 +988,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     checked_mul_bytes(elems, sizeof(uint16_t), "gguf lora bf16");
                 if (!reorder_gdp_updates) {
                     void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
-                    kernels::dense::dequant_rows(q_w, dst, stream);
+                    seppia::kernels::dense::dequant_rows(q_w, dst, stream);
                     cuda::sync_setup(stream);
                     fold_lora_bf16_inplace(canonical, dst, rows, cols);
                     return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
                                           weights::QuantFormat::bf16};
                 }
                 cuda::Arena tmp_bf16(bf16_bytes);
-                kernels::dense::dequant_rows(q_w, tmp_bf16.data(), stream);
+                seppia::kernels::dense::dequant_rows(q_w, tmp_bf16.data(), stream);
                 return finish_reordered_bf16_dev(heap, canonical, tmp_bf16.data(), rows, cols,
                                                  gdp_heads, gdp_head_dim);
             }
@@ -1025,14 +1020,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     checked_mul_bytes(elems, sizeof(uint16_t), "exl3 bf16");
                 if (!reorder_gdp_updates) {
                     void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
-                    kernels::dense::dequant_rows(exl3_w, dst, stream);
+                    seppia::kernels::dense::dequant_rows(exl3_w, dst, stream);
                     cuda::sync_setup(stream);
                     fold_lora_bf16_inplace(canonical, dst, rows, cols);
                     return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
                                           weights::QuantFormat::bf16};
                 }
                 cuda::Arena tmp_bf16(bf16_bytes);
-                kernels::dense::dequant_rows(exl3_w, tmp_bf16.data(), stream);
+                seppia::kernels::dense::dequant_rows(exl3_w, tmp_bf16.data(), stream);
                 return finish_reordered_bf16_dev(heap, canonical, tmp_bf16.data(), rows, cols,
                                                  gdp_heads, gdp_head_dim);
             }
@@ -1087,14 +1082,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                      weights::QuantFormat::mxfp4};
             if (!reorder_gdp_updates) {
                 void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
-                kernels::dense::dequant_rows(src, dst, stream);
+                seppia::kernels::dense::dequant_rows(src, dst, stream);
                 cuda::sync_setup(stream);
                 fold_lora_bf16_inplace(canonical, dst, rows, cols);
                 return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
                                       weights::QuantFormat::bf16};
             }
             void* bf16_dev = raw_dev + packed_aligned;
-            kernels::dense::dequant_rows(src, bf16_dev, stream);
+            seppia::kernels::dense::dequant_rows(src, bf16_dev, stream);
             return finish_reordered_bf16_dev(heap, canonical, bf16_dev, rows, cols, gdp_heads,
                                              gdp_head_dim);
         }
@@ -1334,12 +1329,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             const std::size_t elems =
                                 static_cast<std::size_t>(cur) * static_cast<std::size_t>(m.hidden);
                             std::byte* ds_ptr = split_dev + math::align_up(elems, std::size_t{256});
-                            kernels::dense::split_q8_0(raw_dev, elems / 32, split_dev, ds_ptr,
+                            seppia::kernels::dense::split_q8_0(raw_dev, elems / 32, split_dev, ds_ptr,
                                                        stream);
                             src = weights::Dense{split_dev, ds_ptr, nullptr, nullptr, cur, m.hidden,
                                                  0, weights::QuantFormat::q8_0};
                         }
-                        kernels::dense::dequant_rows(src, bf16_dev, stream);
+                        seppia::kernels::dense::dequant_rows(src, bf16_dev, stream);
                         CUDA_CHECK(cudaMemcpyAsync(
                             dst_host + static_cast<std::size_t>(r0) *
                                            static_cast<std::size_t>(m.hidden) * sizeof(uint16_t),
@@ -2054,13 +2049,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             out_w = loader.raw_upload(ti);
                             return;
                         }
-                        const void* raw_p = model::read_cold_tensor(ti, raw_tmp, uploader);
+                        const void* raw_p = models::read_cold_tensor(ti, raw_tmp, uploader);
                         std::vector<uint8_t> codes(stride * static_cast<std::size_t>(m.experts));
                         std::vector<uint8_t> scales(sc_stride *
                                                     static_cast<std::size_t>(m.experts));
                         weights::reorder_nvfp4_down_experts(raw_p, m.experts, rows, cols,
                                                           codes.data(), scales.data());
-                        model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
+                        models::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
                                            w->heap, uploader, stream, out_w, out_sc);
                     };
                     upload_resident(*up_ti, up_nvfp4, arch.moe_inter_size, arch.moe_latent_dim,
@@ -2089,7 +2084,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             bundle.read_bytes(ti.name, dst_w, ti.bytes);
                             return;
                         }
-                        const void* raw_p = model::read_cold_tensor(ti, raw_tmp, uploader);
+                        const void* raw_p = models::read_cold_tensor(ti, raw_tmp, uploader);
                         weights::reorder_nvfp4_down_experts(raw_p, m.experts, rows, cols,
                                                           reinterpret_cast<uint8_t*>(dst_w),
                                                           reinterpret_cast<uint8_t*>(dst_sc));
@@ -2288,7 +2283,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 auto on_applied = [&](std::string_view key, std::size_t) {
                     lora_applied.insert(std::string(key));
                 };
-                model::load_expert_lora_proj(*lora_stack, down_key, arch.moe_latent_dim,
+                models::load_expert_lora_proj(*lora_stack, down_key, arch.moe_latent_dim,
                                              lw.moe.expert_lora.w2, lw.moe.expert_lora.n_w2,
                                              alloc_dev, stream, &uploader, on_applied,
                                              "nemochonk::load");
@@ -2574,10 +2569,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         });
     w->active_lora_hash = lora::hash_files(k_fnv_offset, cfg.loras);
     std::vector<std::filesystem::path> hash_extras = cfg.extra_weights;
-    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
-    if (has_ple_override) hash_extras.push_back(*cfg.ple_path);
+    const bool has_table_override =
+        cfg.host_table_path.has_value() && !cfg.host_table_path->empty();
+    if (has_table_override) hash_extras.push_back(*cfg.host_table_path);
     w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, hash_extras, h,
-                                         has_ple_override);
+                                         has_table_override);
 
     if (spill_experts && w->spill_moe == nullptr) {
         perf::state().note("moe_cache",

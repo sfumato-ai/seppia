@@ -85,7 +85,7 @@ void test_swa_ring_write_stage_and_commit() {
                                    cudaMemcpyHostToDevice, stream.get()));
         CUDA_CHECK(cudaMemcpyAsync(d_pos.data(), p_pair, sizeof(p_pair), cudaMemcpyHostToDevice,
                                    stream.get()));
-        mg::kernels_mg::swa_ring_write_one(d_k_one.data(), d_v_one.data(), d_k_ring.data(),
+        mg::kernels::swa_ring_write_one(d_k_one.data(), d_v_one.data(), d_k_ring.data(),
                                            d_v_ring.data(), 0,
                                            static_cast<const int64_t*>(d_pos.data()), k_win,
                                            k_kv_heads, k_hd, stream.get());
@@ -111,7 +111,7 @@ void test_swa_ring_write_stage_and_commit() {
     const int64_t p25[2] = {25, 25};
     CUDA_CHECK(cudaMemcpyAsync(d_pos.data(), p25, sizeof(p25), cudaMemcpyHostToDevice, stream.get()));
 
-    mg::kernels_mg::swa_ring_stage_tail_and_new(
+    mg::kernels::swa_ring_stage_tail_and_new(
         d_k_ring.data(), d_v_ring.data(), d_k_new.data(), d_v_new.data(), d_k_stage.data(),
         d_v_stage.data(), 0, static_cast<const int64_t*>(d_pos.data()),
         static_cast<int64_t*>(d_staged_pos.data()), k_m, k_win, k_kv_heads, k_hd, stream.get());
@@ -144,7 +144,7 @@ void test_swa_ring_write_stage_and_commit() {
     tc.path[1] = 2;
     cuda::DeviceBuffer d_tc(sizeof(tc));
     CUDA_CHECK(cudaMemcpyAsync(d_tc.data(), &tc, sizeof(tc), cudaMemcpyHostToDevice, stream.get()));
-    mg::kernels_mg::swa_ring_commit_range(
+    mg::kernels::swa_ring_commit_range(
         d_k_new.data(), d_v_new.data(), d_k_ring.data(), d_v_ring.data(), 25, nullptr, k_m,
         static_cast<const kernels::TreeCommit*>(d_tc.data()), k_win, k_kv_heads, k_hd,
         stream.get());
@@ -261,7 +261,7 @@ void test_apply_edit_bf16() {
     weights::edit::Visit v{};
     v.steer_vec = static_cast<const float*>(d_s.data());
     v.steer_alpha = 2.0f;
-    mg::kernels_mg::apply_edit_bf16(d_x.data(), k_rows, k_hidden, v, stream.get());
+    mg::kernels::apply_edit_bf16(d_x.data(), k_rows, k_hidden, v, stream.get());
 
     std::vector<uint16_t> out(h_x.size());
     CUDA_CHECK(cudaMemcpyAsync(out.data(), d_x.data(), d_x.bytes(), cudaMemcpyDeviceToHost,

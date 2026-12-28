@@ -14,8 +14,6 @@
     "libseppia_kernels_gdn.a:slots.cu.o:recurrent_step_slots_kernel": "test-only legacy wrapper (gdn::recurrent_step_slots)",
     "libseppia_kernels_gdn.a:slots.cu.o:rms_norm_gated_slots_128_kernel": "test-only legacy wrapper (gdn::recurrent_step_fused_norm_gated_slots)",
     "libseppia_model_deepseek.a:dspark.cu.o:remap_expert_indices_kernel": "test-only legacy wrapper (deepseek::dspark::remap_expert_indices)",
-    "libseppia_models_common.a:ops.cu.o:scale_unpad_kernel": "test-only legacy wrapper (hybrid_ops::scale_bf16_unpad)",
-    "libseppia_models_common.a:ops.cu.o:scale_unpad_vec4_multirow_kernel": "test-only legacy wrapper (hybrid_ops::scale_bf16_unpad)",
-    "shared:seppia::models::hybrid_ops::apply_solo_step_args_kernel": "test-only legacy wrapper (hybrid_ops::apply_solo_step_args)"
+    "shared:seppia::kernels::control::apply_solo_step_args_kernel": "test-only legacy wrapper (kernels::control::apply_solo_step_args)"
   }
 }

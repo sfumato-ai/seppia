@@ -6,6 +6,7 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
@@ -31,18 +32,18 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
+constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
-kernels::attn::GqaShape make_gqa_shape(const ModelConfig& m) noexcept {
-    return kernels::attn::GqaShape{
+seppia::kernels::attn::GqaShape make_gqa_shape(const ModelConfig& m) noexcept {
+    return seppia::kernels::attn::GqaShape{
         .q_heads = m.q_heads,
         .kv_heads = m.kv_heads,
         .head_dim = m.head_dim,
     };
 }
 
-kernels_nc::GdpShape make_gdp_shape(const ModelConfig& m, const ArchConfig& arch) noexcept {
-    return kernels_nc::GdpShape{
+kernels::GdpShape make_gdp_shape(const ModelConfig& m, const ArchConfig& arch) noexcept {
+    return kernels::GdpShape{
         .heads = m.gdn_k_heads,
         .qk_dim = m.gdn_head_dim,
         .v_dim = arch.gdp_v_head_dim,
@@ -57,7 +58,7 @@ bool wants_sparse_dsa(int total_ctx_tokens, const ModelConfig& m) noexcept {
     return total_ctx_tokens > m.indexer_budget;
 }
 
-const int32_t* slot0_block_table_of(const State& st, const model::KvSlots& slots) noexcept {
+const int32_t* slot0_block_table_of(const State& st, const models::KvSlots& slots) noexcept {
     if (!st.batch_pool_initialized || slots.dev_block_tables == nullptr ||
         slots.max_pages_per_slot <= 0 || slots.host_slot_pages.empty() ||
         slots.host_slot_pages[0].empty()) {
@@ -66,9 +67,9 @@ const int32_t* slot0_block_table_of(const State& st, const model::KvSlots& slots
     return slots.dev_block_tables;
 }
 
-constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
+constexpr seppia::kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
                                                     const ModelConfig& model) noexcept {
-    return kernels::moe::Shape{
+    return seppia::kernels::moe::Shape{
         .hidden = arch.moe_latent_dim,
         .inter = arch.moe_inter_size,
         .experts = model.experts,
@@ -81,10 +82,10 @@ constexpr kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
 }
 
 bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
-                           const kernels::moe::Shape& mshape) noexcept {
+                           const seppia::kernels::moe::Shape& mshape) noexcept {
     if (!moe_w.cache.active()) return false;
-    const int max_decode_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
-                                         kernels::dense::k_max_batch_decode_m);
+    const int max_decode_rows = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                         seppia::kernels::dense::k_max_batch_decode_m);
     return rows <= max_decode_rows &&
            rows * mshape.top_k <= moe_w.cache.min_occupied_slots + moe_w.cache.fetch_scratch_slots;
 }
@@ -117,12 +118,12 @@ void launch_latent_router_chunked(const __nv_bfloat16* x_bf16, int rows,
                                   int32_t* idx_dst, float* wts_dst, const ModelConfig& model,
                                   const State& st, const gpu::Facts& facts,
                                   const gpu::Paths& paths, Stream stream) {
-    const kernels::dense::Workspace rws{st.router_scratch, st.router_scratch_bytes,
+    const seppia::kernels::dense::Workspace rws{st.router_scratch, st.router_scratch_bytes,
                                         st.router_counters, st.router_counter_bytes};
-    constexpr int k_router_strip = kernels::dense::k_max_batch_decode_m;
+    constexpr int k_router_strip = seppia::kernels::dense::k_max_batch_decode_m;
     for (int off = 0; off < rows; off += k_router_strip) {
         const int slice = std::min(k_router_strip, rows - off);
-        kernels::dense::Router rargs{
+        seppia::kernels::dense::Router rargs{
             .x_bf16 = x_bf16 + static_cast<std::size_t>(off) * static_cast<std::size_t>(model.hidden),
             .m = slice,
             .w_bf16 = router_w,
@@ -136,39 +137,39 @@ void launch_latent_router_chunked(const __nv_bfloat16* x_bf16, int rows,
             .score = model.router_score,
             .routed_scaling_factor = model.routed_scaling_factor,
         };
-        kernels::dense::router(rargs, facts, paths, stream);
+        seppia::kernels::dense::router(rargs, facts, paths, stream);
     }
 }
 
 void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
-                    nn::Tensor<const __nv_bfloat16> x, const kernels::dense::Q8Scratch* x_q8,
+                    nn::Tensor<const __nv_bfloat16> x, const seppia::kernels::dense::Q8Scratch* x_q8,
                     nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
                     const gpu::Paths& paths) {
     const int rows = x.rows;
     const int hidden = w1.rows;
     if (x_q8 != nullptr && x_q8->qs != nullptr && x_q8->ds != nullptr &&
-        rows <= k_max_decode_m && kernels::dense::can_prepare_q8_1(w1, rows)) {
+        rows <= k_max_decode_m && seppia::kernels::dense::can_prepare_q8_1(w1, rows)) {
         auto sc = c.scope();
         auto h = c.alloc<__nv_bfloat16>(rows, hidden);
         if (!c.is_measuring()) {
-            kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, w1, h.data, *x_q8, facts,
+            seppia::kernels::dense::gemv_bf16_prepared(x.data, rows, x.cols, w1, h.data, *x_q8, facts,
                                                paths, c.stream);
         }
-        if ((hidden & 31) == 0 && kernels::dense::can_prepare_q8_1(w2, rows)) {
-            auto q8_ws = c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, hidden));
+        if ((hidden & 31) == 0 && seppia::kernels::dense::can_prepare_q8_1(w2, rows)) {
+            auto q8_ws = c.alloc_ws(seppia::kernels::dense::q8_1_scratch_bytes(rows, hidden));
             if (!c.is_measuring()) {
-                const kernels::dense::Q8Scratch act_q8 =
-                    kernels::dense::bind_q8_1_scratch(q8_ws.data, q8_ws.bytes, rows, hidden);
-                const bool needs_sum = kernels::dense::q8_1_needs_sum(w2.format);
-                kernels::norm::squared_relu_tanh_to_q8_1(h.data, rows, hidden, act_clamp,
+                const seppia::kernels::dense::Q8Scratch act_q8 =
+                    seppia::kernels::dense::bind_q8_1_scratch(q8_ws.data, q8_ws.bytes, rows, hidden);
+                const bool needs_sum = seppia::kernels::dense::q8_1_needs_sum(w2.format);
+                seppia::kernels::norm::squared_relu_tanh_to_q8_1(h.data, rows, hidden, act_clamp,
                                                          act_q8.qs, act_q8.ds, needs_sum, c.stream);
-                kernels::dense::gemv_bf16_prepared(h.data, rows, hidden, w2, out.data, act_q8,
+                seppia::kernels::dense::gemv_bf16_prepared(h.data, rows, hidden, w2, out.data, act_q8,
                                                    facts, paths, c.stream);
             }
             return;
         }
         if (!c.is_measuring()) {
-            kernels::norm::squared_relu_tanh(h.data, h.numel(), act_clamp, c.stream);
+            seppia::kernels::norm::squared_relu_tanh(h.data, h.numel(), act_clamp, c.stream);
         }
         nn::Linear{w2, nullptr, &facts, &paths}.forward(c, h, out);
         return;
@@ -222,13 +223,13 @@ void Model::embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
 
 void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                                      nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill,
-                                     bool defer_gdp, const kernels::SlotInput* slots_dev,
+                                     bool defer_gdp, const seppia::kernels::SlotInput* slots_dev,
                                      int bucket_slots, int slot_id,
-                                     const kernels::dense::Q8Scratch* x_q8,
-                                     const kernels::TreeSpec* tree_spec_dev) {
+                                     const seppia::kernels::dense::Q8Scratch* x_q8,
+                                     const seppia::kernels::TreeSpec* tree_spec_dev) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
-    const kernels_nc::GdpShape gshape = make_gdp_shape(model_, arch);
+    const kernels::GdpShape gshape = make_gdp_shape(model_, arch);
     const int ch = gshape.channels();
     const int out_dim = gshape.out_dim();
     const auto gi = static_cast<std::size_t>(lw.gdp_index);
@@ -246,9 +247,9 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
         auto v_tmp = c.alloc<__nv_bfloat16>(rows, v_all);
         auto v_ord = c.alloc<__nv_bfloat16>(rows, v_all);
         if (!c.is_measuring()) {
-            kernels_nc::strided_slice_rows_bf16(qkv_raw, ch, v_tmp.data, v_col_off, v_all, rows,
+            kernels::strided_slice_rows_bf16(qkv_raw, ch, v_tmp.data, v_col_off, v_all, rows,
                                                 c.stream);
-            kernels_nc::reorder_updates_rows_bf16(v_tmp.data, v_ord.data, rows, gshape.heads,
+            kernels::reorder_updates_rows_bf16(v_tmp.data, v_ord.data, rows, gshape.heads,
                                                   gshape.num_updates, gshape.v_dim, c.stream);
             const std::size_t v_row_bytes = static_cast<std::size_t>(v_all) * sizeof(uint16_t);
             const std::size_t qkv_pitch = static_cast<std::size_t>(ch) * sizeof(uint16_t);
@@ -268,7 +269,7 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
     const bool use_fused_solo =
         !is_prefill && !defer_gdp && rows == 1 && (slots_dev == nullptr || bucket_slots == 1);
     const bool use_wo_q8 = !is_prefill && rows <= k_max_decode_m && (out_dim & 31) == 0 &&
-                           kernels::dense::can_prepare_q8_1(lw.gdp.wo, rows);
+                           seppia::kernels::dense::can_prepare_q8_1(lw.gdp.wo, rows);
 
     nn::Tensor<__nv_bfloat16> qkv_conv{};
     nn::Tensor<__nv_bfloat16> gdp_out{};
@@ -278,16 +279,16 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
     }
     auto gated = c.alloc<__nv_bfloat16>(rows, out_dim);
     const std::size_t wy_ws_bytes =
-        is_prefill ? kernels_nc::gdp_prefill_wy_scratch_bytes(
-                         std::min(rows, kernels_nc::k_wy_strip_tokens), gshape)
+        is_prefill ? kernels::gdp_prefill_wy_scratch_bytes(
+                         std::min(rows, kernels::k_wy_strip_tokens), gshape)
                    : 0u;
     auto wy_ws = wy_ws_bytes > 0 ? c.alloc_ws(wy_ws_bytes) : nn::Workspace{};
     auto wo_q8_ws =
-        use_wo_q8 ? c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, out_dim)) : nn::Workspace{};
-    const kernels::dense::Q8Scratch wo_q8 =
-        use_wo_q8 ? kernels::dense::bind_q8_1_scratch(wo_q8_ws.data, wo_q8_ws.bytes, rows, out_dim)
-                  : kernels::dense::Q8Scratch{};
-    const bool wo_needs_sum = use_wo_q8 && kernels::dense::q8_1_needs_sum(lw.gdp.wo.format);
+        use_wo_q8 ? c.alloc_ws(seppia::kernels::dense::q8_1_scratch_bytes(rows, out_dim)) : nn::Workspace{};
+    const seppia::kernels::dense::Q8Scratch wo_q8 =
+        use_wo_q8 ? seppia::kernels::dense::bind_q8_1_scratch(wo_q8_ws.data, wo_q8_ws.bytes, rows, out_dim)
+                  : seppia::kernels::dense::Q8Scratch{};
+    const bool wo_needs_sum = use_wo_q8 && seppia::kernels::dense::q8_1_needs_sum(lw.gdp.wo.format);
 
     if (!c.is_measuring()) {
         const int64_t conv_off = static_cast<int64_t>(slot_id) * state_->gdp_conv_slot_stride;
@@ -296,19 +297,19 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
         if (is_prefill) {
             float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
-            kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data, rows,
+            seppia::kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data, rows,
                                       ch, gshape.conv_k, c.stream);
-            kernels_nc::gdp_prefill_wy(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+            kernels::gdp_prefill_wy(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                        rstate, gdp_out.data, rows, gshape, wy_ws.data, wy_ws.bytes,
                                        c.stream);
-            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
                                              gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream);
         } else if (use_fused_solo) {
             float* const cstate =
                 slots_dev != nullptr ? state_->gdp_conv[gi] : (state_->gdp_conv[gi] + conv_off);
             float* const rstate =
                 slots_dev != nullptr ? state_->gdp_rec[gi] : (state_->gdp_rec[gi] + rec_off);
-            const kernels_nc::GdpFusedDecodeArgs fused{
+            const kernels::GdpFusedDecodeArgs fused{
                 .z_bf16 = z,
                 .o_norm = lw.gdp.o_norm,
                 .conv_w = lw.gdp.conv_w,
@@ -321,12 +322,12 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 .q8_needs_sum = wo_needs_sum,
                 .enable_pdl = enable_pdl,
             };
-            kernels_nc::gdp_decode(qkv_raw, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
+            kernels::gdp_decode(qkv_raw, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
                                    gated.data, 1, gshape, true, nullptr, c.stream, &fused);
         } else if (slots_dev != nullptr) {
             if (defer_gdp) {
                 __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
-                kernels::gdn::conv1d_silu_deferred_slots(
+                seppia::kernels::gdn::conv1d_silu_deferred_slots(
                     qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi], state_->gdp_conv_slot_stride,
                     qkv_conv.data, cin_st, slots_dev, bucket_slots, ch, gshape.conv_k, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(
@@ -340,30 +341,30 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                         static_cast<std::size_t>(gshape.num_updates * gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
-                kernels_nc::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                kernels::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                              state_->gdp_rec[gi], state_->gdp_rec_slot_stride,
                                              slots_dev, bucket_slots, gdp_out.data, gshape, false,
                                              c.stream, enable_pdl);
             } else {
-                kernels::gdn::conv1d_silu_slots(qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi],
+                seppia::kernels::gdn::conv1d_silu_slots(qkv_raw, ch, lw.gdp.conv_w, state_->gdp_conv[gi],
                                                 state_->gdp_conv_slot_stride, qkv_conv.data,
                                                 slots_dev, bucket_slots, ch, gshape.conv_k,
                                                 c.stream);
-                kernels_nc::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                kernels::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                              state_->gdp_rec[gi], state_->gdp_rec_slot_stride,
                                              slots_dev, bucket_slots, gdp_out.data, gshape, true,
                                              c.stream, enable_pdl);
             }
-            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
                                              gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
                                              wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
         } else {
             float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
-            const kernels_nc::GdpFusedDecodeArgs pdl_only{.enable_pdl = enable_pdl};
+            const kernels::GdpFusedDecodeArgs pdl_only{.enable_pdl = enable_pdl};
             if (defer_gdp) {
                 __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
-                kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate,
+                seppia::kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate,
                                                    qkv_conv.data, cin_st, rows, ch, gshape.conv_k,
                                                    tree_spec_dev, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(
@@ -381,17 +382,17 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     tree_spec_dev != nullptr
                         ? reinterpret_cast<const uint8_t*>(tree_spec_dev->parent)
                         : nullptr;
-                kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                kernels::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                        rstate, gdp_out.data, rows, gshape, false, tree_parent_dev,
                                        c.stream, &pdl_only);
             } else {
-                kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data,
+                seppia::kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data,
                                           rows, ch, gshape.conv_k, c.stream);
-                kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
+                kernels::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                        rstate, gdp_out.data, rows, gshape, true, nullptr, c.stream,
                                        &pdl_only);
             }
-            kernels_nc::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
                                              gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
                                              wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
         }
@@ -399,7 +400,7 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 
     if (use_wo_q8) {
         if (!c.is_measuring()) {
-            kernels::dense::gemv_bf16_prepared(gated.data, rows, out_dim, lw.gdp.wo, out.data,
+            seppia::kernels::dense::gemv_bf16_prepared(gated.data, rows, out_dim, lw.gdp.wo, out.data,
                                                wo_q8, facts(), paths(), c.stream);
         }
         return;
@@ -411,13 +412,13 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                           nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                           bool is_prefill, bool sparse_dsa, const int32_t* block_table,
-                          int max_pages, const kernels::SlotInput* slots_dev, int bucket_slots,
-                          int slot_id, const kernels::dense::Q8Scratch* x_q8,
-                          const kernels::TreeSpec* tree_spec_dev) {
+                          int max_pages, const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
+                          int slot_id, const seppia::kernels::dense::Q8Scratch* x_q8,
+                          const seppia::kernels::TreeSpec* tree_spec_dev) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const auto fi = static_cast<std::size_t>(lw.dsa_index);
-    const kernels::attn::GqaShape gshape = make_gqa_shape(model_);
+    const seppia::kernels::attn::GqaShape gshape = make_gqa_shape(model_);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(model_.head_dim));
     const float idx_score_scale =
         1.0f / std::sqrt(static_cast<float>(model_.indexer_head_dim) *
@@ -457,7 +458,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 
     if (!c.is_measuring()) {
         if (slots_dev != nullptr) {
-            kernels::attn::GqaPackKvSlots pk{
+            seppia::kernels::attn::GqaPackKvSlots pk{
                 .format = kv_.format,
                 .k = k,
                 .v = v,
@@ -483,9 +484,9 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             if (kv_.resident.is_active()) {
                 kv_.resident.fill_pack_fields(static_cast<int>(fi), pk);
             }
-            kernels::attn::gqa_pack_kv_slots(pk, c.stream);
+            seppia::kernels::attn::gqa_pack_kv_slots(pk, c.stream);
 
-            kernels::attn::QsaIndexAppendSlots ap{};
+            seppia::kernels::attn::QsaIndexAppendSlots ap{};
             ap.layers = 1;
             ap.k_raw[0] = k_idx_raw;
             ap.k_norm_weight[0] = lw.dsa.idx_k_norm_w;
@@ -503,16 +504,16 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             ap.rope_theta = model_.rope_theta;
             ap.head_dim = model_.indexer_head_dim;
             ap.compress_ratio = model_.indexer_compress_ratio;
-            kernels::attn::qsa_index_append_slots(ap, c.stream);
+            seppia::kernels::attn::qsa_index_append_slots(ap, c.stream);
         } else if (block_table != nullptr &&
                    (is_prefill || (kv_.resident.is_active() && pos_dev == nullptr))) {
-            if (kv_.resident.is_active() && rows > kernels::attn::k_kv_page_tokens) {
+            if (kv_.resident.is_active() && rows > seppia::kernels::attn::k_kv_page_tokens) {
                 kv_.resident.prefill_pack_and_d2h(
                     static_cast<int>(fi), kv_.format, gshape, k, v, rows, pos0, block_table,
                     slots_.host_slot_pages[static_cast<std::size_t>(slot_id)], kv_.k_ptrs[fi],
                     kv_.v_ptrs[fi], kv_.aux_ptrs[fi], c.stream);
             } else {
-                kernels::attn::GqaPackKvPaged pk{
+                seppia::kernels::attn::GqaPackKvPaged pk{
                     .format = kv_.format,
                     .k = k,
                     .v = v,
@@ -535,10 +536,10 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 if (kv_.resident.is_active()) {
                     kv_.resident.fill_pack_fields(static_cast<int>(fi), pk);
                 }
-                kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+                seppia::kernels::attn::gqa_pack_kv_paged(pk, c.stream);
             }
 
-            kernels::attn::QsaIndexAppendPaged ap{
+            seppia::kernels::attn::QsaIndexAppendPaged ap{
                 .k_raw = k_idx_raw,
                 .k_norm_weight = lw.dsa.idx_k_norm_w,
                 .norm_eps = arch.indexer_norm_eps,
@@ -555,9 +556,9 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 .save_tail = false,
                 .k_norm_bias = lw.dsa.idx_k_norm_b,
             };
-            kernels::attn::qsa_index_append_paged(ap, c.stream);
+            seppia::kernels::attn::qsa_index_append_paged(ap, c.stream);
         } else {
-            kernels::attn::GqaPackKv pk{
+            seppia::kernels::attn::GqaPackKv pk{
                 .format = kv_.format,
                 .k = k,
                 .v = v,
@@ -575,7 +576,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 .max_pages = max_pages,
                 .shape = gshape,
             };
-            kernels::attn::QsaIndexAppend ap{
+            seppia::kernels::attn::QsaIndexAppend ap{
                 .k_raw = k_idx_raw,
                 .k_norm_weight = lw.dsa.idx_k_norm_w,
                 .norm_eps = arch.indexer_norm_eps,
@@ -593,7 +594,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 .max_pages = max_pages,
                 .k_norm_bias = lw.dsa.idx_k_norm_b,
             };
-            kernels::attn::gqa_pack_and_index_append(pk, ap, c.stream);
+            seppia::kernels::attn::gqa_pack_and_index_append(pk, ap, c.stream);
         }
     }
 
@@ -617,10 +618,10 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 
         if (slots_dev != nullptr) {
             const std::size_t sbytes =
-                kernels::attn::qsa_index_select_slots_scratch_bytes(rows, max_blocks);
+                seppia::kernels::attn::qsa_index_select_slots_scratch_bytes(rows, max_blocks);
             auto sel_ws = c.alloc_ws(sbytes);
             if (!c.is_measuring()) {
-                kernels::attn::QsaIndexSelectSlots sa{
+                seppia::kernels::attn::QsaIndexSelectSlots sa{
                     .q_idx = q_idx.data,
                     .k_pool_fp8 = idx_pool_fi,
                     .block_tables = slots_.dev_block_tables,
@@ -642,18 +643,18 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     .q_weights_bf16 = reinterpret_cast<const uint16_t*>(q_weights),
                     .score_scale = idx_score_scale,
                 };
-                kernels::attn::qsa_index_select_slots(sa, c.stream);
+                seppia::kernels::attn::qsa_index_select_slots(sa, c.stream);
             }
         } else if (is_prefill) {
             const int sub = std::min(rows, k_dsa_select_subchunk);
             const std::size_t sbytes =
-                kernels::attn::qsa_index_select_scratch_bytes(sub, max_blocks);
+                seppia::kernels::attn::qsa_index_select_scratch_bytes(sub, max_blocks);
             auto sel_ws = c.alloc_ws(sbytes);
             if (!c.is_measuring()) {
                 const int q_idx_stride = model_.indexer_q_heads * model_.indexer_head_dim;
                 for (int off = 0; off < rows; off += sub) {
                     const int cur = std::min(sub, rows - off);
-                    kernels::attn::QsaIndexSelect sa{
+                    seppia::kernels::attn::QsaIndexSelect sa{
                         .q_idx = q_idx.data + static_cast<std::size_t>(off) * q_idx_stride,
                         .k_pool_fp8 = idx_pool_fi,
                         .m = cur,
@@ -677,15 +678,15 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                             q_weights + static_cast<std::size_t>(off) * model_.indexer_q_heads),
                         .score_scale = idx_score_scale,
                     };
-                    kernels::attn::qsa_index_select(sa, c.stream);
+                    seppia::kernels::attn::qsa_index_select(sa, c.stream);
                 }
             }
         } else {
             const std::size_t sbytes =
-                kernels::attn::qsa_index_select_scratch_bytes(rows, max_blocks);
+                seppia::kernels::attn::qsa_index_select_scratch_bytes(rows, max_blocks);
             auto sel_ws = c.alloc_ws(sbytes);
             if (!c.is_measuring()) {
-                kernels::attn::QsaIndexSelect sa{
+                seppia::kernels::attn::QsaIndexSelect sa{
                     .q_idx = q_idx.data,
                     .k_pool_fp8 = idx_pool_fi,
                     .m = rows,
@@ -707,7 +708,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     .q_weights_bf16 = reinterpret_cast<const uint16_t*>(q_weights),
                     .score_scale = idx_score_scale,
                 };
-                kernels::attn::qsa_index_select(sa, c.stream);
+                seppia::kernels::attn::qsa_index_select(sa, c.stream);
             }
         }
     }
@@ -716,14 +717,14 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
     if (is_prefill) {
         const int kv_len = pos0 + rows;
         const std::size_t ws_b =
-            kernels::attn::gqa_prefill_scratch_bytes(kv_.format, kv_len, gshape);
+            seppia::kernels::attn::gqa_prefill_scratch_bytes(kv_.format, kv_len, gshape);
         auto pf_ws = c.alloc_ws(ws_b);
         if (c.is_measuring()) {
             if (kv_.resident.is_active()) {
                 kv_.resident.measure_prefill_stage(static_cast<int>(fi), c);
             }
         } else {
-            const kernels::attn::GqaPrefill pf{
+            const seppia::kernels::attn::GqaPrefill pf{
                 .q = q,
                 .format = kv_.format,
                 .k_cache = kv_.k_ptrs[fi],
@@ -756,11 +757,11 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 kv_.resident.run_prefill(static_cast<int>(fi), pf, kv_.k_ptrs[fi], kv_.v_ptrs[fi],
                                          kv_.aux_ptrs[fi], c);
             } else {
-                kernels::attn::gqa_prefill(pf, c.stream);
+                seppia::kernels::attn::gqa_prefill(pf, c.stream);
             }
         }
     } else if (slots_dev != nullptr) {
-        const std::size_t ws_b = kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape);
+        const std::size_t ws_b = seppia::kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape);
         auto dec_ws = c.alloc_ws(ws_b);
         if (!c.is_measuring()) {
             if (kv_.resident.is_active()) {
@@ -769,7 +770,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     slots_.max_pages_per_slot, selected_blocks_ptr, top_blocks, false,
                     kv_.k_ptrs[fi], kv_.v_ptrs[fi], kv_.aux_ptrs[fi], c.stream);
             }
-            kernels::attn::GqaDecodePaged dec{
+            seppia::kernels::attn::GqaDecodePaged dec{
                 .q = q,
                 .format = kv_.format,
                 .k_cache = kv_.k_ptrs[fi],
@@ -803,13 +804,13 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                                                       : nullptr,
                 .res_table_pages = kv_.resident.is_active() ? kv_.resident.max_pages() : 0,
             };
-            (void)kernels::attn::gqa_decode_paged(dec, c.stream);
+            (void)seppia::kernels::attn::gqa_decode_paged(dec, c.stream);
         }
     } else {
-        const std::size_t ws_b = kernels::attn::gqa_decode_scratch_bytes(rows, gshape);
+        const std::size_t ws_b = seppia::kernels::attn::gqa_decode_scratch_bytes(rows, gshape);
         auto dec_ws = c.alloc_ws(ws_b);
         if (!c.is_measuring()) {
-            kernels::attn::GqaDecode dec{
+            seppia::kernels::attn::GqaDecode dec{
                 .q = q,
                 .m = rows,
                 .format = kv_.format,
@@ -845,7 +846,7 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     static_cast<int>(fi), pos0, rows, block_table, max_pages, selected_blocks_ptr,
                     top_blocks, false, kv_.k_ptrs[fi], kv_.v_ptrs[fi], kv_.aux_ptrs[fi], c.stream);
             }
-            (void)kernels::attn::gqa_decode(dec, c.stream);
+            (void)seppia::kernels::attn::gqa_decode(dec, c.stream);
         }
     }
 
@@ -860,9 +861,9 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
     const ArchConfig& arch = weights_->arch;
     const bool enable_pdl = (paths().pdl);
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
-    const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
-    const int max_resident = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
-                                      kernels::dense::k_max_batch_decode_m);
+    const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+    const int max_resident = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                      seppia::kernels::dense::k_max_batch_decode_m);
     const bool overlap_spill = use_spill_moe && rows <= k_spill_max_decode_rows;
     const bool overlap_resident =
         !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
@@ -898,7 +899,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
         }
         if (state_->shared_stream_.get() != nullptr) {
             out.lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
-            const kernels::moe::Workspace mws{
+            const seppia::kernels::moe::Workspace mws{
                 state_->moe_scratch, state_->moe_scratch_bytes,
                 state_->moe_counters, state_->moe_counter_bytes};
             nn::MoE moe{
@@ -908,7 +909,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
                 .facts = &facts(),
                 .paths = &paths(),
                 .shape = mshape,
-                .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+                .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
                 .lora = nullptr,
                 .router_score = model_.router_score,
                 .routed_scaling_factor = model_.routed_scaling_factor,
@@ -917,8 +918,14 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
             const int32_t* const idx_side =
                 overlap_spill ? out.idx_remap.data : out.idx_raw.data;
             nn::Ctx side_m = nn::Ctx::measure();
-            moe.decode_chunked(side_m, out.x_lat, idx_side, out.wts.data, out.lat_out_f32.data,
-                               mws);
+            moe.decode_chunked(side_m,
+                               nn::MoeDecodeArgs{
+                                   .x = out.x_lat,
+                                   .idx = idx_side,
+                                   .wts = out.wts.data,
+                                   .out_f32 = out.lat_out_f32.data,
+                                   .ws = mws,
+                               });
             auto side_ws = c.alloc_ws(side_m.peak_bytes);
             if (!c.is_measuring()) {
                 CUDA_CHECK(cudaEventRecord(state_->ev_shared_start_.get(),
@@ -929,8 +936,14 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
                 nn::Ctx c_side = nn::Ctx::over(
                     side_ws.data, side_ws.bytes,
                     static_cast<cudaStream_t>(state_->shared_stream_.get()), {}, c.q8_ws);
-                moe.decode_chunked(c_side, out.x_lat, idx_side, out.wts.data, out.lat_out_f32.data,
-                                   mws);
+                moe.decode_chunked(c_side,
+                                   nn::MoeDecodeArgs{
+                                       .x = out.x_lat,
+                                       .idx = idx_side,
+                                       .wts = out.wts.data,
+                                       .out_f32 = out.lat_out_f32.data,
+                                       .ws = mws,
+                                   });
                 CUDA_CHECK(cudaEventRecord(
                     state_->ev_shared_done_.get(),
                     static_cast<cudaStream_t>(state_->shared_stream_.get())));
@@ -942,13 +955,13 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
 
     if (!c.is_measuring()) {
         launch_router(out.idx_raw.data, out.wts.data);
-        kernels::moe::cache::remap(moe_w.cache, out.idx_raw.data, rows * model_.top_k,
+        seppia::kernels::moe::cache::remap(moe_w.cache, out.idx_raw.data, rows * model_.top_k,
                                    out.idx_remap.data, static_cast<cudaStream_t>(c.stream));
         CUDA_CHECK(
             cudaEventRecord(state_->ev_pre_moe_ready_.get(), static_cast<cudaStream_t>(c.stream)));
         CUDA_CHECK(cudaStreamWaitEvent(static_cast<cudaStream_t>(state_->prefetch_stream_.get()),
                                        state_->ev_pre_moe_ready_.get(), 0));
-        kernels::moe::cache::fill(moe_w.cache, facts().sms,
+        seppia::kernels::moe::cache::fill(moe_w.cache, facts().sms,
                                   static_cast<cudaStream_t>(state_->prefetch_stream_.get()), false);
         CUDA_CHECK(cudaEventRecord(state_->ev_prefetch_done_.get(),
                                    static_cast<cudaStream_t>(state_->prefetch_stream_.get())));
@@ -960,7 +973,7 @@ void Model::run_latent_moe_exec(
     nn::Ctx& c, const LatentMoeWeights& moe_w, nn::Tensor<const __nv_bfloat16> x_shared,
     nn::Tensor<const __nv_bfloat16> x_routed, nn::Tensor<__nv_bfloat16> shared_out,
     nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill, LatentMoeFork* pre,
-    const kernels::dense::Q8Scratch* x_shared_q8, const void* next_dense_weight,
+    const seppia::kernels::dense::Q8Scratch* x_shared_q8, const void* next_dense_weight,
     std::size_t next_dense_bytes) {
     auto sc = c.scope();
     const int32_t* const pre_idx_remapped =
@@ -1019,10 +1032,10 @@ void Model::run_latent_moe_exec(
         }
     }
 
-    const kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+    const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
 
-    const int max_resident_rows = std::max(kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
-                                           kernels::dense::k_max_batch_decode_m);
+    const int max_resident_rows = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
+                                           seppia::kernels::dense::k_max_batch_decode_m);
     const bool cached_dec =
         !is_prefill && !use_spill_moe && can_use_cached_decode(moe_w, rows, mshape);
     const int cache_wave_rows =
@@ -1072,7 +1085,7 @@ void Model::run_latent_moe_exec(
 
     ensure_x_lat();
 
-    const kernels::moe::Workspace mws{
+    const seppia::kernels::moe::Workspace mws{
         state_->moe_scratch, state_->moe_scratch_bytes,
         state_->moe_counters, state_->moe_counter_bytes};
 
@@ -1083,7 +1096,7 @@ void Model::run_latent_moe_exec(
         .facts = &facts(),
         .paths = &paths(),
         .shape = mshape,
-        .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+        .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
         .lora = moe_w.expert_lora.empty() ? nullptr : &moe_w.expert_lora,
         .router_score = model_.router_score,
         .routed_scaling_factor = model_.routed_scaling_factor,
@@ -1121,10 +1134,10 @@ void Model::run_latent_moe_exec(
                                                  moe_w.router_bias, idx.data, wts.data, model_,
                                                  *state_, facts(), paths(), c.stream);
                     if (cached_dec) {
-                        kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
+                        seppia::kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
                                                    idx_remap.data,
                                                    static_cast<cudaStream_t>(c.stream));
-                        kernels::moe::cache::fill(moe_w.cache, facts().sms,
+                        seppia::kernels::moe::cache::fill(moe_w.cache, facts().sms,
                                                   static_cast<cudaStream_t>(c.stream), false);
                     }
                 }
@@ -1139,7 +1152,7 @@ void Model::run_latent_moe_exec(
                 if (c.is_measuring()) {
                     const nn::Tensor<const __nv_bfloat16> x_lat_wave{
                         nullptr, k_spill_max_decode_rows, arch.moe_latent_dim};
-                    moe.decode_chunked(c, x_lat_wave, nullptr, nullptr, nullptr, mws);
+                    moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x_lat_wave, .ws = mws});
                 } else {
                     const auto* x_lat_u16 = reinterpret_cast<const uint16_t*>(x_lat_view.data);
                     for (int row0 = 0; row0 < rows; row0 += k_spill_max_decode_rows) {
@@ -1154,9 +1167,14 @@ void Model::run_latent_moe_exec(
                             enable_pdl, row0 == 0);
                         const nn::Tensor<const __nv_bfloat16> x_lat_wave{
                             x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
-                        moe.decode_chunked(c, x_lat_wave, inline_spill_remap.data + k_off,
-                                           inline_spill_wts.data + k_off, lat_out_f32_ptr + lat_off,
-                                           mws);
+                        moe.decode_chunked(c,
+                                           nn::MoeDecodeArgs{
+                                               .x = x_lat_wave,
+                                               .idx = inline_spill_remap.data + k_off,
+                                               .wts = inline_spill_wts.data + k_off,
+                                               .out_f32 = lat_out_f32_ptr + lat_off,
+                                               .ws = mws,
+                                           });
                         const bool is_last_wave = (row0 + wave >= rows);
                         weights_->spill_moe->record_layer_merge(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,
@@ -1170,7 +1188,7 @@ void Model::run_latent_moe_exec(
                 if (c.is_measuring()) {
                     const nn::Tensor<const __nv_bfloat16> x_lat_wave{
                         nullptr, std::min(rows, cache_wave_rows), arch.moe_latent_dim};
-                    moe.decode_chunked(c, x_lat_wave, nullptr, nullptr, nullptr, mws);
+                    moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x_lat_wave, .ws = mws});
                 } else {
                     for (int row0 = 0; row0 < rows; row0 += cache_wave_rows) {
                         const int wave = std::min(cache_wave_rows, rows - row0);
@@ -1178,20 +1196,32 @@ void Model::run_latent_moe_exec(
                                                     static_cast<std::size_t>(arch.moe_latent_dim);
                         const std::size_t k_off =
                             static_cast<std::size_t>(row0) * static_cast<std::size_t>(model_.top_k);
-                        kernels::moe::cache::remap(moe_w.cache, raw_idx_for_merge + k_off,
+                        seppia::kernels::moe::cache::remap(moe_w.cache, raw_idx_for_merge + k_off,
                                                    wave * model_.top_k, cached_wave_remap + k_off,
                                                    static_cast<cudaStream_t>(c.stream));
-                        kernels::moe::cache::fill(moe_w.cache, facts().sms,
+                        seppia::kernels::moe::cache::fill(moe_w.cache, facts().sms,
                                                   static_cast<cudaStream_t>(c.stream), false);
                         const nn::Tensor<const __nv_bfloat16> x_lat_wave{
                             x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
-                        moe.decode_chunked(c, x_lat_wave, cached_wave_remap + k_off,
-                                           wts_for_decode + k_off, lat_out_f32_ptr + lat_off, mws);
+                        moe.decode_chunked(c,
+                                           nn::MoeDecodeArgs{
+                                               .x = x_lat_wave,
+                                               .idx = cached_wave_remap + k_off,
+                                               .wts = wts_for_decode + k_off,
+                                               .out_f32 = lat_out_f32_ptr + lat_off,
+                                               .ws = mws,
+                                           });
                     }
                 }
             } else {
-                moe.decode_chunked(c, x_lat_view, idx_for_decode, wts_for_decode, lat_out_f32_ptr,
-                                   mws);
+                moe.decode_chunked(c,
+                                   nn::MoeDecodeArgs{
+                                       .x = x_lat_view,
+                                       .idx = idx_for_decode,
+                                       .wts = wts_for_decode,
+                                       .out_f32 = lat_out_f32_ptr,
+                                       .ws = mws,
+                                   });
             }
         }
         if (use_spill_moe && !spill_wave_decode && !c.is_measuring()) {
@@ -1200,7 +1230,7 @@ void Model::run_latent_moe_exec(
                 next_dense_weight, next_dense_bytes, c.stream, enable_pdl);
         }
         if (!c.is_measuring()) {
-            kernels::norm::rms_norm(lat_out_f32_ptr, moe_w.routed_norm, rows, arch.moe_latent_dim,
+            seppia::kernels::norm::rms_norm(lat_out_f32_ptr, moe_w.routed_norm, rows, arch.moe_latent_dim,
                                     model_.rms_norm_eps, lat_norm.data,
                                     static_cast<cudaStream_t>(c.stream));
         }
@@ -1209,16 +1239,16 @@ void Model::run_latent_moe_exec(
         auto router_logits = c.alloc<float>(rows, model_.experts);
         {
             auto bsc = c.scope();
-            auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+            auto blas_ws = c.alloc_ws(seppia::kernels::blas::k_default_workspace_bytes);
             if (!c.is_measuring()) {
-                kernels::blas::bf16_gemm(x_routed.data, model_.hidden, moe_w.router_w,
+                seppia::kernels::blas::bf16_gemm(x_routed.data, model_.hidden, moe_w.router_w,
                                          model_.hidden, router_logits.data, model_.experts, true,
                                          rows, model_.experts, model_.hidden, blas_ws.data,
                                          blas_ws.bytes, c.stream, paths().prefill_gemm,
                                          facts().sms);
             }
         }
-        const kernels::moe::cache::Table* cache_ptr =
+        const seppia::kernels::moe::cache::Table* cache_ptr =
             (!use_spill_moe && moe_w.cache.active()) ? &moe_w.cache : nullptr;
         nn::Tensor<int32_t> spill_top_idx{};
         weights::PrefillMissStage spill_stage{};
@@ -1231,9 +1261,17 @@ void Model::run_latent_moe_exec(
                 spill_stage_ptr = &spill_stage;
             }
         }
-        moe.prefill(c, x_lat_view, router_logits.data, lat_out_bf16, mws, cache_ptr,
-                    model_.router_score, nullptr, spill_stage_ptr,
-                    use_spill_moe ? spill_top_idx.data : nullptr);
+        moe.prefill(c,
+                    nn::MoePrefillArgs{
+                        .x = x_lat_view,
+                        .router_logits = router_logits.data,
+                        .out = lat_out_bf16,
+                        .ws = mws,
+                        .cache = cache_ptr,
+                        .score = model_.router_score,
+                        .prefill_miss_stage = spill_stage_ptr,
+                        .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr,
+                    });
         if (use_spill_moe && !c.is_measuring() && state_->active_spill_prefill != nullptr) {
             state_->active_spill_prefill->record_pe128(moe_w.spill_index, rows, spill_top_idx.data,
                                                        c.stream);
@@ -1251,10 +1289,10 @@ void Model::emit_transformer_block(
     nn::Tensor<__nv_bfloat16> x_moe_pre, nn::Tensor<__nv_bfloat16> ffn_out,
     nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0, const int64_t* pos_dev,
     bool is_prefill, bool defer_gdp, bool sparse_dsa, const int32_t* block_table, int max_pages,
-    const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id, bool pre_loaded_x,
-    const kernels::dense::Q8Scratch* x_q8_buf, const LayerWeights* next_lw,
+    const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int slot_id, bool pre_loaded_x,
+    const seppia::kernels::dense::Q8Scratch* x_q8_buf, const LayerWeights* next_lw,
     nn::Tensor<__nv_bfloat16> final_y_out, __nv_bfloat16* taps_out,
-    const kernels::TreeSpec* tree_spec_dev) {
+    const seppia::kernels::TreeSpec* tree_spec_dev) {
     auto bsc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const int dim = model_.hidden;
@@ -1268,7 +1306,7 @@ void Model::emit_transformer_block(
                                 !is_prefill && in_proj.any_run_uses_q8(rows));
 
     if (!pre_loaded_x && !c.is_measuring()) {
-        kernels_nc::WideResOutSpec o0{
+        kernels::WideResOutSpec o0{
             .read_w3 = lw.hc_attn.read,
             .norm_w = lw.attn_norm,
             .out_bf16 = x_mixer.data,
@@ -1277,16 +1315,16 @@ void Model::emit_transformer_block(
             .q8_needs_sum = mixer_uses_q8 && in_proj.any_run_needs_sum(rows),
         };
         if (pre_moe_shortcut) {
-            kernels_nc::WideResOutSpec o1{
+            kernels::WideResOutSpec o1{
                 .read_w3 = lw.hc_moe_read,
                 .norm_w = lw.ffn_pre_exp_norm,
                 .out_bf16 = x_moe_pre.data,
             };
-            kernels_nc::wide_res_read_norm_dual(streams.data, o0, o1, rows, dim,
+            kernels::wide_res_read_norm_dual(streams.data, o0, o1, rows, dim,
                                                 model_.rms_norm_eps, c.stream, enable_pdl,
                                                 use_clusters);
         } else {
-            kernels_nc::wide_res_read_norm(streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, rows,
+            kernels::wide_res_read_norm(streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, rows,
                                            dim, model_.rms_norm_eps, c.stream, o0.q8_qs, o0.q8_ds,
                                            o0.q8_needs_sum, enable_pdl, use_clusters);
         }
@@ -1299,7 +1337,7 @@ void Model::emit_transformer_block(
 
     {
         auto mixer_sc = c.scope();
-        const kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
+        const seppia::kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
         if (lw.mixer == MixerKind::gdp) {
             run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
                           bucket_slots, slot_id, mixer_q8, tree_spec_dev);
@@ -1326,7 +1364,7 @@ void Model::emit_transformer_block(
             const StackedProjGroup& next_in = mixer_in_proj_of(*next_lw);
             const bool next_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr &&
                                   !is_prefill && next_in.any_run_uses_q8(rows));
-            const kernels_nc::WideResOutSpec o0{
+            const kernels::WideResOutSpec o0{
                 .read_w3 = next_lw->hc_attn.read,
                 .norm_w = next_lw->attn_norm,
                 .out_bf16 = x_mixer.data,
@@ -1337,31 +1375,31 @@ void Model::emit_transformer_block(
                 .tap_stride_elems = tap_stride,
             };
             const bool next_shortcut = (next_lw->ffn == FfnKind::moe && arch.shortcut_moe_pos1);
-            kernels_nc::WideResOutSpec o1{
+            kernels::WideResOutSpec o1{
                 .read_w3 = next_lw->hc_moe_read,
                 .norm_w = next_lw->ffn_pre_exp_norm,
                 .out_bf16 = x_moe_pre.data,
             };
-            kernels_nc::wide_res_write_mix_read_norm(
+            kernels::wide_res_write_mix_read_norm(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
                 steer_f32, o0, next_shortcut ? &o1 : nullptr, rows, dim, model_.rms_norm_eps,
                 c.stream, enable_pdl, use_clusters);
         } else if (final_y_out.data != nullptr) {
-            const kernels_nc::WideResOutSpec o0{
+            const kernels::WideResOutSpec o0{
                 .read_w3 = weights_->hc_head_read,
                 .norm_w = weights_->output_norm,
                 .out_bf16 = final_y_out.data,
                 .tap_bf16 = tap_ptr,
                 .tap_stride_elems = tap_stride,
             };
-            kernels_nc::wide_res_write_mix_read_norm(
+            kernels::wide_res_write_mix_read_norm(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
                 steer_f32, o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl,
                 use_clusters);
         } else {
-            kernels_nc::wide_res_write_mix(
+            kernels::wide_res_write_mix(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
                 rows, dim, c.stream, steer_f32, enable_pdl);
@@ -1370,7 +1408,7 @@ void Model::emit_transformer_block(
                     (block_idx + 1 < static_cast<int>(weights_->layers.size()))
                         ? weights_->layers[static_cast<std::size_t>(block_idx + 1)].hc_attn.read
                         : weights_->hc_head_read;
-                kernels_nc::wide_res_read_bf16(streams.data, read_w3, tap_ptr, tap_stride, rows,
+                kernels::wide_res_read_bf16(streams.data, read_w3, tap_ptr, tap_stride, rows,
                                                dim, c.stream, enable_pdl);
             }
         }
@@ -1391,24 +1429,24 @@ void Model::emit_transformer_block(
         (lw.ffn == FfnKind::dense) ? lw.dense_ffn.w1 : lw.moe.shared_w1;
     const bool ffn_uses_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr && !is_prefill &&
                               rows <= k_max_decode_m &&
-                              kernels::dense::can_prepare_q8_1(ffn_w1, rows));
+                              seppia::kernels::dense::can_prepare_q8_1(ffn_w1, rows));
     if (!c.is_measuring()) {
         maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
                    false, c.stream);
-        const kernels_nc::WideResOutSpec ffn_o0{
+        const kernels::WideResOutSpec ffn_o0{
             .read_w3 = lw.hc_ffn.read,
             .norm_w = lw.ffn_norm,
             .out_bf16 = x_ffn.data,
             .q8_qs = ffn_uses_q8 ? x_q8_buf->qs : nullptr,
             .q8_ds = ffn_uses_q8 ? x_q8_buf->ds : nullptr,
-            .q8_needs_sum = ffn_uses_q8 && kernels::dense::q8_1_needs_sum(ffn_w1.format),
+            .q8_needs_sum = ffn_uses_q8 && seppia::kernels::dense::q8_1_needs_sum(ffn_w1.format),
         };
-        kernels_nc::wide_res_write_mix_read_norm(
+        kernels::wide_res_write_mix_read_norm(
             streams.data, lw.hc_attn.mix, lw.hc_attn.write, mixer_out.data, nullptr, nullptr,
             ffn_o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl, use_clusters);
     }
 
-    const kernels::dense::Q8Scratch* const ffn_q8 = ffn_uses_q8 ? x_q8_buf : nullptr;
+    const seppia::kernels::dense::Q8Scratch* const ffn_q8 = ffn_uses_q8 ? x_q8_buf : nullptr;
     if (lw.ffn == FfnKind::dense) {
         run_sqrelu_mlp(c, lw.dense_ffn.w1, lw.dense_ffn.w2, arch.act_clamp, x_ffn, ffn_q8, ffn_out,
                        facts(), paths());
@@ -1441,13 +1479,13 @@ void Model::emit_transformer_block(
     }
 }
 
-void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int pos0,
+void Model::emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int pos0,
                            const int64_t* pos_dev, const int32_t* tok_dev,
-                           const __nv_bfloat16* embed_override, const kernels::SlotInput* slots_dev,
+                           const __nv_bfloat16* embed_override, const seppia::kernels::SlotInput* slots_dev,
                            int bucket_slots, bool is_prefill, bool defer_gdp,
                            const int32_t* block_table, int max_pages, float* logits_out,
                            __nv_bfloat16* y_final_out, int slot_id, __nv_bfloat16* taps_out,
-                           const kernels::TreeSpec* tree_spec_dev) {
+                           const seppia::kernels::TreeSpec* tree_spec_dev) {
     SEPPIA_CHECK(defer_gdp == ((key.flags & k_step_defer_gdp) != 0),
                  "nemochonk::emit_step_body: defer_gdp flag mismatch");
     SEPPIA_CHECK((tree_spec_dev != nullptr) == ((key.flags & k_step_tree_verify) != 0),
@@ -1473,7 +1511,7 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
 
     auto streams = c.alloc<float>(rows * model_.hc_count, dim);
     if (!c.is_measuring()) {
-        kernels_nc::wide_res_init(emb.data, streams.data, rows, dim, c.stream);
+        kernels::wide_res_init(emb.data, streams.data, rows, dim, c.stream);
     }
 
     auto x_mixer = c.alloc<__nv_bfloat16>(rows, dim);
@@ -1488,15 +1526,15 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
 
     const bool alloc_x_q8 = !is_prefill && rows <= k_max_decode_m && (dim & 31) == 0;
     auto x_q8_ws =
-        alloc_x_q8 ? c.alloc_ws(kernels::dense::q8_1_scratch_bytes(rows, dim)) : nn::Workspace{};
-    const kernels::dense::Q8Scratch x_q8_buf =
-        alloc_x_q8 ? kernels::dense::bind_q8_1_scratch(x_q8_ws.data, x_q8_ws.bytes, rows, dim)
-                   : kernels::dense::Q8Scratch{};
+        alloc_x_q8 ? c.alloc_ws(seppia::kernels::dense::q8_1_scratch_bytes(rows, dim)) : nn::Workspace{};
+    const seppia::kernels::dense::Q8Scratch x_q8_buf =
+        alloc_x_q8 ? seppia::kernels::dense::bind_q8_1_scratch(x_q8_ws.data, x_q8_ws.bytes, rows, dim)
+                   : seppia::kernels::dense::Q8Scratch{};
 
     const int n_blocks = static_cast<int>(weights_->layers.size());
     __nv_bfloat16* const block_taps =
         ((key.flags & k_step_record_taps) != 0) ? taps_out : nullptr;
-    const kernels::TreeSpec* const block_tree =
+    const seppia::kernels::TreeSpec* const block_tree =
         ((key.flags & k_step_tree_verify) != 0) ? tree_spec_dev : nullptr;
     for (int b = 0; b < n_blocks; ++b) {
         const LayerWeights* next_lw =
@@ -1518,7 +1556,7 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
 
     if (!c.is_measuring()) {
         if (n_blocks == 0) {
-            kernels_nc::wide_res_read_norm(streams.data, weights_->hc_head_read,
+            kernels::wide_res_read_norm(streams.data, weights_->hc_head_read,
                                            weights_->output_norm, y_final.data, rows, dim,
                                            model_.rms_norm_eps, c.stream);
         }
@@ -1535,14 +1573,14 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
             dim};
         emit_lm_head(c, head, last_row,
                      LmHeadEmitArgs{
-                         .path = HeadPath::dense_logits,
+                         .path = nn::HeadSamplePath::dense_logits,
                          .logits_dev = logits_out,
                      });
         return;
     }
 
-    const HeadPath head_path = static_cast<HeadPath>(key.head_kind);
-    const int top_k = (head_path == HeadPath::pruned_topk) ? k_graph_top_k : 1;
+    const nn::HeadSamplePath head_path = static_cast<nn::HeadSamplePath>(key.head_kind);
+    const int top_k = (head_path == nn::HeadSamplePath::pruned_topk) ? k_graph_top_k : 1;
     emit_lm_head(c, head, y_final,
                  LmHeadEmitArgs{
                      .path = head_path,
@@ -1550,7 +1588,7 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
                      .slots_dev = slots_dev,
                      .capture_slots = bucket_slots,
                      .pruned = &pruned_head_,
-                     .round_bf16_out = (head_path == HeadPath::pruned_topk),
+                     .round_bf16_out = (head_path == nn::HeadSamplePath::pruned_topk),
                      .logits_dev = logits_out,
                      .solo_ids_out = (top_k == 1) ? state_->dev_argmax : state_->dev_topk_ids,
                      .solo_vals_out = (top_k > 1) ? state_->dev_topk_vals : nullptr,
@@ -1569,13 +1607,13 @@ void Model::measure_and_alloc_decode_scratch() {
             for (bool paged : {false, true}) {
                 if (paged && state_->dev_batch_slots == nullptr) continue;
                 const int b_slots = paged ? std::min(r, slots_.max_slots) : 1;
-                const HeadPath hp = (r > k_max_decode_m && !paged && pruned_head_.ready)
-                                        ? HeadPath::pruned_argmax
-                                        : HeadPath::dense_logits;
-                const model::StepKind sk =
-                    paged ? model::StepKind::batch_verify
-                          : (r > 1 ? model::StepKind::wide_verify : model::StepKind::linear_decode);
-                const model::StepKey key = make_step_key(
+                const nn::HeadSamplePath hp = (r > k_max_decode_m && !paged && pruned_head_.ready)
+                                                  ? nn::HeadSamplePath::pruned_argmax
+                                                  : nn::HeadSamplePath::dense_logits;
+                const models::StepKind sk =
+                    paged ? models::StepKind::batch_verify
+                          : (r > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode);
+                const models::StepKey key = make_step_key(
                     r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
                     sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
                 nn::Ctx m = nn::Ctx::measure();
@@ -1592,13 +1630,13 @@ void Model::measure_and_alloc_decode_scratch() {
     }
 }
 
-void Model::run_or_replay_step(const model::StepKey& key,
+void Model::run_or_replay_step(const models::StepKey& key, bool emit_step_io,
                                const std::function<void(nn::Ctx&)>& emit) {
     Stream s = stream_.get();
     const bool is_spec_metric =
-        (key.step_kind == static_cast<uint8_t>(model::StepKind::wide_verify));
+        (key.step_kind == static_cast<uint8_t>(models::StepKind::wide_verify));
     const bool use_spill = (weights_->spill_moe != nullptr);
-    const model::StepRunConfig run_cfg{
+    const models::StepRunConfig run_cfg{
         .stream = s,
         .allow_graph = !layer_dump_cb_,
         .graphs_enabled = graphs_enabled_,
@@ -1612,13 +1650,24 @@ void Model::run_or_replay_step(const model::StepKey& key,
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "nemochonk: step graph capture failed",
     };
-    const model::GraphCaptureResult res = model::run_step_graph(step_graphs_, key, run_cfg, [&] {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), s, {},
-                                  {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-        emit(c);
-    });
-    if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
+    const models::GraphCaptureResult res =
+        emit_step_io
+            ? models::run_step_graph(
+                  step_graphs_, key, run_cfg, step_io_, state_->step_in_dev,
+                  static_cast<const StepOutDev*>(nullptr), [&] {
+                      step_io_.emit_mapped_in(state_->step_in_dev, s);
+                      nn::Ctx c = nn::Ctx::over(
+                          state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s,
+                          {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+                      emit(c);
+                  })
+            : models::run_step_graph(step_graphs_, key, run_cfg, [&] {
+                  nn::Ctx c = nn::Ctx::over(
+                      state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s, {},
+                      {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+                  emit(c);
+              });
+    if (res.status == models::GraphReplay::captured) ++step_graph_captures_;
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -1656,7 +1705,6 @@ const float* Model::run_step(int m) {
             c, std::span<const int32_t>(state_->last_set_tokens.data(), static_cast<std::size_t>(m)),
             nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, m, model_.hidden});
     }
-    stage_step_in(s);
 
     const int32_t* const bt = slot0_block_table_of(*state_, slots_);
     const bool sparse = wants_sparse_dsa(state_->cur_pos + m, model_);
@@ -1664,11 +1712,11 @@ const float* Model::run_step(int m) {
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const model::StepKey key = make_step_key(
-        m, 1, static_cast<uint8_t>(HeadPath::dense_logits),
-        static_cast<uint8_t>(model::StepKind::linear_decode), flags);
+    const models::StepKey key = make_step_key(
+        m, 1, static_cast<uint8_t>(nn::HeadSamplePath::dense_logits),
+        static_cast<uint8_t>(models::StepKind::linear_decode), flags);
 
-    run_or_replay_step(key, [&](nn::Ctx& c) {
+    run_or_replay_step(key, true, [&](nn::Ctx& c) {
         emit_step_body(c, key, m, state_->cur_pos, state_->step_in_dev->pos,
                        state_->step_in_dev->tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
@@ -1679,13 +1727,7 @@ const float* Model::run_step(int m) {
 }
 
 const float* Model::run_step_eager(int m) {
-    const bool prev = graphs_enabled_;
-    graphs_enabled_ = false;
-    struct Restore {
-        bool& dst;
-        bool val;
-        ~Restore() noexcept { dst = val; }
-    } guard{graphs_enabled_, prev};
+    const core::ScopedRestore<bool> guard(graphs_enabled_, false);
     return run_step(m);
 }
 
@@ -1702,27 +1744,26 @@ void Model::run_greedy_step1() {
             c, std::span<const int32_t>(state_->last_set_tokens.data(), 1),
             nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, 1, model_.hidden});
     }
-    stage_step_in(s);
 
     const int32_t* const bt = slot0_block_table_of(*state_, slots_);
     const bool sparse = wants_sparse_dsa(state_->cur_pos + 1, model_);
-    const HeadPath head_path = select_head_path(HeadQuery{
+    const nn::HeadSamplePath head_path = nn::pick_head_path(nn::HeadSampleQuery{
         .m = 1,
         .top_k = 1,
-        .pruned_max_m = kernels::head::pruned::k_max_rows,
-        .pruned_max_k = kernels::head::pruned::k_max_top_k,
+        .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
+        .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
         .has_pruned = pruned_head_.ready,
     });
-    const bool fast_greedy = (head_path == HeadPath::pruned_argmax);
+    const bool fast_greedy = (head_path == nn::HeadSamplePath::pruned_argmax);
     const uint8_t flags =
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const model::StepKey key = make_step_key(
+    const models::StepKey key = make_step_key(
         1, 1, static_cast<uint8_t>(head_path),
-        static_cast<uint8_t>(model::StepKind::linear_decode), flags);
+        static_cast<uint8_t>(models::StepKind::linear_decode), flags);
 
-    run_or_replay_step(key, [&](nn::Ctx& c) {
+    run_or_replay_step(key, true, [&](nn::Ctx& c) {
         emit_step_body(c, key, 1, state_->cur_pos, state_->step_in_dev->pos,
                        state_->step_in_dev->tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
@@ -1733,7 +1774,7 @@ void Model::run_greedy_step1() {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         nn::Sampler sampler{};
-        const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
+        const seppia::kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                            state_->head_counters, state_->head_counter_bytes};
         sampler.argmax(c, {state_->dev_logits, 1, model_.vocab_size}, state_->dev_argmax,
                        model_.vocab_size, hws);
@@ -1750,7 +1791,7 @@ const float* Model::decode_logits(int32_t token, int position) {
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    model::copy_logits_to_host(logits_dev, out_host, 0, stream_.get());
+    models::copy_logits_to_host(logits_dev, out_host, 0, stream_.get());
 }
 
 }  // namespace seppia::models::nemochonk

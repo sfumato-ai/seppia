@@ -10,7 +10,7 @@
 #include "models/common/kv_resident.h"
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
-#include "models/deepseek/deepseek.h"
+#include "models/deepseek/internal.h"
 #include "models/deepseek/state.h"
 #include "nn/ctx.h"
 #include "seppia/draft.h"
@@ -527,9 +527,9 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
     const std::size_t comp_row_b = attn::mla::compressed_row_bytes(attn::mla::LatentKvFormat::fp8_fp4);
     const std::size_t win_row_b = attn::mla::window_row_bytes(attn::mla::LatentKvFormat::fp8_fp4);
 
-    std::vector<model::KvResidentPlaneSpec> planes;
+    std::vector<models::KvResidentPlaneSpec> planes;
     for (int r : k_ratios) {
-        planes.push_back(model::KvResidentPlaneSpec{
+        planes.push_back(models::KvResidentPlaneSpec{
             .k_page_stride_bytes = static_cast<std::size_t>(k_page_tokens / r) * comp_row_b,
             .v_page_stride_bytes = 0,
             .aux_page_stride_bytes = 0,
@@ -537,9 +537,9 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
         });
     }
 
-    model::KvResident kv_res;
+    models::KvResident kv_res;
     kv_res.init(
-        model::KvResidentConfig{
+        models::KvResidentConfig{
             .num_layers = 2,
             .max_pages = k_max_pages,
             .resident_pages = k_res_pages,
@@ -586,7 +586,7 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
 
         kv_res.prefill_stage_and_d2h(
             l, 0, k_used_pages - 1, false, bt_dev.get(), bt_h, vram_res.get(), nullptr, nullptr,
-            ctx.stream.get(), [&](const model::KvResidentStageTarget& stg) {
+            ctx.stream.get(), [&](const models::KvResidentStageTarget& stg) {
                 attn::mla::pack_compressed_fp4(lat_dev.get(), pre_rows, 0, stg.k, nullptr,
                                                rpp, ctx.stream.get());
             });
@@ -629,7 +629,7 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
         kv_res.run_prefill_staged(
             l, pa.pos_base, 4, (k_used_pages - 1) * k_page_tokens, bt_dev.get(), k_used_pages,
             sel_pre_dev.get(), k_topk, 0, vram_res.get(), nullptr, nullptr, nc,
-            [&](const model::KvResidentPrefillSlice& sl) {
+            [&](const models::KvResidentPrefillSlice& sl) {
                 attn::mla::DualBranchArgs sub = pa;
                 sub.q_bf16 =
                     q_dev.get() + static_cast<std::size_t>(sl.row_offset) * k_q_heads * k_hd;
@@ -650,7 +650,7 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
             lat_dev.get() + static_cast<std::size_t>(pre_rows) * k_hd, dec_rows, pre_rows,
             vram_ref.get(), bt_dev.get(), rpp, ctx.stream.get());
 
-        const model::KvResidentPackView pv = kv_res.pack_view(l);
+        const models::KvResidentPackView pv = kv_res.pack_view(l);
         const attn::mla::KvResidentWrite rw{
             .res_table = pv.res_table,
             .res_table_pages = pv.res_table_pages,
@@ -901,12 +901,12 @@ void test_padded_c8_bucket_and_l20_mask_isolation(GpuContext& ctx) {
 }
 
 void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx) {
-    model::StepKey k0{};
-    model::StepKey k1 = k0;
+    models::StepKey k0{};
+    models::StepKey k1 = k0;
     k1.flags |= 4u;
-    model::StepKey k2 = k1;
+    models::StepKey k2 = k1;
     k2.flags |= 8u;
-    model::StepKey k3 = k1;
+    models::StepKey k3 = k1;
     k3.bucket_slots = 4;
     SEPPIA_TEST_CHECK(!(k0 == k1));
     SEPPIA_TEST_CHECK(!(k1 == k2));
@@ -1107,19 +1107,22 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         .wants_logits = true,
     });
     FixedStubDrafter drafter({7, 11}, rt.stream());
-    int after_round_calls = 0;
-    models::SpecRoundHook hook{};
-    hook.after_round = [&](int, std::span<const int32_t>) -> bool {
-        ++after_round_calls;
-        return true;
+    struct TestSink final : models::SpecRoundSink {
+        int calls = 0;
+        bool keep_going = true;
+        bool after_round(int, std::span<const int32_t>) override {
+            ++calls;
+            return keep_going;
+        }
     };
+    TestSink hook{};
     Sampling greedy{};
     greedy.temperature = 0.0f;
     const models::SpecStats st = rt.run_spec_decode(
         pre_spec.last_logits_dev, static_cast<int>(p0.size()), 6, greedy, {}, drafter, {},
         CancelToken{}, p0, &hook);
     SEPPIA_TEST_CHECK(st.rounds >= 2);
-    SEPPIA_TEST_EQ(after_round_calls, st.rounds - 1);
+    SEPPIA_TEST_EQ(hook.calls, st.rounds - 1);
 
     rt.reset_slot(0);
     const models::PrefillResult pre_cancel = rt.prefill(models::PrefillRequest{
@@ -1130,16 +1133,12 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         .total_seq_tokens = static_cast<int>(p0.size()),
         .wants_logits = true,
     });
-    int cancel_calls = 0;
-    models::SpecRoundHook cancel_hook{};
-    cancel_hook.after_round = [&](int, std::span<const int32_t>) -> bool {
-        ++cancel_calls;
-        return false;
-    };
+    TestSink cancel_hook{};
+    cancel_hook.keep_going = false;
     const models::SpecStats st_cancel = rt.run_spec_decode(
         pre_cancel.last_logits_dev, static_cast<int>(p0.size()), 8, greedy, {}, drafter, {},
         CancelToken{}, p0, &cancel_hook);
-    SEPPIA_TEST_EQ(cancel_calls, 1);
+    SEPPIA_TEST_EQ(cancel_hook.calls, 1);
     SEPPIA_TEST_EQ(st_cancel.finish, FinishReason::cancelled);
 }
 

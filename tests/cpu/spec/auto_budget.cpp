@@ -1,4 +1,4 @@
-#include "models/common/spec/auto_budget.h"
+#include "spec/gate.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -16,6 +16,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::spec;
 using namespace seppia::draft;
 
 constexpr std::array formats{weights::QuantFormat::bf16, weights::QuantFormat::int8,
@@ -55,7 +56,7 @@ void test_width_format_matrix() {
                 for (int passes : {1, 2, 3, max}) {
                     AutoSpecInput in = make_base_dflash(block, cap, format);
                     in.max_dflash2_cascade_passes = passes;
-                    const AutoSpecPlan automatic = solve_auto_spec_budget(in);
+                    const AutoSpecPlan automatic = plan_auto_spec_budget(in);
                     SEPPIA_TEST_CHECK(automatic.is_auto);
                     SEPPIA_TEST_EQ(automatic.max_verify_nodes,
                                    std::min<int64_t>(cap, int64_t{block} * passes));
@@ -64,7 +65,7 @@ void test_width_format_matrix() {
                     in.max_tokens_explicit = true;
                     for (int limit = 1; limit <= 17; ++limit) {
                         in.explicit_max_tokens = limit == 17 ? max : limit;
-                        const AutoSpecPlan forced = solve_auto_spec_budget(in);
+                        const AutoSpecPlan forced = plan_auto_spec_budget(in);
                         SEPPIA_TEST_CHECK(!forced.is_auto);
                         SEPPIA_TEST_EQ(forced.max_verify_nodes, std::min(limit + 1, cap));
                         SEPPIA_TEST_EQ(forced.drafter_format, format);
@@ -84,7 +85,7 @@ void test_mtp_and_user_overrides() {
     mtp_res.model_max_verify_nodes = 8;
     mtp_res.model_max_mtp_depth = 3;
 
-    const AutoSpecPlan p_mtp_auto = solve_auto_spec_budget(mtp_res);
+    const AutoSpecPlan p_mtp_auto = plan_auto_spec_budget(mtp_res);
     SEPPIA_TEST_CHECK(p_mtp_auto.is_auto);
     SEPPIA_TEST_CHECK(p_mtp_auto.initial_mtp_depth >= 1 && p_mtp_auto.initial_mtp_depth <= 3);
     SEPPIA_TEST_EQ(p_mtp_auto.max_verify_nodes, 4);
@@ -94,7 +95,7 @@ void test_mtp_and_user_overrides() {
 
     AutoSpecInput mtp_depth6 = mtp_res;
     mtp_depth6.model_max_mtp_depth = 6;
-    const AutoSpecPlan p_mtp6 = solve_auto_spec_budget(mtp_depth6);
+    const AutoSpecPlan p_mtp6 = plan_auto_spec_budget(mtp_depth6);
     SEPPIA_TEST_EQ(p_mtp6.max_verify_nodes, 7);
 
     AutoSpecInput mtp_user = mtp_res;
@@ -102,7 +103,7 @@ void test_mtp_and_user_overrides() {
     mtp_user.explicit_max_tokens = 3;
     mtp_user.weight_format_explicit = true;
     mtp_user.drafter_format = weights::QuantFormat::bf16;
-    const AutoSpecPlan p_mtp_user = solve_auto_spec_budget(mtp_user);
+    const AutoSpecPlan p_mtp_user = plan_auto_spec_budget(mtp_user);
     SEPPIA_TEST_CHECK(!p_mtp_user.is_auto);
     SEPPIA_TEST_EQ(p_mtp_user.initial_mtp_depth, 3);
     SEPPIA_TEST_EQ(p_mtp_user.drafter_format, weights::QuantFormat::bf16);
@@ -114,7 +115,7 @@ void test_mtp_and_user_overrides() {
     df_user.drafter_format = weights::QuantFormat::bf16;
     df_user.max_tokens_explicit = true;
     df_user.explicit_max_tokens = 5;
-    const AutoSpecPlan p_df_user = solve_auto_spec_budget(df_user);
+    const AutoSpecPlan p_df_user = plan_auto_spec_budget(df_user);
     SEPPIA_TEST_CHECK(!p_df_user.is_auto);
     SEPPIA_TEST_EQ(p_df_user.drafter_format, weights::QuantFormat::bf16);
     SEPPIA_TEST_EQ(p_df_user.max_verify_nodes, 6);
@@ -122,13 +123,13 @@ void test_mtp_and_user_overrides() {
 
     AutoSpecInput none_in = df_user;
     none_in.drafter_kind = Kind::none;
-    const AutoSpecPlan p_none = solve_auto_spec_budget(none_in);
+    const AutoSpecPlan p_none = plan_auto_spec_budget(none_in);
     SEPPIA_TEST_EQ(p_none.max_verify_nodes, 1);
     SEPPIA_TEST_CHECK(p_none.summary_label.empty());
 
     AutoSpecInput suf_in = mtp_res;
     suf_in.drafter_kind = Kind::suffix;
-    const AutoSpecPlan p_suf = solve_auto_spec_budget(suf_in);
+    const AutoSpecPlan p_suf = plan_auto_spec_budget(suf_in);
     SEPPIA_TEST_EQ(p_suf.summary_label, std::string("Suffix (auto)"));
 }
 
@@ -136,24 +137,24 @@ void test_dflash2_cascade_passes_capability() {
     AutoSpecInput single_pass = make_base_dflash(8, 16, weights::QuantFormat::int8);
     single_pass.model_max_verify_nodes = 16;
     single_pass.max_dflash2_cascade_passes = 1;
-    const AutoSpecPlan p1 = solve_auto_spec_budget(single_pass);
+    const AutoSpecPlan p1 = plan_auto_spec_budget(single_pass);
     SEPPIA_TEST_EQ(p1.max_verify_nodes, 8);
 
     AutoSpecInput two_pass = single_pass;
     two_pass.max_dflash2_cascade_passes = 2;
-    const AutoSpecPlan p2 = solve_auto_spec_budget(two_pass);
+    const AutoSpecPlan p2 = plan_auto_spec_budget(two_pass);
     SEPPIA_TEST_EQ(p2.max_verify_nodes, 16);
     SEPPIA_TEST_CHECK(p2.summary_label.find("T<=16") != std::string::npos);
 
     AutoSpecInput clamped = two_pass;
     clamped.model_max_verify_nodes = 12;
-    const AutoSpecPlan p_clamp = solve_auto_spec_budget(clamped);
+    const AutoSpecPlan p_clamp = plan_auto_spec_budget(clamped);
     SEPPIA_TEST_EQ(p_clamp.max_verify_nodes, 12);
 
     AutoSpecInput explicit_override = two_pass;
     explicit_override.max_tokens_explicit = true;
     explicit_override.explicit_max_tokens = 5;
-    const AutoSpecPlan p_exp = solve_auto_spec_budget(explicit_override);
+    const AutoSpecPlan p_exp = plan_auto_spec_budget(explicit_override);
     SEPPIA_TEST_EQ(p_exp.max_verify_nodes, 6);
 }
 
@@ -172,7 +173,7 @@ void test_concurrent_tsan() {
                     const std::size_t i = static_cast<std::size_t>(t + r) % formats.size();
                     const auto choices = dflash2_formats(formats[i], false);
                     const auto in = make_base_dflash(2 + (t + r) % 15, 16, choices.front());
-                    const AutoSpecPlan p = solve_auto_spec_budget(in);
+                    const AutoSpecPlan p = plan_auto_spec_budget(in);
                     SEPPIA_TEST_CHECK(p.max_verify_nodes >= 2 &&
                                       p.max_verify_nodes <= in.model_max_verify_nodes);
                     SEPPIA_TEST_CHECK(!p.summary_label.empty());

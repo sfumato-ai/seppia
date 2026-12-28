@@ -121,11 +121,11 @@ class FileWriteGuard {
 
 }  // namespace
 
-ExpertTierPlanner::ExpertTierPlanner(std::span<const int> experts_per_layer, uint64_t model_hash) {
+ExpertTierSchedule::ExpertTierSchedule(std::span<const int> experts_per_layer, uint64_t model_hash) {
     reset(experts_per_layer, model_hash);
 }
 
-void ExpertTierPlanner::reset(std::span<const int> experts_per_layer, uint64_t model_hash) {
+void ExpertTierSchedule::reset(std::span<const int> experts_per_layer, uint64_t model_hash) {
     std::lock_guard lock(mu_);
     model_hash_ = model_hash;
     total_tokens_ = 0;
@@ -135,7 +135,7 @@ void ExpertTierPlanner::reset(std::span<const int> experts_per_layer, uint64_t m
     layers_.reserve(experts_per_layer.size());
     for (int count : experts_per_layer) {
         if (count <= 0 || static_cast<uint32_t>(count) > k_max_profile_experts) {
-            throw std::invalid_argument("ExpertTierPlanner::reset: expert count out of range");
+            throw std::invalid_argument("ExpertTierSchedule::reset: expert count out of range");
         }
         LayerEma le;
         le.ema_short.assign(static_cast<std::size_t>(count), 0.0f);
@@ -144,7 +144,7 @@ void ExpertTierPlanner::reset(std::span<const int> experts_per_layer, uint64_t m
     }
 }
 
-void ExpertTierPlanner::record_hits(int layer, std::span<const int32_t> expert_ids,
+void ExpertTierSchedule::record_hits(int layer, std::span<const int32_t> expert_ids,
                                    uint64_t tokens) {
     std::lock_guard lock(mu_);
     if (layer < 0 || static_cast<std::size_t>(layer) >= layers_.size()) return;
@@ -166,7 +166,7 @@ void ExpertTierPlanner::record_hits(int layer, std::span<const int32_t> expert_i
     if (layer == 0) total_tokens_ += tokens;
 }
 
-float ExpertTierPlanner::combined_score(int layer, int expert) const {
+float ExpertTierSchedule::combined_score(int layer, int expert) const {
     std::lock_guard lock(mu_);
     if (layer < 0 || static_cast<std::size_t>(layer) >= layers_.size()) return 0.0f;
     const LayerEma& le = layers_[static_cast<std::size_t>(layer)];
@@ -175,12 +175,12 @@ float ExpertTierPlanner::combined_score(int layer, int expert) const {
     return 0.65f * le.ema_short[idx] + 0.35f * le.ema_long[idx];
 }
 
-uint64_t ExpertTierPlanner::total_tokens() const noexcept {
+uint64_t ExpertTierSchedule::total_tokens() const noexcept {
     std::lock_guard lock(mu_);
     return total_tokens_;
 }
 
-std::vector<ExpertSwapCandidate> ExpertTierPlanner::select_swaps(
+std::vector<ExpertSwapCandidate> ExpertTierSchedule::select_swaps(
     int layer, std::span<const uint8_t> is_resident, int max_swaps, int active_rows) const {
     std::lock_guard lock(mu_);
     if (max_swaps <= 0 || layer < 0 || static_cast<std::size_t>(layer) >= layers_.size()) {
@@ -225,31 +225,31 @@ std::vector<ExpertSwapCandidate> ExpertTierPlanner::select_swaps(
     return out;
 }
 
-SwapState ExpertTierPlanner::swap_state() const noexcept {
+SwapState ExpertTierSchedule::swap_state() const noexcept {
     std::lock_guard lock(mu_);
     return swap_state_;
 }
 
-bool ExpertTierPlanner::try_begin_swap() {
+bool ExpertTierSchedule::try_begin_swap() {
     std::lock_guard lock(mu_);
     if (vmm_reclaim_active_ || swap_state_ != SwapState::idle) return false;
     swap_state_ = SwapState::usage_in_flight;
     return true;
 }
 
-bool ExpertTierPlanner::advance_swap(SwapState expected, SwapState next) {
+bool ExpertTierSchedule::advance_swap(SwapState expected, SwapState next) {
     std::lock_guard lock(mu_);
     if (vmm_reclaim_active_ || swap_state_ != expected) return false;
     swap_state_ = next;
     return true;
 }
 
-void ExpertTierPlanner::unwind_swap() noexcept {
+void ExpertTierSchedule::unwind_swap() noexcept {
     std::lock_guard lock(mu_);
     swap_state_ = SwapState::idle;
 }
 
-bool ExpertTierPlanner::begin_vmm_reclaim() {
+bool ExpertTierSchedule::begin_vmm_reclaim() {
     std::lock_guard lock(mu_);
     if (vmm_reclaim_active_) return false;
     vmm_reclaim_active_ = true;
@@ -257,17 +257,17 @@ bool ExpertTierPlanner::begin_vmm_reclaim() {
     return true;
 }
 
-void ExpertTierPlanner::end_vmm_reclaim() noexcept {
+void ExpertTierSchedule::end_vmm_reclaim() noexcept {
     std::lock_guard lock(mu_);
     vmm_reclaim_active_ = false;
 }
 
-bool ExpertTierPlanner::is_vmm_reclaim_active() const noexcept {
+bool ExpertTierSchedule::is_vmm_reclaim_active() const noexcept {
     std::lock_guard lock(mu_);
     return vmm_reclaim_active_;
 }
 
-ExpertUsageProfile ExpertTierPlanner::snapshot_profile() const {
+ExpertUsageProfile ExpertTierSchedule::snapshot_profile() const {
     std::lock_guard lock(mu_);
     ExpertUsageProfile prof{};
     prof.model_hash = model_hash_;
@@ -283,18 +283,18 @@ ExpertUsageProfile ExpertTierPlanner::snapshot_profile() const {
     return prof;
 }
 
-void ExpertTierPlanner::apply_profile(const ExpertUsageProfile& profile) {
+void ExpertTierSchedule::apply_profile(const ExpertUsageProfile& profile) {
     std::lock_guard lock(mu_);
     if (profile.model_hash != model_hash_ || profile.scores.size() != layers_.size()) {
-        throw std::invalid_argument("ExpertTierPlanner::apply_profile: hash or layer mismatch");
+        throw std::invalid_argument("ExpertTierSchedule::apply_profile: hash or layer mismatch");
     }
     for (std::size_t l = 0; l < layers_.size(); ++l) {
         if (profile.scores[l].size() != layers_[l].ema_short.size()) {
-            throw std::invalid_argument("ExpertTierPlanner::apply_profile: expert count mismatch");
+            throw std::invalid_argument("ExpertTierSchedule::apply_profile: expert count mismatch");
         }
         for (float v : profile.scores[l]) {
             if (!std::isfinite(v) || v < 0.0f) {
-                throw std::invalid_argument("ExpertTierPlanner::apply_profile: non-finite or negative score");
+                throw std::invalid_argument("ExpertTierSchedule::apply_profile: non-finite or negative score");
             }
         }
     }

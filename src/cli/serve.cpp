@@ -8,7 +8,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
@@ -60,7 +60,7 @@ int serve(int argc, char** argv) {
     int thinking_loop_ngram_tokens = 0;
     try {
         env_cfg = resolve_serve_env(ap, f);
-        check_flags(ap, f, image::k_max_tokens);
+        check_flags(ap, f, vision::k_max_tokens);
         thinking_loop_ngram_tokens = parse_thinking_loop_guard(f.thinking_loop_guard_opt);
         if (!f.listen.empty()) std::tie(f.host, f.port) = parse_listen_addr(f.listen);
     } catch (const std::invalid_argument& e) {
@@ -236,7 +236,6 @@ int serve(int argc, char** argv) {
                        .use_preset = use_preset,
                    });
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
-        srv_opts.images.limits.tile_px = vision_grid.tile_px;
         srv_opts.images.limits.grid = vision_grid;
         srv_opts.images.max_images = f.max_images;
         srv_opts.images.max_total_tokens = f.max_image_tokens;

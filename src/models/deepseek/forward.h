@@ -32,7 +32,7 @@ struct ForwardArgs {
     const int64_t* pos_i64_dev = nullptr;
     const int32_t* tok_dev = nullptr;
     const int32_t* batch_slot_ids_dev = nullptr;
-    const kernels::SlotInput* step_slots_dev = nullptr;
+    const seppia::kernels::SlotInput* step_slots_dev = nullptr;
     const __nv_bfloat16* embed_override_dev = nullptr;
     const uint8_t* image_mask_dev = nullptr;
     __nv_bfloat16* carry_x_dev = nullptr;

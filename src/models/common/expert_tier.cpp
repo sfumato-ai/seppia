@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "cuda/vmm.h"
-#include "models/common/expert_tier_host.h"
+#include "models/common/expert_tier_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -41,10 +41,9 @@ struct CoalescedRead {
     std::size_t seg_end = 0;
 };
 
-void coalesce_and_read_segments(
-    std::vector<NvmeSeg>& segs, std::size_t slab_cap_bytes,
-    const std::function<std::byte*(std::size_t, std::size_t)>& alloc_slab,
-    const std::function<void(std::byte*, std::span<const NvmeSeg>)>& on_chunk) {
+template <class AllocFn, class ChunkFn>
+void coalesce_and_read_segments(std::vector<NvmeSeg>& segs, std::size_t slab_cap_bytes,
+                                AllocFn&& alloc_slab, ChunkFn&& on_chunk) {
     if (segs.empty()) return;
     std::sort(segs.begin(), segs.end(), [](const NvmeSeg& a, const NvmeSeg& b) noexcept {
         if (a.file != b.file) return a.file < b.file;
@@ -126,11 +125,9 @@ void coalesce_and_read_segments(
 ExpertTier::~ExpertTier() noexcept { release(); }
 
 void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> layers,
-                      std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream,
-                      std::function<void()> on_clear_graphs) {
+                      std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream) {
     release();
     primary_device_id_ = primary_device_id;
-    on_clear_graphs_ = std::move(on_clear_graphs);
     supports_in_graph_fill_ = true;
     non_p2p_noted_ = false;
     nvme_stage_in_flight_ = false;
@@ -148,7 +145,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
                      "ExpertTier::init: plane_count out of range");
         experts_per_layer.push_back(desc.experts);
     }
-    policy_.reset(experts_per_layer, model_hash);
+    schedule_.reset(experts_per_layer, model_hash);
 
     layers_.resize(layers.size());
     std::size_t ram_used_bytes = 0;
@@ -713,7 +710,7 @@ bool ExpertTier::begin_async_swap(const ExpertSwapJob& job, Stream compute_strea
     if (job.promote_expert < 0 || job.promote_expert >= lr.experts) return false;
     if (job.dst_slot < 0 || job.dst_slot >= lr.fetch_scratch_slots + lr.live_lru_slots) return false;
     cuda::DeviceGuard guard(primary_device_id_);
-    if (!policy_.try_begin_swap()) return false;
+    if (!schedule_.try_begin_swap()) return false;
     try {
         compute_done_ev_.record(compute_stream);
         compute_done_ev_.wait(copy_stream_.get());
@@ -726,7 +723,7 @@ bool ExpertTier::begin_async_swap(const ExpertSwapJob& job, Stream compute_strea
 }
 
 SwapState ExpertTier::step_async_swap(Stream compute_stream) {
-    const SwapState st = policy_.swap_state();
+    const SwapState st = schedule_.swap_state();
     if (st == SwapState::idle || !active_swap_.has_value()) return SwapState::idle;
 
     const ExpertSwapJob job = *active_swap_;
@@ -736,14 +733,14 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
 
     try {
         if (st == SwapState::usage_in_flight) {
-            if (!policy_.advance_swap(SwapState::usage_in_flight, SwapState::demote_copy)) {
-                return policy_.swap_state();
+            if (!schedule_.advance_swap(SwapState::usage_in_flight, SwapState::demote_copy)) {
+                return schedule_.swap_state();
             }
             return SwapState::demote_copy;
         }
         if (st == SwapState::demote_copy) {
-            if (!policy_.advance_swap(SwapState::demote_copy, SwapState::promote_copy)) {
-                return policy_.swap_state();
+            if (!schedule_.advance_swap(SwapState::demote_copy, SwapState::promote_copy)) {
+                return schedule_.swap_state();
             }
             SEPPIA_CHECK(pr.stride_bytes > 0 && pr.stride_bytes <= swap_stage_dev_.bytes(),
                          "ExpertTier::step_async_swap: plane missing swap staging buffer");
@@ -790,8 +787,8 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             return SwapState::promote_copy;
         }
         if (st == SwapState::promote_copy) {
-            if (!policy_.advance_swap(SwapState::promote_copy, SwapState::finalize)) {
-                return policy_.swap_state();
+            if (!schedule_.advance_swap(SwapState::promote_copy, SwapState::finalize)) {
+                return schedule_.swap_state();
             }
             return SwapState::finalize;
         }
@@ -809,20 +806,20 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             copy_done_ev_.record(copy_stream_.get());
             copy_done_ev_.wait(compute_stream);
             active_swap_.reset();
-            policy_.unwind_swap();
+            schedule_.unwind_swap();
             return SwapState::idle;
         }
     } catch (...) {
         unwind_active_swap(compute_stream);
         throw;
     }
-    return policy_.swap_state();
+    return schedule_.swap_state();
 }
 
 void ExpertTier::unwind_active_swap(Stream compute_stream) noexcept {
     drain_streams_noexcept(compute_stream);
     active_swap_.reset();
-    policy_.unwind_swap();
+    schedule_.unwind_swap();
 }
 
 void ExpertTier::sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream compute_stream) {
@@ -845,21 +842,20 @@ void ExpertTier::sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream c
 LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream compute_stream) {
     LentVmmBatch batch{};
     if (max_detach_bytes == 0 || layers_.empty()) return batch;
-    if (!policy_.begin_vmm_reclaim()) return batch;
+    if (!schedule_.begin_vmm_reclaim()) return batch;
 
     struct ReclaimScope {
-        ExpertTierPlanner* p = nullptr;
+        ExpertTierSchedule* p = nullptr;
         ~ReclaimScope() noexcept {
             if (p != nullptr) p->end_vmm_reclaim();
         }
-    } scope{&policy_};
+    } scope{&schedule_};
 
     cuda::DeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
     nvme_stage_in_flight_ = false;
     active_swap_.reset();
-    if (on_clear_graphs_) on_clear_graphs_();
 
     std::size_t remaining = max_detach_bytes;
     for (std::size_t li = 0; li < layers_.size() && remaining > 0; ++li) {
@@ -919,8 +915,8 @@ LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream
     return batch;
 }
 
-void ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream) {
-    if (batch.entries.empty()) return;
+bool ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream) {
+    if (batch.entries.empty()) return false;
     cuda::DeviceGuard guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
@@ -956,11 +952,11 @@ void ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream)
         }
     }
     if (any_resized) {
-        if (on_clear_graphs_) on_clear_graphs_();
         if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     }
     batch.entries.clear();
     batch.total_bytes = 0;
+    return any_resized;
 }
 
 bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
@@ -969,7 +965,7 @@ bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
     nvme_stage_in_flight_ = false;
     active_swap_.reset();
-    policy_.unwind_swap();
+    schedule_.unwind_swap();
 
     bool changed = false;
     for (LayerRuntime& lr : layers_) {
@@ -1006,7 +1002,6 @@ bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
         }
         changed = true;
     }
-    if (changed && on_clear_graphs_) on_clear_graphs_();
     return changed;
 }
 
@@ -1020,7 +1015,7 @@ void ExpertTier::drain_streams_noexcept(Stream compute_stream) noexcept {
 void ExpertTier::release() noexcept {
     drain_streams_noexcept(nullptr);
     active_swap_.reset();
-    policy_.unwind_swap();
+    schedule_.unwind_swap();
     cuda::NothrowDeviceGuard primary_guard(primary_device_id_);
     for (LayerRuntime& lr : layers_) {
         for (int p = 0; p < lr.plane_count; ++p) {
@@ -1042,7 +1037,6 @@ void ExpertTier::release() noexcept {
     copy_done_ev_.reset();
     compute_done_ev_.reset();
     copy_stream_.reset();
-    on_clear_graphs_ = nullptr;
 }
 
 }  // namespace seppia::models

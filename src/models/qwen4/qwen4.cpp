@@ -14,7 +14,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "models/common/spec/policy.h"
+#include "spec/gate.h"
 #include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
@@ -40,12 +40,12 @@ std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::e
 }
 
 void report_cache(const Weights& w, Stream stream) noexcept {
-    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    std::vector<const seppia::kernels::moe::cache::Stats*> stat_ptrs;
     stat_ptrs.reserve(w.layers.size());
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    model::report_moe_cache_stats("qwen4", stat_ptrs, stream);
+    models::report_moe_cache_stats("qwen4", stat_ptrs, stream);
 }
 
 template <class MeasureFn>
@@ -90,7 +90,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         }
     }
     state_->kv.format = require_kv_format(cfg_.profile.precision.kv);
-    state_->kv.page_tokens = kernels::attn::k_kv_page_tokens;
+    state_->kv.page_tokens = seppia::kernels::attn::k_kv_page_tokens;
     state_->kv.num_layers = num_full_layers(model_);
     state_->slots.max_slots = 1;
     state_->slots.host_slot_pos.assign(1, 0);
@@ -104,8 +104,8 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
     state_->prefill_tok_done[1] = cuda::Event::create();
-    state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-    kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+    state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+    seppia::kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
                                       stream_.get());
     state_->num_gdn = num_gdn_layers(model_);
     const int idx_ratio =
@@ -131,17 +131,17 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         vision_ = std::make_unique<vision::VitMergerEncoder>(
             *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
             cfg_.profile.precision.vision, stream_.get(),
-            cfg_.vision_mode == gpu::VisionMode::resident, vision::VitMergerConfig::standard_27l(),
+            cfg_.vision_mode == gpu::VisionMode::resident, vision::Config::standard_27l(),
             cfg_.vision_layout);
     }
 
-    const kernels::moe::Shape moe_shape = nn::moe_shape(model_);
+    const seppia::kernels::moe::Shape moe_shape = nn::moe_shape(model_);
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(),
         [&](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256 ||
-                   kernels::moe::exl3_supports_v2(lw.moe.experts, 1, moe_shape);
+                   seppia::kernels::moe::exl3_supports_v2(lw.moe.experts, 1, moe_shape);
         });
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
     auto& ps = perf::state();
@@ -229,8 +229,8 @@ bool Model::has_native_mtp() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                        cfg_.memory_plan);
+    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                         cfg_.memory_plan);
 }
 
 std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
@@ -265,7 +265,7 @@ void Model::bind_drafter(draft::Drafter* drafter) {
     }
 }
 
-model::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_streams) noexcept {
+models::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_streams) noexcept {
     aux_streams = {
         state_->aux_stream ? state_->aux_stream.get() : nullptr,
         state_->draft_bg_stream ? state_->draft_bg_stream.get() : nullptr,
@@ -276,7 +276,7 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_stre
             ? std::nullopt
             : std::optional<std::size_t>{
                   vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
-    return model::ElasticKvArgs{
+    return models::ElasticKvArgs{
         .moe_cache = weights_ ? &weights_->moe_cache : nullptr,
         .spill_moe = weights_ ? weights_->spill_moe.get() : nullptr,
         .model = this,
@@ -292,8 +292,8 @@ model::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_stre
 
 void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4: ctx_tokens must be >= 16");
-    model::PagedKv& kv = state_->kv;
-    const int pt = kernels::attn::k_kv_page_tokens;
+    models::PagedKv& kv = state_->kv;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
     kv.page_tokens = pt;
     kv.max_ctx = ctx_tokens;
     const int ratio =
@@ -431,10 +431,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
         const int stage_pages =
             std::max(math::ceil_div(prefill_cap, pt) + 2, math::ceil_div(budget, pt) + 2);
-        std::vector<model::KvResidentPlaneSpec> planes(
-            n_full_u, model::KvResidentPlaneSpec{page_b.k, page_b.v, page_b.aux});
+        std::vector<models::KvResidentPlaneSpec> planes(
+            n_full_u, models::KvResidentPlaneSpec{page_b.k, page_b.v, page_b.aux});
         kv.resident.init(
-            model::KvResidentConfig{
+            models::KvResidentConfig{
                 .num_layers = kv.num_layers,
                 .max_pages = max_pages,
                 .resident_pages = res_pages,
@@ -528,22 +528,22 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     {
         const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * model_.hidden;
-        const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_step_rows);
-        const kernels::moe::Shape mshape = nn::moe_shape(model_);
-        kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
+        const seppia::kernels::head::WorkspaceBytes hwb = seppia::kernels::head::workspace_bytes(k_max_step_rows);
+        const seppia::kernels::moe::Shape mshape = nn::moe_shape(model_);
+        seppia::kernels::moe::WorkspaceBytes mwb = seppia::kernels::moe::workspace_bytes(
             nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
         mwb.scratch_bytes =
             std::max(mwb.scratch_bytes,
-                     kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));
-        const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
-            cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
+                     seppia::kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));
+        const seppia::kernels::dense::WorkspaceBytes rwb = seppia::kernels::dense::workspace_bytes(
+            cfg_.facts, cfg_.profile.precision.paths, seppia::kernels::dense::k_max_batch_decode_m,
             mshape.experts);
 
         Bump b = Bump::measure();
         const std::size_t o_step_in = weights::bump_offset(b, sizeof(StepInDev), k_align_bytes);
         const std::size_t o_step_out = weights::bump_offset(b, sizeof(StepOutDev), k_align_bytes);
         const std::size_t o_tree_spec =
-            weights::bump_offset(b, sizeof(kernels::TreeSpec), k_align_bytes);
+            weights::bump_offset(b, sizeof(seppia::kernels::TreeSpec), k_align_bytes);
         const std::size_t o_emb = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc = weights::bump_offset(
@@ -560,13 +560,13 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             b, static_cast<std::size_t>(k_max_step_rows) * k_graph_top_k * sizeof(float),
             k_align_bytes);
         const std::size_t o_acc =
-            weights::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
+            weights::bump_offset(b, sizeof(seppia::kernels::head::AcceptResult), k_align_bytes);
         const std::size_t o_hws = weights::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
         const std::size_t o_hct = weights::bump_offset(b, hwb.counter_bytes, k_align_bytes);
         const std::size_t o_ptok =
             weights::bump_offset(b, k_max_step_rows * sizeof(int32_t), k_align_bytes);
-        const int bm_words = kernels::head::bitmask_words(model_.vocab_size);
-        const int bm_stride = kernels::head::bitmask_stride_words(model_.vocab_size);
+        const int bm_words = seppia::kernels::head::bitmask_words(model_.vocab_size);
+        const int bm_stride = seppia::kernels::head::bitmask_stride_words(model_.vocab_size);
         const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
         const std::size_t o_bm = weights::bump_offset(b, bm_bytes, k_align_bytes);
@@ -596,7 +596,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->step_in_dev = reinterpret_cast<StepInDev*>(state_->fixed_io_arena.at(o_step_in));
         state_->step_out_dev = reinterpret_cast<StepOutDev*>(state_->fixed_io_arena.at(o_step_out));
         state_->dev_tree_spec =
-            reinterpret_cast<kernels::TreeSpec*>(state_->fixed_io_arena.at(o_tree_spec));
+            reinterpret_cast<seppia::kernels::TreeSpec*>(state_->fixed_io_arena.at(o_tree_spec));
         state_->dev_embed_stage =
             reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_emb));
         state_->dev_hc_mid = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_hc));
@@ -605,7 +605,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->dev_topk_ids = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tk_ids));
         state_->dev_topk_vals = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_tk_vals));
         state_->dev_accept =
-            reinterpret_cast<kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
+            reinterpret_cast<seppia::kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
         state_->head_scratch = state_->fixed_io_arena.at(o_hws);
         state_->head_scratch_bytes = hwb.scratch_bytes;
         state_->head_counters = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_hct));
@@ -659,10 +659,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                                      static_cast<std::size_t>(state_->bitmask_stride_words);
         auto layout_io = [&](Bump& b) {
             state_->host_tree_meta_pinned = b.alloc<draft::TreeDraftMeta>(1, k_align_bytes);
-            state_->host_tree_spec_ring[0] = b.alloc<kernels::TreeSpec>(1, k_align_bytes);
-            state_->host_tree_spec_ring[1] = b.alloc<kernels::TreeSpec>(1, k_align_bytes);
+            state_->host_tree_spec_ring[0] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
+            state_->host_tree_spec_ring[1] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);
-            state_->host_accept_pinned = b.alloc<kernels::head::AcceptResult>(1, k_align_bytes);
+            state_->host_accept_pinned = b.alloc<seppia::kernels::head::AcceptResult>(1, k_align_bytes);
             state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
             state_->host_draft_tokens_pinned =
                 b.alloc<int32_t>(static_cast<std::size_t>(k_max_step_rows), k_align_bytes);
@@ -689,7 +689,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         CUDA_CHECK(cudaGetDevice(&state_->ple_device_id));
         state_->ple_ring.reset();
         state_->tree_spec_shadow_src = {nullptr, nullptr};
-        state_->ple_row_bytes = weights_->ple_table.row_bytes();
+        state_->ple_row_bytes = weights_->ple_table.host.row_bytes();
         state_->ple_max_stage_tokens = 0;
         for (int s = 0; s < 2; ++s) {
             const auto idx = static_cast<std::size_t>(s);
@@ -709,7 +709,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 state_->tree_spec_ready_ev[idx] = cuda::Event::create();
                 state_->tree_spec_d2h_ev[idx] = cuda::Event::create();
             }
-            const int n_heads = weights_->ple_table.params().n_heads;
+            const int n_heads = weights_->ple_table.params.n_heads;
             const std::size_t per_tok_bytes =
                 static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
             const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
@@ -760,34 +760,34 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
         (state_->kv.resident.is_active() ? k_step_flag_kv_resident : uint8_t{0}));
 
-    auto probe = [&](const model::StepKey& key) {
+    auto probe = [&](const models::StepKey& key) {
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, nullptr);
         decode_bytes = std::max(decode_bytes, m.total_bytes());
     };
 
     constexpr std::array<uint8_t, 3> k_heads = {
-        static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-        static_cast<uint8_t>(model::StepHeadKind::pruned_argmax),
-        static_cast<uint8_t>(model::StepHeadKind::pruned_topk),
+        static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+        static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
+        static_cast<uint8_t>(models::StepHeadKind::pruned_topk),
     };
 
     for (int m = 1; m <= std::min(cap_rows, k_max_decode_m); ++m) {
         for (uint8_t hk : k_heads) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(make_step_key(m, hk, model::StepKind::linear_decode, flags));
-                probe(make_step_key(m, hk, model::StepKind::solo_verify_only, flags));
+                probe(make_step_key(m, hk, models::StepKind::linear_decode, flags));
+                probe(make_step_key(m, hk, models::StepKind::solo_verify_only, flags));
             }
         }
     }
 
     if (k_evict_tree_m <= cap_rows) {
-        for (uint8_t hk : {static_cast<uint8_t>(model::StepHeadKind::pruned_argmax),
-                           static_cast<uint8_t>(model::StepHeadKind::pruned_topk)}) {
+        for (uint8_t hk : {static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
+                           static_cast<uint8_t>(models::StepHeadKind::pruned_topk)}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(make_step_key(k_evict_tree_m, hk, model::StepKind::solo_drafter_mega, flags));
+                probe(make_step_key(k_evict_tree_m, hk, models::StepKind::solo_drafter_mega, flags));
             }
         }
     }
@@ -800,23 +800,23 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
                 const bool is_dense =
-                    hk == static_cast<uint8_t>(model::StepHeadKind::dense_logits);
+                    hk == static_cast<uint8_t>(models::StepHeadKind::dense_logits);
                 if (static_cast<int>(br) > k_max_decode_m && !is_dense) {
-                    probe(make_step_key(br, hk, model::StepKind::solo_verify_only, flags));
+                    probe(make_step_key(br, hk, models::StepKind::solo_verify_only, flags));
                 }
                 if (br == k_max_decode_m && !is_dense) {
-                    probe(make_step_key(br, hk, model::StepKind::solo_drafter_mega, flags));
+                    probe(make_step_key(br, hk, models::StepKind::solo_drafter_mega, flags));
                 }
                 if (paged_bit != 0u && static_cast<int>(br) <= std::max(1, max_batch_rows)) {
-                    probe(make_step_key(br, hk, model::StepKind::batch_verify, flags, probe_slots));
+                    probe(make_step_key(br, hk, models::StepKind::batch_verify, flags, probe_slots));
                     if (is_dense) {
                         const uint8_t mod_bm_flags = static_cast<uint8_t>(
                             flags | k_step_flag_has_modifiers | k_step_flag_has_bitmask);
-                        probe(make_step_key(br, hk, model::StepKind::batch_verify, mod_bm_flags,
+                        probe(make_step_key(br, hk, models::StepKind::batch_verify, mod_bm_flags,
                                             probe_slots));
                         if (static_cast<int>(br) <= 16) {
                             probe(make_step_key(br, k_head_prefill_last,
-                                                model::StepKind::batch_verify, flags, 1));
+                                                models::StepKind::batch_verify, flags, 1));
                         }
                     }
                 }
@@ -826,7 +826,7 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
     return decode_bytes;
 }
 
-std::size_t Model::measure_step_scratch_bytes(const model::StepKey& key) const {  // dead-wiring-ok: test-hook
+std::size_t Model::measure_step_scratch_bytes(const models::StepKey& key) const {  // dead-wiring-ok: test-hook
     nn::Ctx m = nn::Ctx::measure();
     forward_step(m, key, nullptr);
     return m.total_bytes();
@@ -912,32 +912,27 @@ void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
 }
 
 void Model::clear_caches() {
-    model::clear_runtime_caches(
-        [this] { clear_all_graphs(); },
-        [this] {
-            if (vision_) vision_->release_scratch();
-        },
-        drafter_);
+    clear_all_graphs();
+    if (vision_) vision_->release_scratch();
+    if (drafter_) drafter_->clear_caches();
 }
 
 bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
     if (!weights_) return false;
-    return model::sleep_heap_to_ram(
-        weights_->heap, ram_floor_bytes, stream_.get(),
-        [this](Stream s) {
-            sync_pending_draft_prompt();
-            flush_pending_gdn_if_needed(s);
-        },
-        [this] { clear_caches(); });
+    sync_pending_draft_prompt();
+    flush_pending_gdn_if_needed(stream_.get());
+    clear_caches();
+    cuda::sync_setup(stream_.get());
+    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
 }
 
 bool Model::wake_from_ram() {
-    return weights_ != nullptr && model::wake_heap_from_ram(weights_->heap, stream_.get());
+    return weights_ != nullptr && weights_->heap.restore_from_host(stream_.get());
 }
 
 bool Model::can_use_pruned_unembed() const noexcept {
     return weights_ != nullptr &&
-           model::PrunedHead::can_use(cfg_.use_pruned_unembed, weights_->lm_head);
+           models::PrunedHead::can_use(cfg_.use_pruned_unembed, weights_->lm_head);
 }
 
 void Model::init_pruned_unembed() {
@@ -1015,7 +1010,7 @@ void Model::reset_state() {
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    model::copy_logits_to_host(logits_dev, out_host, model_.vocab_size, stream_.get());
+    models::copy_logits_to_host(logits_dev, out_host, model_.vocab_size, stream_.get());
 }
 
 }  // namespace seppia::models::qwen4

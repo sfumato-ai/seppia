@@ -6,10 +6,10 @@
 #include "pool_case.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/batch.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "models/common/spec/round.h"
+#include "spec/round.h"
 #include "models/deepseek/probe.h"
 #include "serve/http.h"
 #include "serve_fixture.h"
@@ -186,15 +186,15 @@ void test_registered_model_family_contracts() {
 void test_mega_graph_head_policy_and_strict_fastpath() {
     ScopedPerfReset guard;
 
-    const models::SoloConstraintGate unconstrained =
-        models::eval_solo_constraint_gate(nullptr, 64, 8, 15, 16);
+    const spec::SoloConstraintGate unconstrained =
+        spec::eval_solo_constraint_gate(nullptr, 64, 8, 15, 16);
     SEPPIA_TEST_CHECK(!unconstrained.constrain_round);
     SEPPIA_TEST_CHECK(unconstrained.allow_mega);
     SEPPIA_TEST_CHECK(unconstrained.allow_wide);
     SEPPIA_TEST_CHECK(unconstrained.allow_cascade);
 
-    const models::SoloConstraintGate short_rem =
-        models::eval_solo_constraint_gate(nullptr, 4, 8, 15, 16);
+    const spec::SoloConstraintGate short_rem =
+        spec::eval_solo_constraint_gate(nullptr, 4, 8, 15, 16);
     SEPPIA_TEST_CHECK(!short_rem.allow_mega);
     SEPPIA_TEST_CHECK(!short_rem.allow_wide);
     SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
@@ -224,7 +224,7 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
         };
         const std::array<int32_t, 1> stops{99};
         ForcedOnlyConstraint c1;
-        const auto cont = models::take_pending_forced_tokens(&c1, 7, 10, 64, stops);
+        const auto cont = spec::take_pending_forced_tokens(&c1, 7, 10, 64, stops);
         SEPPIA_TEST_EQ(cont.emitted.size(), std::size_t{3});
         SEPPIA_TEST_CHECK(!cont.hit_stop);
         SEPPIA_TEST_EQ(cont.feed.size(), std::size_t{3});
@@ -233,13 +233,13 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
         SEPPIA_TEST_EQ(cont.feed[2], 11);
 
         ForcedOnlyConstraint c2;
-        const auto cut_gen = models::take_pending_forced_tokens(&c2, 7, 2, 64, stops);
+        const auto cut_gen = spec::take_pending_forced_tokens(&c2, 7, 2, 64, stops);
         SEPPIA_TEST_EQ(cut_gen.emitted.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(!cut_gen.hit_stop);
 
         ForcedOnlyConstraint c3;
         const std::array<int32_t, 1> stop_mid{11};
-        const auto hit_stop = models::take_pending_forced_tokens(&c3, 7, 10, 64, stop_mid);
+        const auto hit_stop = spec::take_pending_forced_tokens(&c3, 7, 10, 64, stop_mid);
         SEPPIA_TEST_EQ(hit_stop.emitted.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(hit_stop.hit_stop);
     }
@@ -288,30 +288,30 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
             void commit() override {}
         } bc;
 
-        const auto g_before = models::eval_solo_constraint_gate(&bc, 64, 8, 15, 16);
+        const auto g_before = spec::eval_solo_constraint_gate(&bc, 64, 8, 15, 16);
         SEPPIA_TEST_EQ(g_before.rem_force, 3);
         SEPPIA_TEST_EQ(g_before.rem_spec, 3);
         SEPPIA_TEST_CHECK(!g_before.allow_mega);
         SEPPIA_TEST_CHECK(!g_before.allow_wide);
 
         const std::array<int32_t, 5> proposed{5, 6, 7, 8, 9};
-        const auto rc = models::commit_spec_round_tokens(proposed, 64, {}, &bc, false);
+        const auto rc = spec::commit_spec_round_tokens(proposed, 64, {}, &bc, false);
         SEPPIA_TEST_EQ(rc.emit_tokens, 3);
         SEPPIA_TEST_EQ(rc.round_tokens, 3);
         SEPPIA_TEST_CHECK(rc.constraint_truncated);
         SEPPIA_TEST_EQ(bc.pending_forced_tokens().size(), std::size_t{2});
     }
 
-    models::HeadQuery hq{};
+    nn::HeadSampleQuery hq{};
     hq.m = 8;
     hq.top_k = 1;
     hq.has_pruned = true;
-    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::pruned_argmax);
+    SEPPIA_TEST_EQ(nn::pick_head_path(hq), nn::HeadSamplePath::pruned_argmax);
     hq.m = 16;
     hq.has_s8tc_q6k = false;
-    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::dense_logits);
+    SEPPIA_TEST_EQ(nn::pick_head_path(hq), nn::HeadSamplePath::dense_logits);
     hq.has_s8tc_q6k = true;
-    SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::s8tc_q6k_topk);
+    SEPPIA_TEST_EQ(nn::pick_head_path(hq), nn::HeadSamplePath::s8tc_q6k_topk);
 
     {
         perf::EnginePerf ep{};

@@ -1,8 +1,7 @@
 #pragma once
 
 #include "cuda/buffer.h"
-#include "models/common/vision.h"
-#include "models/deepseek/vision_layout.h"
+#include "vision/encode.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/probe.h"
 #include "seppia/gpu_facts.h"
@@ -15,7 +14,7 @@
 
 namespace seppia::models::deepseek {
 
-namespace vk {
+namespace kernels {
 
 void patchify_rgb_gray_pad(const uint8_t* rgb_dev, int src_h, int src_w, int patch_size,
                            int grid_h, int grid_w, void* patches_bf16, int32_t* hpos_out,
@@ -36,25 +35,25 @@ void vit_pack_image_tokens(const void* merged_bf16, int llm_h, int llm_w, int ll
                            const void* img_start_bf16, const void* img_newline_bf16,
                            const void* img_end_bf16, void* out_bf16, Stream stream);
 
-}  // namespace vk
+}  // namespace kernels
 
 class VisionEncoder {
   public:
     VisionEncoder(const std::filesystem::path& path, const VisionConfig& vcfg, int llm_hidden,
                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
                   bool allow_resident = false,
-                  std::optional<vision_host::Layout> grant = std::nullopt);
+                  std::optional<vision::Layout> grant = std::nullopt);
     ~VisionEncoder() noexcept = default;
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
-    vision_host::ImageMemory measure_image(int height_px, int width_px) const;
+    vision::ImageMemory measure_image(int height_px, int width_px) const;
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
 
     bool loaded() const noexcept { return has_weights_; }
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }
-    std::size_t host_bytes() const noexcept { return is_resident() ? 0 : layout_.total_bytes; }
+    std::size_t host_bytes() const noexcept { return is_resident() ? 0 : layout_.tower.total_bytes; }
 
   private:
     VisionConfig cfg_{};
@@ -62,8 +61,8 @@ class VisionEncoder {
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     Stream stream_ = nullptr;
-    vision_host::WeightStorage storage_;
-    vision_host::LayerStreamer streamer_;
+    vision::WeightStorage storage_;
+    vision::LayerStreamer streamer_;
     VisionLayout layout_{};
     bool has_weights_ = false;
 };

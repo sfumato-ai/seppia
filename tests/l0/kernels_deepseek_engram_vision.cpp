@@ -19,6 +19,8 @@
 using namespace seppia;
 using namespace seppia::models::deepseek;
 using namespace seppia::test::l0;
+namespace ek = seppia::models::deepseek::kernels;
+namespace vk = seppia::models::deepseek::kernels;
 
 namespace {
 
@@ -248,7 +250,7 @@ void test_vit_2d_rope_aligner_and_geometry(GpuContext& ctx) {
     DeviceArray<uint16_t> q_dev(q_bf);
     DeviceArray<int32_t> hp_dev(hpos);
     DeviceArray<int32_t> wp_dev(wpos);
-    kernels::rope::Args2d r2d{
+    seppia::kernels::rope::Args2d r2d{
         .q = reinterpret_cast<__nv_bfloat16*>(q_dev.get()),
         .k = nullptr,
         .hpos = hp_dev.get(),
@@ -261,7 +263,7 @@ void test_vit_2d_rope_aligner_and_geometry(GpuContext& ctx) {
         .k_row_stride = 0,
         .theta = 10000.0f,
     };
-    kernels::rope::apply_2d_neox(r2d, ctx.stream.get());
+    seppia::kernels::rope::apply_2d_neox(r2d, ctx.stream.get());
     ctx.sync();
     const auto q_rot = q_dev.download();
     SEPPIA_TEST_CHECK(q_rot != q_bf);

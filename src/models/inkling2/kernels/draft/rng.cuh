@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 
 struct Philox {
     static __host__ __device__ __forceinline__ void round(uint32_t (&c)[4],
@@ -60,4 +60,4 @@ __host__ __device__ __forceinline__ float gumbel(uint64_t seed, uint64_t stream_
     return gumbel_from_bits((static_cast<uint64_t>(c[0]) << 32) | c[1]);
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

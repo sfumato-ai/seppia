@@ -3,7 +3,7 @@
 #include "weights/io/pack_v3.h"
 #include "weights/io/safetensors.h"
 #include "core/url.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "inkling2_chat_fixture.h"
 #include "pack_v3_writer.h"
 #include "serve/http.h"
@@ -352,17 +352,17 @@ void fuzz_chat_tool_corpus(const fs::path& dir) {
 void fuzz_image_exif_corpus(const fs::path& dir) {
     int valid = 0;
     int adv = 0;
-    image::Limits limits{};
+    vision::Limits limits{};
     for (const fs::path& seed : list_seeds(dir)) {
         const std::string raw = read_all_bytes(seed);
         std::vector<std::uint8_t> bytes(raw.size());
         for (std::size_t i = 0; i < raw.size(); ++i) bytes[i] = static_cast<std::uint8_t>(raw[i]);
         if (is_valid_seed(seed)) {
-            const image::Image img = image::decode(bytes, limits);
+            const vision::Image img = vision::decode(bytes, limits);
             SEPPIA_TEST_CHECK(img.width_px > 0 && img.height_px > 0 && !img.rgb.empty());
             ++valid;
         } else {
-            SEPPIA_TEST_CHECK(threw_exception([&] { (void)image::decode(bytes, limits); }));
+            SEPPIA_TEST_CHECK(threw_exception([&] { (void)vision::decode(bytes, limits); }));
             ++adv;
         }
     }

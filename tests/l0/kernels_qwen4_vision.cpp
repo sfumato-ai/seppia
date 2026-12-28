@@ -9,10 +9,10 @@
 #include "models/common/graph.h"
 #include "weights/nvfp4_reorder.h"
 #include "models/qwen4/internal.h"
-#include "models/common/vision/kernels.h"
+#include "vision/kernels.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
-#include "models/common/vision/vit_merger.h"
+#include "vision/vit_merger.h"
 #include <cstdlib>
 
 #include <cuda_bf16.h>
@@ -26,8 +26,8 @@
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace vk = seppia::models::vision_kernels;
-namespace q4k = seppia::models::qwen4::kernels_q4;
+namespace vk = seppia::vision::kernels;
+namespace q4k = seppia::models::qwen4::kernels;
 
 namespace {
 
@@ -604,7 +604,7 @@ bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_
     DeviceArray<int32_t> d_qs(nblocks * 8);
     DeviceArray<float> d_ds(nblocks * 2);
 
-    const bool got_q8 = seppia::models::qwen4::kernels_q4::hc_post_combine(
+    const bool got_q8 = seppia::models::qwen4::kernels::hc_post_combine(
         reinterpret_cast<__nv_bfloat16*>(d_hc.get()), block_is_f32 ? d_blk_f32.get() : nullptr,
         block_is_f32 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(d_blk_bf16.get()),
         has_shared ? reinterpret_cast<const __nv_bfloat16*>(d_sh.get()) : nullptr,
@@ -877,7 +877,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
     DeviceArray<int32_t> d_ids(h_ids);
     DeviceArray<float> d_vals(h_vals);
 
-    model::GraphCache<model::StepKey, std::monostate, 24> mega_cache;
+    models::GraphCache<models::StepKey, std::monostate, 24> mega_cache;
     kernels::head::SamplingParams sparams{};
     sparams.temperature = 0.7f;
     sparams.top_p = 0.95f;
@@ -903,15 +903,15 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         CUDA_CHECK(cudaMemcpyAsync(d_args.get(), &h_args, sizeof(h_args), cudaMemcpyHostToDevice,
                                    ctx.stream.get()));
 
-        const model::StepKey key{
+        const models::StepKey key{
             .bucket_rows = static_cast<uint16_t>(k_nodes),
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::pruned_topk),
-            .step_kind = static_cast<uint8_t>(model::StepKind::solo_drafter_mega),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::pruned_topk),
+            .step_kind = static_cast<uint8_t>(models::StepKind::solo_drafter_mega),
             .flags = static_cast<uint8_t>(((round % 2) == 0 ? models::qwen4::k_step_flag_paged : 0u) |
                                           (round >= 8 ? models::qwen4::k_step_flag_cvec_steer : 0u)),
         };
-        const auto replay = model::capture_or_replay(mega_cache, key, ctx.stream.get(), [&] {
+        const auto replay = models::capture_or_replay(mega_cache, key, ctx.stream.get(), [&] {
             q4k::apply_solo_step_args(d_args.get(), d_pos.get(), d_ple_prev.get(), 2,
                                       ctx.stream.get());
             q4k::verify_accept_tree_topk_dev(d_ids.get(), d_vals.get(), k_top_k, d_spec.get(),
@@ -919,7 +919,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
                                              d_commit_graph.get(), d_out_graph.get()->emitted,
                                              ctx.stream.get());
         });
-        ok &= (replay.status != model::GraphReplay::fallback);
+        ok &= (replay.status != models::GraphReplay::fallback);
 
         kernels::head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top_k, d_spec.get(),
                                                sparams, rng_seed, rng_counter, d_acc_ref.get(),
@@ -1276,7 +1276,7 @@ int main(int argc, char** argv) {
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
-            using VisionEncoder = seppia::models::vision::VitMergerEncoder;
+            using VisionEncoder = seppia::vision::VitMergerEncoder;
             const int h = 768;
             const int w = 768;
             std::vector<uint8_t> rgb(static_cast<std::size_t>(h) * w * 3);

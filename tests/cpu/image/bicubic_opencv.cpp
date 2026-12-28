@@ -1,4 +1,4 @@
-#include "image/image.h"
+#include "vision/image.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -78,7 +78,7 @@ void test_bicubic_opencv_exactness() {
 
     for (const auto& [dh, dw] : std::vector<std::pair<int, int>>{
              {17, 23}, {17, 46}, {34, 23}, {28, 28}, {14, 28}, {56, 42}}) {
-        const std::vector<float> got = image::resize_bicubic_opencv(rgb, src_h, src_w, dh, dw);
+        const std::vector<float> got = vision::resize_bicubic_opencv(rgb, src_h, src_w, dh, dw);
         const std::vector<float> ref = ref_bicubic_opencv(rgb, src_h, src_w, dh, dw);
         SEPPIA_TEST_EQ(got.size(), ref.size());
         for (std::size_t i = 0; i < got.size(); ++i) {
@@ -114,7 +114,7 @@ void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
          }) {
         std::vector<uint8_t> rgb(static_cast<std::size_t>(sh) * static_cast<std::size_t>(sw) * 3u,
                                  128u);
-        const std::vector<float> out = image::resize_bicubic_opencv(rgb, sh, sw, dh, dw);
+        const std::vector<float> out = vision::resize_bicubic_opencv(rgb, sh, sw, dh, dw);
         SEPPIA_TEST_EQ(out.size(),
                        static_cast<std::size_t>(dh) * static_cast<std::size_t>(dw) * 3u);
         for (float v : out) {
@@ -144,7 +144,7 @@ void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
         bmp[58] = 40;
         bmp[59] = 50;
         bmp[60] = 60;
-        const auto dec = image::decode(bmp, image::Limits{});
+        const auto dec = vision::decode(bmp, vision::Limits{});
         SEPPIA_TEST_EQ(dec.width_px, 1);
         SEPPIA_TEST_EQ(dec.height_px, 2);
         SEPPIA_TEST_EQ(dec.rgb.size(), std::size_t{6});
@@ -160,7 +160,7 @@ void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
         bmp[23] = static_cast<uint8_t>((min_h >> 8) & 0xFF);
         bmp[24] = static_cast<uint8_t>((min_h >> 16) & 0xFF);
         bmp[25] = static_cast<uint8_t>((min_h >> 24) & 0xFF);
-        SEPPIA_TEST_THROWS((void)image::decode(bmp, image::Limits{}), image::Error);
+        SEPPIA_TEST_THROWS((void)vision::decode(bmp, vision::Limits{}), vision::Error);
     }
 
     {
@@ -170,7 +170,7 @@ void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
             0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
             0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         };
-        SEPPIA_TEST_THROWS((void)image::decode(bomb_png, image::Limits{}), std::exception);
+        SEPPIA_TEST_THROWS((void)vision::decode(bomb_png, vision::Limits{}), std::exception);
     }
 }
 

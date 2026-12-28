@@ -4,7 +4,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/grammar_async.h"
-#include "models/common/spec/round.h"
+#include "spec/round.h"
 
 #include <algorithm>
 #include <array>
@@ -292,7 +292,7 @@ bool Loop::try_admit_idle_warm(const std::shared_ptr<Request>& req,
 bool Loop::step_solo_spec(ActiveReq& active_req) {
     discard_pending_batch_draft();
     active_req.solo_spec_tried = true;
-    draft::SpecGate& solo_gate = spec_gate_.lone(active_req.slot_id, active_req.req->id);
+    spec::SpecGate& solo_gate = spec_gate_.lone(active_req.slot_id, active_req.req->id);
     const int page_tokens = kv_pool_.config().page_tokens;
     int budget_tokens =
         active_req.req->max_new_tokens - static_cast<int>(active_req.req->committed_gen.size());
@@ -309,7 +309,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     }
     if (budget_tokens <= 0) return false;
 
-    constexpr int k_solo_page_chunk = 16;
+    static constexpr int k_solo_page_chunk = 16;
     int current_pages = static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
     int last_sealed_pages = active_req.seq_tokens / page_tokens;
     const bool is_sealed_kv = kv::is_sealed(runtime_.kv_format());
@@ -318,76 +318,108 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     bool callback_cancelled = false;
     bool hit_oom_ctx = false;
     auto spec_round_t0 = now();
-    models::SpecRoundHook hook{};
-    hook.spec_policy = &solo_gate;
-    hook.clock = [this]() { return now(); };
-    hook.before_round = [&](int pos_tokens, int max_verify_tokens) -> bool {
-        if (is_stopping_requested()) return false;
-        if (pos_tokens < 0 || pos_tokens >= limit || max_verify_tokens < 1) {
-            throw std::logic_error("invalid solo verification range");
-        }
-        const int rows = std::min(max_verify_tokens, limit - pos_tokens);
-        const int needed_pages = math::ceil_div(pos_tokens + rows, page_tokens);
-        if (needed_pages > current_pages) {
-            const int exact_extra_pages = needed_pages - current_pages;
-            const int chunk_extra_pages = std::min(math::ceil_div(limit, page_tokens) - current_pages,
-                                                   std::max(exact_extra_pages, k_solo_page_chunk));
-            KvStepReserveRequest reserve_req{active_req.slot_id, chunk_extra_pages};
-            std::vector<KvStepAllocation> allocs;
-            if (!ensure_pages_for_step(std::span<const KvStepReserveRequest>(&reserve_req, 1),
-                                       allocs)) {
-                reserve_req.extra_pages = exact_extra_pages;
-                allocs.clear();
-                if (chunk_extra_pages == exact_extra_pages ||
-                    !ensure_pages_for_step(std::span<const KvStepReserveRequest>(&reserve_req, 1),
-                                           allocs)) {
-                    hit_oom_ctx = true;
+    struct SoloSpecSink final : models::SpecRoundSink {
+        Loop& loop;
+        ActiveReq& req;
+        spec::SpecGate* solo_gate_ptr;
+        int limit_tokens;
+        int page_tokens_val;
+        bool sealed_kv;
+        int& current_pages_ref;
+        int& last_sealed_pages_ref;
+        bool& handoff_ref;
+        bool& hit_oom_ref;
+        std::chrono::steady_clock::time_point& t0_ref;
+
+        SoloSpecSink(Loop& l, ActiveReq& r, spec::SpecGate* g, int lim, int pt, bool sealed,
+                     int& cur_p, int& sealed_p, bool& handoff, bool& oom,
+                     std::chrono::steady_clock::time_point& t0) noexcept
+            : loop(l),
+              req(r),
+              solo_gate_ptr(g),
+              limit_tokens(lim),
+              page_tokens_val(pt),
+              sealed_kv(sealed),
+              current_pages_ref(cur_p),
+              last_sealed_pages_ref(sealed_p),
+              handoff_ref(handoff),
+              hit_oom_ref(oom),
+              t0_ref(t0) {}
+
+        spec::SpecGate* gate() noexcept override { return solo_gate_ptr; }
+        std::chrono::steady_clock::time_point now() override { return loop.now(); }
+
+        bool before_round(int pos_tokens, int max_verify_tokens) override {
+            if (loop.is_stopping_requested()) return false;
+            if (pos_tokens < 0 || pos_tokens >= limit_tokens || max_verify_tokens < 1) {
+                throw std::logic_error("invalid solo verification range");
+            }
+            const int rows = std::min(max_verify_tokens, limit_tokens - pos_tokens);
+            const int needed_pages = math::ceil_div(pos_tokens + rows, page_tokens_val);
+            if (needed_pages > current_pages_ref) {
+                const int exact_extra_pages = needed_pages - current_pages_ref;
+                const int chunk_extra_pages =
+                    std::min(math::ceil_div(limit_tokens, page_tokens_val) - current_pages_ref,
+                             std::max(exact_extra_pages, k_solo_page_chunk));
+                KvStepReserveRequest reserve_req{req.slot_id, chunk_extra_pages};
+                std::vector<KvStepAllocation> allocs;
+                if (!loop.ensure_pages_for_step(
+                        std::span<const KvStepReserveRequest>(&reserve_req, 1), allocs)) {
+                    reserve_req.extra_pages = exact_extra_pages;
+                    allocs.clear();
+                    if (chunk_extra_pages == exact_extra_pages ||
+                        !loop.ensure_pages_for_step(
+                            std::span<const KvStepReserveRequest>(&reserve_req, 1), allocs)) {
+                        hit_oom_ref = true;
+                        return false;
+                    }
+                }
+                current_pages_ref += static_cast<int>(allocs.size());
+                loop.sync_slot_pages(req.slot_id);
+                if (!loop.runtime_.supports_paged_solo_spec() &&
+                    !is_identity_pages(loop.kv_pool_.slot_pages(req.slot_id))) {
+                    handoff_ref = true;
                     return false;
                 }
             }
-            current_pages += static_cast<int>(allocs.size());
-            sync_slot_pages(active_req.slot_id);
-            if (!runtime_.supports_paged_solo_spec() &&
-                !is_identity_pages(kv_pool_.slot_pages(active_req.slot_id))) {
-                handoff_to_batch = true;
+            if (sealed_kv && !loop.ensure_sealkv_private_page(req, pos_tokens + rows)) {
+                hit_oom_ref = true;
                 return false;
             }
+            return true;
         }
-        if (is_sealed_kv && !ensure_sealkv_private_page(active_req, pos_tokens + rows)) {
-            hit_oom_ctx = true;
-            return false;
-        }
-        return true;
-    };
-    hook.after_round = [&](int new_pos_tokens, std::span<const int32_t> committed) -> bool {
-        if (!committed.empty()) {
-            const auto round_t1 = now();
-            const double dt_s = std::chrono::duration<double>(round_t1 - spec_round_t0).count();
-            spec_round_t0 = round_t1;
-            if (dt_s > 0.0) {
-                const int64_t now_ns =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        round_t1.time_since_epoch())
-                        .count();
-                publish_live_decode(now_ns, static_cast<int>(committed.size()), dt_s);
+
+        bool after_round(int new_pos_tokens, std::span<const int32_t> committed) override {
+            if (!committed.empty()) {
+                const auto round_t1 = loop.now();
+                const double dt_s = std::chrono::duration<double>(round_t1 - t0_ref).count();
+                t0_ref = round_t1;
+                if (dt_s > 0.0) {
+                    const int64_t now_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            round_t1.time_since_epoch())
+                            .count();
+                    loop.publish_live_decode(now_ns, static_cast<int>(committed.size()), dt_s);
+                }
+                req.seq_tokens = static_cast<int>(req.all_tokens.size());
+                req.kv_synced_tokens = std::max(0, req.seq_tokens - 1);
+                loop.used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
+                const int full_pages = std::max(0, req.seq_tokens - 1) / page_tokens_val;
+                if (full_pages >= last_sealed_pages_ref + k_solo_page_chunk) {
+                    loop.seal_and_sync(req);
+                    last_sealed_pages_ref = full_pages;
+                }
+                ++loop.tick_progress_events_;
             }
-            active_req.seq_tokens = static_cast<int>(active_req.all_tokens.size());
-            active_req.kv_synced_tokens = std::max(0, active_req.seq_tokens - 1);
-            used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
-            const int full_pages = std::max(0, active_req.seq_tokens - 1) / page_tokens;
-            if (full_pages >= last_sealed_pages + k_solo_page_chunk) {
-                seal_and_sync(active_req);
-                last_sealed_pages = full_pages;
+            if (loop.is_stopping_requested()) return false;
+            if (loop.waiting_requests() > 0) {
+                handoff_ref = true;
+                return false;
             }
-            ++tick_progress_events_;
+            return true;
         }
-        if (is_stopping_requested()) return false;
-        if (waiting_requests() > 0) {
-            handoff_to_batch = true;
-            return false;
-        }
-        return true;
-    };
+    } sink(*this, active_req, &solo_gate, limit, page_tokens, is_sealed_kv, current_pages,
+           last_sealed_pages, handoff_to_batch, hit_oom_ctx, spec_round_t0);
 
     auto on_tokens_chunk = [&](std::span<const int32_t> chunk) -> bool {
         if (!chunk.empty() && !active_req.req->saw_first_token) {
@@ -413,7 +445,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     const models::SpecStats spec_stats = runtime_.run_spec_decode(
         active_req.first_logits_dev, active_req.seq_tokens, budget_tokens, active_req.req->sampling,
         active_req.req->stop_ids, *drafter_, on_tokens_chunk,
-        effective_cancel_token(*active_req.req), active_req.req->prompt_ids, &hook);
+        effective_cancel_token(*active_req.req), active_req.req->prompt_ids, &sink);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
@@ -657,7 +689,7 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
         return 0;
     }
     const int n = static_cast<int>(active_indices.size());
-    const int max_nodes = draft::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
+    const int max_nodes = spec::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
                                                   batch_spec_.has_offloaded_experts);
     if (max_nodes < 4 || n * max_nodes > eff_verify_cap) return 0;
     int min_slot_cap = max_nodes - 1;
@@ -669,7 +701,7 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
             ar.neural_synced_pos != ar.seq_tokens) {
             return 0;
         }
-        const draft::SpecGate& slot_gate = spec_gate_.slot_policy(ar.slot_id);
+        const spec::SpecGate& slot_gate = spec_gate_.slot_policy(ar.slot_id);
         if (!slot_gate.should_speculate() || slot_gate.has_confidence_early_stop()) {
             return 0;
         }
@@ -691,7 +723,7 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
         min_slot_cap = std::min(min_slot_cap, cap_tokens);
     }
     const int eff_max_nodes = std::min(max_nodes, min_slot_cap + 1);
-    const int nodes = batch_draft_policy_.choose_batch_tree_nodes(n, eff_max_nodes, false);
+    const int nodes = batch_draft_policy_.pick_batch_tree_nodes(n, eff_max_nodes, false);
     if (nodes < 4 || n * nodes > eff_verify_cap) return 0;
     return nodes;
 }
@@ -843,7 +875,7 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                 TokenConstraint* const constraint =
                     active_[decode_indices[didx]]->req->sampling.constraint.get();
                 if (constraint != nullptr && suffix_draft_count > 0) {
-                    suffix_draft_count = models::clip_constrained_draft(
+                    suffix_draft_count = spec::clip_constrained_draft(
                         constraint, std::span<const int32_t>(suffix_tokens.data() + src_offset,
                                                              static_cast<std::size_t>(
                                                                  suffix_draft_count)));
@@ -917,7 +949,7 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                     active_[decode_indices[static_cast<std::size_t>(decode_index)]]
                         ->req->sampling.constraint.get();
                 if (constraint != nullptr && draft_count > 0) {
-                    draft_count = models::clip_constrained_draft(
+                    draft_count = spec::clip_constrained_draft(
                         constraint, std::span<const int32_t>(neural_tokens.data() + src_offset,
                                                              static_cast<std::size_t>(draft_count)));
                 }
@@ -939,7 +971,7 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                         std::span<int32_t>(extra_toks.data(), static_cast<std::size_t>(max_ext)),
                         std::span<float>(extra_confs.data(), static_cast<std::size_t>(max_ext)));
                     if (ext_count > 0 && constraint != nullptr) {
-                        std::array<int32_t, draft::k_suffix_max_tokens> combined{};
+                        std::array<int32_t, spec::k_suffix_max_tokens> combined{};
                         const int cap = static_cast<int>(combined.size());
                         if (draft_count >= cap) {
                             ext_count = 0;
@@ -950,7 +982,7 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                                         combined.data());
                             std::copy_n(extra_toks.data(), ext_count,
                                         combined.data() + draft_count);
-                            const int clipped = models::clip_constrained_draft(
+                            const int clipped = spec::clip_constrained_draft(
                                 constraint,
                                 std::span<const int32_t>(combined.data(),
                                                          static_cast<std::size_t>(total)));
@@ -1143,7 +1175,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
         emit.grammar_rejected =
             emit.keep_going && (committed_tokens < static_cast<int>(token_slice.size()));
-        draft::SpecGate& slot_gate = (active_decode_count == 1)
+        spec::SpecGate& slot_gate = (active_decode_count == 1)
                                            ? spec_gate_.lone(active_req.slot_id, active_req.req->id)
                                            : spec_gate_.slot(active_req.slot_id, active_req.req->id);
         if (used_spec && slot_inputs[didx].draft_tokens > 0) {
@@ -1153,7 +1185,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 emit.grammar_rejected ? committed_tokens : accepted_tokens;
             const int accepted_drafts = std::max(0, effective_accepted - 1);
             active_req.req->stats.spec_accepted_tokens += accepted_drafts;
-            if (batch_tree_nodes >= draft::DraftCostModel::k_min_batch_tree_nodes) {
+            if (batch_tree_nodes >= spec::DraftCostModel::k_min_batch_tree_nodes) {
                 tree_accept_sum += accepted_drafts;
                 ++tree_accept_slots;
             }
@@ -1215,7 +1247,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
     }
 
-    if (batch_tree_nodes >= draft::DraftCostModel::k_min_batch_tree_nodes && tree_accept_slots > 0) {
+    if (batch_tree_nodes >= spec::DraftCostModel::k_min_batch_tree_nodes && tree_accept_slots > 0) {
         batch_draft_policy_.observe_batch_tree_accept(
             batch_tree_nodes,
             static_cast<double>(tree_accept_sum) / static_cast<double>(tree_accept_slots));
@@ -1406,7 +1438,7 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
         return;
     }
     const int surviving_decode_count = static_cast<int>(surviving_active_indices.size());
-    const int eff_verify_cap = draft::effective_verify_row_cap(
+    const int eff_verify_cap = spec::effective_verify_row_cap(
         surviving_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
     if (eff_verify_cap <= surviving_decode_count) return;
 
@@ -1422,11 +1454,11 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
         for (int pos = 0; pos < surviving_decode_count; ++pos) {
             const ActiveReq& active_req = *active_[surviving_active_indices[static_cast<std::size_t>(pos)]];
             if (active_req.slot_id < 0 || active_req.slot_id >= max_suffix_slots) continue;
-            const draft::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+            const spec::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
             if (!slot_gate.should_speculate()) continue;
             const int raw_cap_tokens = max_slot_draft_tokens(
                 active_req, surviving_decode_count, eff_verify_cap, suffix_max_tokens);
-            const int cap_tokens = slot_gate.choose_draft_depth(raw_cap_tokens);
+            const int cap_tokens = slot_gate.pick_draft_depth(raw_cap_tokens);
             if (cap_tokens <= 0) continue;
             suffix_slots.push_back(make_propose_slot(active_req, cap_tokens));
             suffix_positions.push_back(pos);
@@ -1447,7 +1479,7 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
                     *active_[surviving_active_indices[static_cast<std::size_t>(suffix_positions[i])]];
                 TokenConstraint* const constraint = active_req.req->sampling.constraint.get();
                 if (constraint != nullptr && count > 0) {
-                    count = models::clip_constrained_draft(
+                    count = spec::clip_constrained_draft(
                         constraint,
                         std::span<const int32_t>(next_pending.suffix_tokens.data() + src_offset,
                                                  static_cast<std::size_t>(count)));
@@ -1481,7 +1513,7 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
             active_req.neural_synced_pos != active_req.seq_tokens) {
             continue;
         }
-        const draft::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+        const spec::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
         if (!slot_gate.should_speculate()) continue;
         const int raw_cap_tokens =
             tree_nodes >= 4
@@ -1489,7 +1521,7 @@ void Loop::launch_next_batch_draft(std::span<const std::size_t> surviving_active
                 : max_slot_draft_tokens(active_req, surviving_decode_count, eff_verify_cap,
                                         drafter_max_tokens);
         const int cap_tokens =
-            (tree_nodes >= 4) ? raw_cap_tokens : slot_gate.choose_draft_depth(raw_cap_tokens);
+            (tree_nodes >= 4) ? raw_cap_tokens : slot_gate.pick_draft_depth(raw_cap_tokens);
         if (cap_tokens <= 0) continue;
         draft::ProposeSlot ps = make_propose_slot(active_req, cap_tokens);
         if (tree_nodes >= 4) ps.want_tree = true;
@@ -1584,7 +1616,7 @@ void Loop::step_batched_decode() {
     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
     const int max_verify_rows = models::floor_verify_bucket_rows(
         std::min(batch_spec_.max_spec_verify_rows, models::k_max_spec_verify_rows));
-    const int eff_verify_cap = draft::effective_verify_row_cap(
+    const int eff_verify_cap = spec::effective_verify_row_cap(
         active_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
     const int max_neural_slots =
         std::min(batch_spec_.max_neural_spec_slots, slot_caps.max_neural_slots);
@@ -1610,7 +1642,7 @@ void Loop::step_batched_decode() {
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
         const ActiveReq& active_req = *active_[decode_indices[didx]];
-        draft::SpecGate& slot_gate = (active_decode_count == 1)
+        spec::SpecGate& slot_gate = (active_decode_count == 1)
                                            ? spec_gate_.lone(active_req.slot_id, active_req.req->id)
                                            : spec_gate_.slot(active_req.slot_id, active_req.req->id);
         const int cap_limit = (active_req.slot_id >= 0 && active_req.slot_id < max_suffix_slots)
@@ -1622,7 +1654,7 @@ void Loop::step_batched_decode() {
                 ? max_slot_draft_tokens(active_req, active_decode_count, max_verify_rows, cap_limit)
                 : 0;
         const int cap_tokens =
-            raw_cap_tokens > 0 ? slot_gate.choose_draft_depth(raw_cap_tokens) : 0;
+            raw_cap_tokens > 0 ? slot_gate.pick_draft_depth(raw_cap_tokens) : 0;
         max_allowed_drafts[didx] = cap_tokens;
         if (active_req.slot_id >= 0 && active_req.slot_id < max_neural_slots) {
             if (cap_tokens > 0) {
@@ -1808,7 +1840,7 @@ void Loop::step_batched_decode() {
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             const ActiveReq& active_req = *active_[decode_indices[didx]];
-            const draft::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+            const spec::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
             if (neural_eligible[didx] && slot_gate.has_confidence_early_stop()) {
                 can_device_reap = false;
                 break;
@@ -1982,7 +2014,7 @@ void Loop::step_batched_decode() {
                     if (constraint == nullptr) continue;
                     const std::size_t slot_offset =
                         static_cast<std::size_t>(decode_index * stride_tokens);
-                    const int clipped_tokens = models::clip_constrained_draft(
+                    const int clipped_tokens = spec::clip_constrained_draft(
                         constraint,
                         std::span<const int32_t>(proposals.tokens.data() + slot_offset,
                                                  static_cast<std::size_t>(proposals.counts[didx])));
@@ -1999,7 +2031,7 @@ void Loop::step_batched_decode() {
         }
     }
 
-    draft::BatchWindowPlan window_plan{};
+    spec::BatchWindowPlan window_plan{};
     std::array<int32_t, models::k_max_active_slots> chosen_draft_counts{};
     std::vector<int32_t> draft_tokens_flat;
     if (used_batch_tree) {
@@ -2023,11 +2055,11 @@ void Loop::step_batched_decode() {
             }
         }
         bool any_warming_candidate = false;
-        std::array<draft::SlotDraftCandidate, models::k_max_active_slots> candidates{};
+        std::array<spec::SlotDraftCandidate, models::k_max_active_slots> candidates{};
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             const ActiveReq& active_req = *active_[decode_indices[didx]];
-            const draft::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
+            const spec::SpecGate& slot_gate = spec_gate_.slot_policy(active_req.slot_id);
             int draft_count = proposals.counts[didx];
             const std::size_t slot_conf_offset =
                 static_cast<std::size_t>(decode_index * stride_tokens);
@@ -2051,7 +2083,7 @@ void Loop::step_batched_decode() {
                 (slot_gate.is_warming() || slot_gate.is_confirming())) {
                 any_warming_candidate = true;
             }
-            candidates[didx] = draft::SlotDraftCandidate{
+            candidates[didx] = spec::SlotDraftCandidate{
                 .slot_id = active_req.slot_id,
                 .max_allowed_drafts = max_allowed_drafts[didx],
                 .proposed_count = draft_count,
@@ -2061,17 +2093,17 @@ void Loop::step_batched_decode() {
             };
         }
 
-        const auto cand_span = std::span<const draft::SlotDraftCandidate>(
+        const auto cand_span = std::span<const spec::SlotDraftCandidate>(
             candidates.data(), static_cast<std::size_t>(active_decode_count));
         window_plan =
-            allow_spec ? draft::plan_batch_window(cand_span, max_verify_rows,
-                                                  batch_spec_.has_offloaded_experts, 0.15f,
-                                                  batch_spec_.max_slots, &batch_draft_policy_)
-                       : draft::BatchWindowPlan{.total_rows = active_decode_count};
+            allow_spec ? spec::plan_batch_window(cand_span, max_verify_rows,
+                                                 batch_spec_.has_offloaded_experts, 0.15f,
+                                                 batch_spec_.max_slots, &batch_draft_policy_)
+                       : spec::BatchWindowPlan{.total_rows = active_decode_count};
         if (allow_spec && !window_plan.use_spec && any_warming_candidate) {
-            window_plan = draft::plan_batch_window(cand_span, max_verify_rows,
-                                                   batch_spec_.has_offloaded_experts, 0.15f,
-                                                   batch_spec_.max_slots, nullptr);
+            window_plan = spec::plan_batch_window(cand_span, max_verify_rows,
+                                                  batch_spec_.has_offloaded_experts, 0.15f,
+                                                  batch_spec_.max_slots, nullptr);
         }
 
         if (window_plan.use_spec) {

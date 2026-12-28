@@ -20,7 +20,7 @@
 #include "models/common/loader.h"
 #include "weights/layout.h"
 #include "models/nemochonk/load.h"
-#include "models/nemochonk/load_host.h"
+#include "models/nemochonk/names.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 
@@ -102,9 +102,9 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpo
                 b.read_bytes(ti.name, host_raw.data(), host_raw.size());
                 part_ti.data = host_raw.data();
             }
-            const model::TensorUploadPart part{&part_ti, rows};
-            model::upload_split_q8_0_chunked(
-                std::span<const model::TensorUploadPart>(&part, 1), rows, cols, dst.data,
+            const models::TensorUploadPart part{&part_ti, rows};
+            models::upload_split_q8_0_chunked(
+                std::span<const models::TensorUploadPart>(&part, 1), rows, cols, dst.data,
                 dst.scales, uploader, stream);
             d.data = dst.data;
             d.scales = dst.scales;
@@ -157,15 +157,15 @@ std::optional<weights::Dense> pack_mtp_body_dense(const Model& rt, cuda::Heap& d
         const void* bf16_ptr = src.data;
         if (src.format != weights::QuantFormat::bf16) {
             bf16_tmp = cuda::DeviceBuffer(elems * sizeof(uint16_t));
-            kernels::dense::dequant_rows(src, static_cast<__nv_bfloat16*>(bf16_tmp.data()), stream);
+            seppia::kernels::dense::dequant_rows(src, static_cast<__nv_bfloat16*>(bf16_tmp.data()), stream);
             bf16_ptr = bf16_tmp.data();
         }
-        kernels_nc::pack_bf16_to_nvfp4(bf16_ptr, src.rows, src.cols,
+        kernels::pack_bf16_to_nvfp4(bf16_ptr, src.rows, src.cols,
                                        static_cast<uint8_t*>(dst.data),
                                        static_cast<uint8_t*>(dst.scales), &out.global_scale, stream);
         cuda::sync_setup(stream);
     } else {
-        kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst.data, stream);
+        seppia::kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst.data, stream);
         out.layout = weights::DenseLayout::s8tc_16x32;
     }
     return out;

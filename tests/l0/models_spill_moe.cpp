@@ -465,11 +465,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
 
     weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
-    moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy_stage,
-                    static_cast<int32_t*>(d_top_idx.data()));
+    moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
+                                  .x = {nullptr, tokens, syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {nullptr, tokens, syn.hidden},
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &dummy_stage,
+                                  .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                              });
 
     const std::size_t scratch_bytes =
         math::align_up(m_staged.peak_bytes + (std::size_t{2} << 20), std::size_t{4096});
@@ -477,13 +480,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
 
     {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                        static_cast<const float*>(d_logits.data()),
-                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
-                                                  tokens, syn.hidden},
-                        {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     }
 
     {
@@ -493,44 +497,47 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         const auto st0 = guard.stage_layer(0, ctx.stream.get());
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0,
-                static_cast<int32_t*>(d_top_idx.data()));
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0,
+                                   .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                               });
         }
         guard.record_pe128(0, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
         const auto st1 = guard.stage_layer(1, ctx.stream.get());
         nn::Ctx c1 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_sp1.prefill(
-            c1,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                      tokens, syn.hidden},
-            {}, nullptr, RouterScore::softmax, nullptr, &st1,
-            static_cast<int32_t*>(d_top_idx.data()));
+        moe_sp1.prefill(c1, nn::MoePrefillArgs{
+                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                      syn.hidden},
+                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                        tokens, syn.hidden},
+                                .score = RouterScore::softmax,
+                                .prefill_miss_stage = &st1,
+                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                            });
         guard.record_pe128(1, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
         const auto st0_chk = guard.stage_layer(0, ctx.stream.get());
         nn::Ctx c0 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_sp0.prefill(
-            c0,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                      tokens, syn.hidden},
-            {}, nullptr, RouterScore::softmax, nullptr, &st0_chk,
-            static_cast<int32_t*>(d_top_idx.data()));
+        moe_sp0.prefill(c0, nn::MoePrefillArgs{
+                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                      syn.hidden},
+                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                        tokens, syn.hidden},
+                                .score = RouterScore::softmax,
+                                .prefill_miss_stage = &st0_chk,
+                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                            });
     }
 
     std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(tokens * syn.hidden));
@@ -649,28 +656,29 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                                     &ctx.paths, syn.shape};
                 nn::Ctx cl =
                     nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-                moe_l.prefill(
-                    cl,
-                    nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
+                moe_l.prefill(cl, nn::MoePrefillArgs{
+                                      .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                            tokens, syn.hidden},
+                                      .router_logits = static_cast<const float*>(d_logits.data()),
+                                      .out = {reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
                                               tokens, syn.hidden},
-                    {}, nullptr, RouterScore::softmax, nullptr, &st,
-                    static_cast<int32_t*>(d_top_idx.data()));
+                                      .score = RouterScore::softmax,
+                                      .prefill_miss_stage = &st,
+                                      .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                  });
             }
         }
         for (int l = 0; l < 4; ++l) {
             const nn::MoE moe_r{ref4[l], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
             nn::Ctx cr = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_r.prefill(
-                cr,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
+            moe_r.prefill(cr, nn::MoePrefillArgs{
+                                  .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                        syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
                                           tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax);
+                                  .score = RouterScore::softmax,
+                              });
             CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
                                        h_ref_u16.size() * sizeof(uint16_t),
                                        cudaMemcpyDeviceToHost, ctx.stream.get()));
@@ -696,7 +704,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     cfg.layers[1].vram_slots = syn.vram_slots - 1;
     cfg.layers[1].is_host_unpinned = true;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
-    model::MoeCache bank;
+    models::MoeCache bank;
     bank.bind_spill(*spill);
     std::array<gpu::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
@@ -995,9 +1003,12 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     const nn::MoE moe_probe{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
                             shape};
     nn::Ctx m_ctx = nn::Ctx::measure();
-    moe_probe.prefill(m_ctx, nn::Tensor<const __nv_bfloat16>{nullptr, k_chunk, k_hidden}, nullptr,
-                      nn::Tensor<__nv_bfloat16>{nullptr, k_chunk, k_hidden}, {}, nullptr,
-                      RouterScore::softmax, nullptr, &dummy_stage, nullptr);
+    moe_probe.prefill(m_ctx, nn::MoePrefillArgs{
+                                 .x = {nullptr, k_chunk, k_hidden},
+                                 .out = {nullptr, k_chunk, k_hidden},
+                                 .score = RouterScore::softmax,
+                                 .prefill_miss_stage = &dummy_stage,
+                             });
     cuda::Arena scratch(math::align_up(m_ctx.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     cuda::DeviceBuffer d_x(static_cast<std::size_t>(max_tokens * k_hidden) * sizeof(uint16_t));
@@ -1057,19 +1068,19 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                     nn::Ctx c =
                         nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
                     moe_sp.prefill(
-                        c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
-                                static_cast<std::size_t>(off) * k_hidden,
-                            cur, k_hidden},
-                        static_cast<const float*>(d_logits.data()) +
-                            static_cast<std::size_t>(off) * k_experts,
-                        nn::Tensor<__nv_bfloat16>{
-                            reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
-                                static_cast<std::size_t>(off) * k_hidden,
-                            cur, k_hidden},
-                        {}, nullptr, RouterScore::softmax, nullptr, &st,
-                        static_cast<int32_t*>(d_top_idx.data()));
+                        c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                                         static_cast<std::size_t>(off) * k_hidden,
+                                     cur, k_hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()) +
+                                                static_cast<std::size_t>(off) * k_experts,
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
+                                           static_cast<std::size_t>(off) * k_hidden,
+                                       cur, k_hidden},
+                               .score = RouterScore::softmax,
+                               .prefill_miss_stage = &st,
+                               .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                           });
                     guard.record_pe128(l, cur, static_cast<const int32_t*>(d_top_idx.data()),
                                        ctx.stream.get());
                 }
@@ -1089,18 +1100,17 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                 nn::Ctx cr =
                     nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
                 moe_r.prefill(
-                    cr,
-                    nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
-                            static_cast<std::size_t>(off) * k_hidden,
-                        cur, k_hidden},
-                    static_cast<const float*>(d_logits.data()) +
-                        static_cast<std::size_t>(off) * k_experts,
-                    nn::Tensor<__nv_bfloat16>{
-                        reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
-                            static_cast<std::size_t>(off) * k_hidden,
-                        cur, k_hidden},
-                    {}, nullptr, RouterScore::softmax);
+                    cr, nn::MoePrefillArgs{
+                            .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                                      static_cast<std::size_t>(off) * k_hidden,
+                                  cur, k_hidden},
+                            .router_logits = static_cast<const float*>(d_logits.data()) +
+                                             static_cast<std::size_t>(off) * k_experts,
+                            .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
+                                        static_cast<std::size_t>(off) * k_hidden,
+                                    cur, k_hidden},
+                            .score = RouterScore::softmax,
+                        });
             }
             CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
                                        h_ref_u16.size() * sizeof(uint16_t),
@@ -1237,21 +1247,25 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
 
     weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
-    moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy_stage);
+    moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
+                                  .x = {nullptr, tokens, syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {nullptr, tokens, syn.hidden},
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &dummy_stage,
+                              });
     cuda::Arena scratch(math::align_up(m_staged.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                        static_cast<const float*>(d_logits.data()),
-                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
-                                                  tokens, syn.hidden},
-                        {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     }
 
     {
@@ -1263,40 +1277,43 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
         SEPPIA_TEST_EQ(st0.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0);
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0,
+                               });
         }
         const auto st1 = guard.stage_layer(1, ctx.stream.get());
         SEPPIA_TEST_EQ(st1.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp1.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st1);
+            moe_sp1.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st1,
+                               });
         }
         const auto st0_again = guard.stage_layer(0, ctx.stream.get());
         SEPPIA_TEST_EQ(st0_again.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0_again);
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0_again,
+                               });
         }
     }
 
@@ -1353,22 +1370,25 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
                           syn.shape};
     weights::PrefillMissStage dummy{};
     nn::Ctx m = nn::Ctx::measure();
-    moe_sp0.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy);
+    moe_sp0.prefill(m, nn::MoePrefillArgs{
+                           .x = {nullptr, tokens, syn.hidden},
+                           .router_logits = static_cast<const float*>(d_logits.data()),
+                           .out = {nullptr, tokens, syn.hidden},
+                           .score = RouterScore::softmax,
+                           .prefill_miss_stage = &dummy,
+                       });
     cuda::Arena scratch(math::align_up(m.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     const auto run_ref = [&](const nn::MoE& moe_ref, cuda::DeviceBuffer& out_buf) {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(
-            c,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
-                                      syn.hidden},
-            {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     };
     run_ref(moe_ref0, d_out_ref0);
     run_ref(moe_ref1, d_out_ref1);
@@ -1414,14 +1434,15 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
         }
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
+            moe_sp.prefill(c, nn::MoePrefillArgs{
+                                  .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                        syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
                                           tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st);
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &st,
+                              });
         }
         std::vector<uint16_t> h_stg(f_ref.size());
         CUDA_CHECK(cudaMemcpyAsync(h_stg.data(), d_out_stg.data(), h_stg.size() * sizeof(uint16_t),

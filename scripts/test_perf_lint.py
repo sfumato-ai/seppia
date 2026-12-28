@@ -705,8 +705,11 @@ def test_model_leak_muse_and_shared_layers() -> None:
         assert "src/lora/stack_parse.cpp" in stale_files, (
             f"expected stale allowlist for cleaned stack_parse.cpp, got {stale_files}"
         )
-        assert "src/models/common/spec/make.cpp" in stale_files, (
-            f"expected stale allowlist for missing spec/make.cpp, got {stale_files}"
+        legacy_clean.unlink()
+        missing_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
+        missing_files = {f.file for f in missing_hits if f.rule == "stale-model-leak-allowlist"}
+        assert "src/lora/stack_parse.cpp" in missing_files, (
+            f"expected stale allowlist for missing stack_parse.cpp, got {missing_files}"
         )
 
 
@@ -2358,7 +2361,7 @@ def test_c1b_spec_drafter_rules() -> None:
         assert len(r1) == 2, f"expected 2 deferred-flush-unpinned-h2d findings, got {r1}"
         p1_ok = write_case(
             root,
-            "src/models/common/spec/pending_commits.cpp",
+            "src/spec/pending_commits.cpp",
             "void flush(cudaStream_t s) {\n"
             "    cudaMemcpyAsync(dst, &pending_staging_, sizeof(int), cudaMemcpyHostToDevice, s);\n"
             "}\n",
@@ -2368,7 +2371,7 @@ def test_c1b_spec_drafter_rules() -> None:
         # 2. stale-slot-cap-literal
         p2_bad = write_case(
             root,
-            "src/models/common/spec/mtp.cpp",
+            "src/spec/mtp.cpp",
             'void f(int active_slots) {\n'
             '    if (active_slots > 16) perf::state().note("mtp_slots_exceeded_16: exceeded 16");\n'
             '}\n',
@@ -2377,7 +2380,7 @@ def test_c1b_spec_drafter_rules() -> None:
         assert len(r2) == 2, f"expected 2 stale-slot-cap-literal findings, got {r2}"
         p2_ok = write_case(
             root,
-            "src/models/common/spec/mtp.cpp",
+            "src/spec/mtp.cpp",
             'void f(int active_slots) {\n'
             '    if (active_slots > k_mtp_max_batch_slots) perf::state().note("mtp_slots_cap");\n'
             '}\n',

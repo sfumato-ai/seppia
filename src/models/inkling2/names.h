@@ -1,15 +1,17 @@
 #pragma once
 
 #include "lora/lora.h"
+#include "weights/io/checkpoint.h"
 #include "models/inkling2/arch.h"
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models::inkling2 {
 
 inline constexpr std::string_view k_gguf_arch = "inkling2_loop";
 inline constexpr std::string_view k_legacy_gguf_arch = "inkling2";
@@ -124,15 +126,15 @@ std::string canonical_name(TensorRole role, int layer = -1);
 std::string safetensors_name(TensorRole role, int layer = -1);
 std::string gguf_name(TensorRole role, int layer = -1);
 std::string canonical_name(TensorRole role, int layer,
-                           const seppia::models::inkling2::ArchParams& arch);
+                           const ArchParams& arch);
 std::string safetensors_name(TensorRole role, int layer,
-                             const seppia::models::inkling2::ArchParams& arch);
+                             const ArchParams& arch);
 std::string gguf_name(TensorRole role, int layer,
-                      const seppia::models::inkling2::ArchParams& arch);
+                      const ArchParams& arch);
 std::string gguf_scale_name(std::string_view tensor_name);
 GptqNames gptq_names(TensorRole role, int layer = -1);
 GptqNames gptq_names(TensorRole role, int layer,
-                     const seppia::models::inkling2::ArchParams& arch);
+                     const ArchParams& arch);
 
 std::optional<TensorKey> parse_canonical(std::string_view name);
 std::optional<TensorKey> parse_safetensors(std::string_view name);
@@ -144,14 +146,50 @@ std::optional<std::string> gguf_to_canonical(std::string_view name);
 std::optional<std::string> canonical_to_safetensors(std::string_view name);
 std::optional<std::string> canonical_to_gguf(std::string_view name);
 
-}  // namespace seppia::model
-
-namespace seppia::models::inkling2 {
 
 std::string lora_expert_key(int layer, std::string_view proj);
 std::vector<lora::Linear> lora_linears(int emb_rows,
                                        const ArchParams& arch = ArchParams::production());
 lora::AliasTable lora_aliases(std::string expected_arch = {},
                               const ArchParams& arch = ArchParams::production());
+
+
+struct EmbeddingShape {
+    std::size_t row_bytes;
+    int rows;
+};
+
+ArchParams resolve_arch(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg);
+
+EmbeddingShape embedding_shape(const weights::checkpoint::TensorInfo& src,
+                               const ArchParams& arch = ArchParams::production());
+lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, int embed_rows,
+                          std::span<const lora::File> files,
+                          const ArchParams& arch = ArchParams::production());
+
+const weights::checkpoint::TensorInfo* find_tensor(const weights::checkpoint::Bundle& bundle,
+                                          TensorRole role, int layer = -1,
+                                          const ArchParams& arch = ArchParams::production());
+const weights::checkpoint::TensorInfo& require_tensor(const weights::checkpoint::Bundle& bundle,
+                                             TensorRole role, int layer = -1,
+                                             const ArchParams& arch = ArchParams::production());
+
+std::vector<float> read_role_f32(const weights::checkpoint::Bundle& bundle,
+                                 TensorRole role, int layer = -1,
+                                 const ArchParams& arch = ArchParams::production());
+std::vector<float> read_rel_proj_f32(const weights::checkpoint::Bundle& bundle, int layer,
+                                     const ArchParams& arch = ArchParams::production());
+std::vector<float> read_sconv_static_f32(const weights::checkpoint::Bundle& bundle,
+                                         TensorRole role, int layer,
+                                         const ArchParams& arch = ArchParams::production());
+std::vector<float> read_sconv_weight_f32(const weights::checkpoint::Bundle& bundle,
+                                         TensorRole role, int layer,
+                                         int expected_channels,
+                                         const ArchParams& arch = ArchParams::production());
+std::vector<float> read_message_queries_f32(const weights::checkpoint::Bundle& bundle,
+                                            const ArchParams& arch = ArchParams::production());
+bool can_fuse_wproj_segments(const weights::checkpoint::Bundle& bundle,
+                             std::span<const weights::checkpoint::TensorInfo* const> segs);
+
 
 }  // namespace seppia::models::inkling2

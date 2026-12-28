@@ -1,5 +1,5 @@
 #include "core/url.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -16,7 +16,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-namespace image = seppia::image;
+namespace image = seppia::vision;
 
 fs::path find_fixtures_dir() { return seppia::test::golden_path("vision/fixtures"); }
 
@@ -105,33 +105,33 @@ void test_limits(const fs::path& fixtures) {
     small.grid.image_extra_tokens = std::numeric_limits<int>::max();
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     small = {};
-    small.tile_px = std::numeric_limits<int>::max();
+    small.grid.tile_px = std::numeric_limits<int>::max();
     small.grid.row_extra_tokens = small.max_tokens;
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     SEPPIA_TEST_THROWS((void)image::decode({}), image::Error);
 }
 
 void test_fit() {
-    SEPPIA_TEST_EQ(image::tokens(40, 40), 1);
-    SEPPIA_TEST_EQ(image::tokens(41, 40), 2);
-    SEPPIA_TEST_EQ(image::tokens(1, 1), 1);
-    SEPPIA_TEST_EQ(image::tokens(4096, 4096), image::k_max_tokens);
-    SEPPIA_TEST_CHECK((image::fit(100, 60, 4096) == std::pair{100, 60}));
+    SEPPIA_TEST_EQ(image::tokens(40, 40, 40), 1);
+    SEPPIA_TEST_EQ(image::tokens(41, 40, 40), 2);
+    SEPPIA_TEST_EQ(image::tokens(1, 1, 40), 1);
+    SEPPIA_TEST_EQ(image::tokens(4096, 4096, 40), image::k_max_tokens);
+    SEPPIA_TEST_CHECK((image::fit(100, 60, 4096, 40) == std::pair{100, 60}));
 
     const int sizes[][2] = {{3840, 2160}, {2160, 3840}, {4096, 4096}, {16384, 40},
                               {40, 16384},  {5000, 3},    {8000, 6000}};
     for (const auto& s : sizes) {
         for (const int max : {1, 16, 256, 1024, 4096}) {
-            const auto [h, w] = image::fit(s[0], s[1], max);
-            if (image::tokens(s[0], s[1]) <= max) {
+            const auto [h, w] = image::fit(s[0], s[1], max, 40);
+            if (image::tokens(s[0], s[1], 40) <= max) {
                 SEPPIA_TEST_EQ(h, s[0]);
                 SEPPIA_TEST_EQ(w, s[1]);
                 continue;
             }
             SEPPIA_TEST_CHECK(h >= 1 && w >= 1 && h <= s[0] && w <= s[1]);
-            SEPPIA_TEST_CHECK(image::tokens(h, w) <= max);
+            SEPPIA_TEST_CHECK(image::tokens(h, w, 40) <= max);
             if (max >= 256 && std::min(s[0], s[1]) >= 2000) {
-                SEPPIA_TEST_CHECK(image::tokens(h, w) * 10 >= max * 9);
+                SEPPIA_TEST_CHECK(image::tokens(h, w, 40) * 10 >= max * 9);
                 SEPPIA_TEST_CHECK(std::abs(double(h) / w - double(s[0]) / s[1]) < 0.01 * double(s[0]) / s[1]);
             }
         }
@@ -197,7 +197,7 @@ void test_fixtures(const fs::path& fixtures) {
         SEPPIA_TEST_EQ(img.width_px, f.width_px);
         SEPPIA_TEST_EQ(img.height_px, f.height_px);
         SEPPIA_TEST_EQ(img.rgb.size(), std::size_t(f.width_px) * f.height_px * 3);
-        SEPPIA_TEST_EQ(img.tokens(), image::tokens(f.height_px, f.width_px));
+        SEPPIA_TEST_EQ(img.tokens(), image::tokens(f.height_px, f.width_px, 40));
     }
 
     const image::Image red = image::decode(read_bytes(fixtures / "solid_red_40x40.png"));
@@ -391,8 +391,7 @@ std::vector<std::uint8_t> make_solid_rgba_png(int width_px, int height_px, std::
 void test_deferred_smart_resize() {
     const auto png = make_solid_rgba_png(2560, 1440, 80, 140, 210, 255);
     image::Limits limits{};
-    limits.tile_px = 28;
-    limits.grid.tile_px = limits.tile_px;
+    limits.grid.tile_px = 28;
     limits.grid.resize_policy = image::ResizePolicy::smart_resize_deferred;
     const auto decoded = image::decode(png, limits);
     SEPPIA_TEST_EQ(decoded.height_px, 1440);
@@ -478,7 +477,6 @@ void test_max_side_deferred_f32_resize_and_limits() {
         const std::vector<std::uint8_t> png =
             make_solid_rgba_png(sz.w, sz.h, 80, 140, 210, 255);
         image::Limits full{};
-        full.tile_px = k_deferred_grid.tile_px;
         full.grid = k_deferred_grid;
         full.max_tokens = 4096;
         const image::Image deferred = image::decode(png, full);
@@ -516,7 +514,6 @@ void test_max_side_deferred_f32_resize_and_limits() {
     const std::vector<std::uint8_t> rgba_png = make_solid_rgba_png(256, 192, 20, 40, 60, 128);
     {
         image::Limits white_lim{};
-        white_lim.tile_px = k_deferred_grid.tile_px;
         white_lim.grid = k_deferred_grid;
         white_lim.max_tokens = 32;
         const image::Image white_img = image::decode(rgba_png, white_lim);
@@ -532,7 +529,6 @@ void test_max_side_deferred_f32_resize_and_limits() {
 
     const std::vector<std::uint8_t> png256 = make_solid_rgba_png(256, 256, 10, 20, 30, 255);
     image::Limits impossible{};
-    impossible.tile_px = k_deferred_grid.tile_px;
     impossible.grid = k_deferred_grid;
     impossible.max_tokens = 1;
     SEPPIA_TEST_THROWS((void)image::decode(png256, impossible), image::Error);

@@ -134,11 +134,11 @@ void Model::load_weights() {
             : weights::QuantFormat::bf16;
 
     bool allow_nvfp4_lt = false;
-    if (cfg_.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm()) {
+    if (cfg_.facts.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm()) {
         const std::size_t gu_swz =
-            2u * kernels::dense::nvfp4_swizzled_scale_bytes(arch_.inter_size, arch_.hidden);
+            2u * seppia::kernels::dense::nvfp4_swizzled_scale_bytes(arch_.inter_size, arch_.hidden);
         const std::size_t dn_swz =
-            kernels::dense::nvfp4_swizzled_scale_bytes(arch_.hidden, arch_.inter_size);
+            seppia::kernels::dense::nvfp4_swizzled_scale_bytes(arch_.hidden, arch_.inter_size);
         const std::size_t total_swz_bytes =
             static_cast<std::size_t>(arch_.num_layers) * (gu_swz + dn_swz);
         constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
@@ -216,7 +216,7 @@ void Model::load_weights() {
         if (!loaded_host_embed) {
             const weights::checkpoint::TensorInfo& ti = bundle.require(embed_name);
             if (weights::host_embedding_layout(ti, rows, cols).has_value()) {
-                model::upload_host_embedding(
+                models::upload_host_embedding(
                     embed_mapped_, embed_pinned_, embed_, embed_on_host_, bundle, embed_name, rows,
                     cols, [&](const weights::checkpoint::TensorInfo& src, void* dst) {
                         ld.queue_host_slice(src, dst);

@@ -80,9 +80,9 @@ Sources Sources::capture(const ResolvedOptions& resolved,
     auto add = [&](const fs::path& path, Origin origin) {
         if (!path.empty()) inventory->inputs.push_back({path, origin});
     };
-    add(probe.model_path, probe.ple_path ? Origin::overridden : Origin::weights);
+    add(probe.model_path, probe.host_table_path ? Origin::overridden : Origin::weights);
     for (const auto& path : probe.extra_weights) add(path, Origin::weights);
-    if (probe.ple_path) add(*probe.ple_path, Origin::weights);
+    if (probe.host_table_path) add(*probe.host_table_path, Origin::weights);
     if (vision.path && *vision.path != probe.model_path) add(*vision.path, Origin::weights);
     for (const auto& adapter : probe.loras) add(adapter.path, Origin::adapter);
     const auto& edit = resolved.options.edit;

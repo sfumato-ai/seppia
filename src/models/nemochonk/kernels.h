@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::nemochonk::kernels_nc {
+namespace seppia::models::nemochonk::kernels {
 
 inline constexpr int k_wy_strip_tokens = 1024;
 
@@ -30,7 +30,6 @@ struct GdpShape {
     constexpr int out_dim() const noexcept { return heads * v_dim; }
 };
 static_assert(std::is_trivially_copyable_v<GdpShape>);
-static_assert(!std::is_polymorphic_v<GdpShape>);
 
 struct GdpCommitLayerArgs {
     const void* a_stash = nullptr;
@@ -47,7 +46,6 @@ struct GdpCommitLayerArgs {
     int b_stride = 0;
 };
 static_assert(std::is_trivially_copyable_v<GdpCommitLayerArgs>);
-static_assert(!std::is_polymorphic_v<GdpCommitLayerArgs>);
 
 struct WideResOutSpec {
     const float* read_w3 = nullptr;
@@ -60,7 +58,6 @@ struct WideResOutSpec {
     int tap_stride_elems = 0;
 };
 static_assert(std::is_trivially_copyable_v<WideResOutSpec>);
-static_assert(!std::is_polymorphic_v<WideResOutSpec>);
 
 struct GdpFusedDecodeArgs {
     const void* z_bf16 = nullptr;
@@ -69,14 +66,13 @@ struct GdpFusedDecodeArgs {
     float* conv_state = nullptr;
     int32_t* q8_qs = nullptr;
     float* q8_ds = nullptr;
-    const kernels::SlotInput* slots_dev = nullptr;
+    const seppia::kernels::SlotInput* slots_dev = nullptr;
     int64_t rec_slot_stride_elems = 0;
     int64_t conv_slot_stride_elems = 0;
     bool q8_needs_sum = false;
     bool enable_pdl = false;
 };
 static_assert(std::is_trivially_copyable_v<GdpFusedDecodeArgs>);
-static_assert(!std::is_polymorphic_v<GdpFusedDecodeArgs>);
 
 void wide_res_init(const void* emb_bf16, float* streams_f32, int tokens, int dim, Stream stream);
 
@@ -107,11 +103,11 @@ void wide_res_read_bf16(const float* streams_f32, const float* read_w3, void* ta
                         bool enable_pdl = false);
 
 void compact_taps_rows_bf16(const void* src_taps_bf16, void* dst_taps_bf16,
-                            const kernels::TreeCommit* commit_dev, int row_elems, Stream stream);
+                            const seppia::kernels::TreeCommit* commit_dev, int row_elems, Stream stream);
 
 void compact_qsa_idx_pool(uint8_t* const* pools_host, int layers, int64_t pos0, int head_dim,
                           const int32_t* block_table, int max_pages,
-                          const kernels::TreeCommit* commit_dev, Stream stream);
+                          const seppia::kernels::TreeCommit* commit_dev, Stream stream);
 
 void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, int rows, int dim,
                       Stream stream);
@@ -127,18 +123,18 @@ void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
 
 void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                       const float* neg_exp_a, const float* dt_bias, float* rec_state_base,
-                      int64_t rec_slot_stride_elems, const kernels::SlotInput* slots_dev,
+                      int64_t rec_slot_stride_elems, const seppia::kernels::SlotInput* slots_dev,
                       int bucket_slots, void* out_bf16, const GdpShape& shape, bool update_state,
                       Stream stream, bool enable_pdl = false);
 
 void gdp_commit_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
-                           const kernels::TreeCommit* commit_dev, const GdpShape& shape,
+                           const seppia::kernels::TreeCommit* commit_dev, const GdpShape& shape,
                            Stream stream);
 
 void gdp_commit_slots_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
-                                 const kernels::SlotInput* slots_dev,
+                                 const seppia::kernels::SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev,
-                                 const kernels::SlotTreeCommit* slot_commits_dev, int bucket_slots,
+                                 const seppia::kernels::SlotTreeCommit* slot_commits_dev, int bucket_slots,
                                  const GdpShape& shape, Stream stream);
 
 std::size_t gdp_prefill_wy_scratch_bytes(int strip_tokens, const GdpShape& shape) noexcept;
@@ -185,4 +181,4 @@ void pixtral_scatter_image_tokens(void* hidden_bf16, const void* patch_bf16,
                                   int dst_offset_rows, int img_tok_start, int img_tok_count,
                                   int grid_h, int grid_w, int hidden, Stream stream);
 
-}  // namespace seppia::models::nemochonk::kernels_nc
+}  // namespace seppia::models::nemochonk::kernels

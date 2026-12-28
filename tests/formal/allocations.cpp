@@ -6,7 +6,13 @@
 #include "core/os.h"
 #include "cuda/stream.h"
 #include "cuda/uploader.h"
+#include "models/common/registry.h"
+#include "models/deepseek/arch.h"
 #include "models/inkling2/internal.h"
+#include "models/muse_glimmer/arch.h"
+#include "models/nemochonk/arch.h"
+#include "models/qwen35/arch.h"
+#include "models/qwen4/arch.h"
 
 #include <cuda_runtime.h>
 
@@ -34,6 +40,50 @@ void exercise_state(std::size_t granule_bytes, Stream stream) {
     state.shrink_ctx(16, stream);
     state.map_ctx(state.kv.max_ctx, stream);
     cuda::sync_setup(stream);
+}
+
+void exercise_other_families(std::size_t granule_bytes, Stream stream) {
+    constexpr int k_page_tokens = 16;
+    const auto cfg_of = [](models::ArchFamily id) -> ModelConfig {
+        const models::Family* fam = models::find_family(id);
+        if (fam == nullptr || fam->default_config == nullptr) {
+            throw std::runtime_error("missing family metadata in registry");
+        }
+        return fam->default_config();
+    };
+    const ModelConfig q35_cfg = cfg_of(models::ArchFamily::qwen35);
+    const ModelConfig q4_cfg = cfg_of(models::ArchFamily::qwen4);
+    const ModelConfig nc_cfg = cfg_of(models::ArchFamily::nemochonk);
+    const ModelConfig ds_cfg = cfg_of(models::ArchFamily::deepseek);
+    const ModelConfig mg_cfg = cfg_of(models::ArchFamily::muse_glimmer);
+
+    const std::array<std::size_t, 5> page_bytes{
+        models::qwen35::layer_kv_bytes(kv::Format::fp8, k_page_tokens, q35_cfg).total(),
+        models::qwen4::single_layer_kv_bytes(kv::Format::fp8, k_page_tokens, q4_cfg).sum(),
+        models::nemochonk::single_layer_kv_bytes(kv::Format::fp8, k_page_tokens, nc_cfg).sum(),
+        static_cast<std::size_t>(k_page_tokens) *
+            static_cast<std::size_t>(ds_cfg.kv_bytes_per_token_fp8),
+        kernels::attn::gqa_visit_bytes(kv::Format::fp8, k_page_tokens, mg_cfg.kv_heads,
+                                       mg_cfg.head_dim),
+    };
+
+    for (const std::size_t pb : page_bytes) {
+        if (pb == 0 || pb > granule_bytes) {
+            throw std::runtime_error("unexpected family KV page size");
+        }
+        const std::size_t pages = (granule_bytes + pb) / pb;
+        const std::size_t target = pages * pb;
+        cuda::Heap kv_heap;
+        kv_heap.reserve(2 * granule_bytes);
+        kv_heap.grow(target, granule_bytes);
+        CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 2 * granule_bytes, stream));
+        cuda::sync_setup(stream);
+        kv_heap.shrink(granule_bytes);
+        kv_heap.grow(target, granule_bytes);
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(kv_heap.base()) + granule_bytes, 0,
+                                   granule_bytes, stream));
+        cuda::sync_setup(stream);
+    }
 }
 
 void transfer_backing(std::size_t granule_bytes, Stream stream) {
@@ -120,6 +170,7 @@ int main(int argc, char** argv) try {
     const auto granule = seppia::cuda::vmm_granularity_bytes();
     if (!granule) throw std::runtime_error("allocation parity requires CUDA VMM");
     exercise_state(granule, stream.get());
+    exercise_other_families(granule, stream.get());
     transfer_backing(granule, stream.get());
     exercise_upload(argv[1], stream.get());
     stream.reset();

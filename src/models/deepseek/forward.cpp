@@ -1,4 +1,4 @@
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "models/common/step_graph.h"
 #include "models/deepseek/forward.h"
 
@@ -59,8 +59,8 @@ bool edit_active_after_layer(const weights::edit::Plan& plan, int after_layer) n
     return false;
 }
 
-kernels::attn::mla::RopeSpec layer_rope_spec(const ModelConfig& cfg, int layer_id) noexcept {
-    kernels::attn::mla::RopeSpec r{};
+seppia::kernels::attn::mla::RopeSpec layer_rope_spec(const ModelConfig& cfg, int layer_id) noexcept {
+    seppia::kernels::attn::mla::RopeSpec r{};
     r.rotary_dim = cfg.rotary_dim > 0 ? cfg.rotary_dim : k_rope_dim;
     if (layer_id < 2) {
         r.theta = cfg.rope_theta > 0.0f ? cfg.rope_theta : k_rope_theta_local;
@@ -83,17 +83,17 @@ kernels::attn::mla::RopeSpec layer_rope_spec(const ModelConfig& cfg, int layer_i
 void launch_side_mhc(nn::Ctx& c, RuntimeState* state, const void* x_bf16, int tokens,
                      const weights::Dense& hc_fn, const float* hc_scale, const float* hc_bias,
                      float* pre_out, float* post_out, float* comb_out,
-                     const kernels::norm::mhc::Params& params) {
+                     const seppia::kernels::norm::mhc::Params& params) {
     if (c.is_measuring()) return;
     if (state != nullptr && state->side_stream.get() != nullptr && state->fork_ev.get() != nullptr &&
         state->join_ev.get() != nullptr) {
         state->fork_ev.record(c.stream);
         CUDA_CHECK(cudaStreamWaitEvent(state->side_stream.get(), state->fork_ev.get(), 0));
-        kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
+        seppia::kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
                                           post_out, comb_out, params, state->side_stream.get());
         state->join_ev.record(state->side_stream.get());
     } else {
-        kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
+        seppia::kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
                                           post_out, comb_out, params, c.stream);
     }
 }
@@ -130,17 +130,17 @@ void run_router_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const void* 
                                   .rows = experts,
                                   .cols = hidden,
                                   .format = weights::QuantFormat::bf16};
-    if (tokens >= 1 && kernels::dense::supports_gemv(router_w, tokens)) {
+    if (tokens >= 1 && seppia::kernels::dense::supports_gemv(router_w, tokens)) {
         if (!c.is_measuring()) {
-            kernels::dense::gemv(x.data, tokens, hidden, router_w, logits_out, facts, paths,
+            seppia::kernels::dense::gemv(x.data, tokens, hidden, router_w, logits_out, facts, paths,
                                  c.stream, c.q8_ws);
         }
         return;
     }
     auto blas_scope = c.scope();
-    auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+    auto blas_ws = c.alloc_ws(seppia::kernels::blas::k_default_workspace_bytes);
     if (!c.is_measuring()) {
-        kernels::blas::bf16_gemm(x.data, hidden, router_w_ptr, hidden, logits_out, experts, true,
+        seppia::kernels::blas::bf16_gemm(x.data, hidden, router_w_ptr, hidden, logits_out, experts, true,
                                  tokens, experts, hidden, blas_ws.data, blas_ws.bytes, c.stream,
                                  paths.prefill_gemm, facts.sms);
     }
@@ -185,7 +185,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         lw.expert_tier_index >= 0;
     const bool has_lora_up = moe_layer.lora != nullptr && moe_layer.lora->has_up();
     const bool has_lora_down = moe_layer.lora != nullptr && moe_layer.lora->has_down();
-    const int max_decode_rows = kernels::moe::decode_chunk_limit(
+    const int max_decode_rows = seppia::kernels::moe::decode_chunk_limit(
         lw.experts, moe_layer.shape,
         {.has_lora_up = has_lora_up, .has_lora_down = has_lora_down});
 
@@ -197,7 +197,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     const bool overlap_shared = has_shared && has_side_stream;
     const bool fused_s8tc =
         tokens <= max_decode_rows && lw.experts.w13 != nullptr && !has_lora_down &&
-        kernels::moe::supports_fused_s8tc_decode(lw.experts, tokens, moe_layer.shape);
+        seppia::kernels::moe::supports_fused_s8tc_decode(lw.experts, tokens, moe_layer.shape);
     const bool split_moe_fill =
         lw.experts_in_graph_cache &&
         nn::can_split_moe_fill(
@@ -234,20 +234,20 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         run_router_proj(c, x, lw.router_w, cfg.experts, hidden, logits.data, facts, paths);
         const int32_t* active_idx = idx.data;
         if (!c.is_measuring()) {
-            kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
+            seppia::kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
                                c.stream, moe_layer.shape, cfg.router_score,
                                cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);
             if (lw.experts_in_graph_cache && lw.moe_cache.active()) {
-                kernels::moe::cache::remap(lw.moe_cache, idx.data, tokens * cfg.top_k,
+                seppia::kernels::moe::cache::remap(lw.moe_cache, idx.data, tokens * cfg.top_k,
                                            slot_idx.data, c.stream, enable_pdl);
                 if (split_moe_fill) {
-                    kernels::moe::cache::fill_split(lw.moe_cache, facts.sms, c.stream,
+                    seppia::kernels::moe::cache::fill_split(lw.moe_cache, facts.sms, c.stream,
                                                     state->side_stream.get(),
                                                     state->shared_fork_ev.get(),
                                                     state->join_ev.get());
                     down_ready = state->join_ev.get();
                 } else {
-                    kernels::moe::cache::fill(lw.moe_cache, facts.sms, c.stream, enable_pdl);
+                    seppia::kernels::moe::cache::fill(lw.moe_cache, facts.sms, c.stream, enable_pdl);
                 }
                 active_idx = slot_idx.data;
             } else if (use_nvme_tier && state != nullptr) {
@@ -268,10 +268,16 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 active_idx = slot_idx.data;
             }
         }
-        moe_layer.decode(c, x, active_idx, wts.data, nullptr, nullptr, out_f32.data, nullptr,
-                         nullptr, {}, down_ready);
+        moe_layer.decode(c,
+                         nn::MoeDecodeArgs{
+                             .x = x,
+                             .idx = active_idx,
+                             .wts = wts.data,
+                             .out_f32 = out_f32.data,
+                             .down_ready = down_ready,
+                         });
         if (!c.is_measuring()) {
-            kernels::norm::f32_to_bf16(out_f32.data, out.data,
+            seppia::kernels::norm::f32_to_bf16(out_f32.data, out.data,
                                        static_cast<std::size_t>(tokens) * hidden, c.stream);
         }
     } else if (lw.experts.w13 != nullptr && use_nvme_tier && (state != nullptr || c.is_measuring())) {
@@ -280,10 +286,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         auto wts = c.alloc<float>(tokens, cfg.top_k);
         auto act = c.alloc<__nv_bfloat16>(tokens * cfg.top_k, cfg.inter_size);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * cfg.top_k, hidden);
-        auto route_ws_raw = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens, moe_layer.shape));
+        auto route_ws_raw = c.alloc_ws(seppia::kernels::moe::route_scratch_bytes(tokens, moe_layer.shape));
         run_router_proj(c, x, lw.router_w, cfg.experts, hidden, logits.data, facts, paths);
         if (!c.is_measuring()) {
-            kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
+            seppia::kernels::moe::topk(logits.data, lw.router_bias, tokens, idx.data, wts.data, nullptr,
                                c.stream, moe_layer.shape, cfg.router_score,
                                cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);
             const std::size_t n_sel = static_cast<std::size_t>(tokens) * cfg.top_k;
@@ -325,8 +331,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 }
             }
 
-            kernels::moe::Workspace rws{route_ws_raw.data, route_ws_raw.bytes, nullptr, 0};
-            kernels::moe::RouteWork work = kernels::moe::bind_route_work(rws, tokens, moe_layer.shape);
+            seppia::kernels::moe::Workspace rws{route_ws_raw.data, route_ws_raw.bytes, nullptr, 0};
+            seppia::kernels::moe::RouteWork work = seppia::kernels::moe::bind_route_work(rws, tokens, moe_layer.shape);
             state->stage_nvme_wave_h2d(work.pair_token, h_pair_tok.data(),
                                        n_sel * sizeof(int32_t), c.stream);
             state->stage_nvme_wave_h2d(work.pair_dst, h_pair_dst.data(),
@@ -336,14 +342,14 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
             const int avail_slots = std::max(
                 1, weights.expert_tier->live_slots(tier_idx) +
                        weights.expert_tier->fetch_scratch_slots(tier_idx));
-            const int tr = work.tile_rows > 0 ? work.tile_rows : kernels::moe::tile_rows(tokens);
-            const kernels::moe::LaunchConfig pol = nn::moe_launch_config(facts, paths);
+            const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
+            const seppia::kernels::moe::LaunchConfig pol = nn::moe_launch_config(facts, paths);
             const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
             auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
 
             std::vector<int32_t> wave_slots(static_cast<std::size_t>(avail_slots), 0);
-            std::vector<kernels::moe::TileArgs> wave_tiles;
+            std::vector<seppia::kernels::moe::TileArgs> wave_tiles;
             for (std::size_t w0 = 0; w0 < active_experts.size();
                  w0 += static_cast<std::size_t>(avail_slots)) {
                 const std::size_t wn =
@@ -358,7 +364,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                     const int cnt = exp_counts[static_cast<std::size_t>(e)];
                     const int off0 = exp_offs[static_cast<std::size_t>(e)];
                     for (int o = 0; o < cnt; o += tr) {
-                        wave_tiles.push_back(kernels::moe::TileArgs{
+                        wave_tiles.push_back(seppia::kernels::moe::TileArgs{
                             slot, off0 + o, std::min(tr, cnt - o), 0});
                     }
                 }
@@ -367,22 +373,29 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 SEPPIA_CHECK(n_tiles <= work.max_tiles,
                              "deepseek::run_layer_moe: wave tiles exceed RouteWork capacity");
                 state->stage_nvme_wave_h2d(work.tiles, wave_tiles.data(),
-                                           wave_tiles.size() * sizeof(kernels::moe::TileArgs),
+                                           wave_tiles.size() * sizeof(seppia::kernels::moe::TileArgs),
                                            c.stream);
                 state->stage_nvme_wave_h2d(work.tiles_n, &n_tiles, sizeof(int32_t), c.stream);
-                kernels::moe::wgemm_gate_up(lw.experts, x_u16, tokens, work, act_u16, pol,
+                seppia::kernels::moe::wgemm_gate_up(lw.experts, x_u16, tokens, work, act_u16, pol,
                                             c.stream);
-                kernels::moe::wgemm_down(lw.experts, act_u16, tokens, work, down_u16, pol,
+                seppia::kernels::moe::wgemm_down(lw.experts, act_u16, tokens, work, down_u16, pol,
                                          c.stream);
             }
-            kernels::moe::combine(down_u16, wts.data, tokens,
+            seppia::kernels::moe::combine(down_u16, wts.data, tokens,
                                   reinterpret_cast<std::uint16_t*>(out.data), c.stream,
                                   moe_layer.shape);
         }
     } else if (lw.experts.w13 != nullptr) {
-        const kernels::moe::cache::Table* cache_ptr =
+        const seppia::kernels::moe::cache::Table* cache_ptr =
             (lw.experts_in_graph_cache && lw.moe_cache.is_backed()) ? &lw.moe_cache : nullptr;
-        moe_layer.prefill(c, x, nullptr, out, {}, cache_ptr, cfg.router_score, image_mask_dev);
+        moe_layer.prefill(c,
+                          nn::MoePrefillArgs{
+                              .x = x,
+                              .out = out,
+                              .cache = cache_ptr,
+                              .score = cfg.router_score,
+                              .alt_bias_mask = image_mask_dev,
+                          });
     } else if (!c.is_measuring()) {
         CUDA_CHECK(cudaMemsetAsync(out.data, 0,
                                    static_cast<std::size_t>(tokens) * hidden * sizeof(__nv_bfloat16),
@@ -395,7 +408,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 if (down_ready == nullptr) {
                     CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
                 }
-                kernels::norm::add_inplace(out.data, shared_out.data,
+                seppia::kernels::norm::add_inplace(out.data, shared_out.data,
                                            static_cast<std::size_t>(tokens) * hidden, c.stream);
             }
             return true;
@@ -411,7 +424,7 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
     int slot_id = 0;
     int batch_bucket_slots = 1;
     int idx_topk = k_indexer_topk;
-    const kernels::SlotInput* step_slots_dev = nullptr;
+    const seppia::kernels::SlotInput* step_slots_dev = nullptr;
     bool is_multi_slot = false;
     bool read_only_verify = false;
     bool prefill_mode = false;
@@ -431,13 +444,13 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
         st.kv_resident->prefill_stage_and_d2h(
             kv_src_idx, p_first, n_pages, (prev_comp_row % rpp) != 0, bt_dev, host_pages,
             kv_src.compressed_kv_data(), nullptr, nullptr, stream,
-            [&](const model::KvResidentStageTarget& target) {
-                if (st.kv_fmt == kernels::attn::mla::LatentKvFormat::fp16) {
-                    kernels::attn::mla::pack_compressed_fp16(
+            [&](const models::KvResidentStageTarget& target) {
+                if (st.kv_fmt == seppia::kernels::attn::mla::LatentKvFormat::fp16) {
+                    seppia::kernels::attn::mla::pack_compressed_fp16(
                         comp_bf16, count, prev_comp_row % rpp, target.k,
                         target.identity_block_table, rpp, stream);
                 } else {
-                    kernels::attn::mla::pack_compressed_fp4(
+                    seppia::kernels::attn::mla::pack_compressed_fp4(
                         comp_bf16, count, prev_comp_row % rpp, target.k,
                         target.identity_block_table, rpp, stream);
                 }
@@ -467,7 +480,7 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
         view.res_table_pages = st.kv_resident->max_pages();
     }
 
-    bool on_run_prefill(const kernels::attn::mla::DualBranchArgs& args, nn::Ctx& c) override {
+    bool on_run_prefill(const seppia::kernels::attn::mla::DualBranchArgs& args, nn::Ctx& c) override {
         if (!prefill_mode) return false;
         RuntimeState& st = *state;
         KvSourceCache& kv_src = st.kv_sources[static_cast<std::size_t>(kv_src_idx)];
@@ -478,8 +491,8 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
         st.kv_resident->run_prefill_staged(
             kv_src_idx, args.pos_base, args.batch, kv_len, args.block_table, st.max_pages_per_slot,
             args.selected_indices, top_blocks, budget_tokens, kv_src.compressed_kv_data(), nullptr,
-            nullptr, c, [&](const model::KvResidentPrefillSlice& slice) {
-                kernels::attn::mla::DualBranchArgs dargs = args;
+            nullptr, c, [&](const models::KvResidentPrefillSlice& slice) {
+                seppia::kernels::attn::mla::DualBranchArgs dargs = args;
                 dargs.q_bf16 = static_cast<const __nv_bfloat16*>(args.q_bf16) +
                                static_cast<std::size_t>(slice.row_offset) *
                                    static_cast<std::size_t>(q_dim);
@@ -505,9 +518,9 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
                                                  static_cast<std::size_t>(args.max_selected);
                 }
                 if (dargs.batch == 1) {
-                    kernels::attn::mla::dual_branch_decode(dargs, c.stream);
+                    seppia::kernels::attn::mla::dual_branch_decode(dargs, c.stream);
                 } else {
-                    kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
+                    seppia::kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
                 }
             });
         return true;
@@ -571,8 +584,8 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 nn::Embedding emb{.table = weights.embed};
                 emb.forward(c, args.tok_dev, tokens, embed_buf);
             }
-            ek::repeat_streams_bf16(embed_buf.data, x_a.data, tokens, hidden, hc_count, c.stream);
-            ek::init_pre_mix_f32(pre_a.data, tokens, hc_count, c.stream);
+            kernels::repeat_streams_bf16(embed_buf.data, x_a.data, tokens, hidden, hc_count, c.stream);
+            kernels::init_pre_mix_f32(pre_a.data, tokens, hc_count, c.stream);
         } else {
             nn::Embedding emb{.table = weights.embed};
             emb.forward(c, nullptr, tokens, embed_buf);
@@ -586,7 +599,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                    cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    const kernels::norm::mhc::Params mhc_params{
+    const seppia::kernels::norm::mhc::Params mhc_params{
         .hidden = hidden,
         .hc_count = hc_count,
         .sinkhorn_iters =
@@ -616,24 +629,24 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             const int eng_dim = lw.engram_gpu.embed_dim;
             auto eng_emb = c.alloc<__nv_bfloat16>(tokens, eng_dim);
             auto eng_kv = c.alloc<__nv_bfloat16>(tokens, (hc_count + 1) * hidden);
-            auto eng_blas = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
-            if (!c.is_measuring() && state != nullptr && lw.engram_host.loaded()) {
+            auto eng_blas = c.alloc_ws(seppia::kernels::blas::k_default_workspace_bytes);
+            if (!c.is_measuring() && state != nullptr && lw.engram.table.loaded()) {
                 const int st_idx = find_engram_stage_index(sched, l);
                 if (st_idx >= 0 &&
                     static_cast<std::size_t>(st_idx) < state->engram_stages.size()) {
                     if (args.use_preuploaded_engram) {
                         execute_engram_layer_preuploaded_bf16(
-                            lw.engram_host, lw.engram_gpu,
+                            lw.engram, lw.engram_gpu,
                             state->engram_stages[static_cast<std::size_t>(st_idx)].device_data(),
                             tokens, args.image_mask_dev, x_cur.data, eng_emb.data, eng_kv.data,
                             eng_blas.data, eng_blas.bytes, facts, paths, c.stream, c.q8_ws);
                     } else if (!args.host_tokens.empty()) {
                         execute_engram_layer_bf16(
-                            lw.engram_host, lw.engram_gpu,
-                            state->engram_stages[static_cast<std::size_t>(st_idx)], args.host_tokens,
-                            args.prev_tokens, args.image_mask_dev, x_cur.data, eng_emb.data,
-                            eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths, c.stream,
-                            c.q8_ws);
+                            lw.engram, lw.engram_gpu,
+                            state->engram_stages[static_cast<std::size_t>(st_idx)],
+                            args.host_tokens, args.prev_tokens, args.image_mask_dev, x_cur.data,
+                            eng_emb.data, eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths,
+                            c.stream, c.q8_ws);
                     }
                 }
             }
@@ -641,9 +654,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
         if (args.record_taps && args.taps_out_dev != nullptr && l >= tap_first_layer &&
             !c.is_measuring()) {
-            kernels::norm::mhc::mean_streams(x_cur.data, tokens, hidden, hc_count, tap_tmp.data,
+            seppia::kernels::norm::mhc::mean_streams(x_cur.data, tokens, hidden, hc_count, tap_tmp.data,
                                              c.stream);
-            ek::write_tap_slice_bf16(tap_tmp.data, args.taps_out_dev, tokens, hidden,
+            kernels::write_tap_slice_bf16(tap_tmp.data, args.taps_out_dev, tokens, hidden,
                                      l - tap_first_layer, num_taps, c.stream);
         }
 
@@ -651,9 +664,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                         lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mhc_params);
 
         if (!c.is_measuring()) {
-            kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
+            seppia::kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
-            kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
+            seppia::kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
                                     norm_in.data, c.stream);
         }
 
@@ -717,7 +730,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                  : state->window_ring_ptr(l, active_slot));
         cache_view.ring_slots = state != nullptr ? state->ring_slots : k_window_ring_slots;
         cache_view.kv_format =
-            state != nullptr ? state->kv_fmt : kernels::attn::mla::LatentKvFormat::fp8_fp4;
+            state != nullptr ? state->kv_fmt : seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4;
         cache_view.batch_slot_ids = args.batch_slot_ids_dev;
         cache_view.window_slot_stride_bytes =
             (is_multi_slot && state != nullptr) ? state->window_slot_stride_bytes : 0;
@@ -773,7 +786,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 }
 
                 if (kv_res) {
-                    const model::KvResidentPackView pv = state->kv_resident->pack_view(kv_src_idx);
+                    const models::KvResidentPackView pv = state->kv_resident->pack_view(kv_src_idx);
                     cache_view.res_table = pv.res_table;
                     cache_view.res_table_pages = pv.res_table_pages;
                     kv_res_ctx.state = state;
@@ -788,7 +801,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                     kv_res_ctx.resolve_before_attn =
                         !kv_res_ctx.prefill_mode && (is_idx_src || l == kv_src_layer);
                     if (!kv_res_ctx.prefill_mode) {
-                        cache_view.resident_write = kernels::attn::mla::KvResidentWrite{
+                        cache_view.resident_write = seppia::kernels::attn::mla::KvResidentWrite{
                             .res_table = pv.res_table,
                             .res_table_pages = pv.res_table_pages,
                             .host_chunks = pv.host_chunks,
@@ -861,7 +874,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         if (!c.is_measuring()) {
             const weights::edit::Visit attn_edit = edit_plan.attn_at(l);
             if (attn_edit.has_steer()) {
-                ek::add_steer_bf16(sub_out.data, attn_edit.steer_vec, tokens, hidden, c.stream);
+                kernels::add_steer_bf16(sub_out.data, attn_edit.steer_vec, tokens, hidden, c.stream);
             }
         }
 
@@ -872,7 +885,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         }
 
         if (!c.is_measuring()) {
-            kernels::norm::mhc::post_expand(sub_out.data, x_cur.data, post_mix.data, comb_mix.data,
+            seppia::kernels::norm::mhc::post_expand(sub_out.data, x_cur.data, post_mix.data, comb_mix.data,
                                             tokens, hidden, hc_count, x_nxt.data, c.stream);
         }
 
@@ -886,9 +899,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                         cur_pre.data, post_mix.data, comb_mix.data, mhc_params);
 
         if (!c.is_measuring()) {
-            kernels::norm::mhc::pre_collapse(x_nxt.data, nxt_pre.data, tokens, hidden, hc_count,
+            seppia::kernels::norm::mhc::pre_collapse(x_nxt.data, nxt_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
-            kernels::norm::rms_norm(sub_in.data, lw.post_attn_norm, tokens, hidden,
+            seppia::kernels::norm::rms_norm(sub_in.data, lw.post_attn_norm, tokens, hidden,
                                     cfg.rms_norm_eps, norm_in.data, c.stream);
         }
 
@@ -899,14 +912,14 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         if (!c.is_measuring()) {
             const weights::edit::Visit mlp_edit = edit_plan.mlp_at(l);
             if (mlp_edit.has_steer()) {
-                ek::add_steer_bf16(sub_out.data, mlp_edit.steer_vec, tokens, hidden, c.stream);
+                kernels::add_steer_bf16(sub_out.data, mlp_edit.steer_vec, tokens, hidden, c.stream);
             }
         }
 
         if (!joined_side) join_side_mhc(c, state);
 
         if (!c.is_measuring()) {
-            kernels::norm::mhc::post_expand(sub_out.data, x_nxt.data, post_mix.data, comb_mix.data,
+            seppia::kernels::norm::mhc::post_expand(sub_out.data, x_nxt.data, post_mix.data, comb_mix.data,
                                             tokens, hidden, hc_count, x_cur.data, c.stream);
         }
     }
@@ -921,9 +934,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
     if (args.do_head) {
         if (!c.is_measuring()) {
-            kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
+            seppia::kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
-            kernels::norm::rms_norm(sub_in.data, weights.final_norm, tokens, hidden,
+            seppia::kernels::norm::rms_norm(sub_in.data, weights.final_norm, tokens, hidden,
                                     cfg.rms_norm_eps, norm_in.data, c.stream);
         }
 
@@ -933,16 +946,17 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             nn::LmHead head{.w = weights.lm_head, .facts = &facts, .paths = &paths};
             const bool has_pruned =
                 args.use_pruned_head && state != nullptr && state->pruned_head.ready;
-            const HeadPath hpath =
+            const nn::HeadSamplePath hpath =
                 args.use_pruned_head
-                    ? select_head_path(HeadQuery{
+                    ? nn::pick_head_path(nn::HeadSampleQuery{
                           .m = tokens,
                           .top_k = std::max(1, args.pruned_top_k),
                           .has_pruned = has_pruned,
                       })
-                    : HeadPath::dense_logits;
+                    : nn::HeadSamplePath::dense_logits;
             nn::Tensor<__nv_bfloat16> head_in =
-                (args.logits_last_row_only && tokens > 1 && hpath == HeadPath::dense_logits)
+                (args.logits_last_row_only && tokens > 1 &&
+                 hpath == nn::HeadSamplePath::dense_logits)
                     ? nn::Tensor<__nv_bfloat16>{
                           norm_in.data +
                               static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(hidden),
@@ -982,22 +996,22 @@ void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& s
     auto kv_normed = c.alloc<__nv_bfloat16>(tokens, cfg.head_dim);
 
     if (!c.is_measuring()) {
-        kernels::norm::mhc::pre_collapse(carry_x_dev, carry_pre_dev, tokens, hidden, hc_count,
+        seppia::kernels::norm::mhc::pre_collapse(carry_x_dev, carry_pre_dev, tokens, hidden, hc_count,
                                          sub_in.data, c.stream);
-        kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
+        seppia::kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
                                 norm_in.data, c.stream);
     }
     nn::Linear wkv_op{.w = lw.wkv_a, .facts = &facts, .paths = &paths};
     wkv_op.forward(c, norm_in, kv_raw);
     if (!c.is_measuring()) {
-        kernels::norm::rms_norm(kv_raw.data, lw.kv_norm, tokens, cfg.head_dim, cfg.rms_norm_eps,
+        seppia::kernels::norm::rms_norm(kv_raw.data, lw.kv_norm, tokens, cfg.head_dim, cfg.rms_norm_eps,
                                 kv_normed.data, c.stream);
         void* ring = state.window_ring_ptr(layer, slot_id);
-        if (state.kv_fmt == kernels::attn::mla::LatentKvFormat::fp16) {
-            kernels::attn::mla::pack_window_fp16(kv_normed.data, tokens, pos_base, state.ring_slots,
+        if (state.kv_fmt == seppia::kernels::attn::mla::LatentKvFormat::fp16) {
+            seppia::kernels::attn::mla::pack_window_fp16(kv_normed.data, tokens, pos_base, state.ring_slots,
                                                  ring, c.stream, nullptr);
         } else {
-            kernels::attn::mla::pack_window_fp8(kv_normed.data, tokens, pos_base, state.ring_slots,
+            seppia::kernels::attn::mla::pack_window_fp8(kv_normed.data, tokens, pos_base, state.ring_slots,
                                                 ring, c.stream, nullptr);
         }
     }
@@ -1019,11 +1033,11 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
         if (kv_resident_active) {
             auto stg_sc = c.scope();
-            (void)c.alloc_ws(model::KvResident::k_transient_prefill_stage_budget_bytes);
+            (void)c.alloc_ws(models::KvResident::k_transient_prefill_stage_budget_bytes);
         }
         return c.total_bytes();
     };
-    const int step_rows = std::max(kernels::dense::k_max_decode_m, std::max(1, max_step_rows));
+    const int step_rows = std::max(seppia::kernels::dense::k_max_decode_m, std::max(1, max_step_rows));
     std::size_t peak = probe(step_rows, false);
     for (int g : nn::prefill_measure_grid(max_chunk_tokens)) {
         peak = std::max(peak, probe(g, g > step_rows));

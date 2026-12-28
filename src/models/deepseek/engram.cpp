@@ -106,19 +106,19 @@ void project_engram_wkv(const EngramGpuWeights& weights, int n_tok, const void* 
                         const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
                         weights::Q8WorkspaceView q8_ws) {
     const int proj_rows = (weights.hc_count + 1) * weights.hidden;
-    if (n_tok <= kernels::dense::k_max_decode_m &&
-        kernels::dense::supports_gemv(weights.wkv, n_tok)) {
-        kernels::dense::gemv_bf16(embed_bf16_ws, n_tok, weights.embed_dim, weights.wkv,
+    if (n_tok <= seppia::kernels::dense::k_max_decode_m &&
+        seppia::kernels::dense::supports_gemv(weights.wkv, n_tok)) {
+        seppia::kernels::dense::gemv_bf16(embed_bf16_ws, n_tok, weights.embed_dim, weights.wkv,
                                   kv_proj_bf16_ws, facts, paths, stream, {}, q8_ws);
     } else if (weights.wkv.format == weights::QuantFormat::bf16) {
-        kernels::blas::bf16_gemm(embed_bf16_ws, weights.embed_dim, weights.wkv.data,
+        seppia::kernels::blas::bf16_gemm(embed_bf16_ws, weights.embed_dim, weights.wkv.data,
                                  weights.embed_dim, kv_proj_bf16_ws, proj_rows, false, n_tok,
                                  proj_rows, weights.embed_dim, blas_ws, blas_ws_bytes, stream,
                                  paths.prefill_gemm, facts.sms);
     } else {
-        for (int t = 0; t < n_tok; t += kernels::dense::k_max_decode_m) {
-            const int chunk = std::min(kernels::dense::k_max_decode_m, n_tok - t);
-            kernels::dense::gemv_bf16(
+        for (int t = 0; t < n_tok; t += seppia::kernels::dense::k_max_decode_m) {
+            const int chunk = std::min(seppia::kernels::dense::k_max_decode_m, n_tok - t);
+            seppia::kernels::dense::gemv_bf16(
                 static_cast<const uint16_t*>(embed_bf16_ws) +
                     static_cast<std::size_t>(t) * weights.embed_dim,
                 chunk, weights.embed_dim, weights.wkv,
@@ -131,52 +131,52 @@ void project_engram_wkv(const EngramGpuWeights& weights, int n_tok, const void* 
 
 }  // namespace
 
-void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeights& weights,
+void execute_engram_layer(const EngramTable& host_table, const EngramGpuWeights& weights,
                           EngramStageBuffer& stage, std::span<const int32_t> tokens,
                           std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                           float* x_f32, void* embed_bf16_ws, void* kv_proj_bf16_ws,
                           void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
                           const gpu::Paths& paths, Stream stream, weights::Q8WorkspaceView q8_ws) {
     const int n_tok = static_cast<int>(tokens.size());
-    if (n_tok <= 0 || !host_table.loaded()) return;
-    const EngramParams& p = host_table.params();
+    if (n_tok <= 0 || !host_table.table.loaded()) return;
+    const EngramParams& p = host_table.params;
     const std::size_t n_rows =
         static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(p.total_heads);
     std::vector<uint64_t> row_ids(n_rows);
     hash_engram_tokens(p, tokens, prev_tokens, row_ids);
 
-    const std::size_t raw_bytes = n_rows * host_table.row_bytes();
+    const std::size_t raw_bytes = n_rows * host_table.table.row_bytes();
     stage.reserve(raw_bytes, stream);
     stage.wait_host_ready();
-    host_table.gather_rows(row_ids, stage.host_data());
+    host_table.table.gather_rows_u64(row_ids, stage.host_data());
     stage.upload_async(raw_bytes, stream);
 
-    ek::dequant_rows(stage.device_data(), n_tok, p.total_heads, p.cfg.head_dim,
-                     host_table.storage(), embed_bf16_ws, stream);
+    kernels::dequant_rows(stage.device_data(), n_tok, p.total_heads, p.cfg.head_dim,
+                          host_table.storage, embed_bf16_ws, stream);
     project_engram_wkv(weights, n_tok, embed_bf16_ws, kv_proj_bf16_ws, blas_ws, blas_ws_bytes,
                        facts, paths, stream, q8_ws);
-    ek::fuse_gate(x_f32, kv_proj_bf16_ws, weights.wg_f32, image_mask_dev, n_tok, weights.hc_count,
-                  weights.hidden, weights.rms_eps, stream);
+    kernels::fuse_gate(x_f32, kv_proj_bf16_ws, weights.wg_f32, image_mask_dev, n_tok,
+                       weights.hc_count, weights.hidden, weights.rms_eps, stream);
 }
 
-void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
+void execute_engram_layer_preuploaded_bf16(const EngramTable& host_table,
                                            const EngramGpuWeights& weights, const void* raw_dev,
                                            int n_tok, const uint8_t* image_mask_dev, void* x_bf16,
                                            void* embed_bf16_ws, void* kv_proj_bf16_ws,
                                            void* blas_ws, std::size_t blas_ws_bytes,
                                            const gpu::Facts& facts, const gpu::Paths& paths,
                                            Stream stream, weights::Q8WorkspaceView q8_ws) {
-    if (n_tok <= 0 || !host_table.loaded() || raw_dev == nullptr) return;
-    const EngramParams& p = host_table.params();
-    ek::dequant_rows(raw_dev, n_tok, p.total_heads, p.cfg.head_dim, host_table.storage(),
-                     embed_bf16_ws, stream);
+    if (n_tok <= 0 || !host_table.table.loaded() || raw_dev == nullptr) return;
+    const EngramParams& p = host_table.params;
+    kernels::dequant_rows(raw_dev, n_tok, p.total_heads, p.cfg.head_dim, host_table.storage,
+                          embed_bf16_ws, stream);
     project_engram_wkv(weights, n_tok, embed_bf16_ws, kv_proj_bf16_ws, blas_ws, blas_ws_bytes,
                        facts, paths, stream, q8_ws);
-    ek::fuse_gate_bf16(x_bf16, kv_proj_bf16_ws, weights.wg_f32, image_mask_dev, n_tok,
-                       weights.hc_count, weights.hidden, weights.rms_eps, stream);
+    kernels::fuse_gate_bf16(x_bf16, kv_proj_bf16_ws, weights.wg_f32, image_mask_dev, n_tok,
+                            weights.hc_count, weights.hidden, weights.rms_eps, stream);
 }
 
-void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGpuWeights& weights,
+void execute_engram_layer_bf16(const EngramTable& host_table, const EngramGpuWeights& weights,
                                EngramStageBuffer& stage, std::span<const int32_t> tokens,
                                std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
                                void* x_bf16, void* embed_bf16_ws, void* kv_proj_bf16_ws,
@@ -184,17 +184,17 @@ void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGp
                                const gpu::Paths& paths, Stream stream,
                                weights::Q8WorkspaceView q8_ws) {
     const int n_tok = static_cast<int>(tokens.size());
-    if (n_tok <= 0 || !host_table.loaded()) return;
-    const EngramParams& p = host_table.params();
+    if (n_tok <= 0 || !host_table.table.loaded()) return;
+    const EngramParams& p = host_table.params;
     const std::size_t n_rows =
         static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(p.total_heads);
     std::vector<uint64_t> row_ids(n_rows);
     hash_engram_tokens(p, tokens, prev_tokens, row_ids);
 
-    const std::size_t raw_bytes = n_rows * host_table.row_bytes();
+    const std::size_t raw_bytes = n_rows * host_table.table.row_bytes();
     stage.reserve(raw_bytes, stream);
     stage.wait_host_ready();
-    host_table.gather_rows(row_ids, stage.host_data());
+    host_table.table.gather_rows_u64(row_ids, stage.host_data());
     stage.upload_async(raw_bytes, stream);
 
     execute_engram_layer_preuploaded_bf16(host_table, weights, stage.device_data(), n_tok,

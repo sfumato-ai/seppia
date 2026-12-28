@@ -7,12 +7,14 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/graph.h"
-#include "models/common/hybrid.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/norm/norm.h"
 #include "models/common/reclaim.h"
 #include "weights/layout.h"
 #include "nn/embedding.h"
@@ -33,10 +35,10 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
+constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
-kernels::attn::GqaShape make_gqa_shape(const ArchParams& arch) noexcept {
-    return kernels::attn::GqaShape{
+seppia::kernels::attn::GqaShape make_gqa_shape(const ArchParams& arch) noexcept {
+    return seppia::kernels::attn::GqaShape{
         .q_heads = arch.q_heads,
         .kv_heads = arch.kv_heads,
         .head_dim = arch.head_dim,
@@ -83,17 +85,17 @@ void Model::embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
 
 void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, const int64_t* pos_dev,
                          const int32_t* tok_dev, const __nv_bfloat16* embed_override,
-                         const kernels::SlotInput* slots_dev, int bucket_slots, bool is_prefill,
+                         const seppia::kernels::SlotInput* slots_dev, int bucket_slots, bool is_prefill,
                          bool defer_swa, const int32_t* block_table, int max_pages, bool skip_head,
                          bool prefill_last, const LmHeadEmitArgs& head_args,
                          __nv_bfloat16* y_final_out, int slot_id, __nv_bfloat16* taps_out,
-                         const kernels::TreeSpec* tree_spec_dev, bool embed_already_normed) const {
+                         const seppia::kernels::TreeSpec* tree_spec_dev, bool embed_already_normed) const {
     auto outer = c.scope();
     const int hidden = arch_.hidden;
     const int q_dim = arch_.q_dim();
     const int kv_dim = arch_.kv_dim();
     const int qkvg_dim = arch_.qkvg_dim();
-    const kernels::attn::GqaShape gqa_shape = make_gqa_shape(arch_);
+    const seppia::kernels::attn::GqaShape gqa_shape = make_gqa_shape(arch_);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(arch_.head_dim));
     const int cc = cfg_.facts.cc_major * 10 + cfg_.facts.cc_minor;
     const bool is_batched = (slots_dev != nullptr);
@@ -132,9 +134,9 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
     }
 
     auto step_chunk_rows = [&](const weights::Dense& w, int cur_rows) noexcept -> int {
-        return (!is_prefill && is_batched && cur_rows > kernels::dense::k_mx_mma_max_m &&
+        return (!is_prefill && is_batched && cur_rows > seppia::kernels::dense::k_mx_mma_max_m &&
                 cur_rows <= 64 && w.format == weights::QuantFormat::nvfp4)
-                   ? kernels::dense::k_mx_mma_max_m
+                   ? seppia::kernels::dense::k_mx_mma_max_m
                    : 4096;
     };
 
@@ -159,7 +161,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                             void* v_sink_slot, void* k_win_slot, void* v_win_slot,
                             bool use_paged) {
         if (use_paged) {
-            kernels::attn::GqaPackKvPaged pk{};
+            seppia::kernels::attn::GqaPackKvPaged pk{};
             pk.format = kv_.format;
             pk.k = k_data;
             pk.v = v_data;
@@ -178,9 +180,9 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             pk.k_win = k_win_slot;
             pk.v_win = v_win_slot;
             pk.shape = gqa_shape;
-            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+            seppia::kernels::attn::gqa_pack_kv_paged(pk, c.stream);
         } else {
-            kernels::attn::GqaPackKv pk{};
+            seppia::kernels::attn::GqaPackKv pk{};
             pk.format = kv_.format;
             pk.k = k_data;
             pk.v = v_data;
@@ -197,7 +199,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             pk.block_table = block_table;
             pk.max_pages = max_pages;
             pk.shape = gqa_shape;
-            kernels::attn::gqa_pack_kv(pk, c.stream);
+            seppia::kernels::attn::gqa_pack_kv(pk, c.stream);
         }
     };
 
@@ -264,7 +266,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             auto v_buf = direct_full_kv ? nn::Tensor<__nv_bfloat16>{}
                                         : c.alloc<__nv_bfloat16>(active_rows, kv_dim);
             if (!c.is_measuring()) {
-                hybrid_ops::QsaDirectKvStore kv_store{};
+                seppia::kernels::attn::QsaDirectKvStore kv_store{};
                 if (direct_full_kv) {
                     const auto fi = static_cast<std::size_t>(blk.full_idx);
                     kv_store.k_cache = kv_.k_ptrs[fi];
@@ -280,7 +282,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                     kv_store.aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes);
                 }
                 if (is_batched) {
-                    hybrid_ops::qsa_qkv_prep_slots_bf16(
+                    seppia::kernels::attn::qsa_qkv_prep_slots_bf16(
                         q_src, q_stride, k_src, k_stride, v_src, v_stride, nullptr, nullptr,
                         q_buf.data, k_buf.data, v_buf.data, slots_dev, bucket_slots, active_rows,
                         arch_.q_heads, arch_.kv_heads, arch_.head_dim, arch_.head_dim,
@@ -288,7 +290,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         direct_full_kv ? &kv_store : nullptr, tree_spec_dev, nullptr,
                         arch_.qk_scale_factor, arch_.rope_kind, arch_.head_dim);
                 } else {
-                    hybrid_ops::qsa_qkv_prep_bf16(
+                    seppia::kernels::attn::qsa_qkv_prep_bf16(
                         q_src, q_stride, k_src, k_stride, v_src, v_stride, nullptr, nullptr,
                         q_buf.data, k_buf.data, v_buf.data, active_rows, arch_.q_heads,
                         arch_.kv_heads, arch_.head_dim, arch_.head_dim, arch_.rms_norm_eps,
@@ -308,7 +310,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         auto* const v_ring_slot =
                             static_cast<std::byte*>(swa_v_ring_[si]) +
                             static_cast<int64_t>(slot_id) * swa_ring_slot_stride_bytes_;
-                        kernels_mg::swa_ring_commit_range(
+                        kernels::swa_ring_commit_range(
                             k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
                             active_rows, nullptr, arch_.sliding_window_tokens, arch_.kv_heads,
                             arch_.head_dim, c.stream);
@@ -355,17 +357,17 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         if (defer_swa) {
                             stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                         } else {
-                            kernels_mg::swa_ring_write_slots(
+                            kernels::swa_ring_write_slots(
                                 k_buf.data, v_buf.data, swa_k_ring_[si], swa_v_ring_[si],
                                 swa_ring_slot_stride_bytes_, slots_dev, bucket_slots, active_rows,
                                 win, arch_.kv_heads, arch_.head_dim, c.stream);
                         }
                     }
                     const std::size_t ws_b =
-                        kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
+                        seppia::kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
                     auto ws = c.alloc_ws(ws_b);
                     if (!c.is_measuring()) {
-                        kernels::attn::GqaDecodePaged dp{};
+                        seppia::kernels::attn::GqaDecodePaged dp{};
                         dp.q = q_buf.data;
                         dp.gate = gate_ptr;
                         dp.gate_head_stride = arch_.head_dim;
@@ -388,7 +390,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         dp.sms = cfg_.facts.sms;
                         dp.window = win;
                         dp.ring_slot_stride_bytes = swa_ring_slot_stride_bytes_;
-                        (void)kernels::attn::gqa_decode_paged(dp, c.stream);
+                        (void)seppia::kernels::attn::gqa_decode_paged(dp, c.stream);
                     }
                 } else {
                     auto* const k_ring_slot =
@@ -398,18 +400,18 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         static_cast<std::byte*>(swa_v_ring_[si]) +
                         static_cast<int64_t>(slot_id) * swa_ring_slot_stride_bytes_;
 
-                    if (!is_prefill && active_rows <= kernels::attn::k_gqa_max_m) {
+                    if (!is_prefill && active_rows <= seppia::kernels::attn::k_gqa_max_m) {
                         const std::size_t ws_b =
-                            kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
+                            seppia::kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
                         auto ws = c.alloc_ws(ws_b);
                         if (!c.is_measuring()) {
                             const bool use_overlay = defer_swa || (active_rows > 1);
                             if (!use_overlay) {
-                                kernels_mg::swa_ring_write_one(
+                                kernels::swa_ring_write_one(
                                     k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
                                     win, arch_.kv_heads, arch_.head_dim, c.stream);
                             }
-                            kernels::attn::GqaDecode gd{};
+                            seppia::kernels::attn::GqaDecode gd{};
                             gd.q = q_buf.data;
                             gd.gate = gate_ptr;
                             gd.gate_head_stride = arch_.head_dim;
@@ -431,11 +433,11 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                             gd.shape = gqa_shape;
                             gd.sms = cfg_.facts.sms;
                             gd.window = win;
-                            (void)kernels::attn::gqa_decode(gd, c.stream);
+                            (void)seppia::kernels::attn::gqa_decode(gd, c.stream);
                             if (defer_swa) {
                                 stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                             } else if (use_overlay) {
-                                kernels_mg::swa_ring_commit_range(
+                                kernels::swa_ring_commit_range(
                                     k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
                                     active_rows, nullptr, win, arch_.kv_heads, arch_.head_dim,
                                     c.stream);
@@ -450,11 +452,11 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         if (!c.is_measuring()) {
                             int64_t* const staged_pos =
                                 (pos_dev != nullptr) ? dev_swa_staged_pos_ : nullptr;
-                            kernels_mg::swa_ring_stage_tail_and_new(
+                            kernels::swa_ring_stage_tail_and_new(
                                 k_ring_slot, v_ring_slot, k_buf.data, v_buf.data, k_stage.data,
                                 v_stage.data, pos0, pos_dev, staged_pos, active_rows, win,
                                 arch_.kv_heads, arch_.head_dim, c.stream);
-                            kernels::attn::GqaPrefill gp{};
+                            seppia::kernels::attn::GqaPrefill gp{};
                             gp.q = q_buf.data;
                             gp.gate = gate_ptr;
                             gp.gate_head_stride = arch_.head_dim;
@@ -471,11 +473,11 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                             gp.shape = gqa_shape;
                             gp.cc = cc;
                             gp.window = win;
-                            kernels::attn::gqa_prefill(gp, c.stream);
+                            seppia::kernels::attn::gqa_prefill(gp, c.stream);
                             if (defer_swa) {
                                 stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                             } else {
-                                kernels_mg::swa_ring_commit_range(
+                                kernels::swa_ring_commit_range(
                                     k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
                                     active_rows, nullptr, win, arch_.kv_heads, arch_.head_dim,
                                     c.stream);
@@ -508,13 +510,13 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
 
                 if (is_batched) {
                     const std::size_t ws_b =
-                        kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
+                        seppia::kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
                     auto ws = c.alloc_ws(ws_b);
                     if (!c.is_measuring()) {
                         void* const seal_stash =
                             kv::is_sealed(kv_.format) ? seal_kv_stash_[fi] : nullptr;
                         if (!direct_full_kv) {
-                            kernels::attn::GqaPackKvSlots pk{};
+                            seppia::kernels::attn::GqaPackKvSlots pk{};
                             pk.format = kv_.format;
                             pk.k = k_buf.data;
                             pk.v = v_buf.data;
@@ -539,10 +541,10 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                                 static_cast<int64_t>(kv_.win_slot_stride_bytes);
                             pk.seal_kv_stash = seal_stash;
                             pk.shape = gqa_shape;
-                            kernels::attn::gqa_pack_kv_slots(pk, c.stream);
+                            seppia::kernels::attn::gqa_pack_kv_slots(pk, c.stream);
                         }
 
-                        kernels::attn::GqaDecodePaged dp{};
+                        seppia::kernels::attn::GqaDecodePaged dp{};
                         dp.q = q_buf.data;
                         dp.gate = gate_ptr;
                         dp.gate_head_stride = arch_.head_dim;
@@ -575,18 +577,18 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         dp.out = attn_out.data;
                         dp.shape = gqa_shape;
                         dp.sms = cfg_.facts.sms;
-                        (void)kernels::attn::gqa_decode_paged(dp, c.stream);
+                        (void)seppia::kernels::attn::gqa_decode_paged(dp, c.stream);
                     }
                 } else {
                     const bool use_prefill_kernel =
-                        is_prefill || active_rows > kernels::attn::k_gqa_max_m;
+                        is_prefill || active_rows > seppia::kernels::attn::k_gqa_max_m;
                     const int est_kv_len =
                         pos_dev != nullptr ? kv_.max_ctx : (pos0 + active_rows);
                     const std::size_t ws_b =
                         use_prefill_kernel
-                            ? kernels::attn::gqa_prefill_scratch_bytes(
+                            ? seppia::kernels::attn::gqa_prefill_scratch_bytes(
                                   kv_.format, std::max(1, est_kv_len), gqa_shape)
-                            : kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
+                            : seppia::kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
                     auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
                     if (!c.is_measuring()) {
                         if (!direct_full_kv) {
@@ -596,7 +598,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                         }
 
                         if (use_prefill_kernel) {
-                            kernels::attn::GqaPrefill gp{};
+                            seppia::kernels::attn::GqaPrefill gp{};
                             gp.q = q_buf.data;
                             gp.gate = gate_ptr;
                             gp.gate_head_stride = arch_.head_dim;
@@ -626,9 +628,9 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                             gp.v_page_stride_bytes = static_cast<int64_t>(kv_.v_page_bytes);
                             gp.aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes);
                             gp.cc = cc;
-                            kernels::attn::gqa_prefill(gp, c.stream);
+                            seppia::kernels::attn::gqa_prefill(gp, c.stream);
                         } else {
-                            kernels::attn::GqaDecode gd{};
+                            seppia::kernels::attn::GqaDecode gd{};
                             gd.q = q_buf.data;
                             gd.gate = gate_ptr;
                             gd.gate_head_stride = arch_.head_dim;
@@ -654,7 +656,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                             gd.max_pages = max_pages;
                             gd.shape = gqa_shape;
                             gd.sms = cfg_.facts.sms;
-                            (void)kernels::attn::gqa_decode(gd, c.stream);
+                            (void)seppia::kernels::attn::gqa_decode(gd, c.stream);
                         }
                     }
                 }
@@ -664,9 +666,9 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                 auto attn_last = c.alloc<__nv_bfloat16>(1, q_dim);
                 auto h_last = c.alloc<__nv_bfloat16>(1, hidden);
                 if (!c.is_measuring()) {
-                    hybrid_ops::select_row_bf16(attn_out.data, active_rows - 1, q_dim,
+                    seppia::kernels::norm::select_row_bf16(attn_out.data, active_rows - 1, q_dim,
                                                 attn_last.data, c.stream);
-                    hybrid_ops::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data,
+                    seppia::kernels::norm::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data,
                                                 c.stream);
                     CUDA_CHECK(cudaMemcpyAsync(h.data, h_last.data,
                                                static_cast<std::size_t>(hidden) * sizeof(uint16_t),
@@ -693,7 +695,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
 
         if (use_fused_sandwich) {
             if (!c.is_measuring()) {
-                kernels_mg::post_norm_add_pre_norm_bf16(
+                kernels::post_norm_add_pre_norm_bf16(
                     sub_act.data, h_act.data, xn_act.data, blk.post_attn_norm, arch_.post_norm_eps,
                     blk.ffn_norm, arch_.rms_norm_eps, active_rows, hidden, c.stream);
             }
@@ -704,7 +706,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                                   : blocks_[static_cast<std::size_t>(l + 1)].attn_norm;
                 __nv_bfloat16* const next_dst =
                     (is_last_layer && y_final_out != nullptr) ? y_final_out : xn_act.data;
-                kernels_mg::post_norm_add_pre_norm_bf16(
+                kernels::post_norm_add_pre_norm_bf16(
                     sub_act.data, h_act.data, next_dst, blk.post_ffn_norm, arch_.post_norm_eps,
                     next_w, arch_.rms_norm_eps, active_rows, hidden, c.stream);
             }
@@ -714,7 +716,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             if (!c.is_measuring()) {
                 const weights::edit::Visit attn_edit = edit_plan_.attn_at(l);
                 if (attn_edit.is_active()) {
-                    kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, attn_edit,
+                    kernels::apply_edit_bf16(sub_act.data, active_rows, hidden, attn_edit,
                                                 c.stream);
                 }
             }
@@ -728,7 +730,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             if (!c.is_measuring()) {
                 const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(l);
                 if (mlp_edit.is_active()) {
-                    kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, mlp_edit,
+                    kernels::apply_edit_bf16(sub_act.data, active_rows, hidden, mlp_edit,
                                                 c.stream);
                 }
             }
@@ -739,7 +741,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
             static_cast<std::size_t>(l) < tap_slot_.size() &&
             tap_slot_[static_cast<std::size_t>(l)] >= 0) {
             const int slot = tap_slot_[static_cast<std::size_t>(l)];
-            hybrid_ops::copy_strided_bf16(
+            seppia::kernels::norm::copy_strided_bf16(
                 h_act.data, hidden, taps_out + static_cast<std::size_t>(slot) * hidden,
                 num_taps_ * hidden, active_rows, hidden, c.stream);
         }
@@ -748,7 +750,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
     if (!c.is_measuring() && kv::is_sealed(kv_.format) && !is_prefill && !is_batched &&
         kv_.num_layers > 0 && !defer_swa && (step_flags & k_step_tree_verify) == 0 &&
         pos_dev != nullptr) {
-        kernels::attn::GqaSealStep seal{};
+        seppia::kernels::attn::GqaSealStep seal{};
         seal.format = kv_.format;
         seal.pos = pos_dev;
         seal.m = rows;
@@ -766,7 +768,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
         seal.block_table = block_table;
         seal.max_pages = max_pages;
         seal.shape = gqa_shape;
-        kernels::attn::gqa_seal_step(seal, c.stream);
+        seppia::kernels::attn::gqa_seal_step(seal, c.stream);
     }
 
     const int out_rows = prefill_last ? 1 : active_rows;
@@ -788,7 +790,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
         if (prefill_last && !cropped_last && active_rows > 1) {
             auto h_last = c.alloc<__nv_bfloat16>(1, hidden);
             if (!c.is_measuring()) {
-                hybrid_ops::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data, c.stream);
+                seppia::kernels::norm::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data, c.stream);
             }
             nn::RmsNorm<Bf16, float>{output_norm_, arch_.rms_norm_eps}.forward(
                 c, h_last, y_final);
@@ -806,14 +808,14 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
 void Model::measure_and_alloc_decode_scratch() {
     std::size_t peak = 4096;
     const int64_t dummy_pos = 0;
-    const kernels::SlotInput* const measure_slots = batch_sampler_.slot_inputs_dev();
+    const seppia::kernels::SlotInput* const measure_slots = sampler_.slot_inputs_dev();
     for (int r = 1; r <= k_max_step_rows; ++r) {
         for (bool paged : {false, true}) {
             if (paged && (measure_slots == nullptr || r > batch_logits_rows_)) {
                 continue;
             }
             const int cap_slots = std::min(r, slots_.max_slots);
-            const auto measure_path = [&](HeadPath path, int top_k) {
+            const auto measure_path = [&](nn::HeadSamplePath path, int top_k) {
                 const LmHeadEmitArgs ha{
                     .path = path,
                     .prefill_last = false,
@@ -831,16 +833,16 @@ void Model::measure_and_alloc_decode_scratch() {
                              false, false, ha, dev_y_final_, 0);
                 peak = std::max(peak, m.total_bytes());
             };
-            const HeadPath base_path =
-                (!paged && r > k_max_decode_m && pruned_unembed_.ready) ? HeadPath::pruned_argmax
-                                                                        : HeadPath::dense_logits;
+            const nn::HeadSamplePath base_path =
+                (!paged && r > k_max_decode_m && pruned_unembed_.ready) ? nn::HeadSamplePath::pruned_argmax
+                                                                        : nn::HeadSamplePath::dense_logits;
             measure_path(base_path, 1);
-            if (pruned_unembed_.ready && (r == k_max_step_rows || r == kernels::head::pruned::k_max_batch_rows)) {
-                measure_path(HeadPath::pruned_topk, k_graph_top_k);
+            if (pruned_unembed_.ready && (r == k_max_step_rows || r == seppia::kernels::head::pruned::k_max_batch_rows)) {
+                measure_path(nn::HeadSamplePath::pruned_topk, k_graph_top_k);
             }
-            if (kernels::dense::supports_s8tc_q6k_topk(lm_head_, r, k_graph_top_k) &&
+            if (seppia::kernels::dense::supports_s8tc_q6k_topk(lm_head_, r, k_graph_top_k) &&
                 (r == 1 || r == k_max_decode_m || r == k_max_step_rows)) {
-                measure_path(HeadPath::s8tc_q6k_topk, k_graph_top_k);
+                measure_path(nn::HeadSamplePath::s8tc_q6k_topk, k_graph_top_k);
             }
         }
     }
@@ -856,7 +858,7 @@ void Model::measure_and_alloc_decode_scratch() {
 std::size_t Model::measure_prefill_scratch_bytes(int target) const {
     const int t = std::max(target, 64);
     const LmHeadEmitArgs ha{
-        .path = HeadPath::dense_logits,
+        .path = nn::HeadSamplePath::dense_logits,
         .prefill_last = false,
         .logits_dev = dev_logits_,
     };
@@ -902,13 +904,14 @@ void Model::ensure_prefill_scratch(int chunk_tokens) {
     prefill_chunk_cap_ = target;
 }
 
-model::GraphCaptureResult Model::run_or_replay_step(const model::StepKey& key, bool allow_graph,
-                                                    const std::function<void(nn::Ctx&)>& emit) {
-    const model::StepRunConfig run_cfg{
+models::GraphCaptureResult Model::run_or_replay_step(const models::StepKey& key, bool allow_graph,
+                                                     bool emit_step_io,
+                                                     const std::function<void(nn::Ctx&)>& emit) {
+    const models::StepRunConfig run_cfg{
         .stream = stream_.get(),
         .allow_graph = allow_graph,
         .graphs_enabled = graphs_enabled_,
-        .is_spec_metric = (key.step_kind == static_cast<uint8_t>(model::StepKind::wide_verify)),
+        .is_spec_metric = (key.step_kind == static_cast<uint8_t>(models::StepKind::wide_verify)),
         .is_mega_graph = false,
         .is_batch_tree = (key.flags & k_step_batch_tree) != 0,
         .q8_workspace = q8_workspace_.data(),
@@ -920,14 +923,24 @@ model::GraphCaptureResult Model::run_or_replay_step(const model::StepKey& key, b
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "muse_glimmer: step graph capture failed",
     };
-    const model::GraphCaptureResult res =
-        model::run_step_graph(step_graphs_, key, run_cfg, [&] {
-            nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(),
-                                      run_cfg.stream, {},
-                                      {q8_workspace_.data(), q8_workspace_.bytes()});
-            emit(c);
-        });
-    if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
+    const models::GraphCaptureResult res =
+        emit_step_io
+            ? models::run_step_graph(
+                  step_graphs_, key, run_cfg, step_io_, step_in_dev_,
+                  static_cast<const StepOutDev*>(nullptr), [&] {
+                      step_io_.emit_mapped_in(step_in_dev_, run_cfg.stream);
+                      nn::Ctx c = nn::Ctx::over(decode_scratch_.data(),
+                                                decode_scratch_.capacity_bytes(), run_cfg.stream,
+                                                {}, {q8_workspace_.data(), q8_workspace_.bytes()});
+                      emit(c);
+                  })
+            : models::run_step_graph(step_graphs_, key, run_cfg, [&] {
+                  nn::Ctx c = nn::Ctx::over(decode_scratch_.data(),
+                                            decode_scratch_.capacity_bytes(), run_cfg.stream, {},
+                                            {q8_workspace_.data(), q8_workspace_.bytes()});
+                  emit(c);
+              });
+    if (res.status == models::GraphReplay::captured) ++step_graph_captures_;
     return res;
 }
 
@@ -964,22 +977,21 @@ const float* Model::run_step(int m) {
             c, std::span<const int32_t>(last_set_tokens_.data(), static_cast<std::size_t>(m)),
             nn::Tensor<__nv_bfloat16>{dev_embed_stage_, m, model_.hidden});
     }
-    stage_step_in(s);
 
     const int32_t* const bt = slot0_block_table();
     const uint8_t flags =
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
         (m > 1 ? static_cast<uint8_t>(k_step_swa_staged) : uint8_t{0});
-    const model::StepKey key = make_step_key(
-        m, 1, HeadPath::dense_logits,
-        m > 1 ? model::StepKind::wide_verify : model::StepKind::linear_decode, flags);
+    const models::StepKey key = make_step_key(
+        m, 1, nn::HeadSamplePath::dense_logits,
+        m > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode, flags);
     const LmHeadEmitArgs head_args{
-        .path = HeadPath::dense_logits,
+        .path = nn::HeadSamplePath::dense_logits,
         .logits_dev = dev_logits_,
     };
 
-    (void)run_or_replay_step(key, true, [&](nn::Ctx& c) {
+    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
         forward_step(c, flags, m, cur_pos_, step_in_dev_->pos, step_in_dev_->tokens,
                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false, false, bt,
                      bt != nullptr ? slots_.max_pages_per_slot : 0, false, false, head_args,
@@ -989,13 +1001,7 @@ const float* Model::run_step(int m) {
 }
 
 const float* Model::run_step_eager(int m) {
-    const bool prev = graphs_enabled_;
-    graphs_enabled_ = false;
-    struct Restore {
-        bool& dst;
-        bool val;
-        ~Restore() noexcept { dst = val; }
-    } guard{graphs_enabled_, prev};
+    core::ScopedRestore<bool> guard(graphs_enabled_, false);
     return run_step(m);
 }
 
@@ -1010,16 +1016,15 @@ void Model::run_greedy_step1() {
         emb.forward_host(c, std::span<const int32_t>(last_set_tokens_.data(), 1),
                          nn::Tensor<__nv_bfloat16>{dev_embed_stage_, 1, model_.hidden});
     }
-    stage_step_in(s);
 
     const int32_t* const bt = slot0_block_table();
-    const HeadPath head_path =
-        pruned_unembed_.ready ? HeadPath::pruned_argmax : HeadPath::dense_logits;
+    const nn::HeadSamplePath head_path =
+        pruned_unembed_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
     const uint8_t flags =
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const model::StepKey key =
-        make_step_key(1, 1, head_path, model::StepKind::linear_decode, flags);
+    const models::StepKey key =
+        make_step_key(1, 1, head_path, models::StepKind::linear_decode, flags);
     const LmHeadEmitArgs head_args{
         .path = head_path,
         .top_k = 1,
@@ -1028,16 +1033,16 @@ void Model::run_greedy_step1() {
         .solo_ids_out = dev_argmax_,
     };
 
-    (void)run_or_replay_step(key, true, [&](nn::Ctx& c) {
+    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
         forward_step(c, flags, 1, cur_pos_, step_in_dev_->pos, step_in_dev_->tokens,
                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false, false, bt,
                      bt != nullptr ? slots_.max_pages_per_slot : 0, false, false, head_args,
                      dev_y_final_, 0);
     });
-    if (head_path == HeadPath::dense_logits) {
+    if (head_path == nn::HeadSamplePath::dense_logits) {
         nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s);
         nn::Sampler sampler{};
-        const kernels::head::Workspace hws{head_scratch_, head_scratch_bytes_, head_counters_,
+        const seppia::kernels::head::Workspace hws{head_scratch_, head_scratch_bytes_, head_counters_,
                                            head_counter_bytes_};
         sampler.argmax(c, {dev_logits_, 1, model_.vocab_size}, dev_argmax_, model_.vocab_size, hws);
     }
@@ -1080,8 +1085,13 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     }
 
     VramLoan vis_loan;
-    std::vector<EncodedVisionImage> enc_imgs;
+    std::vector<PromptImage> active_images;
+    std::vector<vision::EncodedImage> enc_imgs;
     if (!req.images.empty()) {
+        active_images = vision::filter_active_prompt_images(req.images, vision_grid(),
+                                                            req.start_pos, req.start_pos + n_tok);
+    }
+    if (!active_images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
         ReclaimTargets targets{};
@@ -1091,13 +1101,13 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &kv_.reservoir;
         targets.model = this;
-        vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(req.images));
-        VisionScratchGuard vis_guard(
+        vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(active_images));
+        vision::ScratchScope vis_guard(
             vision_.get(), s,
             should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
                                           vis_loan.did_reclaim()));
-        enc_imgs.reserve(req.images.size());
-        for (const PromptImage& img : req.images) {
+        enc_imgs.reserve(active_images.size());
+        for (const PromptImage& img : active_images) {
             if (req.cancel.is_requested()) {
                 out.cancelled = true;
                 return out;
@@ -1140,8 +1150,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             req.tokens.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(len));
 
         bool chunk_has_image = false;
-        for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
-            const int img_begin = req.images[ii].token_pos;
+        for (std::size_t ii = 0; ii < active_images.size(); ++ii) {
+            const int img_begin = active_images[ii].token_pos;
             const int img_end = img_begin + enc_imgs[ii].total_tokens;
             if (std::max(c0, img_begin) < std::min(c1, img_end)) {
                 chunk_has_image = true;
@@ -1165,8 +1175,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                                                                    dst_emb);
             const std::size_t row_bytes =
                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-            for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
-                const int img_begin = req.images[ii].token_pos;
+            for (std::size_t ii = 0; ii < active_images.size(); ++ii) {
+                const int img_begin = active_images[ii].token_pos;
                 const int img_end = img_begin + enc_imgs[ii].total_tokens;
                 const int ov_begin = std::max(c0, img_begin);
                 const int ov_end = std::min(c1, img_end);
@@ -1197,7 +1207,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const bool chunk_needs_taps = want_taps && (c1 > tail_begin);
         const bool emit_last = is_last_chunk && req.wants_logits;
         const LmHeadEmitArgs head_args{
-            .path = HeadPath::dense_logits,
+            .path = nn::HeadSamplePath::dense_logits,
             .prefill_last = false,
             .logits_dev = slot_logits,
         };
@@ -1249,7 +1259,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    model::copy_logits_to_host(logits_dev, out_host, 0, stream_.get());
+    models::copy_logits_to_host(logits_dev, out_host, 0, stream_.get());
 }
 
 void Model::warm_batch_graphs(std::span<const int> slot_buckets,
@@ -1259,7 +1269,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
         drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
-    const model::WarmGraphPlan plan{
+    const models::WarmGraphPlan plan{
         .graphs_enabled = graphs_enabled_,
         .pool_initialized = batch_pool_initialized_,
         .fast_head = fast,
@@ -1277,7 +1287,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     };
 
     const Stream stream = stream_.get();
-    model::warm_runtime_graphs(
+    models::warm_runtime_graphs(
         *this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
             if (!drafter_) return;
             const int drafter_cap =
@@ -1289,16 +1299,16 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 verify_row_buckets.empty()
                     ? drafter_cap
                     : std::max(drafter_cap, *std::ranges::max_element(verify_row_buckets)));
-            const auto solo = [&](int rows, bool tree, HeadPath head_path) {
+            const auto solo = [&](int rows, bool tree, nn::HeadSamplePath head_path) {
                 if (rows > cap || (kv::is_sealed(kv_.format) && rows > k_max_decode_m)) return;
                 uint8_t flags = k_step_paged_kv;
                 if (edit_plan_.is_active()) flags |= k_step_has_edit;
                 if (rows > 1) flags |= static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged);
                 if (taps) flags |= k_step_record_taps;
                 if (tree) flags |= k_step_tree_verify;
-                const model::StepKey key = make_step_key(
+                const models::StepKey key = make_step_key(
                     rows, 1, head_path,
-                    rows > 1 ? model::StepKind::wide_verify : model::StepKind::linear_decode,
+                    rows > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode,
                     flags);
                 const LmHeadEmitArgs head_args{
                     .path = head_path,
@@ -1309,20 +1319,21 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 };
                 prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
                     set_inputs(tokens, 0);
-                    stage_step_in(stream);
                     if (embed_on_host_) {
                         auto c = nn::Ctx::over(decode_scratch_.data(),
                                                decode_scratch_.capacity_bytes(), stream);
                         nn::Embedding{embed_, nullptr, &paths(), arch_.rms_norm_eps}.forward_host(
                             c, tokens, {dev_embed_stage_, rows, model_.hidden});
                     }
-                    const auto proposal = kernels::make_linear_tree_spec(rows);
+                    const auto proposal = seppia::kernels::make_linear_tree_spec(rows);
                     if (tree) {
                         CUDA_CHECK(cudaMemcpyAsync(dev_tree_spec_, &proposal, sizeof(proposal),
                                                    cudaMemcpyHostToDevice, stream));
                     }
-                    (void)run_or_replay_step(key, true, [&](nn::Ctx& c) {
-                        forward_step(c, flags, rows, 0, step_in_dev_->pos, step_in_dev_->tokens,
+                    const int32_t* const tok_dev =
+                        tree ? dev_tree_spec_->tokens : step_in_dev_->tokens;
+                    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
+                        forward_step(c, flags, rows, 0, step_in_dev_->pos, tok_dev,
                                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false,
                                      rows > 1, slots_.dev_block_tables, slots_.max_pages_per_slot,
                                      false, false, head_args, dev_y_final_, 0,
@@ -1331,13 +1342,13 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     cuda::sync_setup(stream);
                 });
             };
-            const HeadPath fast_path = fast ? HeadPath::pruned_argmax : HeadPath::dense_logits;
+            const nn::HeadSamplePath fast_path = fast ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
             for (int rows : verify_widths_) {
                 solo(rows, false, fast_path);
-                if (fast) solo(rows, false, HeadPath::dense_logits);
+                if (fast) solo(rows, false, nn::HeadSamplePath::dense_logits);
             }
             if (fast && taps && dev_tree_spec_ != nullptr && drafter_->supports_tree_mode()) {
-                for (int rows : {8, 12, 16}) solo(rows, true, HeadPath::pruned_argmax);
+                for (int rows : {8, 12, 16}) solo(rows, true, nn::HeadSamplePath::pruned_argmax);
             }
         });
 }

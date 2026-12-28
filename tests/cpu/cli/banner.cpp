@@ -5,7 +5,7 @@
 #include "cli/sfumato_ui.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "models/common/spec/auto_budget.h"
+#include "spec/gate.h"
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -233,7 +233,7 @@ void test_dense_16g_embed_host_and_sub_tb_bw() {
 }
 
 void test_user_override_and_spec_off() {
-    draft::AutoSpecInput user_in{};
+    spec::AutoSpecInput user_in{};
     user_in.drafter_kind = draft::Kind::hybrid;
     user_in.has_dflash2_checkpoint = true;
     user_in.checkpoint_block_size = 8;
@@ -242,7 +242,7 @@ void test_user_override_and_spec_off() {
     user_in.drafter_format = weights::QuantFormat::int8;
     user_in.max_tokens_explicit = true;
     user_in.explicit_max_tokens = 5;
-    const draft::AutoSpecPlan user_plan = draft::solve_auto_spec_budget(user_in);
+    const spec::AutoSpecPlan user_plan = spec::plan_auto_spec_budget(user_in);
     SEPPIA_TEST_CHECK(!user_plan.is_auto);
 
     LiveStats stats = make_pro6000_resident_stats();

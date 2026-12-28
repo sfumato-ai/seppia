@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::inkling2::dyn {
+namespace seppia::models::inkling2::kernels {
 namespace detail {
 
 using seppia::kernels::bf16_bits_to_f32;
@@ -402,7 +402,7 @@ __device__ __forceinline__ float kv_load_elem(kv::Format fmt, bool is_v, int64_t
 }
 
 __global__ void __launch_bounds__(k_nt, 1)
-mix_kernel(kernels::dense::Mix a, int hidden) {
+mix_kernel(seppia::kernels::dense::Mix a, int hidden) {
     __shared__ float sm[k_nw];
     __shared__ float scores[8];
     __shared__ float rinv[8];
@@ -475,7 +475,7 @@ mix_kernel(kernels::dense::Mix a, int hidden) {
 
     #pragma unroll
     for (int ci = 0; ci < 2; ++ci) {
-        const kernels::dense::MixRowCopy cp = (ci == 0) ? a.copies[0] : a.copies[1];
+        const seppia::kernels::dense::MixRowCopy cp = (ci == 0) ? a.copies[0] : a.copies[1];
         if (cp.dst != nullptr && cp.src != nullptr) {
             const float* src = cp.src + static_cast<std::size_t>(row) * cp.src_stride;
             float* dst = cp.dst + static_cast<std::size_t>(row) * cp.dst_stride;
@@ -580,7 +580,7 @@ mix_kernel(kernels::dense::Mix a, int hidden) {
 }
 
 __global__ void __launch_bounds__(k_nt)
-gate_inputs_kernel(kernels::dense::GateRows rows, int tokens, int hidden, uint16_t* __restrict__ gin) {
+gate_inputs_kernel(seppia::kernels::dense::GateRows rows, int tokens, int hidden, uint16_t* __restrict__ gin) {
     __shared__ float sm[k_nw];
     const int idx = static_cast<int>(blockIdx.x);
     const int g = idx / tokens;
@@ -1129,7 +1129,7 @@ attn_decode_paged_kv_kernel(AttnPagedStepArgs a, uint16_t* __restrict__ tmp_k,
     const bool is_v = (blockIdx.z != 0u);
     const int lane = static_cast<int>(threadIdx.x);
     if (b >= a.bucket_slots || g >= a.arch.kv_heads) return;
-    const kernels::SlotInput si = a.slots_dev[b];
+    const seppia::kernels::SlotInput si = a.slots_dev[b];
     if (si.slot_id < 0) return;
 
     const int hd = a.arch.head_dim;
@@ -1261,7 +1261,7 @@ attn_decode_paged_eval_kernel(AttnPagedStepArgs a, const uint16_t* __restrict__ 
     const int h = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     if (b >= a.bucket_slots || h >= a.arch.q_heads) return;
-    const kernels::SlotInput si = a.slots_dev[b];
+    const seppia::kernels::SlotInput si = a.slots_dev[b];
     if (si.slot_id < 0) return;
 
     const int hd = a.arch.head_dim;
@@ -1415,7 +1415,7 @@ attn_decode_paged_eval_kernel(AttnPagedStepArgs a, const uint16_t* __restrict__ 
 }
 
 __global__ void __launch_bounds__(k_nt)
-commit_conv_kv_slots_kernel(int num_visits, int max_rows, const kernels::SlotInput* slots_dev,
+commit_conv_kv_slots_kernel(int num_visits, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                             const int32_t* slot_accepted_dev, int bucket_slots,
                             const float* conv_k_stash_base, const float* conv_v_stash_base,
                             float* conv_k_state_base, float* conv_v_state_base,
@@ -1424,7 +1424,7 @@ commit_conv_kv_slots_kernel(int num_visits, int max_rows, const kernels::SlotInp
     const int v = static_cast<int>(blockIdx.y);
     const int b = static_cast<int>(blockIdx.z);
     if (c >= kv_dim || v >= num_visits || b >= bucket_slots) return;
-    const kernels::SlotInput si = slots_dev[b];
+    const seppia::kernels::SlotInput si = slots_dev[b];
     if (si.slot_id < 0) return;
     const int acc = slot_accepted_dev[b];
     if (acc <= 0) return;
@@ -1453,7 +1453,7 @@ commit_conv_kv_slots_kernel(int num_visits, int max_rows, const kernels::SlotInp
 }
 
 __global__ void __launch_bounds__(k_nt)
-commit_sliding_slots_kernel(int num_rings, int max_rows, const kernels::SlotInput* slots_dev,
+commit_sliding_slots_kernel(int num_rings, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                             const int32_t* slot_accepted_dev, int bucket_slots,
                             const uint16_t* kv_stash_base, uint16_t* k_ring_base,
                             uint16_t* v_ring_base, int64_t* kpos_base,
@@ -1463,7 +1463,7 @@ commit_sliding_slots_kernel(int num_rings, int max_rows, const kernels::SlotInpu
     const int ri = static_cast<int>(blockIdx.y);
     const int b = static_cast<int>(blockIdx.z);
     if (c >= kv_dim || ri >= num_rings || b >= bucket_slots) return;
-    const kernels::SlotInput si = slots_dev[b];
+    const seppia::kernels::SlotInput si = slots_dev[b];
     if (si.slot_id < 0) return;
     const int acc = slot_accepted_dev[b];
     if (acc <= 0) return;
@@ -1492,7 +1492,7 @@ commit_sliding_slots_kernel(int num_rings, int max_rows, const kernels::SlotInpu
 }
 
 __global__ void __launch_bounds__(32)
-commit_full_kv_slot_kernel(kv::Format fmt, int fi, int max_rows, const kernels::SlotInput* slots_dev,
+commit_full_kv_slot_kernel(kv::Format fmt, int fi, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                            const int32_t* slot_accepted_dev, int bucket_slots,
                            const int32_t* block_tables, int max_pages_per_slot,
                            const uint16_t* kv_stash_base, void* k_cache, void* v_cache,
@@ -1502,7 +1502,7 @@ commit_full_kv_slot_kernel(kv::Format fmt, int fi, int max_rows, const kernels::
     const int b = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
     if (b >= bucket_slots || g >= kv_heads) return;
-    const kernels::SlotInput si = slots_dev[b];
+    const seppia::kernels::SlotInput si = slots_dev[b];
     if (si.slot_id < 0) return;
     const int acc = slot_accepted_dev[b];
     if (acc <= 0) return;
@@ -1542,7 +1542,7 @@ commit_full_kv_slot_kernel(kv::Format fmt, int fi, int max_rows, const kernels::
 }
 
 __global__ void __launch_bounds__(k_nt)
-verify_save_conv_kernel(kernels::control::StatePtrs st, kernels::control::VerifyBackup bk,
+verify_save_conv_kernel(seppia::kernels::control::StatePtrs st, seppia::kernels::control::VerifyBackup bk,
                         int visits, int kv_dim, int hidden) {
     const int idx = static_cast<int>(blockIdx.x) * k_nt + static_cast<int>(threadIdx.x);
     const int row_elems = 2 * kv_dim + 2 * hidden;
@@ -1580,7 +1580,7 @@ verify_save_conv_kernel(kernels::control::StatePtrs st, kernels::control::Verify
 }
 
 __global__ void __launch_bounds__(k_nt)
-verify_save_ring_kernel(kernels::control::StatePtrs st, kernels::control::VerifyBackup bk,
+verify_save_ring_kernel(seppia::kernels::control::StatePtrs st, seppia::kernels::control::VerifyBackup bk,
                         const int64_t* pos_dev, int pos_host, int m, int sliding_visits, int window,
                         int kv_dim) {
     const int idx = static_cast<int>(blockIdx.x) * k_nt + static_cast<int>(threadIdx.x);
@@ -1595,11 +1595,11 @@ verify_save_ring_kernel(kernels::control::StatePtrs st, kernels::control::Verify
         const int slot = (p + row) % window;
         const std::size_t roff = (static_cast<std::size_t>(r) * window + slot) * kv_dim + c;
         const std::size_t boff =
-            (static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + row) * kv_dim + c;
+            (static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + row) * kv_dim + c;
         bk.k[boff] = st.k_ring[roff];
         bk.v[boff] = st.v_ring[roff];
         if (c == 0) {
-            bk.pos[static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + row] =
+            bk.pos[static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + row] =
                 st.ring_pos[static_cast<std::size_t>(r) * window + slot];
         }
     }
@@ -1610,7 +1610,7 @@ struct Hist4 {
 };
 
 __global__ void __launch_bounds__(k_nt)
-verify_rollback_conv_kernel(kernels::control::StatePtrs st, kernels::control::VerifyBackup bk,
+verify_rollback_conv_kernel(seppia::kernels::control::StatePtrs st, seppia::kernels::control::VerifyBackup bk,
                             Hist4 hist, const int32_t* accepted_dev, int commit_host, int m,
                             int visits, int kv_dim, int hidden) {
     const int idx = static_cast<int>(blockIdx.x) * k_nt + static_cast<int>(threadIdx.x);
@@ -1658,7 +1658,7 @@ verify_rollback_conv_kernel(kernels::control::StatePtrs st, kernels::control::Ve
 }
 
 __global__ void __launch_bounds__(k_nt)
-verify_rollback_ring_kernel(kernels::control::StatePtrs st, kernels::control::VerifyBackup bk,
+verify_rollback_ring_kernel(seppia::kernels::control::StatePtrs st, seppia::kernels::control::VerifyBackup bk,
                             const int64_t* pos_dev, int pos_host, const int32_t* accepted_dev,
                             int commit_host, int m, int sliding_visits, int window, int kv_dim) {
     const int idx = static_cast<int>(blockIdx.x) * k_nt + static_cast<int>(threadIdx.x);
@@ -1675,12 +1675,12 @@ verify_rollback_ring_kernel(kernels::control::StatePtrs st, kernels::control::Ve
         const int slot = (p + row) % window;
         const std::size_t roff = (static_cast<std::size_t>(r) * window + slot) * kv_dim + c;
         const std::size_t boff =
-            (static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + row) * kv_dim + c;
+            (static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + row) * kv_dim + c;
         st.k_ring[roff] = bk.k[boff];
         st.v_ring[roff] = bk.v[boff];
         if (c == 0) {
             st.ring_pos[static_cast<std::size_t>(r) * window + slot] =
-                bk.pos[static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + row];
+                bk.pos[static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + row];
         }
     }
 }
@@ -1791,12 +1791,12 @@ compact_kv_rings_kernel(int64_t pos0, int m, int path_len, uint64_t path_pack, u
         for (int k = path_len; k < m; ++k) {
             const int slot = static_cast<int>((pos0 + k) % window);
             const std::size_t boff =
-                (static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + k) * kv_dim + c;
+                (static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + k) * kv_dim + c;
             k_ring[(static_cast<std::size_t>(r) * window + slot) * kv_dim + c] = bk_k[boff];
             v_ring[(static_cast<std::size_t>(r) * window + slot) * kv_dim + c] = bk_v[boff];
             if (c == 0) {
                 ring_pos[static_cast<std::size_t>(r) * window + slot] =
-                    bk_pos[static_cast<std::size_t>(r) * kernels::control::k_max_decode_rows + k];
+                    bk_pos[static_cast<std::size_t>(r) * seppia::kernels::control::k_max_decode_rows + k];
             }
         }
     }
@@ -1804,19 +1804,19 @@ compact_kv_rings_kernel(int64_t pos0, int m, int path_len, uint64_t path_pack, u
 
 }  // namespace detail
 
-void mix(const kernels::dense::Mix& args, int hidden, Stream stream) {
+void mix(const seppia::kernels::dense::Mix& args, int hidden, Stream stream) {
     if (args.m <= 0) return;
     detail::mix_kernel<<<static_cast<unsigned>(args.m), detail::k_nt, 0, stream>>>(args, hidden);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void mix_pair(const kernels::dense::Mix& primary, const kernels::dense::Mix& msg, int hidden,
+void mix_pair(const seppia::kernels::dense::Mix& primary, const seppia::kernels::dense::Mix& msg, int hidden,
               Stream stream) {
     mix(primary, hidden, stream);
     mix(msg, hidden, stream);
 }
 
-void gate_inputs(const kernels::dense::GateRows& rows, int num_gates, int tokens, int hidden,
+void gate_inputs(const seppia::kernels::dense::GateRows& rows, int num_gates, int tokens, int hidden,
                  void* gin_bf16, Stream stream) {
     if (tokens <= 0 || num_gates <= 0) return;
     detail::gate_inputs_kernel<<<static_cast<unsigned>(num_gates * tokens), detail::k_nt, 0,
@@ -1912,7 +1912,7 @@ void attn_eval(const AttnEvalArgs& args, Stream stream) {
     if (args.tokens <= 0) return;
     SEPPIA_CHECK(args.arch.head_dim > 0 && args.arch.head_dim <= 128 &&
                      args.arch.d_rel > 0 && args.arch.d_rel <= 32,
-                 "dyn::attn_eval: head_dim/d_rel exceeds kernel bounds");
+                 "kernels::attn_eval: head_dim/d_rel exceeds kernel bounds");
     const dim3 grid(static_cast<unsigned>(args.tokens), static_cast<unsigned>(args.arch.q_heads));
     detail::attn_eval_kernel<<<grid, 32, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
@@ -1922,9 +1922,9 @@ void attn_decode_paged(const AttnPagedStepArgs& args, Stream stream) {
     if (args.bucket_slots <= 0 || args.max_rows <= 0) return;
     SEPPIA_CHECK(args.arch.head_dim > 0 && args.arch.head_dim <= 128 &&
                      args.arch.d_rel > 0 && args.arch.d_rel <= 32,
-                 "dyn::attn_decode_paged: head_dim/d_rel exceeds kernel bounds");
+                 "kernels::attn_decode_paged: head_dim/d_rel exceeds kernel bounds");
     SEPPIA_CHECK(args.tmp_k != nullptr && args.tmp_v != nullptr,
-                 "dyn::attn_decode_paged: tmp_k and tmp_v required");
+                 "kernels::attn_decode_paged: tmp_k and tmp_v required");
     const dim3 kv_grid(static_cast<unsigned>(args.bucket_slots),
                        static_cast<unsigned>(args.arch.kv_heads), 2u);
     detail::attn_decode_paged_kv_kernel<<<kv_grid, 32, 0, stream>>>(args, args.tmp_k, args.tmp_v);
@@ -1935,7 +1935,7 @@ void attn_decode_paged(const AttnPagedStepArgs& args, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void commit_conv_kv_slots(int num_visits, int max_rows, const kernels::SlotInput* slots_dev,
+void commit_conv_kv_slots(int num_visits, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                           const int32_t* slot_accepted_dev, int bucket_slots,
                           const float* conv_k_stash_base, const float* conv_v_stash_base,
                           float* conv_k_state_base, float* conv_v_state_base,
@@ -1949,7 +1949,7 @@ void commit_conv_kv_slots(int num_visits, int max_rows, const kernels::SlotInput
     CUDA_CHECK(cudaGetLastError());
 }
 
-void commit_sliding_slots(int num_rings, int max_rows, const kernels::SlotInput* slots_dev,
+void commit_sliding_slots(int num_rings, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                           const int32_t* slot_accepted_dev, int bucket_slots,
                           const void* kv_stash_base, void* k_ring_base, void* v_ring_base,
                           int64_t* kpos_base, int64_t ring_slot_stride_elems,
@@ -1968,7 +1968,7 @@ void commit_sliding_slots(int num_rings, int max_rows, const kernels::SlotInput*
 }
 
 void commit_full_kv_slots(kv::Format format, int full_visits, int max_rows,
-                          const kernels::SlotInput* slots_dev, const int32_t* slot_accepted_dev,
+                          const seppia::kernels::SlotInput* slots_dev, const int32_t* slot_accepted_dev,
                           int bucket_slots, const int32_t* block_tables, int max_pages_per_slot,
                           const void* kv_stash_base, void* const* k_cache, void* const* v_cache,
                           int64_t k_page_stride_bytes, int64_t v_page_stride_bytes,
@@ -1989,8 +1989,8 @@ void commit_full_kv_slots(kv::Format format, int full_visits, int max_rows,
     }
 }
 
-void verify_save(const kernels::control::StatePtrs& state,
-                 const kernels::control::VerifyBackup& backup, const int64_t* pos_dev,
+void verify_save(const seppia::kernels::control::StatePtrs& state,
+                 const seppia::kernels::control::VerifyBackup& backup, const int64_t* pos_dev,
                  int pos_host, int m, const ArchParams& arch, Stream stream) {
     const int kv_dim = arch.kv_dim();
     const int conv_total = 3 * arch.visits * (2 * kv_dim + 2 * arch.hidden);
@@ -2009,8 +2009,8 @@ void verify_save(const kernels::control::StatePtrs& state,
     }
 }
 
-void verify_rollback(const kernels::control::StatePtrs& state,
-                     const kernels::control::VerifyBackup& backup, const float* const hist[4],
+void verify_rollback(const seppia::kernels::control::StatePtrs& state,
+                     const seppia::kernels::control::VerifyBackup& backup, const float* const hist[4],
                      const int64_t* pos_dev, int pos_host, const int32_t* accepted_dev,
                      int commit_host, int m, const ArchParams& arch, Stream stream) {
     const int kv_dim = arch.kv_dim();
@@ -2036,7 +2036,7 @@ void compact_kv_full(kv::Format format, int64_t pos0, int m, const uint8_t* path
                      void* v_win, const ArchParams& arch, Stream stream) {
     if (path_len <= 0 || path_len > m) return;
     SEPPIA_CHECK(arch.head_dim > 0 && arch.head_dim <= 128 && path_len <= 8,
-                 "dyn::compact_kv_full: head_dim/path_len exceeds kernel bounds");
+                 "kernels::compact_kv_full: head_dim/path_len exceeds kernel bounds");
     uint64_t pack = 0ULL;
     for (int k = 0; k < path_len; ++k) pack |= static_cast<uint64_t>(path[k]) << (8 * k);
     detail::compact_kv_full_kernel<<<static_cast<unsigned>(arch.kv_heads), 32, 0, stream>>>(
@@ -2050,7 +2050,7 @@ void compact_kv_rings(int64_t pos0, int m, const uint8_t* path, int path_len, ui
                       const uint16_t* backup_v, const int64_t* backup_pos, const ArchParams& arch,
                       Stream stream) {
     if (path_len <= 0 || path_len > m || arch.sliding_visits <= 0) return;
-    SEPPIA_CHECK(path_len <= 8, "dyn::compact_kv_rings: path_len exceeds kernel bounds");
+    SEPPIA_CHECK(path_len <= 8, "kernels::compact_kv_rings: path_len exceeds kernel bounds");
     uint64_t pack = 0ULL;
     for (int k = 0; k < path_len; ++k) pack |= static_cast<uint64_t>(path[k]) << (8 * k);
     detail::compact_kv_rings_kernel<<<static_cast<unsigned>(arch.sliding_visits), detail::k_nt, 0,
@@ -2077,4 +2077,4 @@ void compact_conv(float* const conv[4], const float* const backup[4], const floa
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::inkling2::dyn
+}  // namespace seppia::models::inkling2::kernels

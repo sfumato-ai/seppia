@@ -5,7 +5,7 @@
 #include "weights/io/checkpoint.h"
 #include "cuda/check.h"
 #include "core/os.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "kernels/blas/blas.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
@@ -26,25 +26,25 @@ namespace {
 void load_bf16_matrix(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                       std::size_t rows, std::size_t cols, std::byte* dst) {
     const std::size_t n = rows * cols;
-    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision::find_first(b, names);
     if (ti == nullptr) {
         std::memset(dst, 0, n * sizeof(uint16_t));
         return;
     }
-    const auto vals = vision_host::read_f32(b, names, n, "deepseek::vision");
+    const auto vals = vision::read_f32(b, names, n, "deepseek::vision");
     auto* out = reinterpret_cast<__nv_bfloat16*>(dst);
     for (std::size_t i = 0; i < n; ++i) out[i] = __float2bfloat16_rn(vals[i]);
 }
 
 void load_f32_vec(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                   std::size_t n, float fill_val, std::byte* dst) {
-    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision::find_first(b, names);
     auto* out = reinterpret_cast<float*>(dst);
     if (ti == nullptr) {
         std::fill_n(out, n, fill_val);
         return;
     }
-    const auto vals = vision_host::read_f32(b, names, n, "deepseek::vision");
+    const auto vals = vision::read_f32(b, names, n, "deepseek::vision");
     std::memcpy(out, vals.data(), n * sizeof(float));
 }
 
@@ -53,27 +53,28 @@ void load_f32_vec(const weights::checkpoint::Bundle& b, std::initializer_list<st
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& vcfg,
                              int llm_hidden, const gpu::Facts& facts, const gpu::Paths& paths,
                              Stream stream, bool allow_resident,
-                             std::optional<vision_host::Layout> grant)
+                             std::optional<vision::Layout> grant)
     : cfg_(vcfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
     weights::checkpoint::Bundle bundle(path);
-    SEPPIA_CHECK(vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
+    SEPPIA_CHECK(vision::find_first(bundle, {"vision_model.patch_embed.proj.weight",
                                                   "vision_tower.patch_embed.weight",
                                                   "v.patch_embd.weight"}) != nullptr,
                  "deepseek::VisionEncoder: missing vision weights in " + os::path_utf8(path));
     layout_ = plan_vision_weights(cfg_, llm_hidden_);
     const auto& [d, inter, patch_in, merge_in, llm_d] = layout_.dims;
-    vision_host::verify_layout(layout_.footprint(), grant);
-    std::byte* host = storage_.alloc_host(layout_.total_bytes, "deepseek_vision_unpinned", true);
+    vision::verify_layout(layout_.tower.footprint(), grant);
+    std::byte* host =
+        storage_.alloc_host(layout_.tower.total_bytes, "deepseek_vision_unpinned", true);
     load_bf16_matrix(bundle,
                      {"vision_model.patch_embed.proj.weight", "vision_tower.patch_embed.weight",
                       "v.patch_embd.weight"},
-                     d, patch_in, host + layout_.prologue_off);
+                     d, patch_in, host + layout_.tower.prologue_off);
 
-    vision_host::run_parallel_load(
+    vision::run_parallel_load(
         cfg_.num_layers,
         [&](int l) {
-            std::byte* lb =
-                host + layout_.layers_off + static_cast<std::size_t>(l) * layout_.layer_stride_bytes;
+            std::byte* lb = host + layout_.tower.layers_off +
+                            static_cast<std::size_t>(l) * layout_.tower.layer_stride_bytes;
             const std::string pfx = "vision_model.layers." + std::to_string(l) + ".";
             const std::string gp = "v.blk." + std::to_string(l) + ".";
             load_f32_vec(bundle, {pfx + "norm1.weight", gp + "ln1.weight"}, d, 1.0f,
@@ -90,7 +91,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                              inter, lb + layout_.layer_off.w_down);
         },
         [&] {
-            std::byte* eb = host + layout_.epilogue_off;
+            std::byte* eb = host + layout_.tower.epilogue_off;
             load_f32_vec(bundle, {"vision_model.post_norm.weight", "v.post_ln.weight"}, d, 1.0f,
                          eb + layout_.epi_off.post_ln_w);
             load_bf16_matrix(bundle, {"aligner.fc1.weight", "mm.0.weight"}, llm_d, merge_in,
@@ -109,14 +110,14 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
     if (allow_resident) storage_.promote_resident(stream_);
 }
 
-vision_host::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) const {
-    const auto stage = storage_.is_resident() ? 0u : layout_.stage().total_bytes;
+vision::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) const {
+    const auto stage = storage_.is_resident() ? 0u : layout_.tower.stage().total_bytes;
     return plan_vision_image(cfg_, llm_hidden_, stage, height_px, width_px).memory;
 }
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr, "deepseek::VisionEncoder::encode: null image");
-    const auto stage_plan = layout_.stage();
+    const auto stage_plan = layout_.tower.stage();
     const auto stage_bytes = storage_.is_resident() ? 0u : stage_plan.total_bytes;
     const auto plan = plan_vision_image(cfg_, llm_hidden_, stage_bytes, height_px, width_px);
     const int p = cfg_.patch_size;
@@ -133,44 +134,45 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     cuda::DeviceBuffer out_dev(plan.memory.output_bytes);
     auto* base = static_cast<std::byte*>(workspace.data());
     const auto ptr = [base](std::size_t offset) -> void* { return base + offset; };
-    const vision_host::StageBuffer stage{
+    const vision::StageBuffer stage{
         stage_bytes ? base + plan.stage : nullptr, stage_plan.slot_stride_bytes, stage_bytes,
     };
     void* blas = ptr(plan.blas);
-    const auto blas_bytes = vision_host::k_blas_ws_bytes;
+    const auto blas_bytes = vision::k_blas_ws_bytes;
     CUDA_CHECK(cudaMemcpyAsync(ptr(plan.rgb), rgb, static_cast<std::size_t>(height_px) * width_px * 3u,
                                cudaMemcpyHostToDevice, stream_));
 
-    vk::patchify_rgb_gray_pad(static_cast<const uint8_t*>(ptr(plan.rgb)), height_px, width_px, p,
+    kernels::patchify_rgb_gray_pad(static_cast<const uint8_t*>(ptr(plan.rgb)), height_px, width_px, p,
                               grid_h, grid_w, ptr(plan.patches),
                               static_cast<int32_t*>(ptr(plan.hpos)),
                               static_cast<int32_t*>(ptr(plan.wpos)), stream_);
 
     {
         const auto pro = streamer_.begin_prologue_and_layer0(
-            storage_, stage, layout_.prologue_off, layout_.prologue_bytes, layout_.layers_off, layout_.layer_stride_bytes,
-            cfg_.num_layers, stream_);
-        kernels::blas::bf16_gemm(ptr(plan.patches), patch_in, pro.data(), patch_in, ptr(plan.x),
-                                 d, false, n_patches, d, patch_in, blas, blas_bytes,
-                                 stream_, paths_.prefill_gemm, facts_.sms);
+            storage_, stage, layout_.tower.prologue_off, layout_.tower.prologue_bytes,
+            layout_.tower.layers_off, layout_.tower.layer_stride_bytes, cfg_.num_layers, stream_);
+        seppia::kernels::blas::bf16_gemm(ptr(plan.patches), patch_in, pro.data(), patch_in,
+                                         ptr(plan.x), d, false, n_patches, d, patch_in, blas,
+                                         blas_bytes, stream_, paths_.prefill_gemm, facts_.sms);
     }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const auto layer = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
-                                                   layout_.layer_stride_bytes, stream_);
+        const auto layer = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage,
+                                                   layout_.tower.layers_off,
+                                                   layout_.tower.layer_stride_bytes, stream_);
         const std::byte* lb = layer.data();
-        kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
+        seppia::kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
                                 reinterpret_cast<const float*>(lb + layout_.layer_off.ln1_w), n_patches, d,
                                 cfg_.rms_norm_eps, static_cast<__nv_bfloat16*>(ptr(plan.xn)),
                                 stream_);
-        kernels::blas::bf16_gemm(ptr(plan.xn), d, lb + layout_.layer_off.wqkv, d, ptr(plan.qkv), 3 * d,
+        seppia::kernels::blas::bf16_gemm(ptr(plan.xn), d, lb + layout_.layer_off.wqkv, d, ptr(plan.qkv), 3 * d,
                                  false, n_patches, 3 * d, d, blas, blas_bytes,
                                  stream_, paths_.prefill_gemm, facts_.sms);
 
         auto* q_ptr = static_cast<__nv_bfloat16*>(ptr(plan.qkv));
         auto* k_ptr = q_ptr + d;
         auto* v_ptr = q_ptr + 2 * d;
-        kernels::rope::Args2d r2d{};
+        seppia::kernels::rope::Args2d r2d{};
         r2d.q = q_ptr;
         r2d.k = k_ptr;
         r2d.hpos = static_cast<const int32_t*>(ptr(plan.hpos));
@@ -182,53 +184,53 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
         r2d.q_row_stride = 3 * d;
         r2d.k_row_stride = 3 * d;
         r2d.theta = cfg_.rope_theta;
-        kernels::rope::apply_2d_neox(r2d, stream_);
+        seppia::kernels::rope::apply_2d_neox(r2d, stream_);
 
-        vk::vit_attention_bf16(q_ptr, k_ptr, v_ptr, n_patches, cfg_.num_heads, cfg_.head_dim,
+        kernels::vit_attention_bf16(q_ptr, k_ptr, v_ptr, n_patches, cfg_.num_heads, cfg_.head_dim,
                                ptr(plan.attention), stream_);
-        kernels::blas::bf16_gemm(ptr(plan.attention), d, lb + layout_.layer_off.wo, d, ptr(plan.xn), d, false,
+        seppia::kernels::blas::bf16_gemm(ptr(plan.attention), d, lb + layout_.layer_off.wo, d, ptr(plan.xn), d, false,
                                  n_patches, d, d, blas, blas_bytes, stream_,
                                  paths_.prefill_gemm, facts_.sms);
-        kernels::norm::add_inplace(static_cast<__nv_bfloat16*>(ptr(plan.x)),
+        seppia::kernels::norm::add_inplace(static_cast<__nv_bfloat16*>(ptr(plan.x)),
                                    static_cast<const __nv_bfloat16*>(ptr(plan.xn)),
                                    static_cast<std::size_t>(n_patches) * d, stream_);
 
-        kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
+        seppia::kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
                                 reinterpret_cast<const float*>(lb + layout_.layer_off.ln2_w), n_patches, d,
                                 cfg_.rms_norm_eps, static_cast<__nv_bfloat16*>(ptr(plan.xn)),
                                 stream_);
-        kernels::blas::bf16_gemm(ptr(plan.xn), d, lb + layout_.layer_off.w_gate_up, d, ptr(plan.gate_up),
+        seppia::kernels::blas::bf16_gemm(ptr(plan.xn), d, lb + layout_.layer_off.w_gate_up, d, ptr(plan.gate_up),
                                  2 * inter, false, n_patches, 2 * inter, d, blas,
                                  blas_bytes, stream_, paths_.prefill_gemm, facts_.sms);
-        vk::vit_swiglu_bf16(ptr(plan.gate_up), n_patches, inter, ptr(plan.activation), stream_);
-        kernels::blas::bf16_gemm(ptr(plan.activation), inter, lb + layout_.layer_off.w_down, inter, ptr(plan.xn),
+        kernels::vit_swiglu_bf16(ptr(plan.gate_up), n_patches, inter, ptr(plan.activation), stream_);
+        seppia::kernels::blas::bf16_gemm(ptr(plan.activation), inter, lb + layout_.layer_off.w_down, inter, ptr(plan.xn),
                                  d, false, n_patches, d, inter, blas, blas_bytes,
                                  stream_, paths_.prefill_gemm, facts_.sms);
-        kernels::norm::add_inplace(static_cast<__nv_bfloat16*>(ptr(plan.x)),
+        seppia::kernels::norm::add_inplace(static_cast<__nv_bfloat16*>(ptr(plan.x)),
                                    static_cast<const __nv_bfloat16*>(ptr(plan.xn)),
                                    static_cast<std::size_t>(n_patches) * d, stream_);
     }
 
     {
-        const auto ep =
-            streamer_.acquire_epilogue(storage_, stage, layout_.epilogue_off, layout_.epilogue_bytes, stream_);
+        const auto ep = streamer_.acquire_epilogue(storage_, stage, layout_.tower.epilogue_off,
+                                                   layout_.tower.epilogue_bytes, stream_);
         const std::byte* ep_base = ep.data();
-        kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
+        seppia::kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(ptr(plan.x)),
                                 reinterpret_cast<const float*>(ep_base + layout_.epi_off.post_ln_w),
                                 n_patches, d, cfg_.rms_norm_eps,
                                 static_cast<__nv_bfloat16*>(ptr(plan.xn)), stream_);
 
-        vk::vit_spatial_merge_3x3(ptr(plan.xn), grid_h, grid_w, d, ptr(plan.merged), stream_);
-        kernels::blas::bf16_gemm(ptr(plan.merged), merge_in, ep_base + layout_.epi_off.aligner_fc1,
+        kernels::vit_spatial_merge_3x3(ptr(plan.xn), grid_h, grid_w, d, ptr(plan.merged), stream_);
+        seppia::kernels::blas::bf16_gemm(ptr(plan.merged), merge_in, ep_base + layout_.epi_off.aligner_fc1,
                                  merge_in, ptr(plan.fc1), llm_hidden_, false, merged_toks,
                                  llm_hidden_, merge_in, blas, blas_bytes, stream_,
                                  paths_.prefill_gemm, facts_.sms);
-        vk::vit_gelu_bf16(ptr(plan.fc1), merged_toks * llm_hidden_, ptr(plan.fc1), stream_);
-        kernels::blas::bf16_gemm(ptr(plan.fc1), llm_hidden_, ep_base + layout_.epi_off.aligner_fc2,
+        kernels::vit_gelu_bf16(ptr(plan.fc1), merged_toks * llm_hidden_, ptr(plan.fc1), stream_);
+        seppia::kernels::blas::bf16_gemm(ptr(plan.fc1), llm_hidden_, ep_base + layout_.epi_off.aligner_fc2,
                                  llm_hidden_, ptr(plan.fc2), llm_hidden_, false, merged_toks,
                                  llm_hidden_, llm_hidden_, blas, blas_bytes, stream_,
                                  paths_.prefill_gemm, facts_.sms);
-        vk::vit_pack_image_tokens(ptr(plan.fc2), plan.llm_h, plan.llm_w, llm_hidden_,
+        kernels::vit_pack_image_tokens(ptr(plan.fc2), plan.llm_h, plan.llm_w, llm_hidden_,
                                   ep_base + layout_.epi_off.img_start, ep_base + layout_.epi_off.img_newline,
                                   ep_base + layout_.epi_off.img_end, out_dev.data(), stream_);
     }

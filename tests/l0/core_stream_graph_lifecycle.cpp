@@ -7,9 +7,9 @@
 #include "core/perf.h"
 #include "cuda/stream.h"
 #include "models/common/graph.h"
-#include "models/common/logprob_capture.h"
+#include "models/common/logprob.h"
 #include "models/common/sampler.h"
-#include "models/common/vision.h"
+#include "vision/encode.h"
 #include "seppia/gpu.h"
 
 #include <cuda_runtime.h>
@@ -68,29 +68,29 @@ void test_graph_capture_exception_and_cache_bind(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(cuda::memory_ledger().snapshot().healthy);
 
     perf::state().reset();
-    model::GraphCache<int> cache;
-    const auto res = model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+    models::GraphCache<int> cache;
+    const auto res = models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x22, buf.bytes(), ctx.stream.get()));
     });
-    SEPPIA_TEST_CHECK(res.status == model::GraphReplay::captured);
+    SEPPIA_TEST_CHECK(res.status == models::GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{1});
     SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{1});
     cache.bind_experts(true, ctx.stream.get());
     SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{1});
     SEPPIA_TEST_CHECK(!cache.contains(1));
-    const auto res_direct = model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+    const auto res_direct = models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x33, buf.bytes(), ctx.stream.get()));
     });
-    SEPPIA_TEST_CHECK(res_direct.status == model::GraphReplay::captured);
+    SEPPIA_TEST_CHECK(res_direct.status == models::GraphReplay::captured);
     SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{2});
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
     cache.bind_experts(false, ctx.stream.get());
-    const auto res_hit = model::capture_or_replay(cache, 1, ctx.stream.get(), [] {
+    const auto res_hit = models::capture_or_replay(cache, 1, ctx.stream.get(), [] {
         throw std::logic_error("unexpected recapture");
     });
-    SEPPIA_TEST_EQ(res_hit.status, model::GraphReplay::hit);
+    SEPPIA_TEST_EQ(res_hit.status, models::GraphReplay::hit);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
     cache.bind_experts(true, ctx.stream.get(), true);
@@ -138,7 +138,7 @@ void test_sampler_stage_fence_and_unwind(const GpuContext& ctx) {
 }
 
 void test_layer_streamer_unwind(const GpuContext& ctx) {
-    namespace vh = models::vision_host;
+    namespace vh = vision;
     constexpr std::size_t k_slot_bytes = 64u << 10;
     vh::LayerStreamer streamer;
     {

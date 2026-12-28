@@ -7,7 +7,7 @@
 #include "family_laws_host.h"
 #include "gpu_support.h"
 #include "l0_harness.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "seppia/draft.h"
@@ -48,13 +48,13 @@ admission::Account device_owned_account(int device = 0) {
 std::optional<std::filesystem::path> drafter_path_for_kind(const LawConfig& cfg, draft::Kind kind) {
     if (kind == draft::Kind::dflash2) {
         if (cfg.dflash2_drafter_path.has_value()) return cfg.dflash2_drafter_path;
-        if (cfg.drafter_path.has_value() && dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
+        if (cfg.drafter_path.has_value() && spec::dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
             return cfg.drafter_path;
         }
         return std::nullopt;
     }
     if (kind == draft::Kind::dspark || kind == draft::Kind::mtp) {
-        if (cfg.drafter_path.has_value() && !dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
+        if (cfg.drafter_path.has_value() && !spec::dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
             return cfg.drafter_path;
         }
         return std::nullopt;
@@ -323,7 +323,7 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
     if (!kv::is_sealed(kv_fmt)) {
         models::FootprintProbeInput probe_in{};
         probe_in.model_path = cfg.model_path;
-        probe_in.ple_path = cfg.ple_path;
+        probe_in.host_table_path = cfg.ple_path;
         probe_in.config = det.config;
         probe_in.facts = facts;
         probe_in.profile = gpu::pick(facts, gpu::Preset::auto_pick);
@@ -431,7 +431,7 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
     if (cfg.quantized_drafter_path.has_value()) {
         draft::Kind quant_kind = cfg.quantized_drafter_kind;
         if (quant_kind == draft::Kind::none) {
-            if (dflash2::is_dflash2_checkpoint(*cfg.quantized_drafter_path)) {
+            if (spec::dflash2::is_dflash2_checkpoint(*cfg.quantized_drafter_path)) {
                 quant_kind = draft::Kind::dflash2;
             } else if (fam->drafter_for_path != nullptr) {
                 quant_kind = fam->drafter_for_path(*cfg.quantized_drafter_path);

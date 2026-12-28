@@ -1,9 +1,8 @@
 #include "core/convert.h"
 #include "core/os.h"
 #include "weights/iq_grids.h"
-#include "models/common/spill/host.h"
+#include "models/common/spill/cpu.h"
 #include "models/common/spill/quant.h"
-#include "seppia/weights.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 

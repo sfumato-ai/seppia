@@ -31,11 +31,11 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
         cuda::Heap kv_heap;
         kv_heap.reserve(static_cast<std::size_t>(k_max_pages) * k_page_stride + 2 * k_mib);
         cuda::VmmReservoir reservoir(8 * k_mib);
-        const std::array<model::KvVmmPlane, 1> planes{{
+        const std::array<models::KvVmmPlane, 1> planes{{
             {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = k_page_stride},
         }};
 
-        const model::ElasticVmmContext init_ctx{
+        const models::ElasticVmmContext init_ctx{
             .kv_planes = planes,
             .reservoir = &reservoir,
             .stream = ctx.stream.get(),
@@ -45,14 +45,14 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
             .is_initial_map = true,
             .log_prefix = "poison_kv_test",
         };
-        const model::ElasticVmmResult r0 = model::elastic_vmm_grow(init_ctx, 4);
+        const models::ElasticVmmOutcome r0 = models::elastic_vmm_grow(init_ctx, 4);
         SEPPIA_TEST_EQ(r0.mapped_pages, 4);
 
         const std::size_t initial_bytes = static_cast<std::size_t>(r0.mapped_pages) * k_page_stride;
         CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, initial_bytes, ctx.stream.get()));
         ctx.sync();
 
-        const model::ElasticVmmContext grow_ctx{
+        const models::ElasticVmmContext grow_ctx{
             .kv_planes = planes,
             .reservoir = &reservoir,
             .stream = ctx.stream.get(),
@@ -62,7 +62,7 @@ void test_poison_kv_fills_newly_mapped_pages_with_0xff(const GpuContext& ctx) {
             .is_initial_map = false,
             .log_prefix = "poison_kv_test",
         };
-        const model::ElasticVmmResult r1 = model::elastic_vmm_grow(grow_ctx, 16);
+        const models::ElasticVmmOutcome r1 = models::elastic_vmm_grow(grow_ctx, 16);
         SEPPIA_TEST_EQ(r1.mapped_pages, 16);
         ctx.sync();
 

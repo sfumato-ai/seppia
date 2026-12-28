@@ -13,8 +13,10 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::draft::dyn {
-namespace detail {
+namespace seppia::models::inkling2::kernels {
+namespace dyn_detail {
+
+using namespace seppia::kernels;
 
 constexpr int k_nt = 256;
 constexpr int k_nw = k_nt / 32;
@@ -719,12 +721,12 @@ markov_decode_kernel(const uint16_t* __restrict__ rnn_w, const uint16_t* __restr
     }
 }
 
-}  // namespace detail
+}  // namespace dyn_detail
 
 void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16,
                  const uint16_t* weight_bf16, int hidden, uint16_t* out_bf16, Stream stream) {
     if (rows <= 0) return;
-    detail::mix_rmsnorm_kernel<<<static_cast<unsigned>(rows), detail::k_nt, 0, stream>>>(
+    dyn_detail::mix_rmsnorm_kernel<<<static_cast<unsigned>(rows), dyn_detail::k_nt, 0, stream>>>(
         taps_bf16, alpha_bf16, weight_bf16, hidden, out_bf16);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -735,9 +737,9 @@ void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, 
     const int n = rows - keep_from;
     if (n <= 0) return;
     SEPPIA_CHECK(head_dim > 0 && head_dim <= 128,
-                 "draft::dyn::ctx_kv_store: head_dim exceeds kernel bounds");
+                 "inkling2::kernels::ctx_kv_store: head_dim exceeds kernel bounds");
     const dim3 grid(static_cast<unsigned>(n), static_cast<unsigned>(kv_heads));
-    detail::ctx_kv_store_kernel<<<grid, 32, 0, stream>>>(
+    dyn_detail::ctx_kv_store_kernel<<<grid, 32, 0, stream>>>(
         kv_bf16, rows, p, row0, keep_from, k_norm_bf16, k_cache, v_cache, is_fp8, ring_slots,
         ctx_pos, kv_heads, head_dim);
     CUDA_CHECK(cudaGetLastError());
@@ -747,18 +749,18 @@ void commit_mix(const Params* p, const uint16_t* alpha_bf16, const CtxLayers& la
                 const uint16_t* f_norm_bf16, int hidden, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
                 Stream stream) {
     const dim3 grid(static_cast<unsigned>(k_layers + 1), static_cast<unsigned>(k_block_tokens));
-    detail::commit_mix_kernel<<<grid, detail::k_nt, 0, stream>>>(p, alpha_bf16, layers, f_norm_bf16,
-                                                                 hidden, xin_bf16, f_rnn_bf16);
+    dyn_detail::commit_mix_kernel<<<grid, dyn_detail::k_nt, 0, stream>>>(
+        p, alpha_bf16, layers, f_norm_bf16, hidden, xin_bf16, f_rnn_bf16);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void commit_store(const float* kv_f32, const Params* p, const CtxLayers& layers, int kv_heads,
                   int head_dim, Stream stream) {
     SEPPIA_CHECK(head_dim > 0 && head_dim <= 128,
-                 "draft::dyn::commit_store: head_dim exceeds kernel bounds");
+                 "inkling2::kernels::commit_store: head_dim exceeds kernel bounds");
     const dim3 grid(static_cast<unsigned>(k_layers), static_cast<unsigned>(k_block_tokens),
                     static_cast<unsigned>(kv_heads));
-    detail::commit_store_kernel<<<grid, 32, 0, stream>>>(kv_f32, p, layers, kv_heads, head_dim);
+    dyn_detail::commit_store_kernel<<<grid, 32, 0, stream>>>(kv_f32, p, layers, kv_heads, head_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -766,9 +768,9 @@ void embed_block(const uint16_t* embed_bf16, const float* embed_norm_f32,
                  const uint16_t* mask_embed_bf16, const uint16_t* in_norm_bf16, const Params* p,
                  int hidden, uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks,
                  Stream stream) {
-    detail::embed_block_kernel<<<static_cast<unsigned>(k_block_tokens), detail::k_nt, 0, stream>>>(
-        embed_bf16, embed_norm_f32, mask_embed_bf16, in_norm_bf16, p, hidden, res_bf16, xn_bf16,
-        picks);
+    dyn_detail::embed_block_kernel<<<static_cast<unsigned>(k_block_tokens), dyn_detail::k_nt, 0,
+                                     stream>>>(embed_bf16, embed_norm_f32, mask_embed_bf16,
+                                               in_norm_bf16, p, hidden, res_bf16, xn_bf16, picks);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -778,7 +780,7 @@ void round_begin(Params* p, const RoundInputs& in, const uint16_t* alpha_bf16,
                  const uint16_t* in_norm_bf16, int hidden, uint16_t* xin_bf16,
                  uint16_t* f_rnn_bf16, uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks,
                  Stream stream) {
-    detail::round_begin_params_kernel<<<1, 1, 0, stream>>>(p, in);
+    dyn_detail::round_begin_params_kernel<<<1, 1, 0, stream>>>(p, in);
     CUDA_CHECK(cudaGetLastError());
     commit_mix(p, alpha_bf16, layers, f_norm_bf16, hidden, xin_bf16, f_rnn_bf16, stream);
     embed_block(embed_bf16, embed_norm_f32, mask_embed_bf16, in_norm_bf16, p, hidden, res_bf16,
@@ -790,10 +792,10 @@ void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t*
               bool is_local, int ctx_slots, int q_heads, int kv_heads, int head_dim, int window,
               Stream stream) {
     SEPPIA_CHECK(head_dim > 0 && head_dim <= 128,
-                 "draft::dyn::qkv_rope: head_dim exceeds kernel bounds");
+                 "inkling2::kernels::qkv_rope: head_dim exceeds kernel bounds");
     const dim3 grid(static_cast<unsigned>(k_block_tokens),
                     static_cast<unsigned>(q_heads + kv_heads));
-    detail::qkv_rope_kernel<<<grid, 32, 0, stream>>>(
+    dyn_detail::qkv_rope_kernel<<<grid, 32, 0, stream>>>(
         qkv_f32, q_norm_bf16, k_norm_bf16, p, q_out_bf16, k_cache, v_cache, is_fp8, is_local,
         ctx_slots, q_heads, kv_heads, head_dim, window);
     CUDA_CHECK(cudaGetLastError());
@@ -803,9 +805,9 @@ void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_
                      const int32_t* ctx_pos, bool is_fp8, const Params* p, uint16_t* out_bf16,
                      int q_heads, int kv_heads, int head_dim, int window, Stream stream) {
     SEPPIA_CHECK(head_dim > 0 && head_dim <= 128,
-                 "draft::dyn::block_attention: head_dim exceeds kernel bounds");
+                 "inkling2::kernels::block_attention: head_dim exceeds kernel bounds");
     const dim3 grid(static_cast<unsigned>(k_block_tokens), static_cast<unsigned>(q_heads));
-    detail::block_attention_kernel<<<grid, 32, 0, stream>>>(
+    dyn_detail::block_attention_kernel<<<grid, 32, 0, stream>>>(
         q_bf16, k_cache, v_cache, num_keys, ctx_pos, is_fp8, p, out_bf16, q_heads, kv_heads,
         head_dim, window);
     CUDA_CHECK(cudaGetLastError());
@@ -814,7 +816,7 @@ void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_
 void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
                  uint16_t* xn_bf16, int rows, int hidden, Stream stream) {
     if (rows <= 0) return;
-    detail::add_rmsnorm_kernel<<<static_cast<unsigned>(rows), detail::k_nt, 0, stream>>>(
+    dyn_detail::add_rmsnorm_kernel<<<static_cast<unsigned>(rows), dyn_detail::k_nt, 0, stream>>>(
         res_bf16, delta_f32, weight_bf16, xn_bf16, hidden);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -823,14 +825,14 @@ void fold_head(const uint16_t* unembed_bf16, int rows, const uint16_t* hw_bf16,
                const uint16_t* hb_bf16, uint16_t* fold_w_bf16, uint16_t* fold_b_bf16, int hidden,
                int rank, Stream stream) {
     if (rows <= 0) return;
-    detail::fold_head_kernel<<<static_cast<unsigned>(rows), detail::k_nt, 0, stream>>>(
+    dyn_detail::fold_head_kernel<<<static_cast<unsigned>(rows), dyn_detail::k_nt, 0, stream>>>(
         unembed_bf16, rows, hw_bf16, hb_bf16, fold_w_bf16, fold_b_bf16, hidden, rank);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
                 float* part_f32, int hidden, int rank, Stream stream) {
-    detail::markov_pre_kernel<<<static_cast<unsigned>(k_gamma), detail::k_nt, 0, stream>>>(
+    dyn_detail::markov_pre_kernel<<<static_cast<unsigned>(k_gamma), dyn_detail::k_nt, 0, stream>>>(
         rnn_w_bf16, h_bf16, f_rnn_bf16, part_f32, hidden, rank);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -844,12 +846,12 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    int logits_stride_elems, int32_t* tokens, float* confidences, Params* p,
                    TreeProposal* tree_out, int hidden, int rank, Stream stream) {
     SEPPIA_CHECK(rank > 0 && rank <= 256,
-                 "draft::dyn::markov_decode: rank exceeds kernel bounds");
-    detail::markov_decode_kernel<<<1, detail::k_nt, 0, stream>>>(
+                 "inkling2::kernels::markov_decode: rank exceeds kernel bounds");
+    dyn_detail::markov_decode_kernel<<<1, dyn_detail::k_nt, 0, stream>>>(
         rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w_bf16,
         fold_b_bf16, cand_val, cand_idx, cand_row, state_bf16, cand_logits, picks, prev_cand,
         draft_logits, logits_stride_elems, tokens, confidences, p, tree_out, hidden, rank);
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::kernels::draft::dyn
+}  // namespace seppia::models::inkling2::kernels

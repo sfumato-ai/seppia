@@ -9,7 +9,9 @@
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
-#include "models/common/hybrid.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/control/spec.h"
+#include "kernels/norm/norm.h"
 #include "weights/layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -21,18 +23,6 @@
 #include <optional>
 
 namespace seppia::models::qwen35 {
-
-draft::Proposal MtpBackend::make_proposal(int produced, bool stochastic,
-                                          int draft_vocab) const noexcept {
-    draft::Proposal p = make_greedy_proposal(dev_draft_tokens_, produced);
-    if (stochastic && produced > 0 && dev_sparse_ids_ != nullptr && dev_sparse_probs_ != nullptr) {
-        p.sparse_ids_dev = dev_sparse_ids_;
-        p.sparse_probs_dev = dev_sparse_probs_;
-        p.sparse_stride_elems = k_mtp_sparse_k;
-        p.sparse_k_elems = std::min(k_mtp_sparse_k, draft_vocab);
-    }
-    return p;
-}
 
 void MtpBackend::observe_tokens(std::span<const int32_t> tokens) noexcept {
     const int vocab = rt_.config().vocab_size;
@@ -59,14 +49,15 @@ int MtpBackend::active_draft_vocab() const noexcept {
     return std::min(k_default_mtp_vocab, vocab);
 }
 
-void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, Stream stream) {
+void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int32_t top_k,
+                                     float top_p, Stream stream) {
     if (sampling_stage_in_flight_ && sampling_stage_done_) {
         cuda::sync_stage(sampling_stage_done_);
         sampling_stage_in_flight_ = false;
     }
-    host_sampling_stage_->top_k = sampling_top_k_;
+    host_sampling_stage_->top_k = top_k;
     host_sampling_stage_->temperature = temperature;
-    host_sampling_stage_->top_p = sampling_top_p_;
+    host_sampling_stage_->top_p = top_p;
     host_sampling_stage_->seed = seed;
     CUDA_CHECK(cudaMemcpyAsync(dev_sampling_stage_, host_sampling_stage_,
                                sizeof(MtpSoloSamplingStage), cudaMemcpyHostToDevice,
@@ -76,7 +67,7 @@ void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, Stream st
 }
 
 void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
-                                  nn::TapScalar* dst_dev) const {
+                                  nn::TapScalar* dst_dev) {
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.weights().embed.rows;
     if (rt_.weights().embed.format == weights::QuantFormat::bf16) {
@@ -84,7 +75,7 @@ void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
         const auto* const emb_base = static_cast<const std::byte*>(rt_.weights().embed.data);
         auto s = static_cast<cudaStream_t>(c.stream);
         for (std::size_t bi = 0; bi < toks.size(); ++bi) {
-            const int32_t tok = draft::sanitize_token_id(toks[bi], image_token_id());
+            const int32_t tok = spec::sanitize_token_id(toks[bi], image_token_id());
             const int32_t safe = (tok >= 0 && tok < vocab) ? tok : 0;
             CUDA_CHECK(cudaMemcpyAsync(dst_dev + bi * static_cast<std::size_t>(hidden),
                                        emb_base + static_cast<std::size_t>(safe) * rb, rb,
@@ -137,7 +128,7 @@ void MtpBackend::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                                 rt_.config().rms_norm_eps, e_norm.data, c.stream);
         kernels::norm::rms_norm(h_in.data, weights_->hnorm, tokens, hidden,
                                 rt_.config().rms_norm_eps, h_norm.data, c.stream);
-        hybrid_ops::mtp_concat_eh_bf16(e_norm.data, h_norm.data, concat.data, tokens, hidden, 1,
+        kernels::control::mtp_concat_eh_bf16(e_norm.data, h_norm.data, concat.data, tokens, hidden, 1,
                                        c.stream);
     }
     rt_.run_dense_proj(c, concat, weights_->eh_proj, h_out, false);
@@ -213,8 +204,8 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
         const int gate_hs = 2 * head_dim;
         const int gate_rs = qg_stride;
         if (!batched) {
-            const MtpSlotView& s0 = pool_->slot(0);
-            hybrid_ops::q_extract_rmsnorm(qg_ptr, aw.q_norm, q.data, 1, q_heads, head_dim,
+            const spec::MtpSlotView& s0 = pool_->slot(0);
+            kernels::norm::q_extract_rmsnorm(qg_ptr, aw.q_norm, q.data, 1, q_heads, head_dim,
                                           rt_.config().rms_norm_eps, c.stream);
             kernels::norm::rms_norm(k_solo.data, aw.k_norm, kv_heads, head_dim,
                                     rt_.config().rms_norm_eps, k_solo.data, c.stream);
@@ -267,7 +258,7 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
             dec.sms = rt_.facts().sms;
             kernels::attn::gqa_decode(dec, c.stream);
         } else {
-            const hybrid_ops::QsaDirectKvStore kv_store{
+            const kernels::attn::QsaDirectKvStore kv_store{
                 .k_cache = pool_->kv_k_slab(),
                 .v_cache = pool_->kv_v_slab(),
                 .aux_cache = pool_->kv_aux_slab(),
@@ -278,7 +269,7 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
                 .v_page_stride_bytes = pool_->v_page_stride_bytes(),
                 .aux_page_stride_bytes = pool_->aux_page_stride_bytes(),
             };
-            hybrid_ops::qsa_qkv_prep_slots_bf16(
+            kernels::attn::qsa_qkv_prep_slots_bf16(
                 qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm, q.data,
                 nullptr, nullptr, batch_slots_dev, rows, rows, q_heads, kv_heads, head_dim,
                 rotary_dim, rt_.config().rms_norm_eps, rt_.config().rope_theta, true, c.stream,
@@ -314,7 +305,7 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
 
     rt_.run_dense_proj(c, attn_out, aw.o, o_out, false);
     if (!c.is_measuring()) {
-        hybrid_ops::hc_post_combine(h.data, nullptr, o_out.data, nullptr, nullptr, nullptr,
+        kernels::norm::hc_post_combine(h.data, nullptr, o_out.data, nullptr, nullptr, nullptr,
                                     lw.post_norm, post_x.data, rows, hidden, 1,
                                     rt_.config().rms_norm_eps, c.stream);
     }
@@ -345,17 +336,17 @@ void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
     auto emit_commit = [&] {
         if (c.is_measuring()) return;
         if (batched) {
-            SEPPIA_CHECK(host_ != nullptr, "qwen35::mtp::emit_head: host not bound");
-            MtpBatchParams* bp = host_->batch_staging().device_params();
+            SEPPIA_CHECK(drafter_ != nullptr, "qwen35::mtp::emit_head: drafter not bound");
+            spec::MtpBatchParams* bp = drafter_->batch_staging().device_params();
             if (stochastic) {
-                hybrid_ops::mtp_sample_batch_step_tokens(
+                kernels::control::mtp_sample_batch_step_tokens(
                     cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
-                    bp->in.top_p, bp->in.seed, step_idx, MtpBatchStaging::k_max_steps,
+                    bp->in.top_p, bp->in.seed, step_idx, spec::MtpBatchStaging::k_max_steps,
                     bp->out.draft_tokens, c.stream);
             } else {
-                hybrid_ops::mtp_scatter_draft_step_tokens(
-                    cand_ids, rows, MtpBatchStaging::k_max_steps, step_idx, bp->out.draft_tokens,
-                    c.stream);
+                kernels::control::mtp_scatter_draft_step_tokens(
+                    cand_ids, rows, spec::MtpBatchStaging::k_max_steps, step_idx,
+                    bp->out.draft_tokens, c.stream);
             }
             return;
         }
@@ -440,27 +431,34 @@ void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
     }
 }
 
-void MtpBackend::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_dev,
-                           const nn::TapScalar* host_emb_dev, nn::Tensor<const nn::TapScalar> h_in,
-                           const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
-                           const int64_t* batch_rope_off_dev, int draft_vocab,
-                           bool stochastic) const {
+void MtpBackend::emit_step(nn::Ctx& c, const spec::MtpStepArgs& args) {
     const int hidden = rt_.config().hidden;
-    const bool batched = (batch_slots_dev != nullptr);
+    const bool batched = (args.slots_dev != nullptr);
     auto step_sc = c.scope();
     if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr && c.q8_ws.data == nullptr) {
         c.q8_ws = {rt_.q8_workspace().data(), rt_.q8_workspace().bytes()};
     }
-    nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
-    emit_input_proj(c, rows, tok_dev, {}, reinterpret_cast<const __nv_bfloat16*>(host_emb_dev), h_in,
-                    h_cur);
-    emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev);
-    auto final_h = c.alloc<__nv_bfloat16>(rows, hidden);
+    nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, args.exec_slots, hidden};
+    emit_input_proj(c, args.exec_slots, args.tok_dev, {},
+                    reinterpret_cast<const __nv_bfloat16*>(args.host_embed_dev), args.h_in, h_cur);
+    emit_layer(c, h_cur, 0, 0, args.solo_pos_dev, args.slots_dev, args.rope_off_dev);
+    auto final_h = c.alloc<__nv_bfloat16>(args.exec_slots, hidden);
     if (!c.is_measuring()) {
-        kernels::norm::rms_norm(h_cur.data, weights_->head_norm, rows, hidden,
+        kernels::norm::rms_norm(h_cur.data, weights_->head_norm, args.exec_slots, hidden,
                                 rt_.config().rms_norm_eps, final_h.data, c.stream);
     }
-    emit_head(c, rows, step_idx, final_h, draft_vocab, stochastic, batched);
+    emit_head(c, args.exec_slots, args.step_idx, final_h, args.draft_vocab, args.stochastic,
+              batched);
+}
+
+void MtpBackend::emit_kv_only(nn::Ctx& c, const spec::MtpKvArgs& args) {
+    if (args.slots_dev != nullptr) {
+        emit_kv_only_slots(c, args.tokens, args.bucket_slots, args.tok_dev, args.h_in,
+                           args.slots_dev, args.rope_off_dev);
+    } else {
+        emit_kv_only_slot(c, args.slot_id, args.tokens, args.tok_dev, args.host_tokens, args.h_in,
+                          args.cell0, args.rope_pos0, args.pos_dev);
+    }
 }
 
 void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const int32_t* tok_dev,
@@ -504,7 +502,7 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
             k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
             v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
             if (!c.is_measuring()) {
-                hybrid_ops::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
+                kernels::norm::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
                                             c.stream);
             }
         }
@@ -515,7 +513,7 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
         k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         if (!c.is_measuring()) {
-            hybrid_ops::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
+            kernels::norm::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
                                        kv_dim, kv_dim, c.stream);
         }
     } else {
@@ -528,7 +526,7 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     if (!c.is_measuring()) {
         SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
                      "qwen35::mtp::emit_kv_only_slot: pool not initialized");
-        const MtpSlotView& sv = pool_->slot(slot_id);
+        const spec::MtpSlotView& sv = pool_->slot(slot_id);
         kernels::norm::rms_norm(k.data, aw.k_norm, tokens * kv_heads, head_dim,
                                 rt_.config().rms_norm_eps, k.data, c.stream);
 
@@ -618,7 +616,7 @@ void MtpBackend::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     if (!c.is_measuring()) {
         SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
                      "qwen35::mtp::emit_kv_only_slots: pool not initialized");
-        const hybrid_ops::QsaDirectKvStore kv_store{
+        const kernels::attn::QsaDirectKvStore kv_store{
             .k_cache = pool_->kv_k_slab(),
             .v_cache = pool_->kv_v_slab(),
             .aux_cache = pool_->kv_aux_slab(),
@@ -629,7 +627,7 @@ void MtpBackend::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
             .v_page_stride_bytes = pool_->v_page_stride_bytes(),
             .aux_page_stride_bytes = pool_->aux_page_stride_bytes(),
         };
-        hybrid_ops::qsa_qkv_prep_slots_bf16(
+        kernels::attn::qsa_qkv_prep_slots_bf16(
             nullptr, 0, k_src, k_stride, v_src, v_stride, nullptr, aw.k_norm, nullptr, nullptr,
             nullptr, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim,
             rt_.config().rms_norm_eps, rt_.config().rope_theta, true, c.stream, &kv_store, nullptr,

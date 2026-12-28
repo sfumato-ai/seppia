@@ -13,7 +13,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -75,8 +74,7 @@ class ExpertTier {
     ExpertTier& operator=(const ExpertTier&) = delete;
 
     void init(int primary_device_id, std::span<const ExpertLayerSpec> layers,
-              std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream,
-              std::function<void()> on_clear_graphs = {});
+              std::size_t ram_budget_bytes, uint64_t model_hash, Stream compute_stream);
 
     bool supports_in_graph_fill() const noexcept { return supports_in_graph_fill_; }
     int primary_device_id() const noexcept { return primary_device_id_; }
@@ -86,8 +84,8 @@ class ExpertTier {
     int fetch_scratch_slots(std::size_t layer_index) const noexcept;
     const kernels::moe::cache::Table& table(std::size_t layer_index) const;
     kernels::moe::cache::Table& table(std::size_t layer_index);
-    ExpertTierPlanner& policy() noexcept { return policy_; }
-    const ExpertTierPlanner& policy() const noexcept { return policy_; }
+    ExpertTierSchedule& schedule() noexcept { return schedule_; }
+    const ExpertTierSchedule& schedule() const noexcept { return schedule_; }
     Stream copy_stream() const noexcept { return copy_stream_.get(); }
 
     void fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_index, int expert_id,
@@ -108,7 +106,7 @@ class ExpertTier {
     void unwind_active_swap(Stream compute_stream) noexcept;
 
     LentVmmBatch release_vmm_chunks(std::size_t max_detach_bytes, Stream compute_stream);
-    void reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream);
+    bool reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream);
     bool set_cache_slots(int target_live_slots, Stream compute_stream);
 
     void release() noexcept;
@@ -175,14 +173,13 @@ class ExpertTier {
     int primary_device_id_ = 0;
     bool supports_in_graph_fill_ = true;
     bool non_p2p_noted_ = false;
-    std::function<void()> on_clear_graphs_;
 
     cuda::OwnedStream copy_stream_;
     cuda::Event compute_done_ev_;
     cuda::Event copy_done_ev_;
     cuda::DmaBatch dma_batch_;
     cuda::DeviceBuffer swap_stage_dev_;
-    ExpertTierPlanner policy_;
+    ExpertTierSchedule schedule_;
 
     cuda::PinnedHost nvme_stage_pinned_;
     std::vector<std::byte> nvme_stage_fallback_;

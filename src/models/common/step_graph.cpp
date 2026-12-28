@@ -43,7 +43,7 @@ void Window::commit(int next_pending_settle_rows) {
 
 }  // namespace seppia::spill
 
-namespace seppia::model::detail {
+namespace seppia::models::detail {
 
 void record_step_io_event(cuda::Event& ev, Stream stream) {
     if (!ev) return;
@@ -73,20 +73,20 @@ void memcpy_step_io_async(void* dst, const void* src, std::size_t bytes, cudaMem
     CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, stream));
 }
 
-}  // namespace seppia::model::detail
+}  // namespace seppia::models::detail
 
 namespace seppia::models {
 
 namespace {
 
-nn::FastHeadMode to_fast_head_mode(HeadPath path) noexcept {
+nn::FastHeadMode to_fast_head_mode(nn::HeadSamplePath path) noexcept {
     switch (path) {
-        case HeadPath::pruned_argmax: return nn::FastHeadMode::pruned_argmax;
-        case HeadPath::pruned_topk: return nn::FastHeadMode::pruned_topk;
-        case HeadPath::s8tc_q6k_topk: return nn::FastHeadMode::s8tc_q6k_topk;
-        case HeadPath::exl3_gemv_topk: return nn::FastHeadMode::exl3_gemv_topk;
-        case HeadPath::gemv_topk: return nn::FastHeadMode::gemv_topk;
-        case HeadPath::dense_logits: return nn::FastHeadMode::pruned_argmax;
+        case nn::HeadSamplePath::pruned_argmax: return nn::FastHeadMode::pruned_argmax;
+        case nn::HeadSamplePath::pruned_topk: return nn::FastHeadMode::pruned_topk;
+        case nn::HeadSamplePath::s8tc_q6k_topk: return nn::FastHeadMode::s8tc_q6k_topk;
+        case nn::HeadSamplePath::exl3_gemv_topk: return nn::FastHeadMode::exl3_gemv_topk;
+        case nn::HeadSamplePath::gemv_topk: return nn::FastHeadMode::gemv_topk;
+        case nn::HeadSamplePath::dense_logits: return nn::FastHeadMode::pruned_argmax;
     }
     return nn::FastHeadMode::pruned_argmax;
 }
@@ -104,14 +104,14 @@ void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> 
         auto sc = c.scope();
         auto last_h = c.alloc<__nv_bfloat16>(1, hidden);
         if (!c.is_measuring()) {
-            hybrid_ops::select_last_row_bf16(final_h.data, args.active_rows_dev, rows, hidden,
+            kernels::norm::select_last_row_bf16(final_h.data, args.active_rows_dev, rows, hidden,
                                              last_h.data, c.stream);
         }
         head.forward(c, {last_h.data, 1, hidden}, {args.logits_dev, 1, vocab});
         return;
     }
 
-    if (args.path == HeadPath::dense_logits) {
+    if (args.path == nn::HeadSamplePath::dense_logits) {
         head.forward(c, x_const, {args.logits_dev, rows, vocab});
         if (!c.is_measuring() && args.sampler != nullptr && args.batch_req != nullptr) {
             args.sampler->emit_apply_and_sample(args.logits_dev, vocab, *args.batch_req, c.stream,
@@ -123,11 +123,11 @@ void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> 
 
     auto sc = c.scope();
     const int top_k = std::max(1, args.top_k);
-    const bool uses_pruned =
-        args.path == HeadPath::pruned_argmax || args.path == HeadPath::pruned_topk;
+    const bool uses_pruned = args.path == nn::HeadSamplePath::pruned_argmax ||
+                             args.path == nn::HeadSamplePath::pruned_topk;
     if (!c.is_measuring() && uses_pruned && rows > 1 && args.slots_dev != nullptr &&
         args.capture_slots > 0) {
-        hybrid_ops::zero_inactive_rows_bf16(final_h.data, args.slots_dev, args.capture_slots, rows,
+        kernels::norm::zero_inactive_rows_bf16(final_h.data, args.slots_dev, args.capture_slots, rows,
                                             hidden, c.stream);
     }
 

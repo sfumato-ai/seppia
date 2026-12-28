@@ -2,7 +2,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "weights/host_table.h"
-#include "models/deepseek/engram_host.h"
+#include "models/deepseek/engram_table.h"
 #include "test_support.h"
 #include "text/unicode.h"
 
@@ -323,8 +323,8 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
         ep.cfg.head_dim = 256;
         ep.total_rows = 16;
         const std::vector<std::string> shards = {"engram.shard_0.weight", "engram.shard_1.weight"};
-        EngramHostTable tbl;
-        SEPPIA_TEST_THROWS((void)tbl.load_from_shards(ep, bundle, shards, false),
+        EngramTable tbl;
+        SEPPIA_TEST_THROWS((void)load_engram_shards(tbl, ep, bundle, shards, false),
                            std::runtime_error);
     }
 

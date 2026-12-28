@@ -11,7 +11,7 @@
 #include "kernels/rope/rope.h"
 #include "l0_harness.h"
 #include "l0_q8.h"
-#include "models/common/dflash2.h"
+#include "spec/dflash2/dflash2.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -31,7 +31,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::dflash2;
+using namespace seppia::spec::dflash2;
 using namespace seppia::test::l0;
 
 const __nv_bfloat16* bf16_c(const DeviceArray<uint16_t>& a) {
@@ -60,7 +60,7 @@ std::vector<double> ref_gemv(const std::vector<float>& x, const std::vector<doub
     return ref;
 }
 
-double top1_softmax_prob(const std::vector<double>& scores, int slot, int top_k, double temp) {
+[[maybe_unused]] double top1_softmax_prob(const std::vector<double>& scores, int slot, int top_k, double temp) {
     const std::size_t base = static_cast<std::size_t>(slot) * top_k;
     double mx = scores[base];
     for (int c = 1; c < top_k; ++c) mx = std::max(mx, scores[base + c]);
@@ -82,10 +82,10 @@ void test_grouped_conv(GpuContext& ctx) {
     DeviceArray<uint16_t> x_dev(to_bf16(x_f)), d_dev(to_bf16(d_f)), b_dev(to_bf16(b_f));
     DeviceArray<uint16_t> out_dev(tokens * hidden), res_dev(to_bf16(res_f));
 
-    dflash2::kernels::grouped_conv(bf16_c(x_dev), bf16_c(d_dev), bf16_c(b_dev), bf16_m(out_dev),
+    spec::dflash2::kernels::grouped_conv(bf16_c(x_dev), bf16_c(d_dev), bf16_c(b_dev), bf16_m(out_dev),
                                    tokens, hidden, block_size, taps, group_size, delta_stride, 0,
                                    false, ctx.stream.get());
-    dflash2::kernels::grouped_conv(bf16_c(x_dev), bf16_c(d_dev),
+    spec::dflash2::kernels::grouped_conv(bf16_c(x_dev), bf16_c(d_dev),
                                    bf16_c(b_dev) + static_cast<std::size_t>(taps) * hidden,
                                    bf16_m(res_dev), tokens, hidden, block_size, taps, group_size,
                                    delta_stride, taps * ng, true, ctx.stream.get());
@@ -121,13 +121,13 @@ void test_block_attention(GpuContext& ctx) {
         DeviceArray<uint16_t> q_d(to_bf16(q_f)), kb_d(to_bf16(kb_f)), vb_d(to_bf16(vb_f)),
             kr_d(to_bf16(kr_f)), vr_d(to_bf16(vr_f)), out_d(bs * qd), out_sp_d(bs * qd);
         DeviceArray<int64_t> pos_d(std::vector<int64_t>{tc.prefix});
-        const std::size_t ws_b = dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, tc.hd);
+        const std::size_t ws_b = spec::dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, tc.hd);
         DeviceArray<float> ws_d(ws_b / sizeof(float));
 
-        dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d), bf16_c(vr_d),
+        spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d), bf16_c(vr_d),
                                           bf16_m(out_d), bs, qh, kvh, tc.hd, pos_d.get(), 0, tc.ring, tc.win,
                                           tc.causal, ctx.stream.get());
-        dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d), bf16_c(vr_d),
+        spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d), bf16_c(vr_d),
                                           bf16_m(out_sp_d), bs, qh, kvh, tc.hd, pos_d.get(), 0, tc.ring, tc.win,
                                           tc.causal, ctx.stream.get(), ws_d.get(), ws_b);
         ctx.sync();
@@ -155,7 +155,7 @@ void test_topk_candidates(GpuContext& ctx) {
             uvals(static_cast<std::size_t>(rows) * top_k);
         DeviceArray<int32_t> si(static_cast<std::size_t>(rows) * k_topk_chunks * top_k),
             cids(static_cast<std::size_t>(rows) * top_k);
-        dflash2::kernels::topk_candidates(logits_dev.get(), rows, valid_vocab, row_stride, top_k, 1.0f, 0.0f,
+        spec::dflash2::kernels::topk_candidates(logits_dev.get(), rows, valid_vocab, row_stride, top_k, 1.0f, 0.0f,
                                           sv.get(), si.get(), cids.get(), uvals.get(), ctx.stream.get());
         ctx.sync();
         const auto got_ids = cids.download();
@@ -190,7 +190,7 @@ void run_gemv_topk_case(GpuContext& ctx, const DeviceArray<uint16_t>& x_dev, con
     TestQ8Workspace q8_ws(ctx.stream.get());
     seppia::kernels::dense::gemv_topk(x_dev.get(), m, k, w, valid_vocab, top_k, fsv.get(), fsi.get(),
                                       ctx.facts, ctx.paths, ctx.stream.get());
-    dflash2::kernels::topk_merge(fsv.get(), fsi.get(), m, n_blocks, top_k, mult, cap, fids.get(),
+    spec::dflash2::kernels::topk_merge(fsv.get(), fsi.get(), m, n_blocks, top_k, mult, cap, fids.get(),
                                  fvals.get(), ctx.stream.get());
     for (int row_off = 0; row_off < m; row_off += 8) {
         const int chunk = std::min(8, m - row_off);
@@ -199,7 +199,7 @@ void run_gemv_topk_case(GpuContext& ctx, const DeviceArray<uint16_t>& x_dev, con
             w, logits.get() + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.rows),
             ctx.facts, ctx.paths, ctx.stream.get(), q8_ws.view());
     }
-    dflash2::kernels::topk_candidates(logits.get(), m, valid_vocab, w.rows, top_k, mult, cap, rsv.get(),
+    spec::dflash2::kernels::topk_candidates(logits.get(), m, valid_vocab, w.rows, top_k, mult, cap, rsv.get(),
                                       rsi.get(), rids.get(), rvals.get(), ctx.stream.get());
     ctx.sync();
 
@@ -287,7 +287,7 @@ void test_selector_walk(GpuContext& ctx) {
 
     std::vector<float> conf_t0;
     for (const auto& tc : {std::pair{0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.35f}}) {
-        dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_bf16, succ_bf16,
+        spec::dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_bf16, succ_bf16,
                                         nullptr, anchor, nullptr, tc.first, slots, top_k, rank, 30.0f,
                                         out_toks.get(), out_cnt.get(), out_conf.get(), tc.second, ctx.stream.get());
         ctx.sync();
@@ -320,7 +320,7 @@ void test_selector_walk(GpuContext& ctx) {
     const weights::Dense succ_i8{sq8.get(), ss8.get(), nullptr, nullptr, vocab, rank, 0, weights::QuantFormat::int8};
     const auto ref_sel_only = selector_walk_ref(cand_ids, std::vector<double>(slots * top_k, 0.0), to_f64(h_f),
                                                 to_f64(pred_f), to_f64(succ_f), anchor, slots, top_k, rank, 30.0, 0.0, 0);
-    dflash2::kernels::selector_walk(cand_dev.get(), zero_u_dev.get(), bf16_c(h_dev), pred_i8, succ_i8,
+    spec::dflash2::kernels::selector_walk(cand_dev.get(), zero_u_dev.get(), bf16_c(h_dev), pred_i8, succ_i8,
                                     nullptr, anchor, nullptr, 0.0f, slots, top_k, rank, 30.0f,
                                     out_toks.get(), out_cnt.get(), nullptr, 0.0f, ctx.stream.get());
     ctx.sync();
@@ -328,11 +328,11 @@ void test_selector_walk(GpuContext& ctx) {
 
     DeviceArray<uint32_t> pq4(vocab * (rank / 8)), sq4(vocab * (rank / 8));
     DeviceArray<uint16_t> ps4(vocab * (rank / 128)), ss4(vocab * (rank / 128));
-    dflash2::kernels::quantize_int4_g128(bf16_c(pred_dev), vocab, rank, pq4.get(), ps4.get(), ctx.stream.get());
-    dflash2::kernels::quantize_int4_g128(bf16_c(succ_dev), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
+    spec::dflash2::kernels::quantize_int4_g128(bf16_c(pred_dev), vocab, rank, pq4.get(), ps4.get(), ctx.stream.get());
+    spec::dflash2::kernels::quantize_int4_g128(bf16_c(succ_dev), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
     const weights::Dense pred_i4{pq4.get(), ps4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4};
     const weights::Dense succ_i4{sq4.get(), ss4.get(), nullptr, nullptr, vocab, rank, 128, weights::QuantFormat::int4};
-    dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_i4, succ_i4,
+    spec::dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_i4, succ_i4,
                                     nullptr, anchor, nullptr, 0.0f, slots, top_k, rank, 30.0f,
                                     out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get());
     ctx.sync();
@@ -356,7 +356,7 @@ void test_selector_walk(GpuContext& ctx) {
     const int trials = 2000;
     for (int t = 0; t < trials; ++t) {
         seed_dev.upload(std::vector<uint64_t>{static_cast<uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL});
-        dflash2::kernels::selector_walk(ucand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_bf16, succ_bf16,
+        spec::dflash2::kernels::selector_walk(ucand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_bf16, succ_bf16,
                                         nullptr, anchor, temp_dev.get(), 0.0f, slots, top_k, rank, 30.0f,
                                         out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
                                         topk_dev.get(), topp_dev.get(), seed_dev.get(), sp_ids_dev.get(),
@@ -434,7 +434,7 @@ void test_selector_walk(GpuContext& ctx) {
         DeviceArray<float> u_dev(u_logits), t_dev(std::vector<float>{temp}), tp_dev(std::vector<float>{0.95f});
         DeviceArray<int32_t> tk_dev(std::vector<int32_t>{top_k});
         DeviceArray<uint64_t> sd_dev(std::vector<uint64_t>{12345ULL});
-        dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(zero_h_dev), pred_bf16, succ_bf16,
+        spec::dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(zero_h_dev), pred_bf16, succ_bf16,
                                         nullptr, anchor, t_dev.get(), temp, slots, top_k, rank, 0.0f,
                                         out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
                                         tk_dev.get(), tp_dev.get(), sd_dev.get(), sp_ids_dev.get(),
@@ -475,8 +475,8 @@ void test_selector_uva_codebooks(GpuContext& ctx) {
     seppia::kernels::dense::quantize_int8_rows(succ_bf16.get(), vocab, rank, sq8.get(), ss8.get(), ctx.stream.get());
     DeviceArray<uint32_t> pq4(vocab * (rank / 8)), sq4(vocab * (rank / 8));
     DeviceArray<uint16_t> ps4(vocab * (rank / 128)), ss4(vocab * (rank / 128));
-    dflash2::kernels::quantize_int4_g128(bf16_c(pred_bf16), vocab, rank, pq4.get(), ps4.get(), ctx.stream.get());
-    dflash2::kernels::quantize_int4_g128(bf16_c(succ_bf16), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
+    spec::dflash2::kernels::quantize_int4_g128(bf16_c(pred_bf16), vocab, rank, pq4.get(), ps4.get(), ctx.stream.get());
+    spec::dflash2::kernels::quantize_int4_g128(bf16_c(succ_bf16), vocab, rank, sq4.get(), ss4.get(), ctx.stream.get());
     ctx.sync();
 
     struct FmtCase { weights::QuantFormat fmt; weights::Dense pv, sv; std::size_t db, sb; };
@@ -532,7 +532,7 @@ void test_selector_uva_codebooks(GpuContext& ctx) {
 
         for (bool stoch : {false, true}) {
             auto launch = [&](const weights::Dense& p, const weights::Dense& s, WalkOut& o) {
-                dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), p, s, nullptr, anchor,
+                spec::dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), p, s, nullptr, anchor,
                                                 stoch ? temp_dev.get() : nullptr, 0.0f, slots, top_k, rank, 30.0f,
                                                 o.toks.get(), o.cnt.get(), o.conf.get(), 0.0f, ctx.stream.get(),
                                                 stoch ? topk_dev.get() : nullptr, stoch ? topp_dev.get() : nullptr,
@@ -565,11 +565,11 @@ void test_selector_uva_codebooks(GpuContext& ctx) {
         for (float tt : {0.0f, 0.7f}) {
             auto reset_p = [&](DeviceArray<DeviceParams>& dst) {
                 dst.zero(ctx.stream.get());
-                dflash2::kernels::set_params(dst.get(), anchor, nullptr, 0, slots + 1, 0, 0.0f,
+                spec::dflash2::kernels::set_params(dst.get(), anchor, nullptr, 0, slots + 1, 0, 0.0f,
                                              ctx.stream.get(), 0, 1.0f, 42ULL, tt, 0.95f, 4, hint);
             };
             auto launch_t = [&](const weights::Dense& p, const weights::Dense& s, DeviceArray<DeviceParams>& dst) {
-                dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), p, s,
+                spec::dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), p, s,
                                                 dst.get(), slots, top_k, rank, 30.0f, ctx.stream.get());
             };
             reset_p(ref_p);
@@ -781,15 +781,15 @@ void test_int4_quant_and_gemv(GpuContext& ctx) {
         DeviceArray<uint32_t> q128_d(sh.rows * (sh.cols / 8)), q32_d(sh.rows * (sh.cols / 8));
         DeviceArray<uint16_t> s128_d(sh.rows * (sh.cols / 128)), s32_d(sh.rows * (sh.cols / 32));
 
-        dflash2::kernels::quantize_int4_g128(bf16_c(w_d), sh.rows, sh.cols, q128_d.get(), s128_d.get(), ctx.stream.get());
+        spec::dflash2::kernels::quantize_int4_g128(bf16_c(w_d), sh.rows, sh.cols, q128_d.get(), s128_d.get(), ctx.stream.get());
         const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, sh.rows, sh.cols, 128, weights::QuantFormat::int4};
         seppia::kernels::dense::dequant_rows(w128, w_dq_d.get(), ctx.stream.get());
-        dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w128, bf16_m(out128_d), sh.add,
+        spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w128, bf16_m(out128_d), sh.add,
                                          ctx.facts, ctx.paths, ctx.stream.get());
 
-        dflash2::kernels::quantize_int4_g32(bf16_c(w_d), sh.rows, sh.cols, q32_d.get(), s32_d.get(), ctx.stream.get());
+        spec::dflash2::kernels::quantize_int4_g32(bf16_c(w_d), sh.rows, sh.cols, q32_d.get(), s32_d.get(), ctx.stream.get());
         const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, sh.rows, sh.cols, 32, weights::QuantFormat::int4};
-        dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w32, bf16_m(out32_d), sh.add,
+        spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w32, bf16_m(out32_d), sh.add,
                                          ctx.facts, ctx.paths, ctx.stream.get());
         ctx.sync();
 
@@ -846,14 +846,14 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
         DeviceArray<float> q8_d(tc.m * n_q8), st_vals(tc.m * n_blocks * tc.top_k), got_vals(tc.m * tc.top_k),
             logits(tc.m * tc.rows), r_sv(tc.m * k_topk_chunks * tc.top_k), r_vals(tc.m * tc.top_k);
 
-        dflash2::kernels::q6k_lm_head_topk(bf16_c(x_dev), tc.m, tc.cols, w_q6k, tc.valid, tc.top_k, q8_qs.get(),
+        spec::dflash2::kernels::q6k_lm_head_topk(bf16_c(x_dev), tc.m, tc.cols, w_q6k, tc.valid, tc.top_k, q8_qs.get(),
                                            q8_d.get(), st_vals.get(), st_ids.get(), ctx.stream.get());
-        dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), tc.m, n_blocks, tc.top_k, tc.mult, tc.cap,
+        spec::dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), tc.m, n_blocks, tc.top_k, tc.mult, tc.cap,
                                      got_ids.get(), got_vals.get(), ctx.stream.get());
         TestQ8Workspace q8_ws(ctx.stream.get());
         seppia::kernels::dense::gemv(x_dev.get(), tc.m, tc.cols, w_q6k, logits.get(), ctx.facts,
                                      ctx.paths, ctx.stream.get(), q8_ws.view());
-        dflash2::kernels::topk_candidates(logits.get(), tc.m, tc.valid, tc.rows, tc.top_k, tc.mult, tc.cap,
+        spec::dflash2::kernels::topk_candidates(logits.get(), tc.m, tc.valid, tc.rows, tc.top_k, tc.mult, tc.cap,
                                           r_sv.get(), r_si.get(), r_ids.get(), r_vals.get(), ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_CHECK(got_ids.download() == r_ids.download());
@@ -869,9 +869,9 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
         const int mb = q6k_topk_blocks(map_len);
         DeviceArray<float> msv(tc.m * mb * tc.top_k), mgv(tc.m * tc.top_k);
         DeviceArray<int32_t> msi(tc.m * mb * tc.top_k), mgi(tc.m * tc.top_k);
-        dflash2::kernels::q6k_lm_head_topk(bf16_c(x_dev), tc.m, tc.cols, w_mapped, map_len, tc.top_k, q8_qs.get(),
+        spec::dflash2::kernels::q6k_lm_head_topk(bf16_c(x_dev), tc.m, tc.cols, w_mapped, map_len, tc.top_k, q8_qs.get(),
                                            q8_d.get(), msv.get(), msi.get(), ctx.stream.get());
-        dflash2::kernels::topk_merge(msv.get(), msi.get(), tc.m, mb, tc.top_k, tc.mult, tc.cap,
+        spec::dflash2::kernels::topk_merge(msv.get(), msi.get(), tc.m, mb, tc.top_k, tc.mult, tc.cap,
                                      mgi.get(), mgv.get(), ctx.stream.get(), w_mapped.row_map);
         ctx.sync();
         const auto all_logits = logits.download(), mg_vals = mgv.download();
@@ -907,7 +907,7 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         DeviceArray<int64_t> pos_d(std::vector<int64_t>{prefix});
         DeviceArray<uint16_t> q_f(tokens * qd), k_f(tokens * kvd), v_f(tokens * kvd),
             q_r(tokens * qd), k_r(tokens * kvd), v_r(tokens * kvd);
-        dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qw_d), bf16_c(kw_d), bf16_m(q_f),
+        spec::dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qw_d), bf16_c(kw_d), bf16_m(q_f),
                                               bf16_m(k_f), bf16_m(v_f), tokens, qh, kvh, hd, eps, theta,
                                               pos_d.get(), 0, ctx.stream.get());
         {
@@ -935,7 +935,7 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         DeviceArray<uint16_t> kv_d(kv_u16), kr_f(ring * kvd), vr_f(ring * kvd), kr_r(ring * kvd), vr_r(ring * kvd),
             k_tmp(tokens * kvd), v_tmp(tokens * kvd);
         kr_f.zero(ctx.stream.get()); vr_f.zero(ctx.stream.get());
-        dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(kw_d), bf16_m(kr_f), bf16_m(vr_f),
+        spec::dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(kw_d), bf16_m(kr_f), bf16_m(vr_f),
                                                    tokens, kvh, hd, eps, theta, pos_d.get(), 0, ring, ctx.stream.get());
         {
             std::vector<uint16_t> kh_v(tokens * kvd), vh_v(tokens * kvd);
@@ -971,10 +971,10 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         d_d(to_bf16(randn_bf16(rng, tokens * dstride, 0.25))),
         b_d(to_bf16(randn_bf16(rng, taps * hidden, 0.5))), nw_d(to_bf16(randn_bf16(rng, hidden, 0.5))),
         res_f(res_u16), h_f(tokens * hidden), res_r(res_u16), h_r(tokens * hidden);
-    dflash2::kernels::grouped_conv_add_norm(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_c(nw_d),
+    spec::dflash2::kernels::grouped_conv_add_norm(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_c(nw_d),
                                             bf16_m(res_f), bf16_m(h_f), tokens, hidden, tokens, taps, group,
                                             dstride, taps * ng, 1e-6f, ctx.stream.get());
-    dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(res_r), tokens, hidden,
+    spec::dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(res_r), tokens, hidden,
                                    tokens, taps, group, dstride, taps * ng, true, ctx.stream.get());
     seppia::kernels::norm::rms_norm(bf16_c(res_r), bf16_c(nw_d), tokens, hidden, 1e-6f, bf16_m(h_r), ctx.stream.get());
     ctx.sync();
@@ -990,11 +990,11 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         wb_d(to_bf16(randn_bf16(rng, w_taps * w_hidden, 0.5))),
         wnw_d(to_bf16(randn_bf16(rng, w_hidden, 0.5))), wres_f(w_res_u16),
         wh_f(w_tokens * w_hidden), wres_r(w_res_u16), wh_r(w_tokens * w_hidden);
-    dflash2::kernels::grouped_conv_add_norm(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_c(wnw_d),
+    spec::dflash2::kernels::grouped_conv_add_norm(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_c(wnw_d),
                                             bf16_m(wres_f), bf16_m(wh_f), w_tokens, w_hidden,
                                             w_tokens, w_taps, w_group, w_dstride, w_taps * w_ng,
                                             1e-6f, ctx.stream.get());
-    dflash2::kernels::grouped_conv(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_m(wres_r),
+    spec::dflash2::kernels::grouped_conv(bf16_c(wx_d), bf16_c(wd_d), bf16_c(wb_d), bf16_m(wres_r),
                                    w_tokens, w_hidden, w_tokens, w_taps, w_group, w_dstride,
                                    w_taps * w_ng, true, ctx.stream.get());
     seppia::kernels::norm::rms_norm(bf16_c(wres_r), bf16_c(wnw_d), w_tokens, w_hidden, 1e-6f,
@@ -1028,8 +1028,8 @@ void test_q4_lm_head_topk_batched(GpuContext& ctx) {
     DeviceArray<uint8_t> w_dev(raw);
     const weights::Dense w_q6k{w_dev.get(), nullptr, nullptr, nullptr, rows, cols, 0, weights::QuantFormat::q6_k};
     cuda::DeviceBuffer q4_buf(q4_lm_head_bytes(prefix_vocab, cols));
-    dflash2::kernels::repack_to_q4_tiles(w_q6k, prefix_vocab, q4_buf.data(), ctx.stream.get());
-    dflash2::kernels::prewarm_topk_attributes();
+    spec::dflash2::kernels::repack_to_q4_tiles(w_q6k, prefix_vocab, q4_buf.data(), ctx.stream.get());
+    spec::dflash2::kernels::prewarm_topk_attributes();
 
     const int q4_blocks = q4_topk_blocks(prefix_vocab);
     const int hot_blocks = q4_hot_tail_blocks(total_vocab - prefix_vocab);
@@ -1042,10 +1042,10 @@ void test_q4_lm_head_topk_batched(GpuContext& ctx) {
         DeviceArray<int32_t> q8_qs(m * n_q8 * 8), st_ids(m * total_chunks * top_k), got_ids(m * top_k);
         DeviceArray<float> q8_d(m * n_q8), st_vals(m * total_chunks * top_k), got_vals(m * top_k);
 
-        dflash2::kernels::q4_lm_head_topk(bf16_c(x_dev), m, cols, q4_buf.data(), prefix_vocab, w_q6k,
+        spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_dev), m, cols, q4_buf.data(), prefix_vocab, w_q6k,
                                           total_vocab, top_k, q8_qs.get(), q8_d.get(), st_vals.get(),
                                           st_ids.get(), ctx.facts, ctx.paths, ctx.stream.get());
-        dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), m, total_chunks, top_k, 1.0f, 0.0f,
+        spec::dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), m, total_chunks, top_k, 1.0f, 0.0f,
                                      got_ids.get(), got_vals.get(), ctx.stream.get());
 
         std::vector<int32_t> ref_ids(static_cast<std::size_t>(m * top_k));
@@ -1056,11 +1056,11 @@ void test_q4_lm_head_topk_batched(GpuContext& ctx) {
             DeviceArray<int32_t> c_qs(eff * n_q8 * 8), c_si(eff * total_chunks * top_k), c_gi(eff * top_k);
             DeviceArray<float> c_qd(eff * n_q8), c_sv(eff * total_chunks * top_k), c_gv(eff * top_k);
             const int start_row = (chunk < 2) ? (m - 2) : off;
-            dflash2::kernels::q4_lm_head_topk(
+            spec::dflash2::kernels::q4_lm_head_topk(
                 bf16_c(x_dev) + static_cast<std::size_t>(start_row) * cols, eff, cols, q4_buf.data(),
                 prefix_vocab, w_q6k, total_vocab, top_k, c_qs.get(), c_qd.get(), c_sv.get(),
                 c_si.get(), ctx.facts, ctx.paths, ctx.stream.get());
-            dflash2::kernels::topk_merge(c_sv.get(), c_si.get(), eff, total_chunks, top_k, 1.0f, 0.0f,
+            spec::dflash2::kernels::topk_merge(c_sv.get(), c_si.get(), eff, total_chunks, top_k, 1.0f, 0.0f,
                                          c_gi.get(), c_gv.get(), ctx.stream.get());
             ctx.sync();
             const auto ci = c_gi.download();
@@ -1103,26 +1103,26 @@ void test_int4_gemv_swiglu(GpuContext& ctx) {
         DeviceArray<uint16_t> unfused_fc1_d(sh.m * rows), unfused128_d(sh.m * sh.inter),
             unfused32_d(sh.m * sh.inter);
 
-        dflash2::kernels::quantize_int4_g128(bf16_c(w_d), rows, sh.cols, q128_d.get(),
+        spec::dflash2::kernels::quantize_int4_g128(bf16_c(w_d), rows, sh.cols, q128_d.get(),
                                              s128_d.get(), ctx.stream.get());
         const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, rows, sh.cols, 128,
                                   weights::QuantFormat::int4};
-        SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w128, sh.m));
-        dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w128, bf16_m(fused128_d),
+        SEPPIA_TEST_CHECK(spec::dflash2::kernels::supports_int4_gemv_swiglu(w128, sh.m));
+        spec::dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w128, bf16_m(fused128_d),
                                                 ctx.facts, ctx.paths, ctx.stream.get());
-        dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w128, bf16_m(unfused_fc1_d), false,
+        spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w128, bf16_m(unfused_fc1_d), false,
                                          ctx.facts, ctx.paths, ctx.stream.get());
         seppia::kernels::norm::swiglu(bf16_c(unfused_fc1_d), bf16_m(unfused128_d), sh.m, sh.inter,
                                       ctx.stream.get());
 
-        dflash2::kernels::quantize_int4_g32(bf16_c(w_d), rows, sh.cols, q32_d.get(), s32_d.get(),
+        spec::dflash2::kernels::quantize_int4_g32(bf16_c(w_d), rows, sh.cols, q32_d.get(), s32_d.get(),
                                             ctx.stream.get());
         const weights::Dense w32{q32_d.get(), s32_d.get(), nullptr, nullptr, rows, sh.cols, 32,
                                  weights::QuantFormat::int4};
-        SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w32, sh.m));
-        dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w32, bf16_m(fused32_d),
+        SEPPIA_TEST_CHECK(spec::dflash2::kernels::supports_int4_gemv_swiglu(w32, sh.m));
+        spec::dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), sh.m, w32, bf16_m(fused32_d),
                                                 ctx.facts, ctx.paths, ctx.stream.get());
-        dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w32, bf16_m(unfused_fc1_d), false,
+        spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), sh.m, w32, bf16_m(unfused_fc1_d), false,
                                          ctx.facts, ctx.paths, ctx.stream.get());
         seppia::kernels::norm::swiglu(bf16_c(unfused_fc1_d), bf16_m(unfused32_d), sh.m, sh.inter,
                                       ctx.stream.get());
@@ -1136,14 +1136,14 @@ void test_int4_gemv_swiglu(GpuContext& ctx) {
 
 void test_universal_q4_lm_head_topk(GpuContext& ctx) {
     Rng rng(781);
-    dflash2::kernels::prewarm_topk_attributes();
+    spec::dflash2::kernels::prewarm_topk_attributes();
 
     auto verify_head = [&](const weights::Dense& w_base, int cols, int prefix_vocab,
                            int total_vocab, int top_k, const std::vector<int>& ms,
                            const std::vector<int32_t>& h_rmap, const std::vector<float>& x_base) {
-        SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_base));
+        SEPPIA_TEST_CHECK(spec::dflash2::kernels::supports_compact_q4_head(w_base));
         cuda::DeviceBuffer q4_buf(q4_lm_head_bytes(prefix_vocab, cols));
-        dflash2::kernels::repack_to_q4_tiles(w_base, prefix_vocab, q4_buf.data(), ctx.stream.get());
+        spec::dflash2::kernels::repack_to_q4_tiles(w_base, prefix_vocab, q4_buf.data(), ctx.stream.get());
 
         DeviceArray<int32_t> rmap_dev(h_rmap);
         weights::Dense hot_w = w_base;
@@ -1171,16 +1171,16 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
         std::vector<int32_t> single_ids;
         std::vector<float> single_vals;
         for (int m : ms) {
-            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(hot_w, m, top_k));
+            SEPPIA_TEST_CHECK(spec::dflash2::kernels::supports_q4_lm_head_topk(hot_w, m, top_k));
             DeviceArray<int32_t> q8_qs(m * n_q8 * 8), st_ids(m * total_chunks * top_k),
                 got_ids(m * top_k);
             DeviceArray<float> q8_d(m * n_q8), st_vals(m * total_chunks * top_k),
                 got_vals(m * top_k);
-            dflash2::kernels::q4_lm_head_topk(bf16_c(x_all_dev), m, cols, q4_buf.data(),
+            spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_all_dev), m, cols, q4_buf.data(),
                                               prefix_vocab, hot_w, total_vocab, top_k, q8_qs.get(),
                                               q8_d.get(), st_vals.get(), st_ids.get(), ctx.facts,
                                               ctx.paths, ctx.stream.get());
-            dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), m, total_chunks, top_k, 1.0f,
+            spec::dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), m, total_chunks, top_k, 1.0f,
                                          0.0f, got_ids.get(), got_vals.get(), ctx.stream.get(),
                                          hot_w.row_map);
             ctx.sync();
@@ -1324,7 +1324,7 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
             const std::vector<int32_t> q6_map(h_rmap.begin(), h_rmap.begin() + 300);
             for (const weights::Dense& wq : {w_q6, w_q6_s8}) {
                 cuda::DeviceBuffer qb(q4_lm_head_bytes(prefix_vocab, cols));
-                dflash2::kernels::repack_to_q4_tiles(wq, prefix_vocab, qb.data(), ctx.stream.get());
+                spec::dflash2::kernels::repack_to_q4_tiles(wq, prefix_vocab, qb.data(), ctx.stream.get());
                 DeviceArray<int32_t> rm(q6_map);
                 weights::Dense hw = wq;
                 hw.row_map = rm.get();
@@ -1333,11 +1333,11 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
                 const int tc_n = qb_n + hb_n;
                 DeviceArray<int32_t> q8_qs(7 * (cols / 32) * 8), si(7 * tc_n * 16), gi(7 * 16);
                 DeviceArray<float> q8_d(7 * (cols / 32)), sv(7 * tc_n * 16), gv(7 * 16);
-                dflash2::kernels::q4_lm_head_topk(bf16_c(x_q6_d), 7, cols, qb.data(),
+                spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_q6_d), 7, cols, qb.data(),
                                                   prefix_vocab, hw, 300, 16, q8_qs.get(),
                                                   q8_d.get(), sv.get(), si.get(), ctx.facts,
                                                   ctx.paths, ctx.stream.get());
-                dflash2::kernels::topk_merge(sv.get(), si.get(), 7, tc_n, 16, 1.0f, 0.0f, gi.get(),
+                spec::dflash2::kernels::topk_merge(sv.get(), si.get(), 7, tc_n, 16, 1.0f, 0.0f, gi.get(),
                                              gv.get(), ctx.stream.get(), hw.row_map);
                 ctx.sync();
                 const auto ids = gi.download();
@@ -1519,10 +1519,10 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
 
     DeviceArray<DeviceParams> p_dev(1);
     auto run_tree = [&](const DeviceArray<float>& u_dev) {
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 32, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 32, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 42ULL, 1.25f, 0.95f, 4, {}, 0, 0, 8,
                                      5);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
         ctx.sync();
@@ -1572,10 +1572,10 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
     DeviceArray<int64_t> pos_base(std::vector<int64_t>{32});
     DeviceArray<int64_t> rope_off(std::vector<int64_t>{7});
 
-    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_ref),
+    spec::dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_ref),
                                           bf16_m(k_ref), bf16_m(v_ref), k_blk, k_hq, k_hkv, k_hd,
                                           1e-6f, 1000000.0f, pos_direct.get(), 0, ctx.stream.get());
-    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_off),
+    spec::dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_off),
                                           bf16_m(k_off), bf16_m(v_off), k_blk, k_hq, k_hkv, k_hd,
                                           1e-6f, 1000000.0f, pos_base.get(), 0, ctx.stream.get(), 1,
                                           rope_off.get());
@@ -1586,7 +1586,7 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
 }
 
 void test_adversarial_sentinel_guards(const GpuContext& ctx) {
-    using namespace seppia::dflash2;
+    using namespace seppia::spec::dflash2;
     constexpr int k_vocab = 64;
     constexpr int k_rank = 64;
     constexpr int k_top_k = 8;
@@ -1599,7 +1599,7 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
     DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(2 * 64 * k_top_k));
     DeviceArray<int32_t> out_ids(static_cast<std::size_t>(2 * k_top_k));
     DeviceArray<float> out_vals(static_cast<std::size_t>(2 * k_top_k));
-    dflash2::kernels::topk_candidates(nan_logits.get(), 2, k_vocab, k_vocab, k_top_k, 1.0f, 0.0f,
+    spec::dflash2::kernels::topk_candidates(nan_logits.get(), 2, k_vocab, k_vocab, k_top_k, 1.0f, 0.0f,
                                       stage_vals.get(), stage_ids.get(), out_ids.get(),
                                       out_vals.get(), ctx.stream.get());
     ctx.sync();
@@ -1610,12 +1610,12 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
     DeviceArray<DeviceParams> p_dev(1);
     DeviceArray<int32_t> bad_neg(std::vector<int32_t>{-1});
     DeviceArray<int32_t> bad_oob(std::vector<int32_t>{k_vocab + 7});
-    dflash2::kernels::set_params(p_dev.get(), -1, bad_neg.get(), k_mask, 8, 16, 0.0f,
+    spec::dflash2::kernels::set_params(p_dev.get(), -1, bad_neg.get(), k_mask, 8, 16, 0.0f,
                                  ctx.stream.get(), 0, 1.0f, 0ULL, 0.0f, 0.95f, 4, {}, 0, k_vocab);
     ctx.sync();
     SEPPIA_TEST_EQ(p_dev.download()[0].block_ids[0], k_mask);
 
-    dflash2::kernels::set_advance_params(p_dev.get(), 0, bad_oob.get(), k_mask, 8, 0, 16, 0.0f,
+    spec::dflash2::kernels::set_advance_params(p_dev.get(), 0, bad_oob.get(), k_mask, 8, 0, 16, 0.0f,
                                          ctx.stream.get(), 0, 1.0f, 0ULL, 0.0f, 0.95f, 4, {}, 0,
                                          k_vocab);
     ctx.sync();
@@ -1670,17 +1670,17 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
                              : static_cast<const void*>(succ_bf.get());
         succ_w.scales = use_i8 ? static_cast<const void*>(succ_i8_sc.get()) : nullptr;
 
-        dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+        spec::dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         bad_neg.get(), -1, nullptr, 0.0f, k_slots, k_top_k, k_rank,
                                         0.0f, draft_toks.get(), draft_cnt.get(), draft_conf.get(),
                                         0.0f, ctx.stream.get());
-        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
-        dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+        spec::dflash2::kernels::selector_walk(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         bp_dev.get(), 1, k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
-        dflash2::kernels::selector_tree_slots(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree_slots(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w,
                                               succ_w, bp_dev.get(), 1, k_slots, k_top_k, k_rank,
                                               0.0f, ctx.stream.get());
         ctx.sync();
@@ -1748,10 +1748,10 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
 
     DeviceArray<DeviceParams> p_dev(1);
     auto run_with_hint = [&](const SuffixHint& hint) {
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 4096, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 4096, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 7ULL, 1.25f, 0.95f, 4, hint, 0,
                                      k_vocab, 8, 5);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
         ctx.sync();
@@ -1847,11 +1847,11 @@ void test_nope_and_mixed_rings(GpuContext& ctx) {
     DeviceArray<uint16_t> q_nope_d(k_blk * k_qd), k_nope_d(k_blk * k_kvd), v_nope_d(k_blk * k_kvd);
     DeviceArray<uint16_t> q_rope_d(k_blk * k_qd), k_rope_d(k_blk * k_kvd), v_rope_d(k_blk * k_kvd);
 
-    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+    spec::dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
                                           bf16_m(q_nope_d), bf16_m(k_nope_d), bf16_m(v_nope_d),
                                           k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
                                           ctx.stream.get(), 1, nullptr, false);
-    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+    spec::dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
                                           bf16_m(q_rope_d), bf16_m(k_rope_d), bf16_m(v_rope_d),
                                           k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
                                           ctx.stream.get(), 1, nullptr, true);
@@ -1910,7 +1910,7 @@ void test_nope_and_mixed_rings(GpuContext& ctx) {
     DeviceArray<uint16_t> kv_d(to_bf16(kv_f));
     constexpr int k_ring_slots = 64;
     DeviceArray<uint16_t> kr_d(k_ring_slots * k_kvd), vr_d(k_ring_slots * k_kvd);
-    dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(knw_d), bf16_m(kr_d),
+    spec::dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(knw_d), bf16_m(kr_d),
                                                bf16_m(vr_d), k_blk, k_kvh, k_hd, k_eps, k_theta,
                                                nullptr, k_pos, k_ring_slots, ctx.stream.get(),
                                                false);
@@ -1950,14 +1950,14 @@ void test_nope_and_mixed_rings(GpuContext& ctx) {
     DeviceArray<uint16_t> krf_d(to_bf16(kr_full)), vrf_d(to_bf16(vr_full));
     DeviceArray<uint16_t> krs_d(to_bf16(kr_swa)), vrs_d(to_bf16(vr_swa));
     DeviceArray<uint16_t> out_full_d(bs * qd), out_swa_d(bs * qd);
-    const std::size_t ws_b = dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, hd);
+    const std::size_t ws_b = spec::dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, hd);
     DeviceArray<float> ws_d(std::max<std::size_t>(ws_b / sizeof(float), 1u));
 
-    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+    spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
                                       bf16_c(vrf_d), bf16_m(out_full_d), bs, qh, kvh, hd, nullptr,
                                       k_prefix, k_full_ring, 0, false, ctx.stream.get(), ws_d.get(),
                                       ws_b);
-    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+    spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
                                       bf16_c(vrf_d), bf16_m(out_swa_d), bs, qh, kvh, hd, nullptr,
                                       k_prefix, k_full_ring, k_swa_ring, false, ctx.stream.get(),
                                       ws_d.get(), ws_b);
@@ -1986,10 +1986,10 @@ void test_grouped_conv_k4_3072(GpuContext& ctx) {
     DeviceArray<uint16_t> nw_d(to_bf16(nw_f)), res_d(to_bf16(res_f));
     DeviceArray<uint16_t> out_d(tokens * hidden), h_out_d(tokens * hidden);
 
-    dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(out_d), tokens,
+    spec::dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(out_d), tokens,
                                    hidden, block_size, taps, group_size, delta_stride, 0, false,
                                    ctx.stream.get());
-    dflash2::kernels::grouped_conv_add_norm(
+    spec::dflash2::kernels::grouped_conv_add_norm(
         bf16_c(x_d), bf16_c(d_d), bf16_c(b_d) + static_cast<std::size_t>(taps) * hidden,
         bf16_c(nw_d), bf16_m(res_d), bf16_m(h_out_d), tokens, hidden, block_size, taps, group_size,
         delta_stride, taps * ng, k_eps, ctx.stream.get());
@@ -2076,7 +2076,7 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
         seppia::kernels::dense::gemv_topk(bf16_c(x_d), k_m, k_cols, w_desc, k_vocab, k_top_k,
                                           stage_vals_d.get(), stage_ids_d.get(), ctx.facts, paths,
                                           ctx.stream.get());
-        dflash2::kernels::topk_merge(stage_vals_d.get(), stage_ids_d.get(), k_m, n_blocks, k_top_k,
+        spec::dflash2::kernels::topk_merge(stage_vals_d.get(), stage_ids_d.get(), k_m, n_blocks, k_top_k,
                                      1.0f, 0.0f, out_ids_d.get(), out_vals_d.get(),
                                      ctx.stream.get(), nullptr);
         ctx.sync();
@@ -2103,25 +2103,25 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
 
     for (int hot_count : {32, 600}) {
         const int prefix_vocab = k_vocab - hot_count;
-        const std::size_t q4_bytes = dflash2::q4_lm_head_bytes(prefix_vocab, k_cols);
+        const std::size_t q4_bytes = spec::dflash2::q4_lm_head_bytes(prefix_vocab, k_cols);
         DeviceArray<uint8_t> q4_tiles_d(q4_bytes);
         weights::Dense hot_w{w_bf16_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
                              weights::QuantFormat::bf16};
-        dflash2::kernels::repack_to_q4_tiles(hot_w, prefix_vocab, q4_tiles_d.get(),
+        spec::dflash2::kernels::repack_to_q4_tiles(hot_w, prefix_vocab, q4_tiles_d.get(),
                                              ctx.stream.get());
-        const int n_q4_blocks = dflash2::q4_topk_blocks(prefix_vocab);
-        const int n_hot_blocks = dflash2::q4_hot_tail_blocks(hot_count);
+        const int n_q4_blocks = spec::dflash2::q4_topk_blocks(prefix_vocab);
+        const int n_hot_blocks = spec::dflash2::q4_hot_tail_blocks(hot_count);
         const int total_chunks = n_q4_blocks + n_hot_blocks;
         DeviceArray<int32_t> q8_qs_d(static_cast<std::size_t>(k_m) * (k_cols >> 5) * 8u);
         DeviceArray<float> q8_d_d(static_cast<std::size_t>(k_m) * (k_cols >> 5));
         DeviceArray<float> sv_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
         DeviceArray<int32_t> si_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
 
-        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_tiles_d.get(), prefix_vocab,
+        spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_tiles_d.get(), prefix_vocab,
                                           hot_w, k_vocab, k_top_k, q8_qs_d.get(), q8_d_d.get(),
                                           sv_d.get(), si_d.get(), ctx.facts, ctx.paths,
                                           ctx.stream.get());
-        dflash2::kernels::topk_merge(sv_d.get(), si_d.get(), k_m, total_chunks, k_top_k, 1.0f, 0.0f,
+        spec::dflash2::kernels::topk_merge(sv_d.get(), si_d.get(), k_m, total_chunks, k_top_k, 1.0f, 0.0f,
                                      out_ids_d.get(), out_vals_d.get(), ctx.stream.get(), nullptr);
         ctx.sync();
         const auto got_ids = out_ids_d.download();
@@ -2193,10 +2193,10 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     const float depth_decay = 0.95f;
     const int max_width = 4;
     DeviceArray<DeviceParams> p_dev(1);
-    dflash2::kernels::set_params(p_dev.get(), anchor, nullptr, 0, 16, 0, 0.0f, ctx.stream.get(), 0,
+    spec::dflash2::kernels::set_params(p_dev.get(), anchor, nullptr, 0, 16, 0, 0.0f, ctx.stream.get(), 0,
                                  1.0f, 0ULL, tree_temp, depth_decay, max_width, {}, 0, 0, k_nodes,
                                  0);
-    dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+    spec::dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                     p_dev.get(), block_slots, top_k, rank, 0.0f, ctx.stream.get());
     ctx.sync();
 
@@ -2307,7 +2307,7 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     bp_h[0].in.temperatures[0] = 0.0f;
     bp_h[0].in.temperatures[1] = 0.0f;
     DeviceArray<BatchDeviceParams> bp_dev(bp_h);
-    dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev), pred_w,
+    spec::dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev), pred_w,
                                           succ_w, bp_dev.get(), num_slots, k_slots, top_k, rank,
                                           0.0f, ctx.stream.get());
     ctx.sync();
@@ -2346,7 +2346,7 @@ void test_slot_tau_slope_and_f64_residual(GpuContext& ctx) {
     const weights::Dense z_w{zero_cb.get(), nullptr, nullptr, nullptr, vocab, rank, 0,
                              weights::QuantFormat::bf16};
 
-    dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(zero_h), z_w, z_w,
+    spec::dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(), bf16_c(zero_h), z_w, z_w,
                                     nullptr, 1, temp_dev.get(), 0.0f, slots, top_k, rank, 0.0f,
                                     out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f,
                                     ctx.stream.get(), topk_dev.get(), topp_dev.get(),
@@ -2422,9 +2422,9 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         DeviceArray<uint16_t> x_d(to_bf16(x_f)), w_d(to_bf16(w_f));
         DeviceArray<uint32_t> q128_d(k_rows * (k_cols / 8)), q32_d(k_rows * (k_cols / 8));
         DeviceArray<uint16_t> s128_d(k_rows * (k_cols / 128)), s32_d(k_rows * (k_cols / 32));
-        dflash2::kernels::quantize_int4_g128(bf16_c(w_d), k_rows, k_cols, q128_d.get(),
+        spec::dflash2::kernels::quantize_int4_g128(bf16_c(w_d), k_rows, k_cols, q128_d.get(),
                                              s128_d.get(), ctx.stream.get());
-        dflash2::kernels::quantize_int4_g32(bf16_c(w_d), k_rows, k_cols, q32_d.get(), s32_d.get(),
+        spec::dflash2::kernels::quantize_int4_g32(bf16_c(w_d), k_rows, k_cols, q32_d.get(), s32_d.get(),
                                             ctx.stream.get());
         const weights::Dense w128{q128_d.get(), s128_d.get(), nullptr, nullptr, k_rows, k_cols, 128,
                                   weights::QuantFormat::int4};
@@ -2436,17 +2436,17 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
             sw_mis(k_m * (k_rows / 2));
 
         for (const weights::Dense& w : {w128, w32}) {
-            dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_off), false,
+            spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_off), false,
                                              facts_off, paths_off, ctx.stream.get());
-            dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_on), false, ctx.facts,
+            spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_on), false, ctx.facts,
                                              paths_on, ctx.stream.get());
-            dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_mis), false,
+            spec::dflash2::kernels::int4_gemv_bf16(bf16_c(x_d), k_m, w, bf16_m(out_mis), false,
                                              facts_off, paths_on, ctx.stream.get());
-            dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_off), facts_off,
+            spec::dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_off), facts_off,
                                                     paths_off, ctx.stream.get());
-            dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_on), ctx.facts,
+            spec::dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_on), ctx.facts,
                                                     paths_on, ctx.stream.get());
-            dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_mis), facts_off,
+            spec::dflash2::kernels::int4_gemv_swiglu_bf16(bf16_c(x_d), k_m, w, bf16_m(sw_mis), facts_off,
                                                     paths_on, ctx.stream.get());
             ctx.sync();
             SEPPIA_TEST_CHECK(out_off.download() == out_on.download());
@@ -2468,8 +2468,8 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         const weights::Dense hot_w{w_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
                                    weights::QuantFormat::bf16};
         cuda::DeviceBuffer q4_buf(q4_lm_head_bytes(k_prefix, k_cols));
-        dflash2::kernels::repack_to_q4_tiles(hot_w, k_prefix, q4_buf.data(), ctx.stream.get());
-        dflash2::kernels::prewarm_topk_attributes();
+        spec::dflash2::kernels::repack_to_q4_tiles(hot_w, k_prefix, q4_buf.data(), ctx.stream.get());
+        spec::dflash2::kernels::prewarm_topk_attributes();
 
         const int total_chunks = q4_topk_blocks(k_prefix) + q4_hot_tail_blocks(k_vocab - k_prefix);
         const int n_q8 = k_cols >> 5;
@@ -2480,22 +2480,22 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
             sv_on(k_m * total_chunks * k_top_k), sv_mis(k_m * total_chunks * k_top_k),
             vals_off(k_m * k_top_k), vals_on(k_m * k_top_k), vals_mis(k_m * k_top_k);
 
-        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
+        spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
                                           k_vocab, k_top_k, q8_qs.get(), q8_d.get(), sv_off.get(),
                                           si_off.get(), facts_off, paths_off, ctx.stream.get());
-        dflash2::kernels::topk_merge(sv_off.get(), si_off.get(), k_m, total_chunks, k_top_k, 1.0f,
+        spec::dflash2::kernels::topk_merge(sv_off.get(), si_off.get(), k_m, total_chunks, k_top_k, 1.0f,
                                      0.0f, ids_off.get(), vals_off.get(), ctx.stream.get());
 
-        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
+        spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
                                           k_vocab, k_top_k, q8_qs.get(), q8_d.get(), sv_on.get(),
                                           si_on.get(), ctx.facts, paths_on, ctx.stream.get());
-        dflash2::kernels::topk_merge(sv_on.get(), si_on.get(), k_m, total_chunks, k_top_k, 1.0f,
+        spec::dflash2::kernels::topk_merge(sv_on.get(), si_on.get(), k_m, total_chunks, k_top_k, 1.0f,
                                      0.0f, ids_on.get(), vals_on.get(), ctx.stream.get());
 
-        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
+        spec::dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_buf.data(), k_prefix, hot_w,
                                           k_vocab, k_top_k, q8_qs.get(), q8_d.get(), sv_mis.get(),
                                           si_mis.get(), facts_off, paths_on, ctx.stream.get());
-        dflash2::kernels::topk_merge(sv_mis.get(), si_mis.get(), k_m, total_chunks, k_top_k, 1.0f,
+        spec::dflash2::kernels::topk_merge(sv_mis.get(), si_mis.get(), k_m, total_chunks, k_top_k, 1.0f,
                                      0.0f, ids_mis.get(), vals_mis.get(), ctx.stream.get());
         ctx.sync();
 
@@ -2536,7 +2536,7 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         const auto kv_f = randn_bf16(rng, k_store_tokens * 2 * k_kvd, 0.35);
         const std::vector<float> knorm_f(k_hd, 1.0f);
         DeviceArray<uint16_t> kv_d(to_bf16(kv_f)), knorm_d(to_bf16(knorm_f));
-        dflash2::kernels::fused_kv_norm_rope_store(
+        spec::dflash2::kernels::fused_kv_norm_rope_store(
             bf16_c(kv_d), bf16_c(knorm_d), bf16_m(kr_d), bf16_m(vr_d), k_store_tokens, k_kvh, k_hd,
             1e-6f, 10000.0f, nullptr, k_start_pos, k_ring, ctx.stream.get(), false);
 
@@ -2548,13 +2548,13 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
         const int64_t prefix = k_start_pos + k_store_tokens;
         DeviceArray<int64_t> pos_d(std::vector<int64_t>{prefix});
         const std::size_t ws_b =
-            dflash2::kernels::block_attention_scratch_bytes(k_bs, k_qh, k_kvh, k_hd);
+            spec::dflash2::kernels::block_attention_scratch_bytes(k_bs, k_qh, k_kvh, k_hd);
         DeviceArray<float> ws_d(ws_b / sizeof(float));
 
-        dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d),
+        spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d),
                                           bf16_c(vr_d), bf16_m(out_d), k_bs, k_qh, k_kvh, k_hd,
                                           pos_d.get(), 0, k_ring, k_win, true, ctx.stream.get());
-        dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d),
+        spec::dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(kr_d),
                                           bf16_c(vr_d), bf16_m(out_sp_d), k_bs, k_qh, k_kvh, k_hd,
                                           pos_d.get(), 0, k_ring, k_win, true, ctx.stream.get(),
                                           ws_d.get(), ws_b);
@@ -2634,10 +2634,10 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     for (int target_nodes : {4, 8, 16, 24, 32, 48, 64}) {
         const int evict_nodes = (target_nodes >= 8) ? std::max(4, target_nodes / 2) : 0;
         const int max_tier = (target_nodes <= 16) ? 16 : 64;
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0, 0,
                                      target_nodes, evict_nodes);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
                                         succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get(), max_tier);
         ctx.sync();
@@ -2667,10 +2667,10 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     }
 
     {
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 11ULL, 1.25f, 0.95f, 4, {}, 0, 0,
                                      16, 8);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_sharp_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_sharp_dev.get(), bf16_c(h_dev), pred_w,
                                         succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get(), 16);
         ctx.sync();
@@ -2681,10 +2681,10 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     }
 
     {
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 11ULL, 0.0f, 0.95f, 4, {}, 0, 0,
                                      32, 8);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
                                         succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get(), 64);
         ctx.sync();
@@ -2695,10 +2695,10 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     }
 
     {
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 4, 64, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 4, 64, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 11ULL, 1.5f, 0.95f, 2, {}, 0, 0,
                                      32, 20);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
                                         succ_w, p_dev.get(), 3, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get(), 64);
         ctx.sync();
@@ -2716,10 +2716,10 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
     for (const BatchCase bc : {BatchCase{2, 64}, BatchCase{4, 32}, BatchCase{8, 16},
                                BatchCase{16, 8}}) {
         const int max_tier = (bc.target_nodes <= 16) ? 16 : 64;
-        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+        spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 0ULL, 1.25f, 0.95f, 4, {}, 0, 0,
                                      bc.target_nodes, 0);
-        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+        spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
                                         succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get(), max_tier);
         ctx.sync();
@@ -2748,7 +2748,7 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
             bp_h[0].in.temperatures[bi] = 0.0f;
         }
         DeviceArray<BatchDeviceParams> bp_dev(bp_h);
-        dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev),
+        spec::dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev),
                                               pred_w, succ_w, bp_dev.get(), bc.slots, k_pred_slots,
                                               k_top_k, k_rank, 0.0f, ctx.stream.get(), max_tier);
         ctx.sync();
@@ -2765,13 +2765,13 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
         cuda::Graph g_tier0;
         cuda::Graph g_tier1;
         g_tier0.capture(ctx.stream.get(), [&]() {
-            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+            spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
                                             pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
                                             k_rank, 0.0f, ctx.stream.get(), 16);
         });
         g_tier0.instantiate(ctx.stream.get());
         g_tier1.capture(ctx.stream.get(), [&]() {
-            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+            spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
                                             pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
                                             k_rank, 0.0f, ctx.stream.get(), 64);
         });
@@ -2780,16 +2780,16 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
         for (int n : {8, 16, 32, 64, 8}) {
             const int ev = std::max(4, n / 2);
             const int max_tier = (n <= 16) ? 16 : 64;
-            dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+            spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                          ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0,
                                          0, n, ev);
-            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+            spec::dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
                                             pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
                                             k_rank, 0.0f, ctx.stream.get(), max_tier);
             ctx.sync();
             const DeviceParams eager_out = p_dev.download()[0];
 
-            dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+            spec::dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
                                          ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0,
                                          0, n, ev);
             if (n <= 16) g_tier0.launch(ctx.stream.get());
@@ -2987,6 +2987,17 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
     SEPPIA_TEST_EQ(std::memcmp(&after_tree.tree, &base_tree.tree, sizeof(base_tree.tree)), 0);
     SEPPIA_TEST_CHECK(after_batch.first == base_batch.first);
     SEPPIA_TEST_CHECK(after_batch.second == base_batch.second);
+
+    df.clear_caches();
+    df.warm_slots(buckets, 8, ctx.stream.get());
+    const uint64_t live_before_rewarm =
+        perf::state().live_graph_instantiations.load(std::memory_order_relaxed);
+    const RoundOut rewarmed_lin = run_solo_round(df, false);
+    const uint64_t live_after_rewarm =
+        perf::state().live_graph_instantiations.load(std::memory_order_relaxed);
+    SEPPIA_TEST_EQ(live_after_rewarm - live_before_rewarm, uint64_t{0});
+    SEPPIA_TEST_EQ(rewarmed_lin.propose_cnt, base_lin.propose_cnt);
+    SEPPIA_TEST_CHECK(rewarmed_lin.propose_toks == base_lin.propose_toks);
 
     auto hybrid = make_hybrid_dflash2(settings, ctx.facts, true, tmp.path(), shared, 64,
                                       ctx.stream.get());

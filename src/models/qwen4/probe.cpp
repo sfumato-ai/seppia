@@ -1,16 +1,16 @@
 #include "models/qwen4/probe.h"
-#include "models/common/vision/probe.h"
 
 #include "kernels/dense/dense.h"
-#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/common/spec/window.h"
-#include "models/qwen4/adapters.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/names.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/prompt.h"
 #include "seppia/vram.h"
+#include "spec/dflash2/config.h"
+#include "spec/window.h"
+#include "vision/probe.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -163,7 +163,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+    return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
 void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::ModelFootprint& fp) {
@@ -309,9 +309,9 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
             .prefer_default_kv = true,
             .full_layers = num_full_layers(cfg),
-            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .page_tokens = seppia::kernels::attn::k_kv_page_tokens,
             .extra_kv_bytes_per_page =
-                single_layer_kv_bytes(kv::Format::bf16, kernels::attn::k_kv_page_tokens, cfg).pool,
+                single_layer_kv_bytes(kv::Format::bf16, seppia::kernels::attn::k_kv_page_tokens, cfg).pool,
             .family_checkpoint_bytes = base_ckpt_bytes,
             .family_has_checkpoints = num_gdn_layers(cfg) > 0 || has_ple,
             .family_verify_row_bytes = base_verify_row,
@@ -325,24 +325,24 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == draft::Kind::mtp) {
-        const int page_toks = kernels::attn::k_kv_page_tokens;
+        const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
         const kv::Format mtp_kv = in.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16;
         const std::size_t mtp_page_bytes =
-            kernels::attn::gqa_k_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim) +
-            kernels::attn::gqa_v_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim) +
-            kernels::attn::gqa_aux_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim);
+            seppia::kernels::attn::gqa_k_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim) +
+            seppia::kernels::attn::gqa_v_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim) +
+            seppia::kernels::attn::gqa_aux_bytes(mtp_kv, page_toks, cfg.kv_heads, cfg.head_dim);
         const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
         const std::size_t pending_h_bytes =
             static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(std::max(1, cfg.hidden)) *
             sizeof(uint16_t);
-        const MtpFootprintPlan mtp_plan = plan_mtp_footprint(MtpFootprintSpec{
+        const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
             .fitted_ctx_tokens = std::max(16, cfg.max_position_embeddings),
             .min_ctx_tokens = 16,
             .page_tokens = page_toks,
             .bytes_per_page = mtp_page_bytes,
             .fixed_extra_slot_bytes = pending_h_bytes,
             .page_table_entry_bytes = sizeof(int32_t),
-            .requested_slots = k_mtp_max_neural_slots,
+            .requested_slots = spec::k_mtp_max_neural_slots,
             .usable_vram_bytes = in.facts.vram_bytes / 4u,
             .total_vram_bytes = in.facts.vram_bytes,
         });
@@ -394,7 +394,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                         : std::size_t{0});
     const std::size_t non_prefill_extra = vram::sat_add(
         vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
-        vram::sat_add(kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
+        vram::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     fp.expected_warm_graph_count = in.has_drafter ? 114 : 0;
     return fp;
@@ -454,7 +454,7 @@ const Family& family() noexcept {
                           .max_spec_verify_rows = k_max_step_rows},
             },
         .drafter_for_path = &drafter_for_path,
-        .probe_vision = &vision::probe_merger,
+        .probe_vision = &probe_vision_merger,
     };
     return k_family;
 }

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models {
 
 template <class AllocFn, class RecordFn>
 void load_expert_lora_proj(const lora::Stack& stack, std::string_view key, int expected_rows,
@@ -36,4 +36,4 @@ void load_expert_lora_proj(const lora::Stack& stack, std::string_view key, int e
     on_applied(key, bytes);
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models

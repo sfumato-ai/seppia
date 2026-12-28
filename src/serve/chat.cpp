@@ -172,7 +172,6 @@ ImageOptions effective_image_options(const ImageOptions& base, const Engine& eng
     if (!opts.enabled) return opts;
     const image::GridSpec grid = engine.vision_grid();
     opts.limits.grid = grid;
-    opts.limits.tile_px = grid.tile_px;
     if (!engine.supports_sliced_vision()) {
         const int chunk_cap = engine.live_stats().prefill_chunk_tokens;
         if (chunk_cap > 0) {

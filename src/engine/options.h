@@ -2,10 +2,10 @@
 
 #include "weights/edit.h"
 #include "engine/sources.h"
-#include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
-#include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
+#include "spec/dflash2/config.h"
+#include "spec/gate.h"
 #include "mem/layout.h"
 
 #include <cstddef>
@@ -98,7 +98,7 @@ struct PlanHardware {
     std::vector<gpu::DeviceSnapshot> devices;
     gpu::HostSnapshot host{};
     bool vmm_supported = true;
-    dflash2::MeasurePlacementsFn measure_drafter = nullptr;
+    spec::dflash2::MeasurePlacementsFn measure_drafter = nullptr;
     std::span<const gpu::Pressure> pressures{};
 
     uint64_t snapshot_id() const noexcept;
@@ -129,8 +129,8 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
 DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
                                            bool has_native_mtp, bool has_shared_embed);
 
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
-                                   const models::DetectedModel& detected,
-                                   const DrafterResolution& choice, int dflash2_block_size = 0);
+spec::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
+                                  const models::DetectedModel& detected,
+                                  const DrafterResolution& choice, int dflash2_block_size = 0);
 
 }  // namespace seppia

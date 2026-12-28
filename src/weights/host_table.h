@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "seppia/types.h"
 
 #include <array>
 #include <condition_variable>
@@ -9,7 +10,6 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +19,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+namespace seppia::cuda {
+class Event;
+}
 
 namespace seppia::weights {
 
@@ -172,13 +176,22 @@ struct HostTablePrefetchJob {
     std::vector<int32_t> row_ids;
     std::vector<uint64_t> row_ids_u64;
     std::byte* host_dst = nullptr;
-    std::function<void()> before_gather;
-    std::function<void()> after_gather;
+    int device_id = -1;
+    Stream copy_stream = nullptr;
+    void* dev_dst = nullptr;
+    std::size_t copy_bytes = 0;
+    cuda::Event* wait_host_done = nullptr;
+    cuda::Event* wait_dev_consumed = nullptr;
+    cuda::Event* record_ready = nullptr;
+    cuda::Event* record_host_done = nullptr;
 };
+
+using HostTableStageFn = void (*)(const HostTablePrefetchJob&, bool after_gather);
 
 class HostTablePrefetchWorker {
   public:
-    HostTablePrefetchWorker() = default;
+    explicit HostTablePrefetchWorker(HostTableStageFn stage_fn = nullptr) noexcept
+        : stage_fn_(stage_fn) {}
     ~HostTablePrefetchWorker() noexcept { close(); }
     HostTablePrefetchWorker(const HostTablePrefetchWorker&) = delete;
     HostTablePrefetchWorker& operator=(const HostTablePrefetchWorker&) = delete;
@@ -199,6 +212,7 @@ class HostTablePrefetchWorker {
     void run_loop() noexcept;
     void drop_pending_unlocked() noexcept;
 
+    HostTableStageFn stage_fn_ = nullptr;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable work_cv_;

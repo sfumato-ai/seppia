@@ -6,7 +6,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/numerics.cuh"
-#include "models/common/vision/kernels/device.cuh"
+#include "vision/kernels/device.cuh"
 #include "models/nemochonk/arch.h"
 
 #include <cuda_bf16.h>
@@ -17,7 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::nemochonk::kernels_nc {
+namespace seppia::models::nemochonk::kernels {
 namespace {
 
 __global__ void __launch_bounds__(256, 2)
@@ -90,11 +90,11 @@ pixtral_rope_2d_interleaved_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16*
     const bool is_h = pair < quarter;
     const int freq_idx = is_h ? (2 * pair) : (2 * (pair - quarter) + 1);
     constexpr double k_inv_ln2 = 1.442695040888963407359924681001892137;
-    const double inv_freq = kernels::rope_base_inv_freq_f64(
+    const double inv_freq = seppia::kernels::rope_base_inv_freq_f64(
         freq_idx, static_cast<double>(log_theta_neg2_over_d) * k_inv_ln2);
     float s = 0.0f;
     float c = 0.0f;
-    kernels::rope_sincos_exact(static_cast<double>(is_h ? row : col) * inv_freq, s, c);
+    seppia::kernels::rope_sincos_exact(static_cast<double>(is_h ? row : col) * inv_freq, s, c);
 
     const std::size_t off = th * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(2 * pair);
     {
@@ -227,7 +227,7 @@ pixtral_scatter_image_tokens_kernel(uint16_t* __restrict__ hidden_buf,
     hidden_buf[dst_idx] = val;
 }
 
-namespace vc = seppia::kernels::vision_common;
+namespace vc = seppia::vision::kernels::detail;
 
 struct PixtralFaTraits {
     static constexpr int k_fa_bc = 32;
@@ -430,4 +430,4 @@ void pixtral_scatter_image_tokens(void* hidden_bf16, const void* patch_bf16,
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::nemochonk::kernels_nc
+}  // namespace seppia::models::nemochonk::kernels

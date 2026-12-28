@@ -8,7 +8,7 @@
 #include "engine/loop.h"
 #include "lora/lora.h"
 #include "lora/stack_types.h"
-#include "models/common/kv_mirror.h"
+#include "models/common/kv_slabs.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
@@ -1222,7 +1222,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
                                           std::span<const int32_t> h, draft::Drafter& d,
                                           const std::function<bool(std::span<const int32_t>)>& cb,
                                           CancelToken c, std::span<const int32_t> e,
-                                          const models::SpecRoundHook* hk) override {
+                                          models::SpecRoundSink* hk) override {
             return inner_.run_spec_decode(l, a, b, sm, h, d, cb, c, e, hk);
         }
         void copy_logits_to_host(const float* l, std::span<float> out) const override {

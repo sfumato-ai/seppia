@@ -4,12 +4,12 @@
 #include "weights/edit.h"
 #include "gguf_writer.h"
 #include "lora/lora.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/layout.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/load_host.h"
+#include "models/inkling2/names.h"
 #include "models/inkling2/names.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
@@ -775,55 +775,55 @@ void test_unsloth_dflash2_4d_quant_gguf() {
 
     const weights::checkpoint::Bundle bundle(path);
     SEPPIA_TEST_CHECK(bundle.gguf() != nullptr);
-    const dflash2::Config cfg = dflash2::parse_config_gguf(*bundle.gguf());
+    const spec::dflash2::Config cfg = spec::dflash2::parse_config_gguf(*bundle.gguf());
     SEPPIA_TEST_EQ(cfg.vocab_size, k_vocab);
     SEPPIA_TEST_EQ(cfg.hidden_size, k_hidden);
     SEPPIA_TEST_EQ(cfg.selector_rank, k_rank);
 
-    dflash2::check_tensor_shape(dflash2::require_tensor(bundle, "fc.weight"),
+    spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, "fc.weight"),
                                 {k_hidden, k_tap_cols});
-    dflash2::check_tensor_shape(dflash2::require_tensor(bundle, "hidden_norm.weight"), {k_hidden});
-    dflash2::check_tensor_shape(dflash2::require_tensor(bundle, "norm.weight"), {k_hidden});
-    dflash2::check_tensor_shape(
-        dflash2::require_tensor(bundle, "candidate_selector.hidden_projection.weight"),
+    spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, "hidden_norm.weight"), {k_hidden});
+    spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, "norm.weight"), {k_hidden});
+    spec::dflash2::check_tensor_shape(
+        spec::dflash2::require_tensor(bundle, "candidate_selector.hidden_projection.weight"),
         {k_rank, k_hidden});
-    dflash2::check_tensor_shape(
-        dflash2::require_tensor(bundle, "candidate_selector.predecessor_codebook"),
+    spec::dflash2::check_tensor_shape(
+        spec::dflash2::require_tensor(bundle, "candidate_selector.predecessor_codebook"),
         {k_vocab, k_rank});
-    dflash2::check_tensor_shape(
-        dflash2::require_tensor(bundle, "candidate_selector.successor_codebook"),
+    spec::dflash2::check_tensor_shape(
+        spec::dflash2::require_tensor(bundle, "candidate_selector.successor_codebook"),
         {k_vocab, k_rank});
     for (int l = 0; l < k_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "input_layernorm.weight"),
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "input_layernorm.weight"),
                                     {k_hidden});
-        dflash2::check_tensor_shape(
-            dflash2::require_tensor(bundle, p + "post_attention_layernorm.weight"), {k_hidden});
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "self_attn.q_norm.weight"),
+        spec::dflash2::check_tensor_shape(
+            spec::dflash2::require_tensor(bundle, p + "post_attention_layernorm.weight"), {k_hidden});
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "self_attn.q_norm.weight"),
                                     {k_head_dim});
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "self_attn.k_norm.weight"),
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "self_attn.k_norm.weight"),
                                     {k_head_dim});
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "self_attn.q_proj.weight"),
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "self_attn.q_proj.weight"),
                                     {k_q_dim, k_hidden});
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "self_attn.o_proj.weight"),
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "self_attn.o_proj.weight"),
                                     {k_hidden, k_q_dim});
-        dflash2::check_tensor_shape(dflash2::require_tensor(bundle, p + "mlp.gate_proj.weight"),
+        spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bundle, p + "mlp.gate_proj.weight"),
                                     {k_inter, k_hidden});
-        dflash2::check_tensor_shape(
-            dflash2::require_tensor(bundle, p + "attention_conv.base_kernel"),
+        spec::dflash2::check_tensor_shape(
+            spec::dflash2::require_tensor(bundle, p + "attention_conv.base_kernel"),
             {2, k_conv_k, k_hidden});
-        dflash2::check_tensor_shape(
-            dflash2::require_tensor(bundle, p + "mlp_conv.base_kernel"),
+        spec::dflash2::check_tensor_shape(
+            spec::dflash2::require_tensor(bundle, p + "mlp_conv.base_kernel"),
             {2, k_conv_k, k_hidden});
     }
 
     auto verify_bf16_dequant = [&](std::string_view logical_name, weights::Storage storage,
                                    const std::vector<std::byte>& raw, int rows, int cols,
                                    int line) {
-        const weights::checkpoint::TensorInfo& ti = dflash2::require_tensor(bundle, logical_name);
+        const weights::checkpoint::TensorInfo& ti = spec::dflash2::require_tensor(bundle, logical_name);
         const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
         std::vector<uint16_t> got_bf16(elems);
-        dflash2::read_tensor_bf16_into(bundle, ti, got_bf16.data(), elems);
+        spec::dflash2::read_tensor_bf16_into(bundle, ti, got_bf16.data(), elems);
 
         const auto row_b = weights::storage_bytes(storage, static_cast<std::size_t>(cols), 1);
         SEPPIA_TEST_CHECK(row_b.has_value());
@@ -852,9 +852,9 @@ void test_unsloth_dflash2_4d_quant_gguf() {
                         __LINE__);
 
     {
-        const weights::checkpoint::TensorInfo& hnorm = dflash2::require_tensor(bundle, "hidden_norm.weight");
+        const weights::checkpoint::TensorInfo& hnorm = spec::dflash2::require_tensor(bundle, "hidden_norm.weight");
         std::vector<uint16_t> got_bf16(k_hidden);
-        dflash2::read_tensor_bf16_into(bundle, hnorm, got_bf16.data(), k_hidden);
+        spec::dflash2::read_tensor_bf16_into(bundle, hnorm, got_bf16.data(), k_hidden);
         for (int i = 0; i < k_hidden; ++i) {
             SEPPIA_TEST_EQ(got_bf16[static_cast<std::size_t>(i)], f32_to_bf16(1.0f + 0.01f * i));
         }
@@ -874,21 +874,21 @@ void test_unsloth_dflash2_4d_quant_gguf() {
     const weights::checkpoint::Bundle bad_bundle(bad_path);
     expect_throws(
         [&] {
-            dflash2::check_tensor_shape(dflash2::require_tensor(bad_bundle, "norm.weight"),
+            spec::dflash2::check_tensor_shape(spec::dflash2::require_tensor(bad_bundle, "norm.weight"),
                                         {k_hidden});
         },
         "rank mismatch", __LINE__);
     expect_throws(
         [&] {
-            dflash2::check_tensor_shape(
-                dflash2::require_tensor(bad_bundle, "candidate_selector.predecessor_codebook"),
+            spec::dflash2::check_tensor_shape(
+                spec::dflash2::require_tensor(bad_bundle, "candidate_selector.predecessor_codebook"),
                 {k_vocab, k_rank});
         },
         "rank mismatch", __LINE__);
     expect_throws(
         [&] {
-            dflash2::check_tensor_shape(
-                dflash2::require_tensor(bad_bundle, "layers.0.attention_conv.base_kernel"),
+            spec::dflash2::check_tensor_shape(
+                spec::dflash2::require_tensor(bad_bundle, "layers.0.attention_conv.base_kernel"),
                 {2, k_conv_k, k_hidden});
         },
         "rank mismatch", __LINE__);
@@ -896,7 +896,7 @@ void test_unsloth_dflash2_4d_quant_gguf() {
 
 void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
     using namespace seppia::models::inkling2;
-    using seppia::model::TensorRole;
+    using seppia::models::inkling2::TensorRole;
 
     struct CtrlCase {
         TensorRole role;
@@ -936,7 +936,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
     ctrl_raws.reserve(k_ctrl_cases.size());
     for (const CtrlCase& c : k_ctrl_cases) {
         std::vector<std::byte> raw = make_pattern_quant_bytes(c.storage, c.cols, c.rows, seed);
-        const std::string name = seppia::model::gguf_name(c.role, 6);
+        const std::string name = seppia::models::inkling2::gguf_name(c.role, 6);
         if (c.pad_4d) {
             const std::array<uint64_t, 4> ne = {c.cols, c.rows, 1u, 1u};
             w.add_tensor(name, ne, c.ggml_type, raw);
@@ -950,20 +950,20 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
     const std::vector<std::byte> rel_raw =
         make_pattern_quant_bytes(weights::Storage::f16, static_cast<std::size_t>(k_d_rel),
                                  static_cast<std::size_t>(k_rel_extent), seed);
-    w.add_tensor(seppia::model::gguf_name(TensorRole::attn_rel_proj, 0),
+    w.add_tensor(seppia::models::inkling2::gguf_name(TensorRole::attn_rel_proj, 0),
                  std::array<uint64_t, 4>{static_cast<uint64_t>(k_d_rel),
                                          static_cast<uint64_t>(k_rel_extent), 1u, 1u},
                  1u, rel_raw);
 
     std::vector<float> k_static_vals(static_cast<std::size_t>(k_conv_k) * k_kv_dim);
     for (float& v : k_static_vals) v = test::GgufWriter::det_unit_f32(seed);
-    w.add_f32_tensor(seppia::model::gguf_name(TensorRole::attn_k_sconv_static, 5),
+    w.add_f32_tensor(seppia::models::inkling2::gguf_name(TensorRole::attn_k_sconv_static, 5),
                      {static_cast<uint64_t>(k_conv_k), static_cast<uint64_t>(k_kv_dim), 1u, 1u},
                      k_static_vals);
 
     std::vector<float> k_slide_vals(static_cast<std::size_t>(k_conv_k) * k_kv_dim);
     for (float& v : k_slide_vals) v = test::GgufWriter::det_unit_f32(seed);
-    w.add_f32_tensor(seppia::model::gguf_name(TensorRole::attn_k_sconv_weight, 0),
+    w.add_f32_tensor(seppia::models::inkling2::gguf_name(TensorRole::attn_k_sconv_weight, 0),
                      {static_cast<uint64_t>(k_conv_k), 1u, static_cast<uint64_t>(k_kv_dim), 1u},
                      k_slide_vals);
 
@@ -973,7 +973,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
         const weights::Storage st = use_q4_k ? weights::Storage::q4_k : weights::Storage::q8_0;
         const uint32_t gt = use_q4_k ? 12u : 8u;
         std::vector<std::byte> raw = make_pattern_quant_bytes(st, k_hid, 4u, seed);
-        w.add_tensor(seppia::model::gguf_name(TensorRole::loop_msg_query, l),
+        w.add_tensor(seppia::models::inkling2::gguf_name(TensorRole::loop_msg_query, l),
                      std::array<uint64_t, 4>{k_hid, 4u, 1u, 1u}, gt, raw);
         mq_raws.push_back(std::move(raw));
     }
@@ -1004,7 +1004,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
                                        static_cast<int>(c.cols), want.data() + r * c.cols);
             }
         }
-        check_f32_bits_exact(got, want, seppia::model::gguf_name(c.role, 6), __LINE__);
+        check_f32_bits_exact(got, want, seppia::models::inkling2::gguf_name(c.role, 6), __LINE__);
     }
 
     {
@@ -1056,11 +1056,11 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
     test::GgufWriter wb;
     wb.header(0, 1);
     wb.kv_str("general.architecture", "inkling2_loop");
-    wb.add_det_f32_tensor(seppia::model::gguf_name(TensorRole::attn_rel_proj, 0),
+    wb.add_det_f32_tensor(seppia::models::inkling2::gguf_name(TensorRole::attn_rel_proj, 0),
                           {static_cast<uint64_t>(k_d_rel), static_cast<uint64_t>(k_rel_extent), 2u,
                            1u},
                           seed, 1.0f);
-    wb.add_det_f32_tensor(seppia::model::gguf_name(TensorRole::loop_msg_query, k_loop_start),
+    wb.add_det_f32_tensor(seppia::models::inkling2::gguf_name(TensorRole::loop_msg_query, k_loop_start),
                           {k_hid, 4u, 2u, 1u}, seed, 1.0f);
     wb.emit_tensors();
     wb.write_to(bad_path);

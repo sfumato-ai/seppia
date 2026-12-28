@@ -5,9 +5,9 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "pack_v3_writer.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/registry.h"
-#include "models/common/vision/probe.h"
+#include "vision/probe.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/arch.h"
 #include "models/nemochonk/probe.h"
@@ -106,25 +106,25 @@ void test_dflash2_compatibility_and_discovery() {
 
     write_dflash2_dir(parent / "DFlash2", 512, 1024, 4, "muse_glimmer");
     SEPPIA_TEST_CHECK(
-        !dflash2::discover_checkpoint(model_dir, &det.config, fam->matches_arch).has_value());
+        !spec::dflash2::discover_checkpoint(model_dir, &det.config, fam->matches_arch).has_value());
 
     write_dflash2_dir(model_dir / "dflash_bad_arch", 256, 1024, 4, "qwen35");
-    const dflash2::Config cfg_bad_arch = dflash2::load_config(model_dir / "dflash_bad_arch");
-    SEPPIA_TEST_CHECK(!dflash2::is_compatible(cfg_bad_arch, det.config, fam->matches_arch));
+    const spec::dflash2::Config cfg_bad_arch = spec::dflash2::load_config(model_dir / "dflash_bad_arch");
+    SEPPIA_TEST_CHECK(!spec::dflash2::is_compatible(cfg_bad_arch, det.config, fam->matches_arch));
 
     write_dflash2_dir(model_dir / "dflash_bad_vocab", 256, 32768, 4, "muse_glimmer");
-    const dflash2::Config cfg_bad_vocab = dflash2::load_config(model_dir / "dflash_bad_vocab");
-    SEPPIA_TEST_CHECK(!dflash2::is_compatible(cfg_bad_vocab, det.config, fam->matches_arch));
+    const spec::dflash2::Config cfg_bad_vocab = spec::dflash2::load_config(model_dir / "dflash_bad_vocab");
+    SEPPIA_TEST_CHECK(!spec::dflash2::is_compatible(cfg_bad_vocab, det.config, fam->matches_arch));
 
     write_dflash2_dir(model_dir / "dflash_bad_layers", 256, 1024, 12, "muse_glimmer");
-    const dflash2::Config cfg_bad_layers = dflash2::load_config(model_dir / "dflash_bad_layers");
-    SEPPIA_TEST_CHECK(!dflash2::is_compatible(cfg_bad_layers, det.config, fam->matches_arch));
+    const spec::dflash2::Config cfg_bad_layers = spec::dflash2::load_config(model_dir / "dflash_bad_layers");
+    SEPPIA_TEST_CHECK(!spec::dflash2::is_compatible(cfg_bad_layers, det.config, fam->matches_arch));
 
     write_dflash2_dir(model_dir / "dflash2", 256, 1024, 4, "muse_glimmer");
-    const dflash2::Config cfg_ok = dflash2::load_config(model_dir / "dflash2");
-    SEPPIA_TEST_CHECK(dflash2::is_compatible(cfg_ok, det.config, fam->matches_arch));
+    const spec::dflash2::Config cfg_ok = spec::dflash2::load_config(model_dir / "dflash2");
+    SEPPIA_TEST_CHECK(spec::dflash2::is_compatible(cfg_ok, det.config, fam->matches_arch));
 
-    const auto found = dflash2::discover_checkpoint(model_dir, &det.config, fam->matches_arch);
+    const auto found = spec::dflash2::discover_checkpoint(model_dir, &det.config, fam->matches_arch);
     SEPPIA_TEST_CHECK(found.has_value());
     SEPPIA_TEST_EQ(*found, model_dir / "dflash2");
 }
@@ -156,12 +156,12 @@ void test_mmproj_compatibility_and_discovery() {
 
     const weights::gguf::File gf_bad(bad_bf16);
     const weights::gguf::File gf_good(good_f16);
-    SEPPIA_TEST_EQ(models::vision::mmproj_out_hidden_size(gf_bad), 2048);
-    SEPPIA_TEST_EQ(models::vision::mmproj_out_hidden_size(gf_good), 256);
-    SEPPIA_TEST_CHECK(!models::vision::is_compatible_mmproj(gf_bad, det.config));
-    SEPPIA_TEST_CHECK(models::vision::is_compatible_mmproj(gf_good, det.config));
+    SEPPIA_TEST_EQ(vision::mmproj_out_hidden_size(gf_bad), 2048);
+    SEPPIA_TEST_EQ(vision::mmproj_out_hidden_size(gf_good), 256);
+    SEPPIA_TEST_CHECK(!vision::is_compatible_mmproj(gf_bad, det.config));
+    SEPPIA_TEST_CHECK(vision::is_compatible_mmproj(gf_good, det.config));
 
-    const auto picked = models::vision::find_compatible_mmproj(model_gguf, det.config);
+    const auto picked = vision::find_compatible_mmproj(model_gguf, det.config);
     SEPPIA_TEST_CHECK(picked.has_value());
     SEPPIA_TEST_EQ(*picked, good_f16);
 }
@@ -387,7 +387,7 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
 
     models::FootprintProbeInput in{};
     in.model_path = gguf_path;
-    in.ple_path = ple_path;
+    in.host_table_path = ple_path;
     in.config = det.config;
     in.use_pruned_unembed = false;
     const gpu::ModelFootprint fp = models::probe_footprint(det, in);

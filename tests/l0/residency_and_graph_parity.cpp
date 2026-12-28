@@ -46,7 +46,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     using admission::Exhausted;
     using admission::Ledger;
     using admission::ResourceKind;
-    using model::GraphReplay;
+    using models::GraphReplay;
     const auto stream = ctx.stream.get();
     int device = -1;
     std::size_t free_bytes = 0, total_bytes = 0;
@@ -114,19 +114,19 @@ void verify_graph_admission(const GpuContext& ctx) {
     graph.release();
     SEPPIA_TEST_EQ(account().owned_bytes, owned);
 
-    model::GraphCache<int, int, 2> cache;
-    model::GraphCacheEntry<int, int>* first = nullptr;
+    models::GraphCache<int, int, 2> cache;
+    models::GraphCacheEntry<int, int>* first = nullptr;
     const auto unexpected = [] { throw std::logic_error("unexpected recapture"); };
-    auto result = model::prepare_graph(cache, 1, stream, [&] { emit(21); }, [] { return 73; }, &first);
+    auto result = models::prepare_graph(cache, 1, stream, [&] { emit(21); }, [] { return 73; }, &first);
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_CHECK(first && first->is_required);
     check_marker(21);
-    result = model::capture_or_replay(cache, 2, stream, [&] { emit(22); });
+    result = models::capture_or_replay(cache, 2, stream, [&] { emit(22); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     check_marker(22);
     {
         std::optional<Ledger::Budget> pressure;
-        SEPPIA_TEST_THROWS(model::prepare_graph(cache, 3, stream, [&] {
+        SEPPIA_TEST_THROWS(models::prepare_graph(cache, 3, stream, [&] {
             emit(23);
             pressure.emplace(ledger, blocked);
         }), Exhausted);
@@ -134,22 +134,22 @@ void verify_graph_admission(const GpuContext& ctx) {
         SEPPIA_TEST_CHECK(cache.contains(1) && cache.contains(2) && !cache.contains(3));
         check_marker(22);
     }
-    SEPPIA_TEST_THROWS(model::capture_or_replay(cache, 3, stream, [&] {
+    SEPPIA_TEST_THROWS(models::capture_or_replay(cache, 3, stream, [&] {
         emit(23);
         throw std::logic_error("capture callback failed");
     }), std::logic_error);
-    SEPPIA_TEST_EQ(model::capture_or_replay(cache, 2, stream, unexpected).status, GraphReplay::hit);
-    result = model::prepare_graph(cache, 3, stream, [&] { emit(23); });
+    SEPPIA_TEST_EQ(models::capture_or_replay(cache, 2, stream, unexpected).status, GraphReplay::hit);
+    result = models::prepare_graph(cache, 3, stream, [&] { emit(23); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_CHECK(cache.contains(1) && !cache.contains(2) && cache.contains(3));
     check_marker(23);
     try {
-        (void)model::prepare_graph(cache, 4, stream, unexpected);
+        (void)models::prepare_graph(cache, 4, stream, unexpected);
         SEPPIA_TEST_CHECK(false);
     } catch (const Exhausted& error) {
         SEPPIA_TEST_EQ(error.resource.kind, ResourceKind::graph_keys);
     }
-    const auto full = model::capture_or_replay(cache, 4, stream, unexpected);
+    const auto full = models::capture_or_replay(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(full.status, GraphReplay::fallback);
     SEPPIA_TEST_CHECK(full.error != nullptr &&
                       std::string_view(full.error) == "graph_cache_full");
@@ -158,8 +158,8 @@ void verify_graph_admission(const GpuContext& ctx) {
         cuda::DeviceBuffer retained(256);
         const auto before = account();
         SEPPIA_TEST_CHECK(before.charged_bytes >= 256u);
-        model::GraphCacheEntry<int, int>* hit = nullptr;
-        result = model::capture_or_replay(cache, 1, stream, unexpected, [] { return 0; }, &hit);
+        models::GraphCacheEntry<int, int>* hit = nullptr;
+        result = models::capture_or_replay(cache, 1, stream, unexpected, [] { return 0; }, &hit);
         SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
         SEPPIA_TEST_CHECK(hit == first);
         SEPPIA_TEST_EQ(hit->payload, 73);
@@ -179,19 +179,19 @@ void verify_graph_admission(const GpuContext& ctx) {
     uploaded.graph.instantiate(stream);
     SEPPIA_TEST_CHECK(cache.contains(4) && !cache.prepared(4));
     check_marker(21);
-    result = model::prepare_graph(cache, 4, stream, unexpected);
+    result = models::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     SEPPIA_TEST_CHECK(cache.prepared(4));
     check_marker(24);
     emit(25);
-    result = model::prepare_graph(cache, 4, stream, unexpected);
+    result = models::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(25);
     perf::state().reset();
     cache.bind_experts(true, stream);
     SEPPIA_TEST_CHECK(!cache.contains(4));
     SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-    result = model::prepare_graph(cache, 4, stream, [&] { emit(26); });
+    result = models::prepare_graph(cache, 4, stream, [&] { emit(26); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{0});
@@ -200,7 +200,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     cache.bind_experts(false, stream);
     SEPPIA_TEST_EQ(cache.entries.size(), 2u);
     SEPPIA_TEST_CHECK(cache.contains(4));
-    result = model::capture_or_replay(cache, 4, stream, unexpected);
+    result = models::capture_or_replay(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{0});
@@ -208,40 +208,40 @@ void verify_graph_admission(const GpuContext& ctx) {
     cache.bind_experts(true, stream, true);
     SEPPIA_TEST_EQ(cache.entries.size(), 1u);
     SEPPIA_TEST_CHECK(cache.contains(4));
-    result = model::capture_or_replay(cache, 4, stream, unexpected);
+    result = models::capture_or_replay(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(26);
     cache.bind_experts(false, stream, true);
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
-    result = model::capture_or_replay(cache, 4, stream, [&] { emit(24); });
+    result = models::capture_or_replay(cache, 4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{1});
     check_marker(24);
     cache.clear(stream);
-    (void)model::capture_or_replay(cache, 1, stream, [&] { emit(31); });
+    (void)models::capture_or_replay(cache, 1, stream, [&] { emit(31); });
     SEPPIA_TEST_CHECK(!cache.find(1)->is_required);
     cache.prepare(0, [&] {
-        (void)model::capture_or_replay(cache, 1, stream, unexpected);
-        (void)model::capture_or_replay(cache, 2, stream, [&] { emit(32); });
+        (void)models::capture_or_replay(cache, 1, stream, unexpected);
+        (void)models::capture_or_replay(cache, 2, stream, [&] { emit(32); });
         SEPPIA_TEST_THROWS(cache.prepare(0, unexpected), std::logic_error);
     });
     check_marker(32);
     SEPPIA_TEST_CHECK(cache.find(1)->is_required && cache.find(2)->is_required);
     SEPPIA_TEST_CHECK(cache.find(1)->graph.has_replayed() && cache.find(2)->graph.has_replayed());
     SEPPIA_TEST_THROWS(cache.prepare(checked::add(total_bytes, 1), [&] {
-        (void)model::capture_or_replay(cache, 1, stream, unexpected);
+        (void)models::capture_or_replay(cache, 1, stream, unexpected);
     }), Exhausted);
     check_marker(32);
     SEPPIA_TEST_THROWS(cache.prepare(0, [&] {
-        (void)model::capture_or_replay(cache, 3, stream, unexpected);
+        (void)models::capture_or_replay(cache, 3, stream, unexpected);
     }), Exhausted);
     cache.clear(stream);
     SEPPIA_TEST_THROWS(cache.prepare(checked::add(total_bytes, 1), [&] {
-        (void)model::capture_or_replay(cache, 3, stream, unexpected);
+        (void)models::capture_or_replay(cache, 3, stream, unexpected);
     }), Exhausted);
     SEPPIA_TEST_CHECK(cache.entries.empty());
-    (void)model::capture_or_replay(cache, 3, stream, [&] { emit(33); });
+    (void)models::capture_or_replay(cache, 3, stream, [&] { emit(33); });
     SEPPIA_TEST_CHECK(!cache.find(3)->is_required);
     check_marker(33);
 }
@@ -418,22 +418,22 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
     const std::vector<double> eager_m4 = download_prefix_f64(4);
 
     perf::GraphStats gstats;
-    model::GraphCache<GraphKey, std::monostate, 2> cache;
+    models::GraphCache<GraphKey, std::monostate, 2> cache;
 
     for (int rep = 0; rep < 3; ++rep) {
         for (int m : {1, 4}) {
             poison_all();
             const GraphKey key{m, 0};
             const auto res =
-                model::capture_or_replay(cache, key, ctx.stream.get(), [&] { run_forward(m); });
-            model::record_graph_result(gstats, res, "residency_graph_fallback");
+                models::capture_or_replay(cache, key, ctx.stream.get(), [&] { run_forward(m); });
+            models::record_graph_result(gstats, res, "residency_graph_fallback");
             ctx.sync();
 
-            SEPPIA_TEST_CHECK(res.status != model::GraphReplay::fallback);
+            SEPPIA_TEST_CHECK(res.status != models::GraphReplay::fallback);
             if (rep == 0) {
-                SEPPIA_TEST_CHECK(res.status == model::GraphReplay::captured);
+                SEPPIA_TEST_CHECK(res.status == models::GraphReplay::captured);
             } else {
-                SEPPIA_TEST_CHECK(res.status == model::GraphReplay::hit);
+                SEPPIA_TEST_CHECK(res.status == models::GraphReplay::hit);
             }
 
             const auto got_all = bf16_download(d_y);
@@ -451,10 +451,10 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
     SEPPIA_TEST_EQ(gstats.replays.load(std::memory_order_acquire), 6);
 
     poison_all();
-    const auto evict_res = model::capture_or_replay(cache, GraphKey{2, 1}, ctx.stream.get(),
+    const auto evict_res = models::capture_or_replay(cache, GraphKey{2, 1}, ctx.stream.get(),
                                                     [&] { run_forward(2); });
     ctx.sync();
-    SEPPIA_TEST_CHECK(evict_res.status == model::GraphReplay::captured);
+    SEPPIA_TEST_CHECK(evict_res.status == models::GraphReplay::captured);
     SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(!cache.contains(GraphKey{1, 0}));
     SEPPIA_TEST_CHECK(cache.contains(GraphKey{4, 0}));
@@ -494,9 +494,9 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
 
     poison_all();
     const auto post_res =
-        model::capture_or_replay(cache, GraphKey{4, 0}, ctx.stream.get(), [&] { run_forward(4); });
+        models::capture_or_replay(cache, GraphKey{4, 0}, ctx.stream.get(), [&] { run_forward(4); });
     ctx.sync();
-    SEPPIA_TEST_CHECK(post_res.status == model::GraphReplay::hit);
+    SEPPIA_TEST_CHECK(post_res.status == models::GraphReplay::hit);
 
     const auto post_y = bf16_download(d_y);
     SEPPIA_TEST_EQ(rel_l2(post_y, eager_m4), 0.0);

@@ -252,7 +252,7 @@ def check_c1b_family_ratchets(
                 "rule": "family_solo_sampler_fork",
                 "detail": (
                     f"forbidden family solo-sampler/spec fork '{m.group(0).strip()}' "
-                    f"(route through models::Sampler + src/models/common/spec/)"
+                    f"(route through models::Sampler + src/spec/)"
                 ),
             })
 
@@ -278,7 +278,7 @@ def check_c1b_family_ratchets(
                     "rule": "family_spec_batch_ceiling",
                     "detail": (
                         f"Model::{fn_name}() is {span_loc} LOC (ceiling {C1B_SPEC_BATCH_MAX_LOC} LOC); "
-                        f"delegate loop/staging to src/models/common/spec/"
+                        f"delegate loop/staging to src/spec/"
                     ),
                 })
     return hits
@@ -384,7 +384,7 @@ def check_src_guardrails(
                     "rule": "no_family_mtp_slots_file",
                     "detail": (
                         f"per-family '{subdir}/{name}' banned; route MTP slot lifecycle through "
-                        f"src/models/common/spec/mtp.{{h,cpp}} (spec::MtpHost + spec::MtpOps)"
+                        f"src/spec/mtp.{{h,cpp}} (spec::MtpDrafter + spec::MtpBackend)"
                     ),
                 })
 
@@ -414,12 +414,12 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
     return [
         ("1_kernels", (f"{pfx}src/kernels/",)),
-        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/nn/", f"{pfx}src/lora/", f"{pfx}src/text/")),
+        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/spec/", f"{pfx}src/vision/", f"{pfx}src/nn/", f"{pfx}src/lora/", f"{pfx}src/text/")),
         (
             "3_core_engine_cli",
             (
                 f"{pfx}src/core/", f"{pfx}src/cuda/", f"{pfx}src/mem/", f"{pfx}src/weights/", f"{pfx}src/tier/",
-                f"{pfx}src/image/", f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}src/cli/",
+                f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}src/cli/",
                 f"{pfx}include/",
             ),
         ),

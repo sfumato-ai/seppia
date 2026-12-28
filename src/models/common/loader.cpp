@@ -24,7 +24,7 @@
 #include <cstring>
 #include <limits>
 
-namespace seppia::model {
+namespace seppia::models {
 namespace {
 
 std::size_t validate_upload_parts(std::span<const TensorUploadPart> parts, int total_rows,
@@ -81,7 +81,7 @@ void build_part_slices(std::span<const TensorUploadPart> parts, std::size_t stre
         cursor = p_end;
         if (cursor >= end) break;
     }
-    SEPPIA_CHECK(dst_off == stream_len, "model::loader: slice cursor underflow");
+    SEPPIA_CHECK(dst_off == stream_len, "models::loader: slice cursor underflow");
 }
 
 const void* read_tensor_range(const weights::checkpoint::Bundle& bundle, const weights::checkpoint::TensorInfo& ti,
@@ -128,21 +128,21 @@ weights::Dense quantize_dense_rows(const void* bf16, weights::QuantFormat format
 void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                 weights::QuantFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,
                                 Stream stream, std::size_t max_stage_bytes) {
-    SEPPIA_CHECK(dst_s8tc != nullptr, "model::upload_repack_s8tc_chunked: null dst_s8tc");
-    SEPPIA_CHECK(total_rows > 0 && cols > 0, "model::upload_repack_s8tc_chunked: invalid shape");
+    SEPPIA_CHECK(dst_s8tc != nullptr, "models::upload_repack_s8tc_chunked: null dst_s8tc");
+    SEPPIA_CHECK(total_rows > 0 && cols > 0, "models::upload_repack_s8tc_chunked: invalid shape");
     SEPPIA_CHECK(kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols) > 0,
-                 "model::upload_repack_s8tc_chunked: unsupported format or alignment");
+                 "models::upload_repack_s8tc_chunked: unsupported format or alignment");
 
     const weights::FormatSpec spec = weights::format_spec(fmt);
     SEPPIA_CHECK(spec.qk > 0 && spec.block_bytes > 0 && (cols % spec.qk) == 0,
-                 "model::upload_repack_s8tc_chunked: invalid format spec");
+                 "models::upload_repack_s8tc_chunked: invalid format spec");
     const std::size_t row_bytes =
         static_cast<std::size_t>(cols / spec.qk) * static_cast<std::size_t>(spec.block_bytes);
-    validate_upload_parts(parts, total_rows, row_bytes, "model::upload_repack_s8tc_chunked");
+    validate_upload_parts(parts, total_rows, row_bytes, "models::upload_repack_s8tc_chunked");
 
     const std::size_t min_stage_bytes = row_bytes * 16u;
     SEPPIA_CHECK(max_stage_bytes >= min_stage_bytes,
-                 "model::upload_repack_s8tc_chunked: max_stage_bytes smaller than 16 rows");
+                 "models::upload_repack_s8tc_chunked: max_stage_bytes smaller than 16 rows");
     const std::size_t cap_rows = (max_stage_bytes / row_bytes) & ~std::size_t{15};
     const int step_rows = static_cast<int>(std::min<std::size_t>(
         cap_rows, static_cast<std::size_t>(std::numeric_limits<int>::max() & ~15)));
@@ -172,16 +172,16 @@ void upload_split_q8_0_chunked(std::span<const TensorUploadPart> parts, int tota
                                void* dst_qs, void* dst_ds, cuda::Uploader& uploader, Stream stream,
                                std::size_t max_stage_bytes) {
     SEPPIA_CHECK(dst_qs != nullptr && dst_ds != nullptr,
-                 "model::upload_split_q8_0_chunked: null destination pointer");
+                 "models::upload_split_q8_0_chunked: null destination pointer");
     SEPPIA_CHECK(total_rows > 0 && cols > 0 && (cols % 32) == 0,
-                 "model::upload_split_q8_0_chunked: invalid dimensions");
+                 "models::upload_split_q8_0_chunked: invalid dimensions");
 
     const std::size_t blocks_per_row = static_cast<std::size_t>(cols / 32);
     const std::size_t row_bytes = blocks_per_row * 34u;
-    validate_upload_parts(parts, total_rows, row_bytes, "model::upload_split_q8_0_chunked");
+    validate_upload_parts(parts, total_rows, row_bytes, "models::upload_split_q8_0_chunked");
 
     SEPPIA_CHECK(max_stage_bytes >= row_bytes,
-                 "model::upload_split_q8_0_chunked: max_stage_bytes smaller than one row");
+                 "models::upload_split_q8_0_chunked: max_stage_bytes smaller than one row");
     const std::size_t cap_rows = max_stage_bytes / row_bytes;
     const int step_rows = static_cast<int>(
         std::min<std::size_t>(cap_rows, static_cast<std::size_t>(total_rows)));
@@ -213,9 +213,9 @@ weights::Dense upload_gguf_nvfp4_dense_parts(
     const weights::checkpoint::Bundle& bundle, std::span<const TensorUploadPart> parts,
     int total_rows, int cols, cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
     std::vector<std::byte>& raw_scratch) {
-    SEPPIA_CHECK(!parts.empty(), "model::upload_gguf_nvfp4_dense_parts: empty parts");
+    SEPPIA_CHECK(!parts.empty(), "models::upload_gguf_nvfp4_dense_parts: empty parts");
     SEPPIA_CHECK(total_rows > 0 && cols > 0 && (cols % weights::k_nvfp4_ggml_block_elems) == 0,
-                 "model::upload_gguf_nvfp4_dense_parts: cols must be positive multiple of 64");
+                 "models::upload_gguf_nvfp4_dense_parts: cols must be positive multiple of 64");
 
     const std::size_t src_row_bytes =
         static_cast<std::size_t>(cols / weights::k_nvfp4_ggml_block_elems) *
@@ -224,34 +224,34 @@ weights::Dense upload_gguf_nvfp4_dense_parts(
     const std::size_t scale_row_bytes =
         static_cast<std::size_t>(cols / weights::k_nvfp4_subblock_elems);
 
-    SEPPIA_CHECK(parts[0].info != nullptr, "model::upload_gguf_nvfp4_dense_parts: null part");
+    SEPPIA_CHECK(parts[0].info != nullptr, "models::upload_gguf_nvfp4_dense_parts: null part");
     const float global_scale = weights::read_gguf_nvfp4_dense_scale(bundle, parts[0].info->name);
 
     int copy_rows_total = 0;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const weights::checkpoint::TensorInfo* ti = parts[i].info;
         SEPPIA_CHECK(ti != nullptr && ti->storage == weights::Storage::nvfp4_ggml,
-                     "model::upload_gguf_nvfp4_dense_parts: expected nvfp4_ggml storage");
-        SEPPIA_CHECK(parts[i].rows > 0, "model::upload_gguf_nvfp4_dense_parts: invalid part rows");
+                     "models::upload_gguf_nvfp4_dense_parts: expected nvfp4_ggml storage");
+        SEPPIA_CHECK(parts[i].rows > 0, "models::upload_gguf_nvfp4_dense_parts: invalid part rows");
         const std::size_t min_bytes = static_cast<std::size_t>(parts[i].rows) * src_row_bytes;
         SEPPIA_CHECK(ti->bytes >= min_bytes && (ti->bytes % src_row_bytes) == 0,
-                     "model::upload_gguf_nvfp4_dense_parts: byte size mismatch for " + ti->name);
+                     "models::upload_gguf_nvfp4_dense_parts: byte size mismatch for " + ti->name);
         if (parts.size() > 1u) {
             SEPPIA_CHECK(ti->bytes == min_bytes,
-                         "model::upload_gguf_nvfp4_dense_parts: exact byte size required for " +
+                         "models::upload_gguf_nvfp4_dense_parts: exact byte size required for " +
                              ti->name);
         }
         if (i > 0u) {
             const float part_scale = weights::read_gguf_nvfp4_dense_scale(bundle, ti->name);
             SEPPIA_CHECK(part_scale == global_scale,
-                         "model::upload_gguf_nvfp4_dense_parts: mismatched .scale across fused "
+                         "models::upload_gguf_nvfp4_dense_parts: mismatched .scale across fused "
                          "parts (" +
                              ti->name + ")");
         }
         copy_rows_total = weights::add_matrix_rows(copy_rows_total, parts[i].rows);
     }
     SEPPIA_CHECK(copy_rows_total <= total_rows,
-                 "model::upload_gguf_nvfp4_dense_parts: part rows exceed total_rows");
+                 "models::upload_gguf_nvfp4_dense_parts: part rows exceed total_rows");
 
     const weights::DensePlanes planes = weights::nvfp4_planes(total_rows, cols);
     const auto dst = planes.bind(heap);
@@ -312,12 +312,12 @@ weights::Dense upload_gguf_nvfp4_dense(const weights::checkpoint::Bundle& bundle
     const int eff_copy = copy_rows > 0 ? copy_rows : rows;
     if (copy_rows <= 0) {
         SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % weights::k_nvfp4_ggml_block_elems) == 0,
-                     "model::upload_gguf_nvfp4_dense: invalid shape or cols not multiple of 64");
+                     "models::upload_gguf_nvfp4_dense: invalid shape or cols not multiple of 64");
         const std::size_t expect = static_cast<std::size_t>(rows) *
                                    static_cast<std::size_t>(cols / weights::k_nvfp4_ggml_block_elems) *
                                    sizeof(weights::BlockNvfp4Ggml);
         SEPPIA_CHECK(tensor.bytes == expect,
-                     "model::upload_gguf_nvfp4_dense: byte size mismatch for " + tensor.name);
+                     "models::upload_gguf_nvfp4_dense: byte size mismatch for " + tensor.name);
     }
     const TensorUploadPart part{&tensor, eff_copy};
     return upload_gguf_nvfp4_dense_parts(bundle, std::span<const TensorUploadPart>(&part, 1), rows,
@@ -330,19 +330,19 @@ void dequant_gguf_nvfp4_rows_to_bf16(const weights::checkpoint::Bundle& bundle,
                                      void* dst_bf16, cuda::Uploader& uploader, Stream stream,
                                      std::vector<std::byte>& raw_scratch) {
     SEPPIA_CHECK(tensor.storage == weights::Storage::nvfp4_ggml,
-                 "model::dequant_gguf_nvfp4_rows_to_bf16: expected nvfp4_ggml storage");
+                 "models::dequant_gguf_nvfp4_rows_to_bf16: expected nvfp4_ggml storage");
     SEPPIA_CHECK(dst_bf16 != nullptr,
-                 "model::dequant_gguf_nvfp4_rows_to_bf16: null destination");
+                 "models::dequant_gguf_nvfp4_rows_to_bf16: null destination");
     SEPPIA_CHECK(first_row >= 0 && rows > 0 && cols > 0 &&
                      (cols % weights::k_nvfp4_ggml_block_elems) == 0,
-                 "model::dequant_gguf_nvfp4_rows_to_bf16: invalid shape or cols not multiple of 64");
+                 "models::dequant_gguf_nvfp4_rows_to_bf16: invalid shape or cols not multiple of 64");
     const std::size_t src_row_bytes =
         static_cast<std::size_t>(cols / weights::k_nvfp4_ggml_block_elems) *
         sizeof(weights::BlockNvfp4Ggml);
     const std::size_t src_off = static_cast<std::size_t>(first_row) * src_row_bytes;
     const std::size_t src_len = static_cast<std::size_t>(rows) * src_row_bytes;
     SEPPIA_CHECK(src_off <= tensor.bytes && src_len <= tensor.bytes - src_off,
-                 "model::dequant_gguf_nvfp4_rows_to_bf16: row slice exceeds tensor bounds for " +
+                 "models::dequant_gguf_nvfp4_rows_to_bf16: row slice exceeds tensor bounds for " +
                      tensor.name);
 
     const std::size_t code_row_bytes = static_cast<std::size_t>(cols / 2);
@@ -352,7 +352,7 @@ void dequant_gguf_nvfp4_rows_to_bf16(const weights::checkpoint::Bundle& bundle,
     const auto code_aligned = checked::align_up(chunk_code_bytes, weights::k_align_bytes);
     const weights::DensePlanes chunk{chunk_code_bytes, chunk_scale_bytes};
     SEPPIA_CHECK(stage_buf.size() >= chunk.reserved_bytes() && stage_buf.data() != nullptr,
-                 "model::dequant_gguf_nvfp4_rows_to_bf16: stage buffer too small");
+                 "models::dequant_gguf_nvfp4_rows_to_bf16: stage buffer too small");
     std::byte* stage_base = stage_buf.data();
 
     const float global_scale = weights::read_gguf_nvfp4_dense_scale(bundle, tensor.name);
@@ -400,10 +400,10 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
     const bool on_host = (moe_pinned != nullptr);
     SEPPIA_CHECK(wg.storage == weights::Storage::nvfp4_ggml &&
                      wu.storage == weights::Storage::nvfp4_ggml,
-                 "model::upload_gguf_nvfp4_separate_gate_up_experts: expected nvfp4_ggml storage");
+                 "models::upload_gguf_nvfp4_separate_gate_up_experts: expected nvfp4_ggml storage");
     SEPPIA_CHECK(num_experts > 0 && inter > 0 && hidden > 0 &&
                      (hidden % weights::k_nvfp4_ggml_block_elems) == 0,
-                 "model::upload_gguf_nvfp4_separate_gate_up_experts: invalid dimensions");
+                 "models::upload_gguf_nvfp4_separate_gate_up_experts: invalid dimensions");
 
     const std::size_t src_exp_bytes =
         static_cast<std::size_t>(inter) *
@@ -411,7 +411,7 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
         sizeof(weights::BlockNvfp4Ggml);
     const std::size_t expected_bytes = static_cast<std::size_t>(num_experts) * src_exp_bytes;
     SEPPIA_CHECK(wg.bytes == expected_bytes && wu.bytes == expected_bytes,
-                 "model::upload_gguf_nvfp4_separate_gate_up_experts: byte size mismatch for " +
+                 "models::upload_gguf_nvfp4_separate_gate_up_experts: byte size mismatch for " +
                      wg.name + " / " + wu.name);
 
     const std::vector<float> gate_factors =
@@ -433,7 +433,7 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
             void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
             if (!pinned || dev == nullptr) {
                 const std::string msg =
-                    "model::upload_gguf_nvfp4_separate_gate_up_experts: failed to pin host RAM "
+                    "models::upload_gguf_nvfp4_separate_gate_up_experts: failed to pin host RAM "
                     "for " +
                     std::string(tag) + ": " + (err.empty() ? "unknown" : err);
                 throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
@@ -458,10 +458,10 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
         alloc_plane(total_scale_bytes, wg.name + "+" + wu.name + ".scales", out.w13_scale, nullptr);
     if (on_host) {
         SEPPIA_CHECK(dst_codes != nullptr && dst_scales != nullptr,
-                     "model::upload_gguf_nvfp4_separate_gate_up_experts: null host plane");
+                     "models::upload_gguf_nvfp4_separate_gate_up_experts: null host plane");
     } else {
         SEPPIA_CHECK(out.w13 != nullptr && out.w13_scale != nullptr,
-                     "model::upload_gguf_nvfp4_separate_gate_up_experts: null device plane");
+                     "models::upload_gguf_nvfp4_separate_gate_up_experts: null device plane");
     }
     auto* dev_codes = static_cast<std::byte*>(const_cast<void*>(out.w13));
     auto* dev_scales = static_cast<std::byte*>(const_cast<void*>(out.w13_scale));
@@ -517,7 +517,7 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
     return out;
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models
 
 namespace seppia::models {
 
@@ -914,7 +914,7 @@ weights::Dense Loader::load_stacked_float(std::span<const StackedPart> parts, in
     }
     host_stage_.flush(uploader_, stream_);
     const auto out =
-        model::quantize_dense_rows(stage_ptr, req, total_rows, cols, planes.bind(heap_), stream_);
+        models::quantize_dense_rows(stage_ptr, req, total_rows, cols, planes.bind(heap_), stream_);
     if (temp_stage) cuda::sync_setup(stream_);
     return out;
 }
@@ -970,7 +970,7 @@ weights::Dense Loader::upload_fp8_to_mxfp8(std::span<const StackedPart> parts, i
     void* bf16 = acquire_stage(quant_stage_, total_elems * sizeof(std::uint16_t),
                                k_quant_stage_cap_bytes, temp_bf16);
     kernels::dense::dequant_rows(staged, bf16, stream_);
-    const auto out = model::quantize_dense_rows(bf16, weights::QuantFormat::mxfp8, total_rows, cols,
+    const auto out = models::quantize_dense_rows(bf16, weights::QuantFormat::mxfp8, total_rows, cols,
                                                 dst, stream_);
     if (temp_bf16 || temp_raw) cuda::sync_setup(stream_);
     return out;
@@ -1117,7 +1117,7 @@ weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols
     const std::string nm(name);
     SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 32) == 0,
                  "models::Loader: LoRA target needs cols % 32 == 0: " + nm);
-    const auto stage = model::projection_fold_stage(bundle_, *lora_stack_, name, rows, cols,
+    const auto stage = models::projection_fold_stage(bundle_, *lora_stack_, name, rows, cols,
                                                     k_lora_fold_scratch_bytes);
     const auto buffers = fold_arena_.bind(stage, stream_);
     const auto elems = weights::matrix_elements(rows, cols);
@@ -1175,7 +1175,7 @@ weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols
                 host_stage_.flush(uploader_, stream_);
             }
         } else if (t.storage == weights::Storage::nvfp4_ggml) {
-            model::dequant_gguf_nvfp4_rows_to_bf16(bundle_, t, 0, rows, cols, buffers.raw, wbf_ptr,
+            models::dequant_gguf_nvfp4_rows_to_bf16(bundle_, t, 0, rows, cols, buffers.raw, wbf_ptr,
                                                    uploader_, stream_, nvfp4_raw_);
         } else {
             const auto fmt = weights::storage_to_quant_format(t.storage);
@@ -1224,7 +1224,7 @@ weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols
                                                       ensure_exl3_bad_cnt(), stream_);
         out = weights::Dense{d, d + elems, nullptr, nullptr, rows, cols, 0, fmt};
     } else if (planes.scale_bytes > 0) {
-        out = model::quantize_dense_rows(wbf_ptr, fmt, rows, cols, dst, stream_);
+        out = models::quantize_dense_rows(wbf_ptr, fmt, rows, cols, dst, stream_);
     } else {
         CUDA_CHECK(cudaMemcpyAsync(dst.data, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
         out = weights::Dense{dst.data, nullptr, nullptr, nullptr, rows, cols, 0,
@@ -1534,11 +1534,11 @@ void Loader::load_mixed_separate_gate_up(const weights::checkpoint::TensorInfo& 
 
 weights::Dense Loader::upload_s8tc(std::span<const weights::QuantizedProjection::Part> parts,
                                    const weights::QuantizedProjection& layout) {
-    std::vector<model::TensorUploadPart> up_parts;
+    std::vector<models::TensorUploadPart> up_parts;
     up_parts.reserve(parts.size());
-    for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+    for (const auto& [tp, rp] : parts) up_parts.push_back(models::TensorUploadPart{tp, rp});
     void* dst = layout.planes.bind(heap_).data;
-    model::upload_repack_s8tc_chunked(up_parts, layout.rows, layout.cols, layout.format, dst,
+    models::upload_repack_s8tc_chunked(up_parts, layout.rows, layout.cols, layout.format, dst,
                                       uploader_, stream_);
     weights::Dense out{dst, nullptr, nullptr, nullptr, layout.rows, layout.cols, 0, layout.format};
     out.layout = weights::DenseLayout::s8tc_16x32;
@@ -1549,11 +1549,11 @@ weights::Dense Loader::upload_q8_split(std::span<const weights::QuantizedProject
                                        const weights::QuantizedProjection& layout) {
     const std::size_t elems =
         static_cast<std::size_t>(layout.rows) * static_cast<std::size_t>(layout.cols);
-    std::vector<model::TensorUploadPart> up_parts;
+    std::vector<models::TensorUploadPart> up_parts;
     up_parts.reserve(parts.size());
-    for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+    for (const auto& [tp, rp] : parts) up_parts.push_back(models::TensorUploadPart{tp, rp});
     auto* dst = static_cast<std::byte*>(layout.planes.bind(heap_).data);
-    model::upload_split_q8_0_chunked(up_parts, layout.rows, layout.cols, dst, dst + elems,
+    models::upload_split_q8_0_chunked(up_parts, layout.rows, layout.cols, dst, dst + elems,
                                      uploader_, stream_);
     return weights::Dense{dst,         dst + elems, nullptr, nullptr,
                           layout.rows, layout.cols, 0,       weights::QuantFormat::q8_0};
@@ -1594,7 +1594,7 @@ weights::Dense Loader::upload_fp8_repack(std::span<const weights::QuantizedProje
                              layout.rows, layout.cols, 0,       weights::QuantFormat::q8_0};
     }
     kernels::dense::dequant_rows(src, bf16_ptr, stream_);
-    const auto out = model::quantize_dense_rows(bf16_ptr, weights::QuantFormat::fp8, layout.rows,
+    const auto out = models::quantize_dense_rows(bf16_ptr, weights::QuantFormat::fp8, layout.rows,
                                                 layout.cols, layout.planes.bind(heap_), stream_);
     if (temp_raw || temp_bf16) cuda::sync_setup(stream_);
     return out;
@@ -1643,7 +1643,7 @@ weights::Dense Loader::load_dense(std::string_view name, int rows, int cols,
 
     const weights::checkpoint::TensorInfo& t = bundle_.require(name);
     if (t.storage == weights::Storage::nvfp4_ggml) {
-        return stamp_act(model::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_,
+        return stamp_act(models::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_,
                                                         stream_, nvfp4_raw_));
     }
     if (!weights::is_float_storage(t.storage)) {
@@ -1704,10 +1704,10 @@ weights::Dense Loader::load_dense_stacked(std::span<const StackedPart> parts, in
         qparts.emplace_back(ti, p.rows);
     }
     if (all_gguf_nvfp4) {
-        std::vector<model::TensorUploadPart> up_parts;
+        std::vector<models::TensorUploadPart> up_parts;
         up_parts.reserve(parts.size());
-        for (const auto& [tp, rp] : qparts) up_parts.push_back(model::TensorUploadPart{tp, rp});
-        return stamp_act(model::upload_gguf_nvfp4_dense_parts(
+        for (const auto& [tp, rp] : qparts) up_parts.push_back(models::TensorUploadPart{tp, rp});
+        return stamp_act(models::upload_gguf_nvfp4_dense_parts(
             bundle_, up_parts, total_rows, cols, heap_, uploader_, stream_, nvfp4_raw_));
     }
 
@@ -1779,7 +1779,7 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
                               const float*& out_fac, weights::QuantFormat& out_fmt,
                               const void** host_ptr) {
         if (t.storage == weights::Storage::nvfp4_ggml) {
-            const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
+            const void* raw_ptr = models::read_cold_tensor(t, nvfp4_raw_, uploader_);
             std::vector<std::uint8_t> codes(static_cast<std::size_t>(spec.num_experts) *
                                             static_cast<std::size_t>(rows_per_exp) *
                                             static_cast<std::size_t>(cols / 2));
@@ -1803,7 +1803,7 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
                 out_sc = ms.device_ptr();
                 if (host_ptr != nullptr) *host_ptr = mc.data();
             } else {
-                model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
+                models::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
                                    uploader_, stream_, out_w, out_sc);
             }
             const std::vector<float> factors =
@@ -2114,8 +2114,8 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
         const weights::checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
         if (wg.storage == weights::Storage::nvfp4_ggml &&
             wu.storage == weights::Storage::nvfp4_ggml) {
-            const model::GgufNvfp4SeparateGateUpOut res =
-                model::upload_gguf_nvfp4_separate_gate_up_experts(
+            const models::GgufNvfp4SeparateGateUpOut res =
+                models::upload_gguf_nvfp4_separate_gate_up_experts(
                     bundle_, wg, wu, spec.num_experts, spec.inter, spec.hidden, heap_,
                     spec.moe_pinned, uploader_, stream_, spec.out_w13_host);
             ex.w13 = res.w13;
@@ -2181,13 +2181,13 @@ kernels::moe::ExpertLora Loader::load_experts_lora(int layer_idx, int moe_inter,
         ++lora_tensors_;
         lora_bytes_ += bytes;
     };
-    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_gate_exps.weight", moe_inter, out.w1,
+    models::load_expert_lora_proj(*lora_stack_, gp + "ffn_gate_exps.weight", moe_inter, out.w1,
                                  out.n_w1, alloc_dev, stream_, &uploader_, on_applied,
                                  "models::Loader");
-    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_up_exps.weight", moe_inter, out.w3,
+    models::load_expert_lora_proj(*lora_stack_, gp + "ffn_up_exps.weight", moe_inter, out.w3,
                                  out.n_w3, alloc_dev, stream_, &uploader_, on_applied,
                                  "models::Loader");
-    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_down_exps.weight", hidden, out.w2,
+    models::load_expert_lora_proj(*lora_stack_, gp + "ffn_down_exps.weight", hidden, out.w2,
                                  out.n_w2, alloc_dev, stream_, &uploader_, on_applied,
                                  "models::Loader");
     return out;

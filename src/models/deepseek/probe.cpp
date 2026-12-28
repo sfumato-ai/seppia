@@ -1,5 +1,4 @@
 #include "models/deepseek/probe.h"
-#include "models/deepseek/vision_layout.h"
 
 #include "core/check.h"
 #include "weights/io/checkpoint.h"
@@ -8,7 +7,7 @@
 #include "core/json.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/deepseek/expert_layout.h"
@@ -172,7 +171,7 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
         s.vision.merge_size = json_int(*vcfg, "spatial_merge_size", s.vision.merge_size);
         s.vision.rms_norm_eps = json_float(*vcfg, "rms_norm_eps", s.vision.rms_norm_eps);
         s.vision.rope_theta = json_float(*vcfg, "rope_theta", s.vision.rope_theta);
-        s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
+        s.vision.grid.tile_px = vision::area(s.vision.patch_size, s.vision.merge_size);
     }
     validate_schedule(s, num_layers);
 }
@@ -238,7 +237,7 @@ void parse_schedule_gguf(const weights::gguf::File& file, std::string_view pfx, 
     s.vision.rms_norm_eps =
         gguf_float(file, "clip.vision.", "attention.layer_norm_epsilon", s.vision.rms_norm_eps);
     s.vision.rope_theta = gguf_float(file, "clip.", "rope.freq_base", s.vision.rope_theta);
-    s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
+    s.vision.grid.tile_px = vision::area(s.vision.patch_size, s.vision.merge_size);
     validate_schedule(s, num_layers);
 }
 
@@ -598,7 +597,7 @@ constexpr TensorNamingSchema k_deepseek_schema{
 };
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
     if (path.empty()) return draft::Kind::none;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
@@ -674,20 +673,20 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         t * (idx_heads * sizeof(float) + sizeof(int32_t) + sizeof(int64_t));
     const std::size_t lin_qb_peak =
         q_heads * head_dim * q_lora * w_deq_elem_bytes + q_heads * head_dim * sizeof(float) +
-        t * q_lora * sizeof(uint16_t) + kernels::blas::k_default_workspace_bytes;
+        t * q_lora * sizeof(uint16_t) + seppia::kernels::blas::k_default_workspace_bytes;
     const std::size_t group_in = (q_heads * head_dim) / std::max<std::size_t>(1u, o_groups);
     const std::size_t wo_a_peak =
         t * (group_in + o_lora) * sizeof(uint16_t) + o_lora * group_in * w_deq_elem_bytes +
-        o_lora * sizeof(float) + kernels::blas::k_default_workspace_bytes;
+        o_lora * sizeof(float) + seppia::kernels::blas::k_default_workspace_bytes;
     const std::size_t attn_branch =
         vram::sat_add(attn_tensors, vram::sat_add(score_scratch, std::max(lin_qb_peak, wo_a_peak)));
 
     const std::size_t side_mlp_peak =
         t * (hidden + 2u * shared_inter) * sizeof(uint16_t) +
-        shared_inter * hidden * w_deq_elem_bytes + kernels::blas::k_default_workspace_bytes;
+        shared_inter * hidden * w_deq_elem_bytes + seppia::kernels::blas::k_default_workspace_bytes;
     const std::size_t moe_peak =
         t * experts * sizeof(float) + t * top_k * (inter + hidden) * sizeof(uint16_t) +
-        t * top_k * 24u + experts * 32u + kernels::blas::k_default_workspace_bytes;
+        t * top_k * 24u + experts * 32u + seppia::kernels::blas::k_default_workspace_bytes;
     const std::size_t moe_branch = vram::sat_add(side_mlp_peak, moe_peak);
 
     out.scratch_bytes = vram::sat_add(frame_bytes, std::max(attn_branch, moe_branch));
@@ -700,7 +699,7 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         engram_row_bytes;
     out.prefill_io_bytes =
         t * (sizeof(int32_t) + std::size_t{1} + 4u * hidden * sizeof(uint16_t));
-    out.q8_workspace_bytes = 2u * kernels::dense::q8_workspace_bytes();
+    out.q8_workspace_bytes = 2u * seppia::kernels::dense::q8_workspace_bytes();
     out.state_misc_bytes =
         static_cast<std::size_t>(std::max(1, cfg.num_layers)) * 8192u +
         std::size_t{8} * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +
@@ -937,16 +936,16 @@ kv::Format validate_runtime_contract(kv::Format kv_fmt, const weights::edit::Pla
     return kv_fmt;
 }
 
-static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
-                                        const FootprintProbeInput& in) {
-    if (!vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
-                                          "vision_tower.patch_embed.weight", "v.patch_embd.weight"})) {
+static vision::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
+                                   const FootprintProbeInput& in) {
+    if (!vision::find_first(bundle, {"vision_model.patch_embed.proj.weight",
+                                     "vision_tower.patch_embed.weight", "v.patch_embd.weight"})) {
         return {};
     }
-    if (!vision_host::has_projection(bundle, {"aligner.fc2.weight", "mm.2.weight"},
-                                     in.config.hidden, in.config.hidden)) return {};
+    if (!vision::has_projection(bundle, {"aligner.fc2.weight", "mm.2.weight"},
+                                in.config.hidden, in.config.hidden)) return {};
     const auto schedule = Schedule::from_model_path(in.model_path, in.config);
-    return plan_vision_weights(schedule.vision, in.config.hidden).footprint();
+    return plan_vision_weights(schedule.vision, in.config.hidden).tower.footprint();
 }
 
 const Family& family() noexcept {

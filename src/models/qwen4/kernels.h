@@ -5,7 +5,11 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "weights/host_table.h"
-#include "models/common/hybrid.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/control/spec.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/norm/norm.h"
+#include "kernels/rope/rope.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
@@ -18,38 +22,37 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::qwen4::kernels_q4 {
+namespace seppia::models::qwen4::kernels {
 
-using hybrid_ops::apply_imrope_neox_bf16;
-using hybrid_ops::apply_solo_step_args;
-using hybrid_ops::compact_batch_rows_u16;
-using hybrid_ops::compact_rows_u16;
-using hybrid_ops::copy_strided_bf16;
-using hybrid_ops::gdn_compute_gates_strided;
-using hybrid_ops::grouped_rms_norm_bf16;
-using hybrid_ops::hc_post_combine;
-using hybrid_ops::hc_post_combine_moe_slots;
-using hybrid_ops::mask_inactive_router_rows;
-using hybrid_ops::mtp_concat_eh_bf16;
-using hybrid_ops::mtp_gather_slot_hc;
-using hybrid_ops::mtp_gather_step_tokens;
-using hybrid_ops::mtp_sample_batch_step_tokens;
-using hybrid_ops::mtp_scatter_draft_step_tokens;
-using hybrid_ops::patch_batch_draft_tokens;
-using hybrid_ops::patch_batch_tree_specs;
-using hybrid_ops::q_extract_rmsnorm;
-using hybrid_ops::qsa_qkv_prep_bf16;
-using hybrid_ops::qsa_qkv_prep_slots_bf16;
-using hybrid_ops::QsaDirectKvStore;
-using hybrid_ops::scale_bf16_unpad;
-using hybrid_ops::select_last_row_bf16;
-using hybrid_ops::select_row_bf16;
-using hybrid_ops::SoloStepArgs;
-using hybrid_ops::SoloStepOut;
-using hybrid_ops::split_cols_bf16;
-using hybrid_ops::split_qkv_bf16;
-using hybrid_ops::verify_accept_tree_topk_dev;
-using hybrid_ops::zero_inactive_rows_bf16;
+using seppia::kernels::attn::qsa_qkv_prep_bf16;
+using seppia::kernels::attn::qsa_qkv_prep_slots_bf16;
+using seppia::kernels::attn::QsaDirectKvStore;
+using seppia::kernels::control::apply_solo_step_args;
+using seppia::kernels::control::compact_batch_rows_u16;
+using seppia::kernels::control::compact_rows_u16;
+using seppia::kernels::control::mask_inactive_router_rows;
+using seppia::kernels::control::mtp_concat_eh_bf16;
+using seppia::kernels::control::mtp_gather_slot_hc;
+using seppia::kernels::control::mtp_gather_step_tokens;
+using seppia::kernels::control::mtp_sample_batch_step_tokens;
+using seppia::kernels::control::mtp_scatter_draft_step_tokens;
+using seppia::kernels::control::patch_batch_draft_tokens;
+using seppia::kernels::control::patch_batch_tree_specs;
+using seppia::kernels::control::SoloStepArgs;
+using seppia::kernels::control::SoloStepOut;
+using seppia::kernels::control::verify_accept_tree_topk_dev;
+using seppia::kernels::gdn::compute_gates_strided;
+using seppia::kernels::norm::copy_strided_bf16;
+using seppia::kernels::norm::grouped_rms_norm_bf16;
+using seppia::kernels::norm::hc_post_combine;
+using seppia::kernels::norm::hc_post_combine_moe_slots;
+using seppia::kernels::norm::q_extract_rmsnorm;
+using seppia::kernels::norm::select_last_row_bf16;
+using seppia::kernels::norm::select_row_bf16;
+using seppia::kernels::norm::split_cols_bf16;
+using seppia::kernels::norm::split_qkv_bf16;
+using seppia::kernels::norm::zero_inactive_rows_bf16;
+using seppia::kernels::rope::apply_imrope_neox_bf16;
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream);
@@ -86,10 +89,10 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
                                           const float* state_in, __nv_bfloat16* hc_state,
                                           __nv_bfloat16* conv_in_stash, int tokens, int channels,
                                           int conv_k, int dilation,
-                                          const kernels::TreeSpec* tree_spec, cudaStream_t stream);
+                                          const seppia::kernels::TreeSpec* tree_spec, cudaStream_t stream);
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
-                               const kernels::TreeCommit* commit_dev, int linear_count,
+                               const seppia::kernels::TreeCommit* commit_dev, int linear_count,
                                cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 struct PleDeviceParams {
@@ -106,7 +109,6 @@ struct PleDeviceParams {
     float fp8_scale = 1.0f;
 };
 static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
-static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
 using PleUvaView = weights::HostTableUvaView;
 
@@ -130,31 +132,31 @@ void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_b
                                        const float* conv_w, const float* state_base,
                                        int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
                                        __nv_bfloat16* conv_in_stash,
-                                       const kernels::SlotInput* slots_dev, int bucket_slots,
+                                       const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
                                        int channels, int conv_k, int dilation, cudaStream_t stream,
-                                       const kernels::TreeSpec* slot_trees_dev = nullptr);
+                                       const seppia::kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
                                      int64_t state_slot_stride_elems, int channels,
-                                     const kernels::SlotInput* slots_dev,
+                                     const seppia::kernels::SlotInput* slots_dev,
                                      const int32_t* slot_accepted_dev, int bucket_slots,
                                      cudaStream_t stream,
-                                     const kernels::SlotTreeCommit* slot_commits_dev = nullptr);
+                                     const seppia::kernels::SlotTreeCommit* slot_commits_dev = nullptr);
 
 void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& table,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
-                                  const kernels::SlotInput* slots_dev, int bucket_slots,
+                                  const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
                                   int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream,
-                                  const kernels::TreeSpec* slot_trees_dev = nullptr);
+                                  const seppia::kernels::TreeSpec* slot_trees_dev = nullptr);
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                             const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                             const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                              int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
                              cudaStream_t stream,
-                             const kernels::TreeSpec* slot_trees_dev = nullptr);
+                             const seppia::kernels::TreeSpec* slot_trees_dev = nullptr);
 
 inline constexpr int k_hc_norm_down_max_tokens = 16;
 
@@ -168,7 +170,6 @@ struct HcWriteSpec {
     const float* cvec_dir = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<HcWriteSpec>);
-static_assert(!std::is_polymorphic_v<HcWriteSpec>);
 
 bool supports_hc_norm_down_fp8(int tokens, int hidden, int hc_lowrank, const weights::Dense& down,
                                const weights::Dense* inject) noexcept;
@@ -177,18 +178,18 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
                       const float* hc_norm, const weights::Dense& down,
                       const weights::Dense* inject, float eps, __nv_bfloat16* xn_out,
                       __nv_bfloat16* lo_out, float* inject_out,
-                      const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                      const seppia::kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
                       const gpu::Paths& paths, cudaStream_t stream,
                       weights::Q8WorkspaceView q8_ws = {});
 
 void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int tokens,
                 const weights::Dense& w_up, __nv_bfloat16* mixed_out,
-                const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                const seppia::kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
                 const gpu::Paths& paths, cudaStream_t stream, uint16_t* taps = nullptr,
                 int num_taps = 0, int tap_slot = -1);
 
 void hc_write_fp8(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense& w_proj,
-                  const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
+                  const HcWriteSpec& spec, const seppia::kernels::dense::Fp8A16Workspace& ws,
                   const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream);
 
 enum class HcPrefillQuant : uint8_t {
@@ -222,7 +223,6 @@ struct HcReadPrefillArgs {
     HcPrefillQuant quant_mode = HcPrefillQuant::none;
 };
 static_assert(std::is_trivially_copyable_v<HcReadPrefillArgs>);
-static_assert(!std::is_polymorphic_v<HcReadPrefillArgs>);
 
 bool supports_hc_read_prefill(int hidden, int hc_count) noexcept;
 
@@ -243,4 +243,4 @@ void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::D
                            int hc_lowrank, cudaStream_t stream, uint16_t* taps = nullptr,
                            int num_taps = 0, int tap_slot = -1);
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}  // namespace seppia::models::qwen4::kernels

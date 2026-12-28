@@ -1,18 +1,16 @@
 #include "models/nemochonk/probe.h"
-#include "models/nemochonk/vision_layout.h"
 
 #include "core/checked.h"
 #include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "kernels/dense/dense.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "weights/exl3.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/common/spec/window.h"
-#include "models/common/vision/probe.h"
-#include "models/nemochonk/load_host.h"
+#include "spec/window.h"
+#include "vision/probe.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/prompt.h"
 
@@ -359,9 +357,9 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             .supported_kv_mask = k_supported_kv_mask,
             .prefer_default_kv = true,
             .full_layers = static_cast<int>(dsa_layers),
-            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .page_tokens = seppia::kernels::attn::k_kv_page_tokens,
             .extra_kv_bytes_per_page =
-                single_layer_kv_bytes(kv::Format::bf16, kernels::attn::k_kv_page_tokens, cfg).pool,
+                single_layer_kv_bytes(kv::Format::bf16, seppia::kernels::attn::k_kv_page_tokens, cfg).pool,
             .base_slot_state_bytes = gdp_bytes,
             .family_checkpoint_bytes = gdp_bytes,
             .family_has_checkpoints = true,
@@ -375,19 +373,19 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     if (has_mtp) {
-        const int page_toks = kernels::attn::k_kv_page_tokens;
+        const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
         const KvLayerBytes mtp_page = single_layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
         const std::size_t mtp_page_bytes = mtp_page.k + mtp_page.v + mtp_page.aux + mtp_page.pool;
         const std::size_t pending_h_bytes =
             static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
-        const MtpFootprintPlan mtp_plan = plan_mtp_footprint(MtpFootprintSpec{
+        const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
             .fitted_ctx_tokens = std::max(64, cfg.max_position_embeddings),
             .min_ctx_tokens = 64,
             .page_tokens = page_toks,
             .bytes_per_page = mtp_page_bytes,
             .fixed_extra_slot_bytes = pending_h_bytes,
             .page_table_entry_bytes = sizeof(int32_t),
-            .requested_slots = k_mtp_max_neural_slots,
+            .requested_slots = spec::k_mtp_max_neural_slots,
             .usable_vram_bytes = in.facts.vram_bytes / 4u,
             .total_vram_bytes = in.facts.vram_bytes,
         });
@@ -395,7 +393,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
     }
     fp.decode_scratch_bytes =
-        vram::sat_add(fp.decode_scratch_bytes, kernels::dense::q8_workspace_bytes());
+        vram::sat_add(fp.decode_scratch_bytes, seppia::kernels::dense::q8_workspace_bytes());
     const std::size_t prefill_taps_bytes =
         (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
@@ -936,24 +934,24 @@ bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
 namespace {
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
     return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
 }
 
 }  // namespace
 
-static vision_host::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
+static vision::Layout probe_vision(const weights::checkpoint::Bundle& bundle,
                                         const FootprintProbeInput& in) {
-    if (!vision_host::find_first(bundle, {"vision_encoder.patch_conv.weight",
+    if (!vision::find_first(bundle, {"vision_encoder.patch_conv.weight",
                                           "mm_embeddings.vision_encoder.patch_conv.weight",
                                           "v.patch_embd.weight"})) return {};
-    if (!vision_host::has_projection(bundle, {"vision_language_adapter.w_out.weight",
+    if (!vision::has_projection(bundle, {"vision_language_adapter.w_out.weight",
                                               "vision_language_projection.2.weight", "mm.2.weight"},
                                      in.config.hidden, in.config.hidden)) return {};
     auto arch = load_arch_config(in.model_path);
     if (!arch.has_vision) return {};
     if (const auto* gf = bundle.gguf()) parse_vision_gguf_metadata(*gf, arch.vision);
-    return plan_vision_weights(arch.vision, in.config.hidden).footprint();
+    return plan_vision_weights(arch.vision, in.config.hidden).tower.footprint();
 }
 
 const Family& family() noexcept {

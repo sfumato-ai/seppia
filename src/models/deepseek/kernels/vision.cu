@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::deepseek::vk {
+namespace seppia::models::deepseek::kernels {
 namespace {
 
 __global__ void __launch_bounds__(256)
@@ -74,7 +74,7 @@ vit_attention_bf16_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat
         const __nv_bfloat16* vh = v + static_cast<std::size_t>(j) * qkv_stride +
                                   static_cast<std::size_t>(h) * head_dim;
         float partial = active ? (qv * __bfloat162float(kh[d])) : 0.0f;
-        partial = kernels::warp_reduce_sum(partial);
+        partial = seppia::kernels::warp_reduce_sum(partial);
         if (lane == 0) s_dot[warp] = partial;
         __syncthreads();
         const float s = (s_dot[0] + s_dot[1]) * scale;
@@ -180,7 +180,7 @@ void patchify_rgb_gray_pad(const uint8_t* rgb_dev, int src_h, int src_w, int pat
                            int grid_h, int grid_w, void* patches_bf16, int32_t* hpos_out,
                            int32_t* wpos_out, Stream stream) {
     const int n_patches = grid_h * grid_w;
-    SEPPIA_CHECK(n_patches > 0 && patch_size > 0, "deepseek::vk::patchify: invalid grid");
+    SEPPIA_CHECK(n_patches > 0 && patch_size > 0, "deepseek::kernels::patchify: invalid grid");
     patchify_rgb_gray_pad_kernel<<<static_cast<unsigned>(n_patches), 256, 0, stream>>>(
         rgb_dev, src_h, src_w, patch_size, grid_h, grid_w, static_cast<__nv_bfloat16*>(patches_bf16),
         hpos_out, wpos_out);
@@ -190,7 +190,7 @@ void patchify_rgb_gray_pad(const uint8_t* rgb_dev, int src_h, int src_w, int pat
 void vit_attention_bf16(const void* q_bf16, const void* k_bf16, const void* v_bf16, int tokens,
                         int heads, int head_dim, void* out_bf16, Stream stream) {
     SEPPIA_CHECK(tokens > 0 && heads > 0 && head_dim == 64,
-                 "deepseek::vk::vit_attention: invalid shape");
+                 "deepseek::kernels::vit_attention: invalid shape");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
     vit_attention_bf16_kernel<<<grid, 64, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q_bf16), static_cast<const __nv_bfloat16*>(k_bf16),
@@ -201,7 +201,7 @@ void vit_attention_bf16(const void* q_bf16, const void* k_bf16, const void* v_bf
 
 void vit_swiglu_bf16(const void* gate_up_bf16, int tokens, int inter, void* out_bf16,
                      Stream stream) {
-    SEPPIA_CHECK(tokens > 0 && inter > 0, "deepseek::vk::vit_swiglu: invalid shape");
+    SEPPIA_CHECK(tokens > 0 && inter > 0, "deepseek::kernels::vit_swiglu: invalid shape");
     vit_swiglu_bf16_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(gate_up_bf16), tokens, inter,
         static_cast<__nv_bfloat16*>(out_bf16));
@@ -211,7 +211,7 @@ void vit_swiglu_bf16(const void* gate_up_bf16, int tokens, int inter, void* out_
 void vit_spatial_merge_3x3(const void* in_bf16, int grid_h, int grid_w, int hidden,
                            void* out_bf16, Stream stream) {
     SEPPIA_CHECK(grid_h > 0 && grid_w > 0 && hidden > 0,
-                 "deepseek::vk::vit_spatial_merge_3x3: invalid shape");
+                 "deepseek::kernels::vit_spatial_merge_3x3: invalid shape");
     const int llm_h = (grid_h + 2) / 3;
     const int llm_w = (grid_w + 2) / 3;
     vit_spatial_merge_3x3_kernel<<<static_cast<unsigned>(llm_h * llm_w), 256, 0, stream>>>(
@@ -239,4 +239,4 @@ void vit_pack_image_tokens(const void* merged_bf16, int llm_h, int llm_w, int ll
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::deepseek::vk
+}  // namespace seppia::models::deepseek::kernels

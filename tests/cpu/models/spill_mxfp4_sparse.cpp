@@ -2,8 +2,8 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/footprint.h"
-#include "models/common/spill/host.h"
-#include "models/nemochonk/load_host.h"
+#include "models/common/spill/cpu.h"
+#include "models/nemochonk/names.h"
 #include "test_support.h"
 
 #include <algorithm>

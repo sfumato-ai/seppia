@@ -1,5 +1,9 @@
 #include "weights/host_table_uva.h"
 
+#include "cuda/check.h"
+#include "cuda/device.h"
+#include "cuda/stream.h"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -71,6 +75,26 @@ std::optional<HostTableUvaSlices> HostTableUvaSlices::try_create(
     out.view_ = view;
     out.plan_ = plan;
     return out;
+}
+
+void cuda_host_table_stage(const HostTablePrefetchJob& job, bool after_gather) {
+    if (job.device_id < 0) return;
+    cuda::DeviceGuard guard(job.device_id);
+    if (!after_gather) {
+        if (job.wait_host_done != nullptr && !job.wait_host_done->is_ready()) {
+            cuda::sync_stage(*job.wait_host_done);
+        }
+        return;
+    }
+    if (job.copy_stream == nullptr || job.dev_dst == nullptr || job.host_dst == nullptr ||
+        job.copy_bytes == 0) {
+        return;
+    }
+    if (job.wait_dev_consumed != nullptr) job.wait_dev_consumed->wait(job.copy_stream);
+    CUDA_CHECK(cudaMemcpyAsync(job.dev_dst, job.host_dst, job.copy_bytes, cudaMemcpyHostToDevice,
+                               job.copy_stream));
+    if (job.record_ready != nullptr) job.record_ready->record(job.copy_stream);
+    if (job.record_host_done != nullptr) job.record_host_done->record(job.copy_stream);
 }
 
 }  // namespace seppia::weights

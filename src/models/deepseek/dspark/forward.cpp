@@ -10,7 +10,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
-#include "models/common/spec/suffix_hybrid.h"
+#include "spec/suffix_hybrid.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -32,8 +32,8 @@
 namespace seppia::models::deepseek {
 namespace {
 
-kernels::attn::mla::RopeSpec dspark_rope_spec() noexcept {
-    return kernels::attn::mla::RopeSpec{
+seppia::kernels::attn::mla::RopeSpec dspark_rope_spec() noexcept {
+    return seppia::kernels::attn::mla::RopeSpec{
         .theta = k_rope_theta_local,
         .rotary_dim = k_rope_dim,
         .scale = 1.0f,
@@ -47,7 +47,7 @@ kernels::attn::mla::RopeSpec dspark_rope_spec() noexcept {
 
 }  // namespace
 
-void DeepSeekDSpark::upload_step_meta(const DSparkStepMeta& meta, Stream stream) {
+void Dspark::upload_step_meta(const DSparkStepMeta& meta, Stream stream) {
     if (mapped_meta_) {
         if (meta_inflight_) {
             cuda::sync_setup(stream);
@@ -83,7 +83,7 @@ void DeepSeekDSpark::upload_step_meta(const DSparkStepMeta& meta, Stream stream)
     }
 }
 
-draft::Proposal DeepSeekDSpark::proposal_buffers() const noexcept {
+draft::Proposal Dspark::proposal_buffers() const noexcept {
     return draft::Proposal{
         .mode = draft::Mode::distribution,
         .tokens_dev = static_cast<const int32_t*>(prop_tokens_dev_.data()),
@@ -101,7 +101,7 @@ draft::Proposal DeepSeekDSpark::proposal_buffers() const noexcept {
     };
 }
 
-void DeepSeekDSpark::reset(Stream stream) {
+void Dspark::reset(Stream stream) {
     ctx_tokens_.clear();
     staged_base_pos_ = 0;
     staged_rows_ = 0;
@@ -122,7 +122,7 @@ void DeepSeekDSpark::reset(Stream stream) {
     CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));
 }
 
-void DeepSeekDSpark::clear_caches() {
+void Dspark::clear_caches() {
     if (commit_ev_recorded_ && commit_done_ev_) {
         cuda::sync_stage(commit_done_ev_);
         commit_ev_recorded_ = false;
@@ -132,7 +132,7 @@ void DeepSeekDSpark::clear_caches() {
     cuda::trim_device_mem_pools(main_stream_);
 }
 
-void DeepSeekDSpark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos,
+void Dspark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos,
                                 Stream stream) {
     if (n_rows <= 0 || taps_bf16_dev == nullptr) return;
     Stream st = side_stream_.get() != nullptr ? side_stream_.get() : stream;
@@ -145,7 +145,7 @@ void DeepSeekDSpark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, 
     }
     const int row_elems = weights_->hidden * 3;
     const int start_slot = base_pos % k_dspark_tap_ring_rows;
-    dk::copy_tap_rows_to_ring(taps_bf16_dev, static_cast<__nv_bfloat16*>(tap_ring_dev_.data()),
+    kernels::copy_tap_rows_to_ring(taps_bf16_dev, static_cast<__nv_bfloat16*>(tap_ring_dev_.data()),
                               start_slot, n_rows, row_elems, k_dspark_tap_ring_rows, st);
     if (st != stream) {
         join_ev_.record(st);
@@ -155,12 +155,12 @@ void DeepSeekDSpark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, 
     staged_rows_ = n_rows;
 }
 
-void DeepSeekDSpark::commit_taps(int pos0, int n_acc, Stream stream) {
+void Dspark::commit_taps(int pos0, int n_acc, Stream stream) {
     if (n_acc <= 0) return;
     const int last_pos = pos0 + n_acc - 1;
     const int slot = last_pos % k_dspark_tap_ring_rows;
     const int row_elems = weights_->hidden * 3;
-    dk::copy_ring_to_linear(static_cast<const __nv_bfloat16*>(tap_ring_dev_.data()),
+    kernels::copy_ring_to_linear(static_cast<const __nv_bfloat16*>(tap_ring_dev_.data()),
                             static_cast<__nv_bfloat16*>(tap_committed_dev_.data()), slot, 1,
                             row_elems, k_dspark_tap_ring_rows, stream);
     commit_done_ev_.record(stream);
@@ -168,7 +168,7 @@ void DeepSeekDSpark::commit_taps(int pos0, int n_acc, Stream stream) {
     committed_pos_ = pos0 + n_acc;
 }
 
-void DeepSeekDSpark::forget_from(int pos) noexcept {
+void Dspark::forget_from(int pos) noexcept {
     if (pos < 0) pos = 0;
     if (pos < committed_pos_) committed_pos_ = pos;
     if (pos < staged_base_pos_ + staged_rows_) {
@@ -179,7 +179,7 @@ void DeepSeekDSpark::forget_from(int pos) noexcept {
     }
 }
 
-void DeepSeekDSpark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                                  int start_token_pos, Stream stream) {
     if (start_token_pos == 0) ctx_tokens_.clear();
     ctx_tokens_.insert(ctx_tokens_.end(), tokens.begin(), tokens.end());
@@ -194,7 +194,7 @@ void DeepSeekDSpark::note_prompt(std::span<const int32_t> tokens, const uint16_t
     }
 }
 
-void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor_tap_bf16,
+void Dspark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor_tap_bf16,
                                     Stream stream) {
     nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream, {},
                               {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
@@ -207,7 +207,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
 
     auto block_toks = c.alloc<int32_t>(blk, 1);
-    dk::fill_block_tokens(&meta_ptr->anchor_token, weights_->noise_token_id, blk, block_toks.data,
+    kernels::fill_block_tokens(&meta_ptr->anchor_token, weights_->noise_token_id, blk, block_toks.data,
                           stream);
 
     auto emb = c.alloc<__nv_bfloat16>(blk, hidden);
@@ -227,10 +227,10 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         nn::Tensor<const __nv_bfloat16> tap_in{anchor_tap_bf16, 1, hidden * 3};
         mp.forward(c, tap_in, main_h);
         if (weights_->main_norm != nullptr) {
-            kernels::norm::rms_norm(main_h.data, weights_->main_norm, 1, hidden, weights_->rms_eps,
+            seppia::kernels::norm::rms_norm(main_h.data, weights_->main_norm, 1, hidden, weights_->rms_eps,
                                     main_h.data, stream);
         }
-        dk::add_main_hidden_bf16(emb.data, main_h.data, hidden, stream);
+        kernels::add_main_hidden_bf16(emb.data, main_h.data, hidden, stream);
     }
 
     auto x_a = c.alloc<__nv_bfloat16>(blk * hc_count, hidden);
@@ -243,10 +243,10 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
     auto norm_in = c.alloc<__nv_bfloat16>(blk, hidden);
     auto sub_out = c.alloc<__nv_bfloat16>(blk, hidden);
 
-    ek::repeat_streams_bf16(emb.data, x_a.data, blk, hidden, hc_count, stream);
-    ek::init_pre_mix_f32(pre_a.data, blk, hc_count, stream);
+    kernels::repeat_streams_bf16(emb.data, x_a.data, blk, hidden, hc_count, stream);
+    kernels::init_pre_mix_f32(pre_a.data, blk, hc_count, stream);
 
-    const kernels::norm::mhc::Params mhc_params{
+    const seppia::kernels::norm::mhc::Params mhc_params{
         .hidden = hidden,
         .hc_count = hc_count,
         .sinkhorn_iters = k_hc_sinkhorn_iters,
@@ -260,12 +260,12 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         const int live_rows = is_last ? std::min(blk, n_out) : blk;
         const int row_off = is_last && blk > n_out ? 1 : 0;
 
-        kernels::norm::mhc::compute_mixes(x_a.data, blk, lw.hc_attn_fn.data, lw.hc_attn_scale,
+        seppia::kernels::norm::mhc::compute_mixes(x_a.data, blk, lw.hc_attn_fn.data, lw.hc_attn_scale,
                                           lw.hc_attn_bias, pre_b.data, post_mix.data, comb_mix.data,
                                           mhc_params, stream);
-        kernels::norm::mhc::pre_collapse(x_a.data, pre_a.data, blk, hidden, hc_count, sub_in.data,
+        seppia::kernels::norm::mhc::pre_collapse(x_a.data, pre_a.data, blk, hidden, hc_count, sub_in.data,
                                          stream);
-        kernels::norm::rms_norm(sub_in.data, lw.input_norm, blk, hidden, weights_->rms_eps,
+        seppia::kernels::norm::rms_norm(sub_in.data, lw.input_norm, blk, hidden, weights_->rms_eps,
                                 norm_in.data, stream);
 
         nn::DualLatentAttention attn{};
@@ -296,25 +296,25 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         nn::DualLatentCacheView cache_view{};
         cache_view.window_ring = window_rings_[static_cast<std::size_t>(l)].data();
         cache_view.ring_slots = ring_slots_;
-        cache_view.kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
+        cache_view.kv_format = seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4;
 
         attn.forward(c, norm_in, cache_view, sub_out,
                      nn::MlaForwardArgs{.pos_base = pos_base, .update_cache = true});
 
-        kernels::norm::mhc::post_expand(sub_out.data, x_a.data, post_mix.data, comb_mix.data, blk,
+        seppia::kernels::norm::mhc::post_expand(sub_out.data, x_a.data, post_mix.data, comb_mix.data, blk,
                                         hidden, hc_count, x_b.data, stream);
 
-        kernels::norm::mhc::compute_mixes(x_b.data, blk, lw.hc_ffn_fn.data, lw.hc_ffn_scale,
+        seppia::kernels::norm::mhc::compute_mixes(x_b.data, blk, lw.hc_ffn_fn.data, lw.hc_ffn_scale,
                                           lw.hc_ffn_bias, pre_a.data, post_mix.data, comb_mix.data,
                                           mhc_params, stream);
-        kernels::norm::mhc::pre_collapse(x_b.data, pre_b.data, blk, hidden, hc_count, sub_in.data,
+        seppia::kernels::norm::mhc::pre_collapse(x_b.data, pre_b.data, blk, hidden, hc_count, sub_in.data,
                                          stream);
 
         nn::Tensor<__nv_bfloat16> live_norm{norm_in.data + static_cast<std::size_t>(row_off) * hidden,
                                             live_rows, hidden};
         nn::Tensor<__nv_bfloat16> live_sub{sub_out.data + static_cast<std::size_t>(row_off) * hidden,
                                            live_rows, hidden};
-        kernels::norm::rms_norm(sub_in.data + static_cast<std::size_t>(row_off) * hidden,
+        seppia::kernels::norm::rms_norm(sub_in.data + static_cast<std::size_t>(row_off) * hidden,
                                 lw.post_attn_norm, live_rows, hidden, weights_->rms_eps,
                                 live_norm.data, stream);
 
@@ -326,7 +326,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
             moe.router_bias = lw.router_bias;
             moe.facts = &facts_;
             moe.paths = &paths_;
-            moe.shape = kernels::moe::Shape{
+            moe.shape = seppia::kernels::moe::Shape{
                 .hidden = hidden,
                 .inter = weights_->moe_inter,
                 .experts = weights_->active_experts,
@@ -343,18 +343,23 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
             auto r_out_f32 = c.alloc<float>(live_rows, hidden);
             {
                 auto blas_scope = c.scope();
-                auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
-                kernels::blas::bf16_gemm(live_norm.data, hidden, lw.router_w, hidden,
+                auto blas_ws = c.alloc_ws(seppia::kernels::blas::k_default_workspace_bytes);
+                seppia::kernels::blas::bf16_gemm(live_norm.data, hidden, lw.router_w, hidden,
                                          r_logits.data, weights_->active_experts, true, live_rows,
                                          weights_->active_experts, hidden, blas_ws.data,
                                          blas_ws.bytes, stream, paths_.prefill_gemm, facts_.sms);
             }
-            kernels::moe::topk(r_logits.data, lw.router_bias, live_rows, r_idx.data, r_wts.data,
+            seppia::kernels::moe::topk(r_logits.data, lw.router_bias, live_rows, r_idx.data, r_wts.data,
                                nullptr, stream, moe.shape, RouterScore::softplus_sqrt,
                                weights_->routed_scaling_factor);
-            moe.decode(c, live_norm, r_idx.data, r_wts.data, nullptr, nullptr,
-                       r_out_f32.data);
-            kernels::norm::f32_to_bf16(r_out_f32.data, live_sub.data,
+            moe.decode(c,
+                       nn::MoeDecodeArgs{
+                           .x = live_norm,
+                           .idx = r_idx.data,
+                           .wts = r_wts.data,
+                           .out_f32 = r_out_f32.data,
+                       });
+            seppia::kernels::norm::f32_to_bf16(r_out_f32.data, live_sub.data,
                                        static_cast<std::size_t>(live_rows) * hidden, stream);
         } else {
             CUDA_CHECK(cudaMemsetAsync(
@@ -367,22 +372,22 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
                 sub_out.data, 0, static_cast<std::size_t>(row_off) * hidden * sizeof(__nv_bfloat16),
                 stream));
         }
-        kernels::norm::mhc::post_expand(sub_out.data, x_b.data, post_mix.data, comb_mix.data, blk,
+        seppia::kernels::norm::mhc::post_expand(sub_out.data, x_b.data, post_mix.data, comb_mix.data, blk,
                                         hidden, hc_count, x_a.data, stream);
     }
 
     const int out_off = (blk > n_out) ? 1 : 0;
-    kernels::norm::mhc::pre_collapse(
+    seppia::kernels::norm::mhc::pre_collapse(
         x_a.data + static_cast<std::size_t>(out_off) * hc_count * hidden,
         pre_a.data + static_cast<std::size_t>(out_off) * hc_count, n_out, hidden, hc_count,
         hcout_pre_norm_dev_.data(), stream);
 
-    kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()),
+    seppia::kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()),
                             weights_->final_norm, n_out, hidden, weights_->rms_eps,
                             static_cast<__nv_bfloat16*>(hcout_post_norm_dev_.data()), stream);
 }
 
-void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, uint64_t seed,
+void Dspark::run_block_head(int pos_base, int n_out, float temperature, uint64_t seed,
                                     Stream stream) {
     nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream, {},
                               {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
@@ -415,12 +420,12 @@ void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, 
                             static_cast<std::size_t>(r) * vocab;
         __nv_bfloat16* row_feat = mfeat_base + static_cast<std::size_t>(r) * weights_->markov_rank;
         if (weights_->markov_w1.data != nullptr && weights_->markov_w2.data != nullptr) {
-            dk::markov_adjust_logits(row_logits, prev_tok,
+            kernels::markov_adjust_logits(row_logits, prev_tok,
                                      static_cast<const __nv_bfloat16*>(weights_->markov_w1.data),
                                      static_cast<const __nv_bfloat16*>(weights_->markov_w2.data),
                                      vocab, weights_->markov_rank, row_feat, stream);
         }
-        dk::sample_sparse_gumbel(row_logits, vocab, r, k_dspark_sparse_k, temperature, seed,
+        kernels::sample_sparse_gumbel(row_logits, vocab, r, k_dspark_sparse_k, temperature, seed,
                                  pos_base, prop_toks,
                                  static_cast<int32_t*>(sparse_ids_dev_.data()),
                                  static_cast<float*>(sparse_probs_dev_.data()), stream);
@@ -432,7 +437,7 @@ void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, 
             fork_ev_.record(stream);
             CUDA_CHECK(cudaStreamWaitEvent(conf_st, fork_ev_.get(), 0));
         }
-        dk::eval_conf_pre_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()),
+        kernels::eval_conf_pre_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()),
                                mfeat_base, weights_->conf_proj, hidden, weights_->markov_rank,
                                n_out, static_cast<float*>(prop_conf_dev_.data()), conf_st);
         if (conf_st != stream) {
@@ -449,7 +454,7 @@ void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, 
         stream));
 }
 
-draft::Proposal DeepSeekDSpark::propose(int32_t anchor_token, int token_pos, float temperature,
+draft::Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
                                         uint64_t seed, Stream stream) {
     const DSparkStepMeta meta{
         .anchor_token = anchor_token,
@@ -466,7 +471,7 @@ draft::Proposal DeepSeekDSpark::propose(int32_t anchor_token, int token_pos, flo
     return proposal_buffers();
 }
 
-void DeepSeekDSpark::commit_verified_kv(std::span<const int32_t> verified_tokens,
+void Dspark::commit_verified_kv(std::span<const int32_t> verified_tokens,
                                         const uint16_t* verified_taps_bf16_dev, int commit_start,
                                         Stream stream) {
     if (verified_tokens.empty()) return;
@@ -479,21 +484,21 @@ void DeepSeekDSpark::commit_verified_kv(std::span<const int32_t> verified_tokens
     ctx_tokens_.insert(ctx_tokens_.end(), verified_tokens.begin(), verified_tokens.end());
 }
 
-draft::Proposal DeepSeekDSpark::advance(std::span<const int32_t> verified_tokens,
+draft::Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
                                         const int32_t* /*verified_tokens_dev*/,
                                         const uint16_t* verified_taps_bf16_dev,
                                         int first_verified_pos, float temperature, uint64_t seed,
                                         Stream stream) {
-    SEPPIA_CHECK(!verified_tokens.empty(), "deepseek::DeepSeekDSpark::advance: empty verified");
+    SEPPIA_CHECK(!verified_tokens.empty(), "deepseek::Dspark::advance: empty verified");
     SEPPIA_CHECK(first_verified_pos >= 1,
-                 "deepseek::DeepSeekDSpark::advance: first_verified_pos must be >= 1");
+                 "deepseek::Dspark::advance: first_verified_pos must be >= 1");
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + static_cast<int>(verified_tokens.size());
     commit_verified_kv(verified_tokens, verified_taps_bf16_dev, commit_start, stream);
     return propose(verified_tokens.back(), next_pos, temperature, seed, stream);
 }
 
-void DeepSeekDSpark::finish_round(std::span<const int32_t> accepted_tokens,
+void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
                                   const int32_t* /*accepted_tokens_dev*/,
                                   const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                                   Stream stream) {
@@ -510,7 +515,7 @@ void DeepSeekDSpark::finish_round(std::span<const int32_t> accepted_tokens,
     }
 }
 
-void DeepSeekDSpark::save_checkpoint(Stream stream) {
+void Dspark::save_checkpoint(Stream stream) {
     ckpt_committed_pos_ = committed_pos_;
     ckpt_ctx_tokens_ = ctx_tokens_;
     ckpt_rings_.resize(window_rings_.size());
@@ -527,7 +532,7 @@ void DeepSeekDSpark::save_checkpoint(Stream stream) {
     cuda::sync_download(stream);
 }
 
-void DeepSeekDSpark::restore_checkpoint(Stream stream) {
+void Dspark::restore_checkpoint(Stream stream) {
     committed_pos_ = ckpt_committed_pos_;
     ctx_tokens_ = ckpt_ctx_tokens_;
     for (std::size_t i = 0; i < window_rings_.size() && i < ckpt_rings_.size(); ++i) {
@@ -541,7 +546,7 @@ void DeepSeekDSpark::restore_checkpoint(Stream stream) {
     }
 }
 
-std::vector<ConstDeviceSpan> DeepSeekDSpark::checkpoint_read_spans() const {
+std::vector<ConstDeviceSpan> Dspark::checkpoint_read_spans() const {
     std::vector<ConstDeviceSpan> spans;
     spans.reserve(window_rings_.size() + 1);
     for (const auto& r : window_rings_) spans.push_back({r.data(), r.bytes()});
@@ -549,7 +554,7 @@ std::vector<ConstDeviceSpan> DeepSeekDSpark::checkpoint_read_spans() const {
     return spans;
 }
 
-std::vector<DeviceSpan> DeepSeekDSpark::checkpoint_write_spans() {
+std::vector<DeviceSpan> Dspark::checkpoint_write_spans() {
     std::vector<DeviceSpan> spans;
     spans.reserve(window_rings_.size() + 1);
     for (auto& r : window_rings_) spans.push_back({r.data(), r.bytes()});
@@ -557,13 +562,13 @@ std::vector<DeviceSpan> DeepSeekDSpark::checkpoint_write_spans() {
     return spans;
 }
 
-bool DeepSeekDSpark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream /*stream*/) {
+bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream /*stream*/) {
     ctx_tokens_.assign(ctx_tokens.begin(), ctx_tokens.end());
     committed_pos_ = static_cast<int>(ctx_tokens.size());
     return true;
 }
 
-draft::Proposal DeepSeekDSpark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+draft::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
     const int count = std::clamp(static_cast<int>(tokens.size()), 0, max_draft_tokens_);
     DSparkStepMeta meta{};
     meta.n_out = count;
@@ -600,10 +605,11 @@ std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights
                                                    const gpu::Paths& paths, int max_ctx_tokens,
                                                    Stream stream) {
     constexpr spec::HybridConfig k_cfg{};
-    return std::make_unique<spec::SuffixHybridDrafter<DeepSeekDSpark>>(
-        "deepseek-dspark-hybrid", "seppia.deepseek.hybrid_dspark.v1", k_cfg, settings,
-        max_ctx_tokens, k_image_token_id, std::move(weights), shared, settings, facts, paths,
-        stream);
+    auto inner =
+        std::make_unique<Dspark>(std::move(weights), shared, settings, facts, paths, stream);
+    return std::make_unique<spec::SuffixHybridDrafter>(
+        std::move(inner), "deepseek-dspark-hybrid", "seppia.deepseek.hybrid_dspark.v1", k_cfg,
+        settings, max_ctx_tokens, k_image_token_id);
 }
 
 }  // namespace seppia::models::deepseek

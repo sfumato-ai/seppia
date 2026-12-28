@@ -1,15 +1,15 @@
 #include "models/qwen35/probe.h"
-#include "models/common/vision/probe.h"
+#include "vision/probe.h"
 
 #include "kernels/dense/dense.h"
-#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/common/spec/window.h"
-#include "models/qwen35/adapters.h"
 #include "models/qwen35/arch.h"
+#include "models/qwen35/names.h"
 #include "models/qwen35/prompt.h"
 #include "seppia/vram.h"
+#include "spec/dflash2/config.h"
+#include "spec/window.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -150,13 +150,13 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+    return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
 gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
-    eff.ple_path.reset();
+    eff.host_table_path.reset();
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const weights::checkpoint::Bundle& bundle) {
@@ -223,14 +223,14 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         const std::size_t mtp_page_bytes = mtp_pb.k + mtp_pb.v + mtp_pb.aux;
         const std::size_t pending_h_bytes =
             static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
-        const MtpFootprintPlan mtp_plan = plan_mtp_footprint(MtpFootprintSpec{
+        const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
             .fitted_ctx_tokens = std::max(16, cfg.max_position_embeddings),
             .min_ctx_tokens = 16,
             .page_tokens = page_toks,
             .bytes_per_page = mtp_page_bytes,
             .fixed_extra_slot_bytes = pending_h_bytes,
             .page_table_entry_bytes = sizeof(int32_t),
-            .requested_slots = k_mtp_max_neural_slots,
+            .requested_slots = spec::k_mtp_max_neural_slots,
             .usable_vram_bytes = in.facts.vram_bytes / 4u,
             .total_vram_bytes = in.facts.vram_bytes,
         });
@@ -321,7 +321,7 @@ const Family& family() noexcept {
                           .max_spec_verify_rows = k_max_step_rows},
             },
         .drafter_for_path = &drafter_for_path,
-        .probe_vision = &vision::probe_merger,
+        .probe_vision = &probe_vision_merger,
     };
     return k_family;
 }

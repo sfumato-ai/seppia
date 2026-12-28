@@ -1,7 +1,7 @@
 #pragma once
 
 #include "engine/scheduler.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "seppia/engine.h"
 #include "text/chat.h"
 #include "text/grammar.h"
@@ -44,7 +44,7 @@ struct Bound {
 struct ImageOptions {
     bool enabled = true;
     bool allow_remote_urls = true;
-    image::Limits limits{};
+    vision::Limits limits{};
     int max_images = 16;
     int max_total_tokens = 32768;
     int fetch_total_timeout_ms = 15000;

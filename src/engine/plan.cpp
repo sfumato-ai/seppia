@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "models/common/model.h"
-#include "models/common/spec/policy.h"
+#include "spec/gate.h"
 #include "mem/solver.h"
 #include "mem/layout.h"
 
@@ -35,7 +35,7 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
         .recommended_max_slots = limits.recommended_max_slots,
         .checkpoint_slots = limits.checkpoint_slots,
         .max_spec_verify_rows =
-            std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+            std::min(limits.max_spec_verify_rows, spec::k_batch_max_verify_rows),
         .requested_max_batch_slots = options.max_batch_slots,
         .requested_checkpoint_slots = options.checkpoint_slots,
         .cache_isolation_enabled = options.cache_isolation != tier::CacheIsolation::off,

@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-namespace seppia::model {
+namespace seppia::models {
 
 inline std::size_t quantized_fold_source(const weights::checkpoint::TensorInfo& src, int rows,
                                          int cols) {
@@ -66,4 +66,4 @@ inline lora::FoldLayout projection_fold_stage(const weights::checkpoint::Bundle&
     return layout;
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models

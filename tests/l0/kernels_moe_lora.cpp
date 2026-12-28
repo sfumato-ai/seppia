@@ -203,18 +203,26 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         mws.counter_bytes = d_cnt.bytes();
 
         nn::Ctx measure = nn::Ctx::measure();
-        mod.decode(measure, nn::Tensor<const __nv_bfloat16>{nullptr, m_dec, kH}, nullptr, nullptr,
-                   with_conv ? d_cw.get() : nullptr, with_conv ? d_cs.get() : nullptr, nullptr,
-                   nullptr, with_tree ? d_tree.get() : nullptr, mws);
+        mod.decode(measure, nn::MoeDecodeArgs{
+                                .x = {nullptr, m_dec, kH},
+                                .conv_w = with_conv ? d_cw.get() : nullptr,
+                                .conv_state = with_conv ? d_cs.get() : nullptr,
+                                .tree_mask = with_tree ? d_tree.get() : nullptr,
+                                .ws = mws,
+                            });
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
         CUDA_CHECK(cudaMemsetAsync(arena_buf.data(), 0xA5, arena_buf.bytes(), stream));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
-        mod.decode(run_ctx,
-                   nn::Tensor<const __nv_bfloat16>{
-                       reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec, kH},
-                   d_idx.get(), d_wts.get(), with_conv ? d_cw.get() : nullptr,
-                   with_conv ? d_cs.get() : nullptr, d_out.get(), nullptr,
-                   with_tree ? d_tree.get() : nullptr, mws);
+        mod.decode(run_ctx, nn::MoeDecodeArgs{
+                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec, kH},
+                                .idx = d_idx.get(),
+                                .wts = d_wts.get(),
+                                .out_f32 = d_out.get(),
+                                .conv_w = with_conv ? d_cw.get() : nullptr,
+                                .conv_state = with_conv ? d_cs.get() : nullptr,
+                                .tree_mask = with_tree ? d_tree.get() : nullptr,
+                                .ws = mws,
+                            });
         ctx.sync();
 
         const std::vector<float> got = d_out.download();
@@ -276,17 +284,21 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
 
         mod.router_bias = d_rb.get();
         nn::Ctx measure = nn::Ctx::measure();
-        mod.prefill(measure, nn::Tensor<const __nv_bfloat16>{nullptr, prefill_tokens, kH},
-                    d_rl.get(), nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
+        mod.prefill(measure, nn::MoePrefillArgs{
+                                 .x = {nullptr, prefill_tokens, kH},
+                                 .router_logits = d_rl.get(),
+                                 .out = {nullptr, prefill_tokens, kH},
+                             });
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
         CUDA_CHECK(cudaMemsetAsync(arena_buf.data(), 0xA5, arena_buf.bytes(), stream));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
-        mod.prefill(run_ctx,
-                    nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), prefill_tokens, kH},
-                    d_rl.get(),
-                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()),
-                                              prefill_tokens, kH});
+        mod.prefill(run_ctx, nn::MoePrefillArgs{
+                                 .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                       prefill_tokens, kH},
+                                 .router_logits = d_rl.get(),
+                                 .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                         prefill_tokens, kH},
+                             });
 
         moe::topk(d_rl.get(), d_rb.get(), prefill_tokens, d_idx_chk.get(), d_wts_chk.get(), nullptr,
                   stream, shape, RouterScore::sigmoid);
@@ -428,15 +440,17 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
             mws.counters = d_cnt.get();
             mws.counter_bytes = d_cnt.bytes();
             nn::Ctx measure = nn::Ctx::measure();
-            mod.decode(measure, nn::Tensor<const __nv_bfloat16>{nullptr, m_dec, kH}, nullptr,
-                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mws);
+            mod.decode(measure, nn::MoeDecodeArgs{.x = {nullptr, m_dec, kH}, .ws = mws});
             cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
             nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
-            mod.decode(run_ctx,
-                       nn::Tensor<const __nv_bfloat16>{
-                           reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec, kH},
-                       d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr,
-                       mws);
+            mod.decode(run_ctx, nn::MoeDecodeArgs{
+                                    .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec,
+                                          kH},
+                                    .idx = d_idx.get(),
+                                    .wts = d_wts.get(),
+                                    .out_f32 = d_out.get(),
+                                    .ws = mws,
+                                });
             ctx.sync();
             return d_out.download();
         };
@@ -472,16 +486,20 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
         auto run_pre = [&](const nn::MoE& mod) {
             DeviceArray<uint16_t> d_out(std::size_t(prefill_tokens) * kH);
             nn::Ctx measure = nn::Ctx::measure();
-            mod.prefill(measure, nn::Tensor<const __nv_bfloat16>{nullptr, prefill_tokens, kH},
-                        d_rl.get(), nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
+            mod.prefill(measure, nn::MoePrefillArgs{
+                                     .x = {nullptr, prefill_tokens, kH},
+                                     .router_logits = d_rl.get(),
+                                     .out = {nullptr, prefill_tokens, kH},
+                                 });
             cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
             nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
-            mod.prefill(run_ctx,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.get()), prefill_tokens, kH},
-                        d_rl.get(),
-                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()),
-                                                  prefill_tokens, kH});
+            mod.prefill(run_ctx, nn::MoePrefillArgs{
+                                     .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                           prefill_tokens, kH},
+                                     .router_logits = d_rl.get(),
+                                     .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                             prefill_tokens, kH},
+                                 });
             ctx.sync();
             return d_out.download();
         };

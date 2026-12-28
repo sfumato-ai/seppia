@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::muse_glimmer::kernels_mg {
+namespace seppia::models::muse_glimmer::kernels {
 namespace {
 
 __device__ __forceinline__ void copy_row_u4_warp(const uint16_t* __restrict__ src,
@@ -100,7 +100,7 @@ swa_ring_commit_range_kernel(const uint16_t* __restrict__ k_new,
                              const uint16_t* __restrict__ v_new, uint16_t* __restrict__ k_ring,
                              uint16_t* __restrict__ v_ring, int64_t pos0,
                              const int64_t* __restrict__ pos_dev, int count,
-                             const kernels::TreeCommit* __restrict__ commit_dev, int window,
+                             const seppia::kernels::TreeCommit* __restrict__ commit_dev, int window,
                              int row_elems) {
     const int64_t p0 = (pos_dev != nullptr) ? *pos_dev : pos0;
     if (p0 < 0 || window <= 0) return;
@@ -123,7 +123,7 @@ swa_ring_commit_range_kernel(const uint16_t* __restrict__ k_new,
 __global__ void __launch_bounds__(64)
 swa_ring_commit_layers_kernel(const SwaLayerRingArgs* __restrict__ descs, int num_layers,
                               int64_t pos0, const int64_t* __restrict__ pos_dev, int count,
-                              const kernels::TreeCommit* __restrict__ commit_dev, int window,
+                              const seppia::kernels::TreeCommit* __restrict__ commit_dev, int window,
                               int row_elems) {
     const int layer = static_cast<int>(blockIdx.y);
     if (layer >= num_layers) return;
@@ -151,13 +151,13 @@ __global__ void __launch_bounds__(64)
 swa_ring_write_slots_kernel(const uint16_t* __restrict__ k_src,
                             const uint16_t* __restrict__ v_src, char* __restrict__ k_ring_base,
                             char* __restrict__ v_ring_base, int64_t ring_slot_stride_bytes,
-                            const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                            const seppia::kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
                             int max_rows, int window, int row_elems) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= max_rows || window <= 0) return;
     int slot_idx = -1;
     for (int i = 0; i < bucket_slots; ++i) {
-        const kernels::SlotInput s = slots_dev[i];
+        const seppia::kernels::SlotInput s = slots_dev[i];
         if (s.slot_id < 0) continue;
         const int n_rows = 1 + (s.draft_tokens > 0 ? s.draft_tokens : 0);
         if (row >= s.offset_rows && row < s.offset_rows + n_rows) {
@@ -166,7 +166,7 @@ swa_ring_write_slots_kernel(const uint16_t* __restrict__ k_src,
         }
     }
     if (slot_idx < 0) return;
-    const kernels::SlotInput s = slots_dev[slot_idx];
+    const seppia::kernels::SlotInput s = slots_dev[slot_idx];
     const int local_row = row - s.offset_rows;
     const int64_t tok_pos = static_cast<int64_t>(s.seq_tokens) + static_cast<int64_t>(local_row);
     const int64_t rslot = tok_pos % static_cast<int64_t>(window);
@@ -183,14 +183,14 @@ swa_ring_write_slots_kernel(const uint16_t* __restrict__ k_src,
 __global__ void __launch_bounds__(64)
 swa_ring_commit_slots_layers_kernel(const SwaLayerRingArgs* __restrict__ descs, int num_layers,
                                     int64_t ring_slot_stride_bytes,
-                                    const kernels::SlotInput* __restrict__ slots_dev,
+                                    const seppia::kernels::SlotInput* __restrict__ slots_dev,
                                     const int32_t* __restrict__ slot_accepted_dev,
-                                    const kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
+                                    const seppia::kernels::SlotTreeCommit* __restrict__ slot_commits_dev,
                                     int bucket_slots, int max_rows, int window, int row_elems) {
     const int layer = static_cast<int>(blockIdx.y);
     const int slot_idx = static_cast<int>(blockIdx.x);
     if (layer >= num_layers || slot_idx >= bucket_slots || window <= 0) return;
-    const kernels::SlotInput s = slots_dev[slot_idx];
+    const seppia::kernels::SlotInput s = slots_dev[slot_idx];
     if (s.slot_id < 0) return;
     const int acc = (slot_commits_dev != nullptr && slot_commits_dev[slot_idx].count > 0)
                         ? static_cast<int>(slot_commits_dev[slot_idx].count)
@@ -253,7 +253,7 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
         sq_post = fmaf(fa.x, fa.x, fmaf(fa.y, fa.y, fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, sq_post))));
     }
     const float inv_post = rsqrtf(
-        kernels::block_reduce_sum<512>(sq_post, s_red) / static_cast<float>(hidden) + post_eps);
+        seppia::kernels::block_reduce_sum<512>(sq_post, s_red) / static_cast<float>(hidden) + post_eps);
 
     float sq_pre = 0.0f;
     for (int i = tid; i < vecs; i += 512) {
@@ -279,7 +279,7 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
         sq_pre = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_pre))));
     }
     const float inv_pre = rsqrtf(
-        kernels::block_reduce_sum<512>(sq_pre, s_red) / static_cast<float>(hidden) + pre_eps);
+        seppia::kernels::block_reduce_sum<512>(sq_pre, s_red) / static_cast<float>(hidden) + pre_eps);
 
     for (int i = tid; i < vecs; i += 512) {
         const uint2 rv = sm_v[i];
@@ -316,8 +316,8 @@ apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, weig
             dot_r += v * visit.ablation_dir[c];
             if (has_det) dot_d += v * visit.ablation_detector[c];
         }
-        dot_r = kernels::block_reduce_sum<256>(dot_r, s_red);
-        if (has_det) dot_d = kernels::block_reduce_sum<256>(dot_d, s_red);
+        dot_r = seppia::kernels::block_reduce_sum<256>(dot_r, s_red);
+        if (has_det) dot_d = seppia::kernels::block_reduce_sum<256>(dot_d, s_red);
         __shared__ float s_coeff;
         if (tid == 0) {
             const float4 ap = *reinterpret_cast<const float4*>(visit.ablation_params);
@@ -384,7 +384,7 @@ void swa_ring_stage_tail_and_new(const void* k_ring_bf16, const void* v_ring_bf1
 
 void swa_ring_commit_range(const void* k_new_bf16, const void* v_new_bf16, void* k_ring_bf16,
                            void* v_ring_bf16, int64_t pos0, const int64_t* pos_dev, int count,
-                           const kernels::TreeCommit* commit_dev, int window, int kv_heads,
+                           const seppia::kernels::TreeCommit* commit_dev, int window, int kv_heads,
                            int head_dim, Stream stream) {
     if (count <= 0) return;
     SEPPIA_CHECK(k_new_bf16 != nullptr && v_new_bf16 != nullptr && k_ring_bf16 != nullptr &&
@@ -403,7 +403,7 @@ void swa_ring_commit_range(const void* k_new_bf16, const void* v_new_bf16, void*
 
 void swa_ring_commit_layers(const SwaLayerRingArgs* descs_dev, int num_layers, int64_t pos0,
                             const int64_t* pos_dev, int count,
-                            const kernels::TreeCommit* commit_dev, int window, int kv_heads,
+                            const seppia::kernels::TreeCommit* commit_dev, int window, int kv_heads,
                             int head_dim, Stream stream) {
     if (num_layers <= 0 || count <= 0) return;
     SEPPIA_CHECK(descs_dev != nullptr && window > 0 && kv_heads > 0 && head_dim > 0,
@@ -418,7 +418,7 @@ void swa_ring_commit_layers(const SwaLayerRingArgs* descs_dev, int num_layers, i
 
 void swa_ring_write_slots(const void* k_src_bf16, const void* v_src_bf16, void* k_ring_base_bf16,
                           void* v_ring_base_bf16, int64_t ring_slot_stride_bytes,
-                          const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                          const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                           int window, int kv_heads, int head_dim, Stream stream) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     SEPPIA_CHECK(k_src_bf16 != nullptr && v_src_bf16 != nullptr && k_ring_base_bf16 != nullptr &&
@@ -437,9 +437,9 @@ void swa_ring_write_slots(const void* k_src_bf16, const void* v_src_bf16, void* 
 
 void swa_ring_commit_slots_layers(const SwaLayerRingArgs* descs_dev, int num_layers,
                                   int64_t ring_slot_stride_bytes,
-                                  const kernels::SlotInput* slots_dev,
+                                  const seppia::kernels::SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev,
-                                  const kernels::SlotTreeCommit* slot_commits_dev,
+                                  const seppia::kernels::SlotTreeCommit* slot_commits_dev,
                                   int bucket_slots, int max_rows, int window, int kv_heads,
                                   int head_dim, Stream stream) {
     if (num_layers <= 0 || bucket_slots <= 0 || max_rows <= 0) return;
@@ -585,10 +585,10 @@ vit_rope_2d_axial_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __re
     constexpr double k_inv_ln2 = 1.442695040888963407359924681001892137;
     const double neg_2_log2_theta_over_d =
         -2.0 * (static_cast<double>(log_theta) * k_inv_ln2) / static_cast<double>(half);
-    const double inv_freq = kernels::rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
+    const double inv_freq = seppia::kernels::rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
     float sv = 0.0f;
     float cv = 0.0f;
-    kernels::rope_sincos_exact(pos * inv_freq, sv, cv);
+    seppia::kernels::rope_sincos_exact(pos * inv_freq, sv, cv);
 
     const int i0 = interleaved_rope ? (2 * idx) : idx;
     const int i1 = interleaved_rope ? (2 * idx + 1) : (idx + half);
@@ -665,11 +665,11 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
         const int c = id - r * k_dch;
         const int local_q = min(q_base + r, win_len - 1);
         const int p = patch_of(local_q);
-        kernels::cp_async16(s_q + vit_swizzle96(r, c),
+        seppia::kernels::cp_async16(s_q + vit_swizzle96(r, c),
                             q + static_cast<std::size_t>(p) * in_stride + h_off + c * 8);
     }
-    kernels::cp_async_commit();
-    kernels::cp_async_wait<0>();
+    seppia::kernels::cp_async_commit();
+    seppia::kernels::cp_async_wait<0>();
     __syncthreads();
 
     float o[k_hd / 8][4];
@@ -689,11 +689,11 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
             const int c = id - r * k_dch;
             const int local_k = min(j0 + r, win_len - 1);
             const int p = patch_of(local_k);
-            kernels::cp_async16(s_kv + vit_swizzle96(r, c),
+            seppia::kernels::cp_async16(s_kv + vit_swizzle96(r, c),
                                 k + static_cast<std::size_t>(p) * in_stride + h_off + c * 8);
         }
-        kernels::cp_async_commit();
-        kernels::cp_async_wait<0>();
+        seppia::kernels::cp_async_commit();
+        seppia::kernels::cp_async_wait<0>();
         __syncthreads();
 
         float sc[k_bc / 8][4];
@@ -704,19 +704,19 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
 #pragma unroll 2
         for (int kk = 0; kk < k_dch / 2; ++kk) {
             uint32_t qa[4];
-            kernels::ldmatrix_x4(
+            seppia::kernels::ldmatrix_x4(
                 qa, s_q + vit_swizzle96(warp * 16 + (lane & 15), kk * 2 + (lane >> 4)));
             uint32_t kb[2][4];
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
-                kernels::ldmatrix_x4(
+                seppia::kernels::ldmatrix_x4(
                     kb[np], s_kv + vit_swizzle96(np * 16 + (lane & 7) + ((lane >> 4) << 3),
                                                  kk * 2 + ((lane >> 3) & 1)));
             }
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
-                kernels::mma_m16n8k16_bf16(sc[2 * np], qa, kb[np][0], kb[np][1]);
-                kernels::mma_m16n8k16_bf16(sc[2 * np + 1], qa, kb[np][2], kb[np][3]);
+                seppia::kernels::mma_m16n8k16_bf16(sc[2 * np], qa, kb[np][0], kb[np][1]);
+                seppia::kernels::mma_m16n8k16_bf16(sc[2 * np + 1], qa, kb[np][2], kb[np][3]);
             }
         }
         __syncthreads();
@@ -728,10 +728,10 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
             const int c = id - r * k_dch;
             const int local_v = min(j0 + r, win_len - 1);
             const int p = patch_of(local_v);
-            kernels::cp_async16(s_kv + vit_swizzle96(r, c),
+            seppia::kernels::cp_async16(s_kv + vit_swizzle96(r, c),
                                 v + static_cast<std::size_t>(p) * in_stride + h_off + c * 8);
         }
-        kernels::cp_async_commit();
+        seppia::kernels::cp_async_commit();
 
         float rmax[2] = {m[0], m[1]};
         const bool tail = (j0 + k_bc > win_len);
@@ -765,7 +765,7 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 1));
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 2));
             mref[r] = (rmax[r] == -INFINITY) ? 0.0f : rmax[r];
-            alpha[r] = (m[r] == -INFINITY) ? 0.0f : kernels::ex2_approx_ftz(m[r] - mref[r]);
+            alpha[r] = (m[r] == -INFINITY) ? 0.0f : seppia::kernels::ex2_approx_ftz(m[r] - mref[r]);
             m[r] = rmax[r];
             l[r] *= alpha[r];
         }
@@ -782,23 +782,23 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
         uint32_t pa[k_bc / 16][4];
 #pragma unroll
         for (int kk = 0; kk < k_bc / 16; ++kk) {
-            const float p00 = kernels::ex2_approx_ftz(sc[2 * kk][0] - mref[0]);
-            const float p01 = kernels::ex2_approx_ftz(sc[2 * kk][1] - mref[0]);
-            const float p02 = kernels::ex2_approx_ftz(sc[2 * kk][2] - mref[1]);
-            const float p03 = kernels::ex2_approx_ftz(sc[2 * kk][3] - mref[1]);
-            const float p10 = kernels::ex2_approx_ftz(sc[2 * kk + 1][0] - mref[0]);
-            const float p11 = kernels::ex2_approx_ftz(sc[2 * kk + 1][1] - mref[0]);
-            const float p12 = kernels::ex2_approx_ftz(sc[2 * kk + 1][2] - mref[1]);
-            const float p13 = kernels::ex2_approx_ftz(sc[2 * kk + 1][3] - mref[1]);
+            const float p00 = seppia::kernels::ex2_approx_ftz(sc[2 * kk][0] - mref[0]);
+            const float p01 = seppia::kernels::ex2_approx_ftz(sc[2 * kk][1] - mref[0]);
+            const float p02 = seppia::kernels::ex2_approx_ftz(sc[2 * kk][2] - mref[1]);
+            const float p03 = seppia::kernels::ex2_approx_ftz(sc[2 * kk][3] - mref[1]);
+            const float p10 = seppia::kernels::ex2_approx_ftz(sc[2 * kk + 1][0] - mref[0]);
+            const float p11 = seppia::kernels::ex2_approx_ftz(sc[2 * kk + 1][1] - mref[0]);
+            const float p12 = seppia::kernels::ex2_approx_ftz(sc[2 * kk + 1][2] - mref[1]);
+            const float p13 = seppia::kernels::ex2_approx_ftz(sc[2 * kk + 1][3] - mref[1]);
             l[0] += p00 + p01 + p10 + p11;
             l[1] += p02 + p03 + p12 + p13;
-            pa[kk][0] = kernels::pack_bf16x2(p00, p01);
-            pa[kk][1] = kernels::pack_bf16x2(p02, p03);
-            pa[kk][2] = kernels::pack_bf16x2(p10, p11);
-            pa[kk][3] = kernels::pack_bf16x2(p12, p13);
+            pa[kk][0] = seppia::kernels::pack_bf16x2(p00, p01);
+            pa[kk][1] = seppia::kernels::pack_bf16x2(p02, p03);
+            pa[kk][2] = seppia::kernels::pack_bf16x2(p10, p11);
+            pa[kk][3] = seppia::kernels::pack_bf16x2(p12, p13);
         }
 
-        kernels::cp_async_wait<0>();
+        seppia::kernels::cp_async_wait<0>();
         __syncthreads();
 
 #pragma unroll
@@ -806,11 +806,11 @@ vit_attn_tc_hd96_bf16_f32accum_kernel(const uint16_t* __restrict__ q,
 #pragma unroll
             for (int dp = 0; dp < k_hd / 16; ++dp) {
                 uint32_t vb[4];
-                kernels::ldmatrix_x4_trans(
+                seppia::kernels::ldmatrix_x4_trans(
                     vb, s_kv + vit_swizzle96(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
                                              dp * 2 + (lane >> 4)));
-                kernels::mma_m16n8k16_bf16(o[2 * dp], pa[kk], vb[0], vb[1]);
-                kernels::mma_m16n8k16_bf16(o[2 * dp + 1], pa[kk], vb[2], vb[3]);
+                seppia::kernels::mma_m16n8k16_bf16(o[2 * dp], pa[kk], vb[0], vb[1]);
+                seppia::kernels::mma_m16n8k16_bf16(o[2 * dp + 1], pa[kk], vb[2], vb[3]);
             }
         }
         __syncthreads();
@@ -1065,4 +1065,4 @@ void vit_pixel_shuffle_2x2_bf16(const void* src_bf16, void* dst_bf16, int grid_h
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::models::muse_glimmer::kernels_mg
+}  // namespace seppia::models::muse_glimmer::kernels

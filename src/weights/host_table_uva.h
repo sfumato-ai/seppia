@@ -42,4 +42,6 @@ class HostTableUvaSlices {
     UvaSlicePlan plan_{};
 };
 
+void cuda_host_table_stage(const HostTablePrefetchJob& job, bool after_gather);
+
 }  // namespace seppia::weights

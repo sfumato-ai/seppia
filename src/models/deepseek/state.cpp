@@ -20,28 +20,28 @@
 namespace seppia::models::deepseek {
 namespace {
 
-kernels::attn::mla::LatentKvFormat resolve_kv_fmt(kv::Format req, bool& noted) {
-    if (req == kv::Format::bf16) return kernels::attn::mla::LatentKvFormat::fp16;
+seppia::kernels::attn::mla::LatentKvFormat resolve_kv_fmt(kv::Format req, bool& noted) {
+    if (req == kv::Format::bf16) return seppia::kernels::attn::mla::LatentKvFormat::fp16;
     if (req != kv::Format::fp8 && req != kv::Format::fp4 && !noted) {
         perf::state().note("kv_format_fallback", "unsupported KV preset clamped to fp8_fp4");
         noted = true;
     }
-    return kernels::attn::mla::LatentKvFormat::fp8_fp4;
+    return seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4;
 }
 
-std::vector<model::KvVmmPlane> build_vmm_planes(std::vector<KvSourceCache>& kv_sources,
+std::vector<models::KvVmmPlane> build_vmm_planes(std::vector<KvSourceCache>& kv_sources,
                                                 bool kv_res) {
-    std::vector<model::KvVmmPlane> planes;
+    std::vector<models::KvVmmPlane> planes;
     planes.reserve(kv_sources.size() * (kv_res ? 1u : 2u));
     for (auto& src : kv_sources) {
         if (!kv_res) {
-            planes.push_back(model::KvVmmPlane{
+            planes.push_back(models::KvVmmPlane{
                 .heap = &src.compressed_kv_heap,
                 .base = src.compressed_kv_heap.base(),
                 .page_stride_bytes = src.comp_page_stride_bytes,
             });
         }
-        planes.push_back(model::KvVmmPlane{
+        planes.push_back(models::KvVmmPlane{
             .heap = &src.indexer_k_heap,
             .base = src.indexer_k_heap.base(),
             .page_stride_bytes = src.idx_page_stride_bytes,
@@ -75,8 +75,8 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
                  "deepseek::RuntimeState: invalid dims");
 
     side_stream = cuda::OwnedStream::create();
-    side_q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-    kernels::dense::init_q8_workspace(side_q8_workspace.data(), side_q8_workspace.bytes(),
+    side_q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+    seppia::kernels::dense::init_q8_workspace(side_q8_workspace.data(), side_q8_workspace.bytes(),
                                       main_stream);
     fork_ev = cuda::Event::create();
     join_ev = cuda::Event::create();
@@ -89,7 +89,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     engram_consumed_armed.fill(false);
 
     const int tot_slots = total_slots();
-    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
+    const std::size_t win_row_b = seppia::kernels::attn::mla::window_row_bytes(kv_fmt);
     window_slot_stride_bytes = math::align_up(static_cast<std::size_t>(ring_slots) * win_row_b,
                                               std::size_t{256});
     const std::size_t win_layer_bytes = static_cast<std::size_t>(tot_slots) * window_slot_stride_bytes;
@@ -104,9 +104,9 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     draft_ckpts.resize(static_cast<std::size_t>(max_slots));
 
     const bool use_kv_res = sc.resident_pages > 0 && schedule.num_kv_sources() > 0;
-    const std::size_t comp_rbytes = kernels::attn::mla::compressed_row_bytes(kv_fmt);
-    const std::size_t idx_rbytes = kernels::attn::sparse_indexer::row_bytes(kv_fmt);
-    std::vector<model::KvResidentPlaneSpec> res_planes;
+    const std::size_t comp_rbytes = seppia::kernels::attn::mla::compressed_row_bytes(kv_fmt);
+    const std::size_t idx_rbytes = seppia::kernels::attn::sparse_indexer::row_bytes(kv_fmt);
+    std::vector<models::KvResidentPlaneSpec> res_planes;
     int max_comp_any = 1;
     int min_ratio = 0;
 
@@ -135,7 +135,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
             src.compressed_kv_heap.grow(comp_reserve_bytes, comp_reserve_bytes);
             CUDA_CHECK(cudaMemsetAsync(src.compressed_kv_heap.base(), 0, comp_reserve_bytes,
                                        main_stream));
-            res_planes.push_back(model::KvResidentPlaneSpec{
+            res_planes.push_back(models::KvResidentPlaneSpec{
                 .k_page_stride_bytes = src.comp_page_stride_bytes,
                 .v_page_stride_bytes = 0,
                 .aux_page_stride_bytes = 0,
@@ -175,9 +175,9 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
         const int stage_pages = std::max(
             math::ceil_div(prefill_chunk_tokens, page_tokens) + 2,
             math::ceil_div(idx_topk * std::max(1, min_ratio), page_tokens) + 2);
-        kv_resident = std::make_unique<model::KvResident>();
+        kv_resident = std::make_unique<models::KvResident>();
         kv_resident->init(
-            model::KvResidentConfig{
+            models::KvResidentConfig{
                 .num_layers = static_cast<int>(kv_sources.size()),
                 .max_pages = max_kv_pages,
                 .resident_pages = sc.resident_pages,
@@ -448,7 +448,7 @@ void RuntimeState::save_draft_checkpoint(int slot_id, int start_pos, int count, 
     ckpt.saved_compress_lens.resize(kv_sources.size());
     ckpt.active = true;
 
-    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
+    const std::size_t win_row_b = seppia::kernels::attn::mla::window_row_bytes(kv_fmt);
     auto* const bak_slot_base = static_cast<std::byte*>(draft_win_backup.data()) +
                                 su * window_rings.size() * static_cast<std::size_t>(max_batch) *
                                     win_row_b;
@@ -494,7 +494,7 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
     ckpt.active = false;
     if (n_accepted == total_verified) return;
 
-    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
+    const std::size_t win_row_b = seppia::kernels::attn::mla::window_row_bytes(kv_fmt);
     const auto* const bak_slot_base =
         static_cast<const std::byte*>(draft_win_backup.data()) +
         su * window_rings.size() * static_cast<std::size_t>(max_batch) * win_row_b;
@@ -580,17 +580,17 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
     const int prev_pages = mapped_kv_pages;
     if (!is_initial && clamped <= prev_pages) return mapped_kv_pages;
 
-    std::vector<model::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
+    std::vector<models::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
     const std::array<Stream, 2> aux_streams{
         side_stream ? side_stream.get() : nullptr,
         engram_copy_stream ? engram_copy_stream.get() : nullptr,
     };
     const bool any_fallback = std::ranges::any_of(
-        planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
-    const model::ElasticVmmContext ctx{
+        planes, [](const models::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
+    const models::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
-        .moe_bank = nullptr,
+        .moe_cache = nullptr,
         .spill_moe = nullptr,
         .model = model,
         .drafter = drafter,
@@ -609,18 +609,18 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         .invalidate_before_remap = any_fallback,
         .log_prefix = "deepseek",
     };
-    const model::ElasticVmmResult res = model::elastic_vmm_grow(ctx, clamped);
+    const models::ElasticVmmOutcome res = models::elastic_vmm_grow(ctx, clamped);
     if (kv_res && res.mapped_pages > prev_pages) {
         try {
             kv_resident->ensure_pages(res.mapped_pages, stream);
         } catch (const admission::Exhausted&) {
-            model::ElasticVmmContext rb = ctx;
+            models::ElasticVmmContext rb = ctx;
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.model = nullptr;
             rb.kv_generation = nullptr;
             rb.invalidate_before_remap = false;
-            (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
+            (void)models::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             mapped_kv_pages = prev_pages;
             return mapped_kv_pages;
         }
@@ -642,17 +642,17 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
     if (clamped >= mapped_kv_pages && !release_to_driver) return mapped_kv_pages;
 
     const bool kv_res = kv_resident_active();
-    std::vector<model::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
+    std::vector<models::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
     const std::array<Stream, 2> aux_streams{
         side_stream ? side_stream.get() : nullptr,
         engram_copy_stream ? engram_copy_stream.get() : nullptr,
     };
     const bool any_fallback = std::ranges::any_of(
-        planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
-    const model::ElasticVmmContext ctx{
+        planes, [](const models::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
+    const models::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
-        .moe_bank = nullptr,
+        .moe_cache = nullptr,
         .spill_moe = nullptr,
         .model = model,
         .drafter = drafter,
@@ -671,7 +671,7 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         .invalidate_before_remap = any_fallback,
         .log_prefix = "deepseek",
     };
-    const model::ElasticVmmResult res = model::elastic_vmm_shrink(ctx, clamped);
+    const models::ElasticVmmOutcome res = models::elastic_vmm_shrink(ctx, clamped);
     mapped_kv_pages = res.mapped_pages;
     return mapped_kv_pages;
 }

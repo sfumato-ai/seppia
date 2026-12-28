@@ -48,7 +48,7 @@ std::size_t dspark_scratch_bytes(const DSparkWeights& w) noexcept {
         blk * static_cast<std::size_t>(w.q_heads) * static_cast<std::size_t>(w.head_dim) * 8u +
         static_cast<std::size_t>(k_dspark_block_size) * static_cast<std::size_t>(w.experts) *
             sizeof(float) +
-        kernels::blas::k_default_workspace_bytes + (std::size_t{16} << 20);
+        seppia::kernels::blas::k_default_workspace_bytes + (std::size_t{16} << 20);
     return base;
 }
 
@@ -369,7 +369,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
     return out;
 }
 
-DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
+Dspark::Dspark(std::unique_ptr<DSparkWeights> weights,
                                const draft::SharedWeights& shared, const draft::Settings& settings,
                                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream)
     : weights_(std::move(weights)),
@@ -381,7 +381,7 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
                                    1, k_dspark_max_draft)),
       main_stream_(stream),
       scratch_(dspark_scratch_bytes(*weights_)) {
-    SEPPIA_CHECK(weights_ != nullptr, "deepseek::DeepSeekDSpark: null weights");
+    SEPPIA_CHECK(weights_ != nullptr, "deepseek::Dspark: null weights");
     const int tap_first = std::max(0, weights_->target_num_layers - 3);
     const int last_layer = std::max(0, weights_->target_num_layers - 1);
     tap_layers_ = {tap_first, std::min(tap_first + 1, last_layer),
@@ -396,7 +396,7 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 
     const std::size_t ring_bytes =
         static_cast<std::size_t>(ring_slots_) *
-        kernels::attn::mla::window_row_bytes(kernels::attn::mla::LatentKvFormat::fp8_fp4);
+        seppia::kernels::attn::mla::window_row_bytes(seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4);
     window_rings_.resize(static_cast<std::size_t>(weights_->num_layers));
     for (auto& r : window_rings_) {
         r = cuda::DeviceBuffer(ring_bytes);
@@ -428,9 +428,9 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 
     init_meta_storage();
     if (shared_.q8_workspace_dev == nullptr ||
-        shared_.q8_workspace_bytes < kernels::dense::q8_workspace_bytes()) {
-        q8_workspace_owned_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
+        shared_.q8_workspace_bytes < seppia::kernels::dense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+        seppia::kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
                                           q8_workspace_owned_.bytes(), stream);
         shared_.q8_workspace_dev = q8_workspace_owned_.data();
         shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
@@ -449,7 +449,7 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
     }
 }
 
-DeepSeekDSpark::~DeepSeekDSpark() noexcept {
+Dspark::~Dspark() noexcept {
     if (meta_inflight_ && meta_h2d_ev_) {
         cuda::drain_teardown(meta_h2d_ev_);
         meta_inflight_ = false;
@@ -458,7 +458,7 @@ DeepSeekDSpark::~DeepSeekDSpark() noexcept {
     if (side_stream_.get() != nullptr) cuda::drain_teardown(side_stream_.get());
 }
 
-void DeepSeekDSpark::init_meta_storage() {
+void Dspark::init_meta_storage() {
     meta_h2d_ev_ = cuda::Event::create(cudaEventDisableTiming);
     meta_inflight_ = false;
     if (auto m = cuda::try_map(sizeof(DSparkStepMeta)); m.has_value()) {

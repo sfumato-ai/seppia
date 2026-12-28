@@ -38,6 +38,34 @@ inline bool can_split_moe_fill(int rows, const kernels::moe::cache::Table& cache
            cache.planes[0].dst == experts.w13 && cache.planes[1].dst == experts.w2;
 }
 
+struct MoeDecodeArgs {
+    Tensor<const Bf16> x{};
+    const std::int32_t* idx = nullptr;
+    const float* wts = nullptr;
+    float* out_f32 = nullptr;
+    const float* conv_w = nullptr;
+    float* conv_state = nullptr;
+    float* conv_hist_f32 = nullptr;
+    const std::uint64_t* tree_mask = nullptr;
+    kernels::moe::Workspace ws{};
+    Event down_ready = nullptr;
+    const std::int32_t* lora_idx = nullptr;
+};
+
+struct MoePrefillArgs {
+    Tensor<const Bf16> x{};
+    const float* router_logits = nullptr;
+    Tensor<Bf16> out{};
+    Tensor<Bf16> down_out{};
+    Tensor<float> wts_out{};
+    kernels::moe::Workspace ws{};
+    const kernels::moe::cache::Table* cache = nullptr;
+    std::optional<RouterScore> score = std::nullopt;
+    const std::uint8_t* alt_bias_mask = nullptr;
+    const weights::PrefillMissStage* prefill_miss_stage = nullptr;
+    std::int32_t* top_idx_out = nullptr;
+};
+
 struct MoE {
     weights::Expert experts{};
     const Bf16* router_w = nullptr;
@@ -53,48 +81,16 @@ struct MoE {
 
     kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;
 
-    void decode(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const float* wts,
-                const float* conv_w, float* conv_state, float* out_f32,
-                float* conv_hist_f32 = nullptr, const std::uint64_t* tree_mask = nullptr,
-                const kernels::moe::Workspace& ws = {}, Event down_ready = nullptr,
-                const std::int32_t* lora_idx = nullptr) const;
+    void decode(Ctx& c, const MoeDecodeArgs& args) const;
 
-    void decode_chunked(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const float* wts,
-                        float* out_f32, const kernels::moe::Workspace& ws = {},
-                        const std::int32_t* lora_idx = nullptr) const;
+    void decode_chunked(Ctx& c, const MoeDecodeArgs& args) const;
 
     bool can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache = nullptr,
                             const weights::PrefillMissStage* prefill_miss_stage = nullptr) const noexcept;
 
-    void prefill_routed(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
-                        Tensor<Bf16> down_out, Tensor<float> wts_out,
-                        const kernels::moe::Workspace& ws = {},
-                        const kernels::moe::cache::Table* cache = nullptr,
-                        std::optional<RouterScore> score = std::nullopt,
-                        const std::uint8_t* alt_bias_mask = nullptr,
-                        const weights::PrefillMissStage* prefill_miss_stage = nullptr,
-                        std::int32_t* top_idx_out = nullptr) const;
+    void prefill_routed(Ctx& c, const MoePrefillArgs& args) const;
 
-    void prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits, Tensor<Bf16> out,
-                 const kernels::moe::Workspace& ws = {},
-                 const kernels::moe::cache::Table* cache = nullptr,
-                 std::optional<RouterScore> score = std::nullopt,
-                 const std::uint8_t* alt_bias_mask = nullptr,
-                 const weights::PrefillMissStage* prefill_miss_stage = nullptr,
-                 std::int32_t* top_idx_out = nullptr) const;
-
-    Tensor<Bf16> prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
-                         const kernels::moe::Workspace& ws = {},
-                         const kernels::moe::cache::Table* cache = nullptr,
-                         std::optional<RouterScore> score = std::nullopt,
-                         const std::uint8_t* alt_bias_mask = nullptr,
-                         const weights::PrefillMissStage* prefill_miss_stage = nullptr,
-                         std::int32_t* top_idx_out = nullptr) const {
-        auto out = c.alloc<Bf16>(x.rows, x.cols);
-        prefill(c, x, router_logits, out, ws, cache, score, alt_bias_mask, prefill_miss_stage,
-                top_idx_out);
-        return out;
-    }
+    void prefill(Ctx& c, const MoePrefillArgs& args) const;
 };
 
 static_assert(std::is_trivially_copyable_v<MoE>);

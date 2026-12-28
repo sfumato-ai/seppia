@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models {
 
 weights::Dense quantize_dense_rows(const void* bf16, weights::QuantFormat format, int rows,
                                    int cols, weights::DensePlanes::Buffers dst, Stream stream);
@@ -282,10 +282,6 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
     cuda::Heap& heap, std::vector<cuda::PinnedHost>* moe_pinned, cuda::Uploader& uploader,
     Stream stream, const void** out_w13_host = nullptr);
 
-}  // namespace seppia::model
-
-namespace seppia::models {
-
 std::uint64_t compute_model_hash(
     const weights::checkpoint::Bundle& bundle, const weights::Policy& resolved,
     std::span<const lora::File> loras = {},
@@ -308,7 +304,6 @@ struct DenseLoadConfig {
     bool force_a16 = false;
     bool decode_a16 = false;
 };
-static_assert(!std::is_polymorphic_v<DenseLoadConfig>);
 
 struct StackedPart {
     std::string_view name;
@@ -327,7 +322,6 @@ struct MoeLoadSpec {
     const void** out_w2_host = nullptr;
     bool allow_exl3 = true;
 };
-static_assert(!std::is_polymorphic_v<MoeLoadSpec>);
 
 class Loader {
     friend struct weights::QuantizedProjection;
@@ -479,7 +473,7 @@ class Loader {
     std::vector<cuda::HostReadSlice> pending_host_;
     std::vector<weights::Nvfp4SwizzleJob> pending_nvfp4_swizzle_;
     std::vector<Exl3TranscodeJob> pending_exl3_transcode_;
-    model::HostStage host_stage_;
+    HostStage host_stage_;
 
     cuda::DeviceBuffer quant_stage_;
     cuda::DeviceBuffer s8tc_stage_;
@@ -500,6 +494,5 @@ class Loader {
     bool exl3_mcg_verified_ = false;
     bool staging_ever_allocated_ = false;
 };
-static_assert(!std::is_polymorphic_v<Loader>);
 
 }  // namespace seppia::models

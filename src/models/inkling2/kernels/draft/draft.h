@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 
 inline constexpr int k_hidden = seppia::models::inkling2::k_hidden;
 inline constexpr int k_q_heads = seppia::models::inkling2::k_q_heads;
@@ -385,7 +385,6 @@ void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
                uint16_t* fold_b_bf16, Stream stream);
 
-namespace dyn {
 
 void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16,
                  const uint16_t* weight_bf16, int hidden, uint16_t* out_bf16, Stream stream);
@@ -441,6 +440,5 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    int logits_stride_elems, int32_t* tokens, float* confidences, Params* p,
                    TreeProposal* tree_out, int hidden, int rank, Stream stream);
 
-}  // namespace dyn
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

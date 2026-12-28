@@ -16,7 +16,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::model;
+using namespace seppia::models::inkling2;
 
 template <class Fn>
 void check_throws_runtime(Fn&& fn, std::string_view expected_substr, int line) {

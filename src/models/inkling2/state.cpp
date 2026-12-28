@@ -208,8 +208,8 @@ void State::init_layout() {
         static_cast<std::size_t>(seal_win_slot_stride_elems) * sizeof(uint16_t);
 }
 
-kernels::control::StatePtrs State::control_ptrs() const noexcept {
-    kernels::control::StatePtrs p{};
+seppia::kernels::control::StatePtrs State::control_ptrs() const noexcept {
+    seppia::kernels::control::StatePtrs p{};
     p.conv[0] = conv_k;
     p.conv[1] = conv_v;
     p.conv[2] = conv_attn;
@@ -383,7 +383,7 @@ std::size_t State::per_slot_recurrent_bytes() const noexcept {
 }
 
 void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
-                         const kernels::control::VerifyBackup& backup,
+                         const seppia::kernels::control::VerifyBackup& backup,
                          const float* const hist[4], Stream stream) {
     if (path_len <= 0 || path_len > m) return;
     bool identity = true;
@@ -394,21 +394,21 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
         if (!(identity && path_len == m)) {
             for (int i = 0; i < arch.full_visits; ++i) {
                 const auto idx = static_cast<std::size_t>(i);
-                dyn::compact_kv_full(kv.format, pos0, m, path, path_len, kv.k_ptrs[idx],
+                kernels::compact_kv_full(kv.format, pos0, m, path, path_len, kv.k_ptrs[idx],
                                      kv.v_ptrs[idx], k_sink_at(i), v_sink_at(i), k_win_at(i),
                                      v_win_at(i), arch, stream);
             }
-            dyn::compact_kv_rings(pos0, m, path, path_len, k_ring, v_ring, ring_pos, backup.k,
+            kernels::compact_kv_rings(pos0, m, path, path_len, k_ring, v_ring, ring_pos, backup.k,
                                   backup.v, backup.pos, arch, stream);
         }
         float* const dst_conv[4] = {conv_k, conv_v, conv_attn, conv_mlp};
-        dyn::compact_conv(dst_conv, backup.conv, hist, m, path, path_len, arch, stream);
+        kernels::compact_conv(dst_conv, backup.conv, hist, m, path, path_len, arch, stream);
         return;
     }
     if (!(identity && path_len == m)) {
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
-            kernels::attn::CompactKv full_args{};
+            seppia::kernels::attn::CompactKv full_args{};
             full_args.format = kv.format;
             full_args.window = 0;
             full_args.pos0 = pos0;
@@ -421,10 +421,10 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
             full_args.v_sink = v_sink_at(i);
             full_args.k_win = k_win_at(i);
             full_args.v_win = v_win_at(i);
-            kernels::attn::compact_kv(full_args, stream);
+            seppia::kernels::attn::compact_kv(full_args, stream);
         }
 
-        kernels::attn::CompactKv ring_args{};
+        seppia::kernels::attn::CompactKv ring_args{};
         ring_args.format = kv::Format::bf16;
         ring_args.window = k_window;
         ring_args.pos0 = pos0;
@@ -438,10 +438,10 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
         ring_args.backup_k = backup.k;
         ring_args.backup_v = backup.v;
         ring_args.backup_pos = backup.pos;
-        kernels::attn::compact_kv(ring_args, stream);
+        seppia::kernels::attn::compact_kv(ring_args, stream);
     }
 
-    kernels::attn::CompactConv conv_args{};
+    seppia::kernels::attn::CompactConv conv_args{};
     conv_args.conv[0] = conv_k;
     conv_args.conv[1] = conv_v;
     conv_args.conv[2] = conv_attn;
@@ -453,7 +453,7 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
     conv_args.m = m;
     conv_args.path_len = path_len;
     for (int k = 0; k < path_len; ++k) conv_args.path[k] = path[k];
-    kernels::attn::compact_conv(conv_args, stream);
+    seppia::kernels::attn::compact_conv(conv_args, stream);
 }
 
 std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, Stream stream,
@@ -536,18 +536,18 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const int max_m = enable_spec ? 8 : 1;
     sc->width_enabled = {true, enable_spec, enable_spec, enable_spec, enable_spec};
 
-    const auto attn_wb = kernels::attn::workspace_bytes(facts, profile.precision.paths, max_m,
+    const auto attn_wb = seppia::kernels::attn::workspace_bytes(facts, profile.precision.paths, max_m,
                                                         state.kv.max_ctx, state.kv.format);
-    const auto dense_wb = kernels::dense::workspace_bytes(facts, profile.precision.paths, max_m);
-    const kernels::moe::Shape mshape{
+    const auto dense_wb = seppia::kernels::dense::workspace_bytes(facts, profile.precision.paths, max_m);
+    const seppia::kernels::moe::Shape mshape{
         .hidden = arch.hidden,
         .inter = arch.inter,
         .experts = arch.experts,
         .top_k = arch.top_k,
     };
-    const auto moe_wb = kernels::moe::workspace_bytes(
+    const auto moe_wb = seppia::kernels::moe::workspace_bytes(
         nn::moe_launch_config(facts, profile.precision.paths), max_m, 0, mshape);
-    const auto head_wb = kernels::head::workspace_bytes(max_m);
+    const auto head_wb = seppia::kernels::head::workspace_bytes(max_m);
 
     sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align_bytes);
     sc->dense_counter_bytes = math::align_up(dense_wb.counter_bytes, k_align_bytes);
@@ -560,21 +560,21 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const std::size_t ptr_pool_bytes = math::align_up(
         active_sets * count_block_ptrs_per_set(arch) * sizeof(const float*), k_align_bytes);
 
-    const int max_topk = std::max(kernels::head::pruned::k_max_top_k,
-                                  kernels::dense::k_gemv_topk_max_k);
+    const int max_topk = std::max(seppia::kernels::head::pruned::k_max_top_k,
+                                  seppia::kernels::dense::k_gemv_topk_max_k);
     const std::size_t ctrl_bytes =
         math::align_up(sizeof(int64_t), k_align_bytes) + math::align_up(8 * sizeof(int64_t), k_align_bytes) +
         math::align_up(8 * sizeof(int32_t), k_align_bytes) +
         math::align_up(static_cast<std::size_t>(max_topk) * sizeof(int32_t), k_align_bytes) +
         math::align_up(static_cast<std::size_t>(max_topk) * sizeof(float), k_align_bytes) +
         math::align_up(sizeof(int32_t), k_align_bytes) +
-        math::align_up(sizeof(kernels::head::AcceptResult), k_align_bytes) +
+        math::align_up(sizeof(seppia::kernels::head::AcceptResult), k_align_bytes) +
         2 * undo_bytes(arch) + (enable_spec ? backup_bytes(arch) : 0);
 
     const std::size_t ckpt_logits_bytes =
         math::align_up(static_cast<std::size_t>(arch.logits_stride) * sizeof(float), k_align_bytes);
-    sc->bitmask_words = kernels::head::bitmask_words(arch.vocab_unpadded);
-    sc->bitmask_stride_words = kernels::head::bitmask_stride_words(arch.vocab_unpadded);
+    sc->bitmask_words = seppia::kernels::head::bitmask_words(arch.vocab_unpadded);
+    sc->bitmask_stride_words = seppia::kernels::head::bitmask_stride_words(arch.vocab_unpadded);
     const std::size_t bitmask_bytes =
         math::align_up(static_cast<std::size_t>(max_m) *
                            static_cast<std::size_t>(sc->bitmask_stride_words) * sizeof(uint32_t),
@@ -658,7 +658,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         sc->topk_ids_dev = b.alloc<int32_t>(static_cast<std::size_t>(max_topk));
         sc->topk_vals_dev = b.alloc<float>(static_cast<std::size_t>(max_topk));
         sc->verify_width_dev = b.alloc<int32_t>(1);
-        sc->accept_result_dev = b.alloc<kernels::head::AcceptResult>(1);
+        sc->accept_result_dev = b.alloc<seppia::kernels::head::AcceptResult>(1);
         const std::size_t conv_row_floats = 2u * static_cast<std::size_t>(arch.kv_dim()) +
                                             2u * static_cast<std::size_t>(arch.hidden);
         for (int i = 0; i < 2; ++i) {

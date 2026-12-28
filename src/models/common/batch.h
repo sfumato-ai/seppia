@@ -59,7 +59,6 @@ struct SlotRef {
     constexpr bool operator==(const SlotRef&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<SlotRef>);
-static_assert(!std::is_polymorphic_v<SlotRef>);
 
 struct BatchSpec {
     BranchMode branch_mode = BranchMode::any_page;
@@ -91,7 +90,6 @@ struct BatchSpec {
     }
 };
 static_assert(std::is_trivially_copyable_v<BatchSpec>);
-static_assert(!std::is_polymorphic_v<BatchSpec>);
 
 constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
     if (s.page_tokens <= 0 || (s.page_tokens & (s.page_tokens - 1)) != 0) {
@@ -125,6 +123,14 @@ constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
 }
 
 using gpu::PoolConfig;
+
+constexpr int resolve_sampler_max_rows(int max_slots, int fitted_spec_verify_rows,
+                                       int solo_spec_rows, bool has_drafter) noexcept {
+    int rows = std::max(1, max_slots);
+    rows = std::max(rows, fitted_spec_verify_rows);
+    if (has_drafter) rows = std::max(rows, solo_spec_rows);
+    return rows;
+}
 
 struct ElasticCtxBounds {
     int reserved_ctx_tokens = 16;
@@ -176,7 +182,6 @@ struct DeviceDraftSource {
     std::array<int8_t, k_max_active_slots> slot_src_idx{};
 };
 static_assert(std::is_trivially_copyable_v<DeviceDraftSource>);
-static_assert(!std::is_polymorphic_v<DeviceDraftSource>);
 
 struct BatchRequest {
     int bucket_slots = 1;

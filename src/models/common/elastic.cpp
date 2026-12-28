@@ -23,7 +23,7 @@
 #include <thread>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models {
 namespace {
 
 bool debug_poison_kv_enabled() noexcept {
@@ -48,10 +48,10 @@ std::vector<KvPlaneSpec> snapshot_kv_specs(std::span<const KvVmmPlane> planes) {
     return specs;
 }
 
-std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCache& bank) {
+std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCache& cache) {
     std::vector<MoePlaneSpec> specs;
-    specs.reserve(bank.planes.size());
-    for (const MoeCachePlane& mp : bank.planes) specs.push_back(mp.spec());
+    specs.reserve(cache.planes.size());
+    for (const MoeCachePlane& mp : cache.planes) specs.push_back(mp.spec());
     return specs;
 }
 
@@ -83,9 +83,9 @@ struct PoolReturnGuard {
 
 struct ElasticDriverRefs {
     std::span<const KvVmmPlane> kv_planes{};
-    MoeCache* moe_bank = nullptr;
-    models::SpillMoe* spill_moe = nullptr;
-    models::Model* model = nullptr;
+    MoeCache* moe_cache = nullptr;
+    SpillMoe* spill_moe = nullptr;
+    Model* model = nullptr;
     draft::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
     std::unique_ptr<admission::Ledger::Budget>* budget = nullptr;
@@ -94,20 +94,20 @@ struct ElasticDriverRefs {
     bool invalidate_before_remap = false;
 };
 
-ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cache,
-                                 std::span<const KvPlaneSpec> initial_kv,
-                                 std::span<cuda::Heap* const> ordered,
-                                 cuda::VmmReservoir* reservoir, ElasticDriverRefs& driver) {
+ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
+                             std::span<const KvPlaneSpec> initial_kv,
+                             std::span<cuda::Heap* const> ordered,
+                             cuda::VmmReservoir* reservoir, ElasticDriverRefs& driver) {
     for (const auto* heap : ordered) {
-        if (heap && !heap->is_fallback() && heap->device() != input.device) {
+        if (heap && !heap->is_fallback() && heap->device() != req.device) {
             throw std::invalid_argument("VMM plane device mismatch");
         }
     }
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource dev_res{admission::ResourceKind::device, input.device};
-    input.layers = cache.layers;
-    input.live = cache.live;
-    input.invalidate_before_remap = driver.invalidate_before_remap;
+    const admission::Resource dev_res{admission::ResourceKind::device, req.device};
+    req.layers = cache.layers;
+    req.live = cache.live;
+    req.invalidate_before_remap = driver.invalidate_before_remap;
 
     std::vector<cuda::VmmChunk> pool =
         reservoir ? reservoir->take_all() : std::vector<cuda::VmmChunk>{};
@@ -136,8 +136,8 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
         std::vector<MoePlaneSpec> specs;
         if (driver.spill_moe != nullptr && !driver.spill_moe->is_fallback_vmm()) {
             specs = driver.spill_moe->cache_view().planes;
-        } else if (driver.moe_bank != nullptr && driver.moe_bank->has_planes()) {
-            specs = snapshot_moe_specs(*driver.moe_bank);
+        } else if (driver.moe_cache != nullptr && driver.moe_cache->has_planes()) {
+            specs = snapshot_moe_specs(*driver.moe_cache);
         } else {
             return cache.planes;
         }
@@ -149,22 +149,21 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
         return specs;
     };
 
-    ElasticStepper stepper(input);
     std::vector<KvPlaneSpec> kv_specs(initial_kv.begin(), initial_kv.end());
     std::vector<MoePlaneSpec> moe_specs = cache.planes;
     std::vector<cuda::VmmExtent> pool_extents = extents_of();
 
-    ElasticObservation obs{};
-    obs.budget = refresh_budget();
-    obs.pool = pool_extents;
-    obs.kv_planes = kv_specs;
-    obs.moe_planes = moe_specs;
+    ElasticState state{};
+    state.budget = refresh_budget();
+    state.pool = pool_extents;
+    state.kv_planes = kv_specs;
+    state.moe_planes = moe_specs;
 
     for (;;) {
-        const ElasticCmd cmd = stepper.advance(obs);
-        obs.vmm_commit_failed = false;
-        obs.failed_resource = {};
-        obs.failed_shortfall_bytes.reset();
+        const ElasticCmd cmd = step_elastic(req, state);
+        state.vmm_commit_failed = false;
+        state.failed_resource = {};
+        state.failed_shortfall_bytes.reset();
 
         switch (cmd.kind) {
             case ElasticCmdKind::done: {
@@ -172,13 +171,13 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
                 pool_guard.release_all_pool = cmd.release_all_pool;
                 pool_guard.release();
                 if (cmd.trim_pools) cuda::trim_device_mem_pools(driver.stream);
-                return stepper.take_outcome();
+                return std::move(state.outcome);
             }
             case ElasticCmdKind::fail_oom: {
                 pool_guard.release_donated = false;
                 pool_guard.release_all_pool = false;
                 pool_guard.release();
-                return stepper.take_outcome();
+                return std::move(state.outcome);
             }
             case ElasticCmdKind::reclaim: {
                 if (cmd.invalidate_before_remap) invalidate_graphs();
@@ -210,14 +209,14 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
                     cuda::trim_device_mem_pools(driver.stream);
                 }
                 pool_extents = extents_of();
-                obs.budget = refresh_budget();
-                obs.pool = pool_extents;
+                state.budget = refresh_budget();
+                state.pool = pool_extents;
                 break;
             }
             case ElasticCmdKind::settle_wddm: {
                 if (driver.stream != nullptr) cuda::sync_setup(driver.stream);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                obs.budget = refresh_budget();
+                state.budget = refresh_budget();
                 break;
             }
             case ElasticCmdKind::commit_vmm: {
@@ -228,17 +227,17 @@ ElasticApplyResult apply_elastic(ElasticStepInput input, const MoeCacheView& cac
                     if (!ledger.snapshot().healthy) {
                         throw std::logic_error("failed VMM backing cleanup");
                     }
-                    obs.vmm_commit_failed = true;
-                    obs.failed_resource = e.resource;
-                    obs.failed_shortfall_bytes = e.shortfall_bytes;
+                    state.vmm_commit_failed = true;
+                    state.failed_resource = e.resource;
+                    state.failed_shortfall_bytes = e.shortfall_bytes;
                 }
                 kv_specs = snapshot_kv();
                 moe_specs = snapshot_moe();
                 pool_extents = extents_of();
-                obs.budget = refresh_budget();
-                obs.pool = pool_extents;
-                obs.kv_planes = kv_specs;
-                obs.moe_planes = moe_specs;
+                state.budget = refresh_budget();
+                state.pool = pool_extents;
+                state.kv_planes = kv_specs;
+                state.moe_planes = moe_specs;
                 break;
             }
         }
@@ -362,7 +361,7 @@ void MoeCache::sync_slot_summary() noexcept {
     }
 }
 
-void MoeCache::bind_spill(models::SpillMoe& owner) {
+void MoeCache::bind_spill(SpillMoe& owner) {
     if (spill || !layers.empty()) throw std::logic_error("duplicate expert cache owner");
     spill = &owner;
 }
@@ -433,7 +432,7 @@ void MoeCache::fill_verify_device(int device, Stream stream) {
     ledger.verify(std::span(&dev_res, 1));
 }
 
-MoeCache::FillPassResult MoeCache::fill_pass(int device, Stream stream, bool remap_only) {
+MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_only) {
     cuda::DeviceGuard guard(device);
     namespace cache = kernels::moe::cache;
     auto& ledger = cuda::memory_ledger();
@@ -479,7 +478,7 @@ MoeCache::FillPassResult MoeCache::fill_pass(int device, Stream stream, bool rem
         }
     };
 
-    const CacheFillResult fill_res =
+    const CacheFill fill_res =
         fill_cache(device, layers, base, observe, grow_to, shrink_to);
     seed(fill_res.committed_counts);
     if (remap_only) {
@@ -500,7 +499,7 @@ MoeCache::FillPassResult MoeCache::fill_pass(int device, Stream stream, bool rem
             table->min_occupied_slots = table->experts;
         }
     }
-    return FillPassResult{
+    return FillPass{
         .counts = fill_res.committed_counts,
         .ready_for_direct = direct,
         .partial = fill_res.partial,
@@ -718,11 +717,11 @@ void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream) {
     }
     int device = -1;
     CUDA_CHECK(cudaGetDevice(&device));
-    const ElasticStepInput input{.shrink = true, .device = device};
+    const ElasticRequest req{.shrink = true, .device = device};
     ElasticDriverRefs driver{};
-    driver.moe_bank = this;
+    driver.moe_cache = this;
     driver.stream = stream;
-    const auto applied = apply_elastic(input, view, {}, view.heaps, nullptr, driver);
+    const auto applied = apply_elastic(req, view, {}, view.heaps, nullptr, driver);
     if (applied.applied && !applied.plan.counts.empty()) {
         commit_slots(applied.plan.counts, stream);
     }
@@ -736,17 +735,17 @@ void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream) {
 
 namespace {
 
-ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool shrink) {
-    auto* bank = ctx.moe_bank;
-    auto* spill = ctx.spill_moe ? ctx.spill_moe : (bank ? bank->spill : nullptr);
+ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool shrink) {
+    auto* cache_ptr = ctx.moe_cache;
+    auto* spill = ctx.spill_moe ? ctx.spill_moe : (cache_ptr ? cache_ptr->spill : nullptr);
     const int cur = std::max(0, ctx.current_mapped_pages);
-    const int prior = bank ? bank->live_slots : 0;
-    ElasticVmmResult result{cur, prior, prior};
+    const int prior = cache_ptr ? cache_ptr->live_slots : 0;
+    ElasticVmmOutcome result{cur, prior, prior};
 
     MoeCacheView cache;
     if (!ctx.is_initial_map) {
         if (spill && !spill->is_fallback_vmm()) cache = spill->cache_view();
-        else if (bank && bank->has_planes()) cache = bank->cache_view();
+        else if (cache_ptr && cache_ptr->has_planes()) cache = cache_ptr->cache_view();
     }
     std::vector<cuda::Heap*> heaps;
     heaps.reserve(ctx.kv_planes.size() + cache.heaps.size());
@@ -787,9 +786,10 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         (!ctx.is_initial_map && !cache.layers.empty())
             ? (ctx.elastic_headroom_bytes > 0
                    ? ctx.elastic_headroom_bytes
-                   : (!shrink && bank != nullptr ? bank->runtime_headroom_bytes : std::size_t{0}))
+                   : (!shrink && cache_ptr != nullptr ? cache_ptr->runtime_headroom_bytes
+                                                      : std::size_t{0}))
             : std::size_t{0};
-    const ElasticStepInput input{
+    const ElasticRequest req{
         .current_mapped_pages = cur,
         .init_mapped_pages = ctx.init_mapped_pages,
         .max_pages = ctx.max_pages,
@@ -807,7 +807,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
 
     ElasticDriverRefs driver{
         .kv_planes = ctx.kv_planes,
-        .moe_bank = bank,
+        .moe_cache = cache_ptr,
         .spill_moe = spill,
         .model = ctx.model,
         .drafter = ctx.drafter,
@@ -817,8 +817,8 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         .stream = ctx.stream,
         .invalidate_before_remap = ctx.invalidate_before_remap,
     };
-    const ElasticApplyResult applied =
-        apply_elastic(input, cache, kv, heaps, ctx.reservoir, driver);
+    const ElasticOutcome applied =
+        apply_elastic(req, cache, kv, heaps, ctx.reservoir, driver);
     const bool reclaimed_graphs =
         applied.caches_reclaimed && !ctx.invalidate_before_remap &&
         (ctx.model != nullptr || ctx.kv_generation != nullptr);
@@ -841,15 +841,15 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     auto commit_moe_counts = [&](std::span<const int> counts) {
         if (counts.size() == cache.live.size() && !std::ranges::equal(counts, cache.live)) {
             if (spill) spill->commit_slots(counts, ctx.stream);
-            else if (bank) bank->commit_slots(counts, ctx.stream);
+            else if (cache_ptr) cache_ptr->commit_slots(counts, ctx.stream);
         }
-        result.next_moe_slots = bank ? bank->live_slots : 0;
-        if (bank && result.next_moe_slots != prior) {
+        result.next_moe_slots = cache_ptr ? cache_ptr->live_slots : 0;
+        if (cache_ptr && result.next_moe_slots != prior) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
                           "%s: kv-%s %d -> %d pages, moe-cache %d -> %d/%d slots",
                           ctx.log_prefix ? ctx.log_prefix : "vmm", shrink ? "shrink" : "grow", cur,
-                          result.mapped_pages, prior, result.next_moe_slots, bank->max_slots);
+                          result.mapped_pages, prior, result.next_moe_slots, cache_ptr->max_slots);
             log::info(msg);
         }
     };
@@ -901,27 +901,27 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
 
 }  // namespace
 
-ElasticVmmResult elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages) {
+ElasticVmmOutcome elastic_vmm_grow(const ElasticVmmContext& ctx, int target_pages) {
     return resize_kv(ctx, target_pages, false);
 }
 
-ElasticVmmResult elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages) {
+ElasticVmmOutcome elastic_vmm_shrink(const ElasticVmmContext& ctx, int target_pages) {
     return resize_kv(ctx, target_pages, true);
 }
 
-ElasticApplyResult elastic_restore_moe_view(const MoeCacheView& view, int device,
-                                            cuda::VmmReservoir* reservoir, Stream stream,
-                                            models::SpillMoe* spill_moe) {
-    const ElasticStepInput input{.shrink = true, .device = device};
+ElasticOutcome elastic_restore_moe_view(const MoeCacheView& view, int device,
+                                        cuda::VmmReservoir* reservoir, Stream stream,
+                                        SpillMoe* spill_moe) {
+    const ElasticRequest req{.shrink = true, .device = device};
     ElasticDriverRefs driver{};
     driver.spill_moe = spill_moe;
     driver.stream = stream;
-    return apply_elastic(input, view, {}, view.heaps, reservoir, driver);
+    return apply_elastic(req, view, {}, view.heaps, reservoir, driver);
 }
 
-models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
-                                                        const models::SpillMoe* spill) noexcept {
-    models::ElasticCacheState out{};
+ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
+                                                const SpillMoe* spill) noexcept {
+    ElasticCacheState out{};
     if (spill != nullptr) {
         out.spill_lent_bytes = spill->lent_bytes();
         const int n = spill->layer_count();
@@ -943,24 +943,24 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
         }
         return out;
     }
-    out.direct_experts = bank.direct_experts();
-    if (bank.has_planes()) {
-        out.live_slots = bank.live_slots;
-        out.max_slots = bank.max_slots;
-        out.partial = bank.is_degraded();
+    out.direct_experts = cache.direct_experts();
+    if (cache.has_planes()) {
+        out.live_slots = cache.live_slots;
+        out.max_slots = cache.max_slots;
+        out.partial = cache.is_degraded();
         try {
-            out.layer_residency.reserve(bank.layers.size());
-            for (std::size_t i = 0; i < bank.layers.size(); ++i) {
-                const int live = i < bank.layer_live_slots.size() ? bank.layer_live_slots[i]
-                                                                  : bank.live_slots;
+            out.layer_residency.reserve(cache.layers.size());
+            for (std::size_t i = 0; i < cache.layers.size(); ++i) {
+                const int live = i < cache.layer_live_slots.size() ? cache.layer_live_slots[i]
+                                                                   : cache.live_slots;
                 const int total =
-                    (i < bank.tables.size() && bank.tables[i] != nullptr &&
-                     bank.tables[i]->experts > 0)
-                        ? bank.tables[i]->experts
-                        : (i < bank.layer_max_slots.size() ? bank.layer_max_slots[i]
-                                                           : bank.layers[i].max_slots);
+                    (i < cache.tables.size() && cache.tables[i] != nullptr &&
+                     cache.tables[i]->experts > 0)
+                        ? cache.tables[i]->experts
+                        : (i < cache.layer_max_slots.size() ? cache.layer_max_slots[i]
+                                                            : cache.layers[i].max_slots);
                 out.layer_residency.push_back(LayerResidency{
-                    .layer_idx = static_cast<uint16_t>(std::max(0, bank.layers[i].layer)),
+                    .layer_idx = static_cast<uint16_t>(std::max(0, cache.layers[i].layer)),
                     .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
                     .total_slots = static_cast<uint16_t>(std::max(0, total)),
                 });
@@ -971,28 +971,29 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
     return out;
 }
 
-SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
+SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept {
     std::size_t off_gpu_bytes = 0;
-    for (const MoeCachePlane& plane : bank.planes) {
+    for (const MoeCachePlane& plane : cache.planes) {
         const std::size_t idx = plane.layer_index;
         const int total =
-            (idx < bank.tables.size() && bank.tables[idx] != nullptr && bank.tables[idx]->experts > 0)
-                ? bank.tables[idx]->experts
+            (idx < cache.tables.size() && cache.tables[idx] != nullptr &&
+             cache.tables[idx]->experts > 0)
+                ? cache.tables[idx]->experts
                 : plane.max_slots;
         const int live =
-            idx < bank.layer_live_slots.size() ? bank.layer_live_slots[idx] : bank.live_slots;
+            idx < cache.layer_live_slots.size() ? cache.layer_live_slots[idx] : cache.live_slots;
         if (total > live) {
             off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
         }
     }
     const MoeCacheSnapshot snap{
-        .has_planes = bank.has_planes(),
-        .is_degraded = bank.is_degraded(),
-        .table_count = static_cast<int>(bank.tables.size()),
-        .live_slots = bank.live_slots,
-        .max_slots = bank.max_slots,
-        .direct_experts = bank.direct_experts(),
+        .has_planes = cache.has_planes(),
+        .is_degraded = cache.is_degraded(),
+        .table_count = static_cast<int>(cache.tables.size()),
+        .live_slots = cache.live_slots,
+        .max_slots = cache.max_slots,
+        .direct_experts = cache.direct_experts(),
         .off_gpu_expert_bytes = off_gpu_bytes,
     };
     const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};
@@ -1032,4 +1033,4 @@ void report_moe_cache_stats(std::string_view tag,
     }
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models

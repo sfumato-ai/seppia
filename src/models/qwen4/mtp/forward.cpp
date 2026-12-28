@@ -19,27 +19,29 @@
 
 namespace seppia::models::qwen4 {
 
-void MtpState::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
-                                __nv_bfloat16* dst_dev) const {
+void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
+                                  nn::TapScalar* dst_dev) {
     if (c.is_measuring() || toks.empty()) return;
+    auto* const dst = reinterpret_cast<__nv_bfloat16*>(dst_dev);
     const int hidden = rt_.model_.hidden;
     const int vocab = rt_.weights_->embed.rows;
     const std::size_t rb = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
     const auto* const base = static_cast<const std::byte*>(rt_.weights_->embed.data);
     for (std::size_t i = 0; i < toks.size(); ++i) {
-        const int32_t san = draft::sanitize_token_id(toks[i], image_token_id());
+        const int32_t san = spec::sanitize_token_id(toks[i], image_token_id());
         const int32_t safe = (san >= 0 && san < vocab) ? san : 0;
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev + i * static_cast<std::size_t>(hidden),
+        CUDA_CHECK(cudaMemcpyAsync(dst + i * static_cast<std::size_t>(hidden),
                                    base + static_cast<std::size_t>(safe) * rb, rb,
                                    cudaMemcpyHostToDevice, c.stream));
     }
 }
 
-void MtpState::stage_solo_sampling(float temperature, uint64_t seed, int, Stream stream) {
+void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int32_t top_k,
+                                     float top_p, Stream stream) {
     wait_sample_stage();
-    host_solo_sampling_->top_k = sampling_top_k_;
+    host_solo_sampling_->top_k = top_k;
     host_solo_sampling_->temperature = temperature;
-    host_solo_sampling_->top_p = sampling_top_p_;
+    host_solo_sampling_->top_p = top_p;
     host_solo_sampling_->seed = seed;
     CUDA_CHECK(cudaMemcpyAsync(dev_solo_sampling_, host_solo_sampling_, sizeof(MtpSoloSampleParams),
                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
@@ -47,7 +49,28 @@ void MtpState::stage_solo_sampling(float temperature, uint64_t seed, int, Stream
     sample_h2d_in_flight_ = true;
 }
 
-void MtpState::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
+void MtpBackend::emit_kv_only(nn::Ctx& c, const spec::MtpKvArgs& args) {
+    const nn::Tensor<const __nv_bfloat16> hc_in{
+        reinterpret_cast<const __nv_bfloat16*>(args.h_in.data), args.h_in.rows, args.h_in.cols};
+    if (args.slots_dev != nullptr) {
+        emit_kv_only_slots(c, args.tokens, args.bucket_slots, args.tok_dev, hc_in, args.slots_dev,
+                           args.rope_off_dev);
+    } else {
+        emit_kv_only_slot(c, args.slot_id, args.tokens, args.tok_dev, args.host_tokens, hc_in,
+                          args.cell0, args.rope_pos0, args.pos_dev);
+    }
+}
+
+void MtpBackend::emit_step(nn::Ctx& c, const spec::MtpStepArgs& args) {
+    const nn::Tensor<const __nv_bfloat16> hc_in{
+        reinterpret_cast<const __nv_bfloat16*>(args.h_in.data), args.h_in.rows, args.h_in.cols};
+    emit_step_impl(c, args.exec_slots, args.step_idx, args.tok_dev,
+                   reinterpret_cast<const __nv_bfloat16*>(args.host_embed_dev), hc_in,
+                   args.solo_pos_dev, args.slots_dev, args.rope_off_dev, args.draft_vocab,
+                   args.stochastic, args.slots_dev != nullptr);
+}
+
+void MtpBackend::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                                std::span<const int32_t> host_tokens,
                                const __nv_bfloat16* host_emb_dev,
                                nn::Tensor<const __nv_bfloat16> hc_in,
@@ -79,16 +102,16 @@ void MtpState::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
     auto e_norm = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto h_norm = c.alloc<__nv_bfloat16>(tokens, hd);
     if (!c.is_measuring()) {
-        kernels::norm::rms_norm(emb_out.data, weights_->enorm, tokens, hidden,
+        seppia::kernels::norm::rms_norm(emb_out.data, weights_->enorm, tokens, hidden,
                                 rt_.model_.rms_norm_eps, e_norm.data, c.stream);
-        kernels_q4::grouped_rms_norm_bf16(hc_in.data, weights_->hnorm, h_norm.data, tokens,
+        kernels::grouped_rms_norm_bf16(hc_in.data, weights_->hnorm, h_norm.data, tokens,
                                           hc_count, hidden, rt_.model_.rms_norm_eps, c.stream);
     }
 
     if (weights_->has_fused_eh()) {
         auto concat = c.alloc<__nv_bfloat16>(tokens * hc_count, 2 * hidden);
         if (!c.is_measuring()) {
-            kernels_q4::mtp_concat_eh_bf16(e_norm.data, h_norm.data, concat.data, tokens, hidden,
+            kernels::mtp_concat_eh_bf16(e_norm.data, h_norm.data, concat.data, tokens, hidden,
                                            hc_count, c.stream);
         }
         rt_.make_linear(weights_->eh_proj)
@@ -98,14 +121,14 @@ void MtpState::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         auto h_proj =
             rt_.make_linear(weights_->fc_hidden)(c, {h_norm.data, tokens * hc_count, hidden});
         if (!c.is_measuring()) {
-            kernels_q4::mtp_add_broadcast_bf16(h_proj.as<const __nv_bfloat16>(),
+            kernels::mtp_add_broadcast_bf16(h_proj.as<const __nv_bfloat16>(),
                                                e_proj.as<const __nv_bfloat16>(), hc_out.data,
                                                tokens, hidden, hc_count, c.stream);
         }
     }
 }
 
-void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
+void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
                          nn::Tensor<const __nv_bfloat16> final_h, int draft_vocab, bool stochastic,
                          bool batched) const {
     const int hidden = rt_.model_.hidden;
@@ -130,24 +153,24 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
     auto emit_commit = [&] {
         if (c.is_measuring()) return;
         if (batched) {
-            SEPPIA_CHECK(host_ != nullptr, "qwen4::mtp: unbound MtpHost for batched head");
-            MtpBatchParams* const bp = host_->batch_staging().device_params();
+            SEPPIA_CHECK(drafter_ != nullptr, "qwen4::mtp: unbound drafter for batched head");
+            spec::MtpBatchParams* const bp = drafter_->batch_staging().device_params();
             if (stochastic) {
-                kernels_q4::mtp_sample_batch_step_tokens(
+                kernels::mtp_sample_batch_step_tokens(
                     cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
-                    bp->in.top_p, bp->in.seed, step_idx, MtpBatchStaging::k_max_steps,
+                    bp->in.top_p, bp->in.seed, step_idx, spec::MtpBatchStaging::k_max_steps,
                     bp->out.draft_tokens, c.stream);
             } else {
-                kernels_q4::mtp_scatter_draft_step_tokens(
-                    cand_ids, rows, MtpBatchStaging::k_max_steps, step_idx, bp->out.draft_tokens,
-                    c.stream);
+                kernels::mtp_scatter_draft_step_tokens(
+                    cand_ids, rows, spec::MtpBatchStaging::k_max_steps, step_idx,
+                    bp->out.draft_tokens, c.stream);
             }
             return;
         }
         if (stochastic) {
             const std::size_t off =
                 static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(k_mtp_sparse_k);
-            kernels::head::sample_sparse_topk(
+            seppia::kernels::head::sample_sparse_topk(
                 cand_ids, cand_vals, top_k, &dev_solo_sampling_->temperature,
                 &dev_solo_sampling_->top_k, &dev_solo_sampling_->top_p, &dev_solo_sampling_->seed,
                 step_idx, solo_out_tok, dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream,
@@ -155,24 +178,24 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
         }
     };
 
-    if (kernels::dense::supports_gemv_topk(hw, rows, top_k)) {
-        const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
+    if (seppia::kernels::dense::supports_gemv_topk(hw, rows, top_k)) {
+        const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(valid_v);
         auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
         auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
         auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
-            kernels::dense::gemv_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
+            seppia::kernels::dense::gemv_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
                                       stage_vals.data, stage_ids.data, rt_.cfg_.facts,
                                       rt_.cfg_.profile.precision.paths, c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+            seppia::kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
                                       0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                       c.stream, hw.row_map);
             emit_commit();
         }
         return;
     }
-    if (kernels::head::supports_q6k_lm_head_topk(hw, rows, top_k)) {
-        const int n_blocks = kernels::head::q6k_topk_blocks(valid_v);
+    if (seppia::kernels::head::supports_q6k_lm_head_topk(hw, rows, top_k)) {
+        const int n_blocks = seppia::kernels::head::q6k_topk_blocks(valid_v);
         const int n_q8_blocks = hidden >> 5;
         auto q8_qs = c.alloc<int32_t>(rows, n_q8_blocks * 8);
         auto q8_d = c.alloc<float>(rows, n_q8_blocks);
@@ -180,10 +203,10 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
         auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
         auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
-            kernels::head::q6k_lm_head_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
+            seppia::kernels::head::q6k_lm_head_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
                                             q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
                                             c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+            seppia::kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
                                       0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                       c.stream, hw.row_map);
             emit_commit();
@@ -201,10 +224,10 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
     head.paths = &rt_.cfg_.profile.precision.paths;
     head.forward(c, final_h, {step_logits.data, rows, pruned_w.rows});
     if (stochastic) {
-        auto stage_vals = c.alloc<float>(rows, kernels::head::k_topk_chunks * top_k);
-        auto stage_ids = c.alloc<int32_t>(rows, kernels::head::k_topk_chunks * top_k);
+        auto stage_vals = c.alloc<float>(rows, seppia::kernels::head::k_topk_chunks * top_k);
+        auto stage_ids = c.alloc<int32_t>(rows, seppia::kernels::head::k_topk_chunks * top_k);
         if (!c.is_measuring()) {
-            kernels::head::topk_candidates(step_logits.data, rows, pruned_w.rows, stride, top_k,
+            seppia::kernels::head::topk_candidates(step_logits.data, rows, pruned_w.rows, stride, top_k,
                                            1.0f, 0.0f, stage_vals.data, stage_ids.data, cand_ids,
                                            cand_vals, c.stream, pruned_w.row_map);
             emit_commit();
@@ -212,7 +235,7 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
         return;
     }
     if (!c.is_measuring()) {
-        const kernels::head::Workspace hws{rt_.state_->head_scratch,
+        const seppia::kernels::head::Workspace hws{rt_.state_->head_scratch,
                                            rt_.state_->head_scratch_bytes,
                                            rt_.state_->head_counters,
                                            rt_.state_->head_counter_bytes};
@@ -222,9 +245,9 @@ void MtpState::emit_head(nn::Ctx& c, int rows, int step_idx,
     }
 }
 
-void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_dev,
+void MtpBackend::emit_step_impl(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_dev,
                          const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> hc_in,
-                         const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
+                         const int64_t* solo_pos_dev, const seppia::kernels::SlotInput* batch_slots_dev,
                          const int64_t* batch_rope_off_dev, int draft_vocab, bool stochastic,
                          bool batched) const {
     const int hidden = rt_.model_.hidden;
@@ -235,7 +258,7 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
     const int head_dim = rt_.model_.head_dim;
     const int rotary_dim = rt_.model_.effective_rotary_dim();
     const LayerWeights& lw = weights_->layer;
-    const kernels::attn::GqaShape shape{
+    const seppia::kernels::attn::GqaShape shape{
         .q_heads = q_heads,
         .kv_heads = kv_heads,
         .head_dim = head_dim,
@@ -256,10 +279,10 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
         auto inj_attn = c.alloc<float>(rows, hc_count);
         const bool want_qkv_q8 =
             lw.qsa.qkv.data != nullptr
-                ? kernels::dense::can_prepare_q8_1(lw.qsa.qkv, rows)
-                : (kernels::dense::can_prepare_q8_1(lw.qsa.q, rows) ||
-                   kernels::dense::can_prepare_q8_1(lw.qsa.k, rows) ||
-                   kernels::dense::can_prepare_q8_1(lw.qsa.v, rows));
+                ? seppia::kernels::dense::can_prepare_q8_1(lw.qsa.qkv, rows)
+                : (seppia::kernels::dense::can_prepare_q8_1(lw.qsa.q, rows) ||
+                   seppia::kernels::dense::can_prepare_q8_1(lw.qsa.k, rows) ||
+                   seppia::kernels::dense::can_prepare_q8_1(lw.qsa.v, rows));
         bool x_q8 = false;
         auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, inj_attn.data, false, want_qkv_q8,
                                 nullptr, 0, -1, x_q8);
@@ -297,8 +320,8 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
         auto q = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
         auto attn_out = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
         auto dec_ws = c.alloc_ws(batched
-                                     ? kernels::attn::gqa_decode_paged_scratch_bytes(rows, shape)
-                                     : kernels::attn::gqa_decode_scratch_bytes(1, shape));
+                                     ? seppia::kernels::attn::gqa_decode_paged_scratch_bytes(rows, shape)
+                                     : seppia::kernels::attn::gqa_decode_scratch_bytes(1, shape));
 
         if (!c.is_measuring()) {
             SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
@@ -307,13 +330,13 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
             const int gate_hs = 2 * head_dim;
             const int gate_rs = qg_stride;
             if (!batched) {
-                const MtpSlotView& s0 = pool_->slot(0);
-                kernels_q4::q_extract_rmsnorm(qg_ptr, lw.qsa.q_norm, q.data, 1, q_heads, head_dim,
+                const spec::MtpSlotView& s0 = pool_->slot(0);
+                kernels::q_extract_rmsnorm(qg_ptr, lw.qsa.q_norm, q.data, 1, q_heads, head_dim,
                                               rt_.model_.rms_norm_eps, c.stream);
-                kernels::norm::rms_norm(k_solo.data, lw.qsa.k_norm, kv_heads, head_dim,
+                seppia::kernels::norm::rms_norm(k_solo.data, lw.qsa.k_norm, kv_heads, head_dim,
                                         rt_.model_.rms_norm_eps, k_solo.data, c.stream);
 
-                kernels::rope::Args ra{};
+                seppia::kernels::rope::Args ra{};
                 ra.q = q.data;
                 ra.k = k_solo.data;
                 ra.tokens = 1;
@@ -325,9 +348,9 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
                 ra.params.theta = rt_.model_.rope_theta;
                 ra.params.head_dim = head_dim;
                 ra.params.rotary_dim = rotary_dim;
-                kernels::rope::apply_neox(ra, c.stream);
+                seppia::kernels::rope::apply_neox(ra, c.stream);
 
-                kernels::attn::GqaPackKv pk{};
+                seppia::kernels::attn::GqaPackKv pk{};
                 pk.format = kv_fmt_;
                 pk.k = k_solo.data;
                 pk.v = v_solo.data;
@@ -338,9 +361,9 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
                 pk.v_cache = s0.kv_v;
                 pk.aux_cache = s0.kv_aux;
                 pk.shape = shape;
-                kernels::attn::gqa_pack_kv(pk, c.stream);
+                seppia::kernels::attn::gqa_pack_kv(pk, c.stream);
 
-                kernels::attn::GqaDecode dec{};
+                seppia::kernels::attn::GqaDecode dec{};
                 dec.q = q.data;
                 dec.gate = gate_ptr;
                 dec.gate_head_stride = gate_hs;
@@ -359,9 +382,9 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
                 dec.scratch_bytes = dec_ws.bytes;
                 dec.out = attn_out.data;
                 dec.shape = shape;
-                kernels::attn::gqa_decode(dec, c.stream);
+                seppia::kernels::attn::gqa_decode(dec, c.stream);
             } else {
-                const kernels_q4::QsaDirectKvStore kv_store{
+                const kernels::QsaDirectKvStore kv_store{
                     .k_cache = pool_->kv_k_slab(),
                     .v_cache = pool_->kv_v_slab(),
                     .aux_cache = pool_->kv_aux_slab(),
@@ -372,13 +395,13 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
                     .v_page_stride_bytes = pool_->v_page_stride_bytes(),
                     .aux_page_stride_bytes = pool_->aux_page_stride_bytes(),
                 };
-                kernels_q4::qsa_qkv_prep_slots_bf16(
+                kernels::qsa_qkv_prep_slots_bf16(
                     qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, lw.qsa.q_norm,
                     lw.qsa.k_norm, q.data, nullptr, nullptr, batch_slots_dev, rows, rows, q_heads,
                     kv_heads, head_dim, rotary_dim, rt_.model_.rms_norm_eps, rt_.model_.rope_theta,
                     true, c.stream, &kv_store, nullptr, batch_rope_off_dev);
 
-                kernels::attn::GqaDecodePaged dec{};
+                seppia::kernels::attn::GqaDecodePaged dec{};
                 dec.q = q.data;
                 dec.gate = gate_ptr;
                 dec.gate_head_stride = gate_hs;
@@ -401,7 +424,7 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
                 dec.out = attn_out.data;
                 dec.shape = shape;
                 dec.sms = rt_.cfg_.facts.sms;
-                kernels::attn::gqa_decode_paged(dec, c.stream);
+                seppia::kernels::attn::gqa_decode_paged(dec, c.stream);
             }
         }
 
@@ -409,11 +432,11 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
         const weights::Dense& mlp_down =
             lw.hc_mlp.has_merged_down_inject() ? lw.hc_mlp.down_inject : lw.hc_mlp.down;
         const bool want_mlp_hc_q8 =
-            !c.is_measuring() && kernels::dense::can_prepare_q8_1(mlp_down, rows);
+            !c.is_measuring() && seppia::kernels::dense::can_prepare_q8_1(mlp_down, rows);
         if (!c.is_measuring()) {
-            const kernels::dense::Q8Scratch q8 =
-                want_mlp_hc_q8 ? kernels::dense::q8_1_scratch(c.q8_ws) : kernels::dense::Q8Scratch{};
-            hc_mlp_q8 = kernels_q4::hc_post_combine(
+            const seppia::kernels::dense::Q8Scratch q8 =
+                want_mlp_hc_q8 ? seppia::kernels::dense::q8_1_scratch(c.q8_ws) : seppia::kernels::dense::Q8Scratch{};
+            hc_mlp_q8 = kernels::hc_post_combine(
                 hc_state.data, nullptr, o_out.as<const __nv_bfloat16>(), nullptr, nullptr,
                 inj_attn.data, lw.hc_mlp.norm,
                 hc_norm.data, rows, hidden, hc_count, rt_.model_.rms_norm_eps, c.stream,
@@ -426,9 +449,9 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
         auto msc = c.scope();
         auto inj_mlp = c.alloc<float>(rows, hc_count);
         const bool want_mlp_q8 =
-            kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, rows) ||
-            kernels::dense::can_prepare_q8_1(lw.moe.shared_up, rows) ||
-            kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, rows,
+            seppia::kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, rows) ||
+            seppia::kernels::dense::can_prepare_q8_1(lw.moe.shared_up, rows) ||
+            seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, rows,
                                                      nn::moe_shape(rt_.model_));
         bool x_mlp_q8 = false;
         auto x_mlp = rt_.run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj_mlp.data, hc_mlp_q8,
@@ -436,7 +459,7 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
         const weights::Dense& head_down = weights_->hc_head.has_merged_down_inject()
                                               ? weights_->hc_head.down_inject
                                               : weights_->hc_head.down;
-        const bool want_head_hc_q8 = kernels::dense::can_prepare_q8_1(head_down, rows);
+        const bool want_head_hc_q8 = seppia::kernels::dense::can_prepare_q8_1(head_down, rows);
         rt_.run_moe_and_combine(c, lw, x_mlp, x_mlp_q8, hc_state, inj_mlp.data,
                                 weights_->hc_head.norm, hc_norm, want_head_hc_q8, next_hc_q8,
                                 false);
@@ -449,7 +472,7 @@ void MtpState::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_
     emit_head(c, rows, step_idx, final_h, draft_vocab, stochastic, batched);
 }
 
-void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const int32_t* tok_dev,
+void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const int32_t* tok_dev,
                                  std::span<const int32_t> host_tokens,
                                  nn::Tensor<const __nv_bfloat16> hc_in, int pos0, int rope_pos0,
                                  const int64_t* pos_dev) const {
@@ -474,11 +497,11 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
                               : std::nullopt;
     const bool want_kv_q8 =
         kv_slice.has_value()
-            ? kernels::dense::can_prepare_q8_1(*kv_slice, tokens)
+            ? seppia::kernels::dense::can_prepare_q8_1(*kv_slice, tokens)
             : (lw.qsa.qkv.data != nullptr
-                   ? kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)
-                   : (kernels::dense::can_prepare_q8_1(lw.qsa.k, tokens) ||
-                      kernels::dense::can_prepare_q8_1(lw.qsa.v, tokens)));
+                   ? seppia::kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)
+                   : (seppia::kernels::dense::can_prepare_q8_1(lw.qsa.k, tokens) ||
+                      seppia::kernels::dense::can_prepare_q8_1(lw.qsa.v, tokens)));
 
     bool x_q8 = false;
     auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, nullptr, false, want_kv_q8, nullptr, 0,
@@ -495,7 +518,7 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
             k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
             v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
             if (!c.is_measuring()) {
-                kernels_q4::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
+                kernels::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
                                             c.stream);
             }
         }
@@ -505,7 +528,7 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
         k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         if (!c.is_measuring()) {
-            kernels_q4::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
+            kernels::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
                                        kv_dim, kv_dim, c.stream);
         }
     } else {
@@ -516,11 +539,11 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
     if (!c.is_measuring()) {
         SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
                      "qwen4::mtp::emit_kv_only_slot: slot pool not initialized");
-        const MtpSlotView& sv = pool_->slot(slot_id);
-        kernels::norm::rms_norm(k.data, lw.qsa.k_norm, tokens * kv_heads, head_dim,
+        const spec::MtpSlotView& sv = pool_->slot(slot_id);
+        seppia::kernels::norm::rms_norm(k.data, lw.qsa.k_norm, tokens * kv_heads, head_dim,
                                 rt_.model_.rms_norm_eps, k.data, c.stream);
 
-        kernels::rope::Args ra{};
+        seppia::kernels::rope::Args ra{};
         ra.q = k.data;
         ra.k = nullptr;
         ra.tokens = tokens;
@@ -532,9 +555,9 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
         ra.params.theta = rt_.model_.rope_theta;
         ra.params.head_dim = head_dim;
         ra.params.rotary_dim = rotary_dim;
-        kernels::rope::apply_neox(ra, c.stream);
+        seppia::kernels::rope::apply_neox(ra, c.stream);
 
-        kernels::attn::GqaPackKv pk{};
+        seppia::kernels::attn::GqaPackKv pk{};
         pk.format = kv_fmt_;
         pk.k = k.data;
         pk.v = v.data;
@@ -544,18 +567,18 @@ void MtpState::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const 
         pk.k_cache = sv.kv_k;
         pk.v_cache = sv.kv_v;
         pk.aux_cache = sv.kv_aux;
-        pk.shape = kernels::attn::GqaShape{
+        pk.shape = seppia::kernels::attn::GqaShape{
             .q_heads = rt_.model_.q_heads,
             .kv_heads = kv_heads,
             .head_dim = head_dim,
         };
-        kernels::attn::gqa_pack_kv(pk, c.stream);
+        seppia::kernels::attn::gqa_pack_kv(pk, c.stream);
     }
 }
 
-void MtpState::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
+void MtpBackend::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
                                   const int32_t* tok_dev, nn::Tensor<const __nv_bfloat16> hc_in,
-                                  const kernels::SlotInput* slots_dev,
+                                  const seppia::kernels::SlotInput* slots_dev,
                                   const int64_t* rope_off_dev) const {
     const int hd = hc_dim();
     const int kv_heads = rt_.model_.kv_heads;
@@ -578,11 +601,11 @@ void MtpState::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
                               : std::nullopt;
     const bool want_kv_q8 =
         kv_slice.has_value()
-            ? kernels::dense::can_prepare_q8_1(*kv_slice, total_rows)
+            ? seppia::kernels::dense::can_prepare_q8_1(*kv_slice, total_rows)
             : (lw.qsa.qkv.data != nullptr
-                   ? kernels::dense::can_prepare_q8_1(lw.qsa.qkv, total_rows)
-                   : (kernels::dense::can_prepare_q8_1(lw.qsa.k, total_rows) ||
-                      kernels::dense::can_prepare_q8_1(lw.qsa.v, total_rows)));
+                   ? seppia::kernels::dense::can_prepare_q8_1(lw.qsa.qkv, total_rows)
+                   : (seppia::kernels::dense::can_prepare_q8_1(lw.qsa.k, total_rows) ||
+                      seppia::kernels::dense::can_prepare_q8_1(lw.qsa.v, total_rows)));
 
     bool x_q8 = false;
     auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, nullptr, false, want_kv_q8, nullptr, 0,
@@ -612,7 +635,7 @@ void MtpState::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
     if (!c.is_measuring()) {
         SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
                      "qwen4::mtp::emit_kv_only_slots: slot pool not initialized");
-        const kernels_q4::QsaDirectKvStore kv_store{
+        const kernels::QsaDirectKvStore kv_store{
             .k_cache = pool_->kv_k_slab(),
             .v_cache = pool_->kv_v_slab(),
             .aux_cache = pool_->kv_aux_slab(),
@@ -623,7 +646,7 @@ void MtpState::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
             .v_page_stride_bytes = pool_->v_page_stride_bytes(),
             .aux_page_stride_bytes = pool_->aux_page_stride_bytes(),
         };
-        kernels_q4::qsa_qkv_prep_slots_bf16(
+        kernels::qsa_qkv_prep_slots_bf16(
             nullptr, 0, k_src, k_stride, v_src, v_stride, nullptr, lw.qsa.k_norm, nullptr, nullptr,
             nullptr, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim,
             rt_.model_.rms_norm_eps, rt_.model_.rope_theta, true, c.stream, &kv_store, nullptr,

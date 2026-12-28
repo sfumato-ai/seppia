@@ -48,7 +48,7 @@ _PERF_NOTE_CALL_RE = re.compile(
 _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/cuda/buffer.cpp", "perf_key"),
-        ("src/models/common/graph_host.h", "fallback_note_tag"),
+        ("src/models/common/graph.h", "fallback_note_tag"),
         ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
         ("src/weights/host_table.cpp", "clamp_note_key"),
         ("src/weights/host_table.cpp", "alloc_fail_note"),

@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace seppia::dflash2 {
+namespace seppia::spec::dflash2 {
 
 inline float splitmix_uniform(uint64_t seed, int slot) noexcept {
     uint64_t z = seed + 0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(slot) + 1ULL);
@@ -26,7 +26,7 @@ inline std::vector<double> grouped_conv_ref(std::span<const double> x, std::span
                                             int delta_row_stride, int delta_side_offset) {
     SEPPIA_CHECK(tokens >= 0 && hidden > 0 && block_size > 0 && taps >= 1 && group_size > 0 &&
                      (hidden % group_size) == 0,
-                 "dflash2::grouped_conv_ref: invalid shape");
+                 "spec::dflash2::grouped_conv_ref: invalid shape");
     const int num_groups = hidden / group_size;
     std::vector<double> out(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden),
                             0.0);
@@ -68,7 +68,7 @@ inline std::vector<double> block_attention_ref(
     bool is_causal = false) {
     SEPPIA_CHECK(block_size > 0 && q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 &&
                      head_dim > 0 && prefix_len >= 0 && ring_slots > 0,
-                 "dflash2::block_attention_ref: invalid shape");
+                 "spec::dflash2::block_attention_ref: invalid shape");
     const int gqa = q_heads / kv_heads;
     const int q_dim = q_heads * head_dim;
     const int kv_dim = kv_heads * head_dim;
@@ -165,7 +165,7 @@ inline SelectorRefResult selector_walk_ref(std::span<const int32_t> cand_ids,
                                            std::span<const double> succ_codebook,
                                            int32_t anchor_token, int slots, int top_k, int rank,
                                            double post_softcap, double temperature, uint64_t seed) {
-    SEPPIA_CHECK(slots > 0 && top_k > 0 && rank > 0, "dflash2::selector_walk_ref: invalid shape");
+    SEPPIA_CHECK(slots > 0 && top_k > 0 && rank > 0, "spec::dflash2::selector_walk_ref: invalid shape");
     SelectorRefResult res{};
     res.tokens.resize(static_cast<std::size_t>(slots));
     res.scores.resize(static_cast<std::size_t>(slots) * static_cast<std::size_t>(top_k));

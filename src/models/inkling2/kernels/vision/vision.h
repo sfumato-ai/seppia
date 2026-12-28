@@ -3,98 +3,36 @@
 #include "models/inkling2/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
+#include "vision/kernels.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
-namespace seppia::kernels::vision {
+namespace seppia::models::inkling2::kernels {
 
-inline constexpr int k_layers = 23;
-inline constexpr int k_hidden = 1024;
-inline constexpr int k_heads = 16;
-inline constexpr int k_head_dim = 64;
-inline constexpr int k_patch_px = 20;
-inline constexpr int k_tile_px = 40;
-inline constexpr int k_patch_dim = 1200;
-inline constexpr int k_pos_grid = 32;
-inline constexpr int k_mlp_dim = 4096;
-inline constexpr int k_merged = 4096;
-inline constexpr int k_rope_freqs = 16;
-inline constexpr int k_token_chunk = 2048;
-inline constexpr int k_merge_n_chunk = 1024;
-inline constexpr int k_weight_group = 128;
-inline constexpr float k_ln_eps = 1e-5f;
+using seppia::vision::kernels::AttentionScratch;
+using seppia::vision::kernels::AttentionWeights;
+using seppia::vision::kernels::BlasScratch;
+using seppia::vision::kernels::gemm_bf16;
+using seppia::vision::kernels::MergeScratch;
+using seppia::vision::kernels::MergeWeights;
+using seppia::vision::kernels::MlpScratch;
+using seppia::vision::kernels::MlpWeights;
 
-struct BlasScratch {
-    void* workspace = nullptr;
-    std::size_t workspace_bytes = 0;
-    gpu::PrefillGemmPath gemm_path = gpu::PrefillGemmPath::heuristic;
-    int sms = 0;
-};
-
-struct AttentionWeights {
-    const float* ln_w = nullptr;
-    const float* ln_b = nullptr;
-    const void* wqkv = nullptr;
-    const float* wqkv_scale = nullptr;
-    const float* bqkv = nullptr;
-    const void* wo = nullptr;
-    const float* wo_scale = nullptr;
-    const float* bo = nullptr;
-    const float* ls_gamma = nullptr;
-    const float* inv_freq = nullptr;
-};
-
-struct AttentionScratch {
-    uint16_t* xb_bf16 = nullptr;
-    uint16_t* w_bf16 = nullptr;
-    float* gemm_f32 = nullptr;
-    uint16_t* q_bf16 = nullptr;
-    uint16_t* k_bf16 = nullptr;
-    uint16_t* v_bf16 = nullptr;
-};
-
-struct MlpWeights {
-    const float* ln_w = nullptr;
-    const float* ln_b = nullptr;
-    const void* fc = nullptr;
-    const float* fc_scale = nullptr;
-    const float* bfc = nullptr;
-    const void* proj = nullptr;
-    const float* proj_scale = nullptr;
-    const float* bproj = nullptr;
-    const float* ls_gamma = nullptr;
-};
-
-struct MlpScratch {
-    uint16_t* xb_bf16 = nullptr;
-    uint16_t* w_bf16 = nullptr;
-    float* gemm_f32 = nullptr;
-    uint16_t* act_bf16 = nullptr;
-};
-
-struct MergeWeights {
-    const void* proj_in = nullptr;
-    const float* proj_in_scale = nullptr;
-    const void* proj_out = nullptr;
-    const float* proj_out_scale = nullptr;
-};
-
-struct MergeScratch {
-    uint16_t* in_bf16 = nullptr;
-    uint16_t* w_bf16 = nullptr;
-    float* gemm_f32 = nullptr;
-    uint16_t* mid_bf16 = nullptr;
-};
-
-static_assert(std::is_trivially_copyable_v<BlasScratch>);
-static_assert(std::is_trivially_copyable_v<AttentionWeights>);
-static_assert(std::is_trivially_copyable_v<AttentionScratch>);
-static_assert(std::is_trivially_copyable_v<MlpWeights>);
-static_assert(std::is_trivially_copyable_v<MlpScratch>);
-static_assert(std::is_trivially_copyable_v<MergeWeights>);
-static_assert(std::is_trivially_copyable_v<MergeScratch>);
+inline constexpr int k_vis_layers = 23;
+inline constexpr int k_vis_hidden = 1024;
+inline constexpr int k_vis_heads = 16;
+inline constexpr int k_vis_head_dim = 64;
+inline constexpr int k_vis_patch_px = 20;
+inline constexpr int k_vis_patch_dim = 1200;
+inline constexpr int k_vis_pos_grid = 32;
+inline constexpr int k_vis_mlp_dim = 4096;
+inline constexpr int k_vis_merged = 4096;
+inline constexpr int k_vis_rope_freqs = 16;
+inline constexpr int k_vis_token_chunk = 2048;
+inline constexpr int k_vis_merge_n_chunk = 1024;
+inline constexpr int k_vis_weight_group = 128;
+inline constexpr float k_vis_ln_eps = 1e-5f;
 
 void patchify(const uint8_t* rgb, int height, int width, int rows, int cols, uint16_t* out_bf16,
               int out_rows, Stream stream);
@@ -135,9 +73,6 @@ void merge_rows(
     const float* h_f32, int tiles, int tile_base, int count, uint16_t* out_bf16, Stream stream,
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw, void* y, int ldy,
-               bool y_f32, int m, int n, int k, const BlasScratch& blas, Stream stream);
-
 void attention_block(
     float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
     const AttentionWeights& weights, const AttentionScratch& scratch, const BlasScratch& blas,
@@ -155,4 +90,4 @@ void merge_project(
     const BlasScratch& blas, Stream stream,
     const models::inkling2::VisionArch& arch = models::inkling2::VisionArch::production());
 
-}  // namespace seppia::kernels::vision
+}  // namespace seppia::models::inkling2::kernels

@@ -1,6 +1,7 @@
 #include "core/convert.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/hybrid.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/control/spec.h"
 #include "l0_harness.h"
 
 #include <cuda_bf16.h>
@@ -19,7 +20,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace hops = seppia::models::hybrid_ops;
+namespace hops = seppia::kernels::attn;
 namespace attn = seppia::kernels::attn;
 
 double f16_bits_to_f64(uint16_t bits) noexcept {
@@ -784,7 +785,8 @@ void test_compact_rows_u16_bounds_and_parity(const GpuContext& ctx) {
 
             DeviceArray<uint16_t> d_buf(h_init);
             DeviceArray<kernels::TreeCommit> d_tc(std::vector<kernels::TreeCommit>{tc});
-            hops::compact_rows_u16(d_buf.get(), row_elems, d_tc.get(), ctx.stream.get());
+            seppia::kernels::control::compact_rows_u16(d_buf.get(), row_elems, d_tc.get(),
+                                                       ctx.stream.get());
             ctx.sync();
             SEPPIA_TEST_CHECK(d_buf.download() == expected);
 
@@ -792,7 +794,8 @@ void test_compact_rows_u16_bounds_and_parity(const GpuContext& ctx) {
             DeviceArray<uint16_t> d_b1(h_init);
             std::vector<uint16_t*> h_ptrs = {d_b0.get(), nullptr, d_b1.get()};
             DeviceArray<uint16_t*> d_ptrs(h_ptrs);
-            hops::compact_batch_rows_u16(d_ptrs.get(), 3, row_elems, d_tc.get(), ctx.stream.get());
+            seppia::kernels::control::compact_batch_rows_u16(d_ptrs.get(), 3, row_elems, d_tc.get(),
+                                                             ctx.stream.get());
             ctx.sync();
             SEPPIA_TEST_CHECK(d_b0.download() == expected);
             SEPPIA_TEST_CHECK(d_b1.download() == expected);

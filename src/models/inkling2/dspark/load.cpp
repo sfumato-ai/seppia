@@ -1,5 +1,5 @@
-#include "models/common/spec/round.h"
-#include "models/common/spec/suffix_drafter.h"
+#include "spec/round.h"
+#include "spec/suffix.h"
 #include "models/inkling2/dspark.h"
 
 #include "cuda/probe.h"
@@ -13,7 +13,6 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "weights/nvfp4_reorder.h"
-#include "models/common/spec/suffix.h"
 #include "weights/layout.h"
 #include "kernels/dense/dense.h"
 
@@ -31,7 +30,8 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::draft {
+namespace seppia::models::inkling2 {
+using namespace seppia::draft;
 namespace {
 
 constexpr uint32_t k_shortlist_ranks[] = {
@@ -39,8 +39,8 @@ constexpr uint32_t k_shortlist_ranks[] = {
 };
 static_assert(std::size(k_shortlist_ranks) >= static_cast<std::size_t>(Dspark::k_shortlist_rows));
 
-namespace kd = kernels::draft;
-namespace kdense = kernels::dense;
+namespace kd = seppia::models::inkling2::kernels;
+namespace kdense = seppia::kernels::dense;
 
 constexpr std::size_t k_heap_va_reserve_bytes = std::size_t{2} << 30;
 constexpr int k_special_token_begin = 199990;
@@ -828,4 +828,4 @@ Proposal Dspark::make_proposal() const noexcept {
 }
 
 
-}  // namespace seppia::draft
+}  // namespace seppia::models::inkling2

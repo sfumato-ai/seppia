@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "models/common/graph_host.h"
+#include "models/common/graph_key.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
@@ -219,9 +219,9 @@ constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
     const int ratio =
         cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
     const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
-    return {kernels::attn::gqa_k_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
-            kernels::attn::gqa_v_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
-            kernels::attn::gqa_aux_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
+    return {seppia::kernels::attn::gqa_k_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
+            seppia::kernels::attn::gqa_v_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
+            seppia::kernels::attn::gqa_aux_bytes(fmt, tokens, cfg.kv_heads, cfg.head_dim),
             static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
                 static_cast<std::size_t>(idx_hd)};
 }
@@ -463,25 +463,25 @@ inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
 inline constexpr uint8_t k_step_flag_kv_resident = 1u << 7;
 
-constexpr bool step_key_paged(const model::StepKey& k) noexcept {
+constexpr bool step_key_paged(const models::StepKey& k) noexcept {
     return (k.flags & k_step_flag_paged) != 0u;
 }
-constexpr bool step_key_uses_solo_stash(const model::StepKey& k, kv::Format format,
+constexpr bool step_key_uses_solo_stash(const models::StepKey& k, kv::Format format,
                                         int full_layers) noexcept {
-    return k.step_kind == static_cast<uint8_t>(model::StepKind::solo_verify_only) &&
+    return k.step_kind == static_cast<uint8_t>(models::StepKind::solo_verify_only) &&
            k.bucket_rows > k_qwen4_max_tree_nodes && step_key_paged(k) &&
            kv::is_sealed(format) && full_layers > 0;
 }
-constexpr bool step_key_sparse_qsa(const model::StepKey& k) noexcept {
+constexpr bool step_key_sparse_qsa(const models::StepKey& k) noexcept {
     return (k.flags & k_step_flag_sparse_qsa) != 0u;
 }
-constexpr bool step_key_draft_ctx_proj(const model::StepKey& k) noexcept {
+constexpr bool step_key_draft_ctx_proj(const models::StepKey& k) noexcept {
     return (k.flags & k_step_flag_draft_ctx_proj) != 0u;
 }
-constexpr bool step_key_batch_tree(const model::StepKey& k) noexcept {
+constexpr bool step_key_batch_tree(const models::StepKey& k) noexcept {
     return (k.flags & k_step_flag_batch_tree) != 0u;
 }
-constexpr uint8_t step_key_ple_slot(const model::StepKey& k) noexcept {
+constexpr uint8_t step_key_ple_slot(const models::StepKey& k) noexcept {
     return static_cast<uint8_t>(k.family_bits & 0xFFu);
 }
 
@@ -549,7 +549,7 @@ std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                            int num_taps = 0) noexcept;
 
-namespace kernels_q4 {
+namespace kernels {
 
 constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
     return storage == weights::Storage::f32 || storage == weights::Storage::f16 ||
@@ -559,10 +559,10 @@ constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
            storage == weights::Storage::q8_0 || storage == weights::Storage::iq4_nl;
 }
 
-}  // namespace kernels_q4
+}  // namespace kernels
 
 constexpr bool can_map_ple(weights::Storage storage, int head_dim) noexcept {
-    return head_dim > 0 && head_dim % 32 == 0 && kernels_q4::supports_ple_uva_storage(storage);
+    return head_dim > 0 && head_dim % 32 == 0 && kernels::supports_ple_uva_storage(storage);
 }
 
 constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple_uva) noexcept {

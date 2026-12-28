@@ -11,8 +11,8 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
-#include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
+#include "vision/layout.h"
 #include "weights/layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -35,7 +35,7 @@ constexpr uint32_t k_qwen35_state_magic = 0x51573335u;
 constexpr uint32_t k_qwen35_state_schema_version = 1u;
 constexpr std::size_t k_qwen35_slot_meta_words = 4u;
 
-int try_resolve_phys_slot(const model::KvSlots& slots, SlotRef ref) noexcept {
+int try_resolve_phys_slot(const models::KvSlots& slots, SlotRef ref) noexcept {
     if (ref.kind == SlotKind::active) {
         return (ref.id >= 0 && ref.id < slots.max_slots) ? ref.id : -1;
     }
@@ -46,13 +46,13 @@ int try_resolve_phys_slot(const model::KvSlots& slots, SlotRef ref) noexcept {
 
 }  // namespace
 
-model::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
+models::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
     const bool is_wddm = cfg_.facts.is_wddm;
     const std::optional<std::size_t> retry_floor =
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
-    return model::ElasticKvArgs{
+    return models::ElasticKvArgs{
         .moe_cache = &weights_->moe_cache,
         .spill_moe = weights_->spill_moe.get(),
         .model = invalidate_graphs ? this : nullptr,
@@ -300,38 +300,35 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
         pending_gdn_.reset();
         return;
     }
-    const bool l2_persist_on =
-        cfg_.profile.precision.paths.l2_persist_state;
+    const bool l2_persist_on = cfg_.profile.precision.paths.l2_persist_state;
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-    pending_gdn_.flush(
-        stream,
-        [&](const spec::PendingSoloUpload& up) {
-            const auto bu = static_cast<std::size_t>(up.bank & 1);
-            if (dev_gdn_commit_descs_[bu] == nullptr) return;
+    if (const auto up = pending_gdn_.take_solo(stream)) {
+        const auto bu = static_cast<std::size_t>(up->bank & 1);
+        if (dev_gdn_commit_descs_[bu] != nullptr) {
             const auto shape = make_gdn_shape(model_, static_cast<std::size_t>(num_gdn_),
                                               cfg_.facts.l2_bytes, gdn_head_map_, 1, l2_persist_on);
             kernels::gdn::commit_all_layers(shape, dev_gdn_commit_descs_[bu], num_gdn_,
-                                            up.commit_dev, 0, stream);
-            if ((up.bank & 1) == 1) {
+                                            up->commit_dev, 0, stream);
+            if ((up->bank & 1) == 1) {
                 for (int g = 0; g < num_gdn_; ++g) {
                     const auto gi = static_cast<std::size_t>(g);
                     CUDA_CHECK(cudaMemcpyAsync(gdn_conv_[0][gi], gdn_conv_[1][gi], conv_b,
                                                cudaMemcpyDeviceToDevice, stream));
                 }
             }
-        },
-        [&](const spec::PendingBatchUpload& up) {
-            const auto bu = static_cast<std::size_t>(up.bank & 1);
-            if (dev_gdn_commit_descs_[bu] == nullptr) return;
+        }
+    } else if (const auto up = pending_gdn_.take_batch(stream)) {
+        const auto bu = static_cast<std::size_t>(up->bank & 1);
+        if (dev_gdn_commit_descs_[bu] != nullptr) {
             const auto shape = make_gdn_shape(model_, static_cast<std::size_t>(num_gdn_),
                                               cfg_.facts.l2_bytes, gdn_head_map_,
-                                              std::max(1, up.active_count), l2_persist_on);
+                                              std::max(1, up->active_count), l2_persist_on);
             kernels::gdn::commit_all_layers_slots(shape, dev_gdn_commit_descs_[bu], num_gdn_,
-                                                  up.slots_dev, up.accepted_dev, up.bucket_slots,
-                                                  stream, up.commits_dev);
-            if ((up.bank & 1) == 1) {
-                for (int b = 0; b < up.bucket_slots; ++b) {
-                    const int32_t slot_id = up.host_slots[static_cast<std::size_t>(b)].slot_id;
+                                                  up->slots_dev, up->accepted_dev, up->bucket_slots,
+                                                  stream, up->commits_dev);
+            if ((up->bank & 1) == 1) {
+                for (int b = 0; b < up->bucket_slots; ++b) {
+                    const int32_t slot_id = up->host_slots[static_cast<std::size_t>(b)].slot_id;
                     if (slot_id < 0) continue;
                     const std::size_t off =
                         static_cast<std::size_t>(slot_id) *
@@ -343,7 +340,8 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
                     }
                 }
             }
-        });
+        }
+    }
     if (dev_step_in_ != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(dev_step_in_->prev_slot_accepted, 0,
                                    sizeof(dev_step_in_->prev_slot_accepted), stream));
@@ -617,14 +615,11 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         perf::state().note("unpinned_host", "qwen35: prefill token staging fell back to pageable");
     }
 
-    const std::size_t sp_draft_b =
-        math::align_up(sizeof(int32_t) * (1u + static_cast<std::size_t>(k_max_step_rows)), k_align);
     const std::size_t sp_trees_b = math::align_up(
         static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
-    const std::size_t sp_tmeta_b = math::align_up(sizeof(draft::TreeDraftMeta), k_align);
     const std::size_t sp_page_upd_b =
         math::align_up(static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    const std::size_t spec_io_bytes = sp_draft_b + sp_trees_b + sp_tmeta_b + sp_page_upd_b;
+    const std::size_t spec_io_bytes = sp_trees_b + sp_page_upd_b;
     if (auto sp = cuda::try_pin(spec_io_bytes)) {
         spec_io_pinned_ = std::move(*sp);
     } else {
@@ -632,12 +627,8 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         spec_io_pinned_ = cuda::PinnedHost::unpinned(spec_io_bytes);
     }
     auto* sp_base = spec_io_pinned_.data();
-    host_draft_count_ = reinterpret_cast<int32_t*>(sp_base);
-    host_draft_tokens_ = host_draft_count_ + 1;
-    host_batch_trees_ = reinterpret_cast<kernels::TreeSpec*>(sp_base + sp_draft_b);
-    host_tree_meta_ = reinterpret_cast<draft::TreeDraftMeta*>(sp_base + sp_draft_b + sp_trees_b);
-    host_page_updates_ =
-        reinterpret_cast<int32_t*>(sp_base + sp_draft_b + sp_trees_b + sp_tmeta_b);
+    host_batch_trees_ = reinterpret_cast<kernels::TreeSpec*>(sp_base);
+    host_page_updates_ = reinterpret_cast<int32_t*>(sp_base + sp_trees_b);
 
     slots_.init(cfg.max_slots, checkpoint_slots, reserved_pages, dev_block_tables_);
     std::vector<int32_t> identity_pages(static_cast<std::size_t>(reserved_pages));
@@ -712,13 +703,13 @@ void Model::reset_slot(int32_t slot_id) {
     }
     SEPPIA_CHECK(slot_id >= 0 && slot_id < slots_.max_slots,
                  "qwen35::reset_slot: slot_id out of range");
-    model::reset_slot_lifecycle(
-        kv_, slots_, sampler_, slot_id, stream_.get(),
-        [this](Stream s) { flush_pending_gdn_if_needed(s); },
-        [this](int32_t sid, Stream s) {
-            reset_gdn_slot(sid, s);
-            rope_pos_delta_[static_cast<std::size_t>(sid)] = 0;
-        });
+    Stream stream = stream_.get();
+    flush_pending_gdn_if_needed(stream);
+    kv_.reset_seal_slot(slot_id, stream);
+    reset_gdn_slot(slot_id, stream);
+    rope_pos_delta_[static_cast<std::size_t>(slot_id)] = 0;
+    slots_.clear_slot(slot_id);
+    sampler_.reset_slot(slot_id, stream);
 }
 
 void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -729,7 +720,7 @@ void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
     if (!batch_pool_initialized_) return;
-    model::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
+    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(SlotRef dst, SlotRef src) {
@@ -764,6 +755,10 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
     kv_.copy_seal_slot(d_phys, s_phys, stream);
     rope_pos_delta_[static_cast<std::size_t>(d_phys)] =
         rope_pos_delta_[static_cast<std::size_t>(s_phys)];
+    if (dst.kind == SlotKind::active && src.kind == SlotKind::active) {
+        slots_.copy_slot_meta(dst.id, src.id);
+        sampler_.copy_slot(dst.id, src.id, stream);
+    }
 }
 
 void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
@@ -859,14 +854,16 @@ bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> met
 
 bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
     if (weights_ == nullptr) return false;
-    return model::sleep_heap_to_ram(
-        weights_->heap, ram_floor_bytes, stream_.get(),
-        [this](Stream s) { flush_pending_gdn_if_needed(s); }, [this] { clear_caches(); });
+    Stream stream = stream_.get();
+    flush_pending_gdn_if_needed(stream);
+    clear_caches();
+    cuda::sync_setup(stream);
+    return weights_->heap.park_to_host(stream, ram_floor_bytes);
 }
 
 bool Model::wake_from_ram() {
     if (weights_ == nullptr) return false;
-    return model::wake_heap_from_ram(weights_->heap, stream_.get());
+    return models::wake_heap_from_ram(weights_->heap, stream_.get());
 }
 
 KvMemoryStats Model::kv_memory_stats() const noexcept {
@@ -876,7 +873,7 @@ KvMemoryStats Model::kv_memory_stats() const noexcept {
 }
 
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
-    return measure_vision_request(images, vision_.get());
+    return vision::measure_vision_request(images, vision_.get());
 }
 
 }  // namespace seppia::models::qwen35

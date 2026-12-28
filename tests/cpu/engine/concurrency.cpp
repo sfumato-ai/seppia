@@ -15,10 +15,10 @@
 #include "seppia/weights.h"
 #include "kernels/dense/dense.h"
 #include "models/common/expert_tier_plan.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "weights/nvfp4_reorder.h"
-#include "models/common/spec/window.h"
+#include "spec/window.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"
@@ -1087,25 +1087,29 @@ void test_ple_prefetch_worker_concurrent_stress() {
     StartGate gate(k_workers);
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
+    auto stage_slot = [](const weights::HostTablePrefetchJob& job, bool after_gather) {
+        auto* slot_val = reinterpret_cast<int*>(job.dev_dst);
+        if (!after_gather) {
+            *slot_val = -1;
+        } else {
+            *slot_val = static_cast<int>(job.copy_bytes);
+        }
+    };
     threads.reserve(k_workers);
     for (int t = 0; t < k_workers; ++t) {
         threads.emplace_back([&, t] {
             gate.arrive_and_wait();
             try {
-                q4::PlePrefetchWorker worker;
+                weights::HostTablePrefetchWorker worker(stage_slot);
                 std::array<int, 2> slot_val{0, 0};
                 bool prev_canceled = false;
                 for (int step = 0; step < 64; ++step) {
                     const int s = step & 1;
                     const int expect = t * 1000 + step + 1;
-                    q4::PlePrefetchJob job{};
+                    weights::HostTablePrefetchJob job{};
                     job.slot = s;
-                    job.before_gather = [&slot_val, s] {
-                        slot_val[static_cast<std::size_t>(s)] = -1;
-                    };
-                    job.after_gather = [&slot_val, s, expect] {
-                        slot_val[static_cast<std::size_t>(s)] = expect;
-                    };
+                    job.dev_dst = &slot_val[static_cast<std::size_t>(s)];
+                    job.copy_bytes = static_cast<std::size_t>(expect);
                     worker.submit(std::move(job));
                     if (step > 0) {
                         const int prev_s = (step - 1) & 1;
@@ -1602,7 +1606,7 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
                     weights::QuantFormat::iq4_xs, weights::QuantFormat::iq4_xs,
                     weights::GateUpLayout::interleaved, m, 2048, 512, 256, 8);
                 if (s8 != (m > 1)) failures.fetch_add(1, std::memory_order_relaxed);
-                const int b = models::bucket_mtp_batch_slots((i % 16) + 1);
+                const int b = spec::bucket_mtp_batch_slots((i % 16) + 1);
                 if (b < 1 || b > 16) failures.fetch_add(1, std::memory_order_relaxed);
                 perf::state().note(k_notes[static_cast<std::size_t>((t + i) % k_notes.size())],
                                    "wave2a_stress");
@@ -1773,7 +1777,7 @@ void test_tokenizer_parallel_tsan_stress() {
 
 void test_expert_tier_policy_concurrent_stress() {
     const std::array<int, 4> experts_per_layer = {64, 64, 64, 64};
-    models::ExpertTierPlanner policy(experts_per_layer, 0x5E991A0011223344ULL);
+    models::ExpertTierSchedule policy(experts_per_layer, 0x5E991A0011223344ULL);
 
     constexpr int k_threads = 8;
     StartGate gate(k_threads);
@@ -1872,7 +1876,7 @@ void test_wave_u_contracts_tsan() {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    models::MtpSlotPoolSpec spec{};
+                    spec::MtpSlotPoolSpec spec{};
                     spec.slot0_ctx_tokens = 8192;
                     spec.extra_slot_ctx_tokens = 4096;
                     spec.slot0_planes = {8192u * 1024u, 8192u * 1024u, 8192u * 64u, 8192u * 128u};
@@ -1881,13 +1885,13 @@ void test_wave_u_contracts_tsan() {
                     spec.extra_vram_budget_bytes = std::size_t{128} << 20;
                     spec.paged_kv = true;
                     int out_slots = 0;
-                    const auto caps = models::plan_mtp_slot_caps(
+                    const auto caps = spec::plan_mtp_slot_caps(
                         spec, 32, static_cast<std::size_t>(16 + (iter & 255)) << 20, out_slots);
                     if (out_slots < 2 || out_slots > 32 || caps.max_neural_slots != out_slots) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    models::MtpWindow w{};
+                    spec::MtpWindow w{};
                     w.max_ctx = 4096;
                     w.reset();
                     (void)w.reanchor_for_prompt(iter * 4, 256);

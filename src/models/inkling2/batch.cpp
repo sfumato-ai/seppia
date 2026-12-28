@@ -7,8 +7,8 @@
 #include "core/perf.h"
 #include "mem/layout.h"
 #include "kernels/dense/dense.h"
-#include "models/common/head_policy.h"
-#include "models/common/spec/verify.h"
+#include "nn/dispatch.h"
+#include "spec/verify.h"
 #include "weights/layout.h"
 #include "seppia/vram.h"
 
@@ -24,14 +24,14 @@
 namespace seppia::models::inkling2 {
 namespace {
 
-namespace dense = kernels::dense;
+namespace dense = seppia::kernels::dense;
 
 constexpr std::size_t k_align = 256;
 constexpr uint32_t k_state_bundle_magic = 0x494E4B32u;
 constexpr uint32_t k_state_bundle_schema_version = 1u;
 constexpr std::size_t k_slot_metadata_words = 6u;
 
-bool is_valid_slot_ref(const model::KvSlots& slots, SlotRef ref) noexcept {
+bool is_valid_slot_ref(const models::KvSlots& slots, SlotRef ref) noexcept {
     if (ref.kind == SlotKind::active) return ref.id >= 0 && ref.id < slots.max_slots;
     if (ref.kind == SlotKind::checkpoint) return ref.id >= 0 && ref.id < slots.checkpoint_slots;
     return false;
@@ -238,9 +238,12 @@ void Model::allocate_batch_state() {
     }
 
     state_->slots.init(slots, state_->slots.checkpoint_slots, pages_per_slot, dev_block_tables);
-    const int sampler_rows = std::max(max_rows, k_inkling2_max_tree_nodes);
-    state_->batch_sampler.init(arch_.vocab_unpadded, slots, sampler_rows, stream_.get(), 0.0f,
-                               std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
+    const int sampler_rows = models::resolve_sampler_max_rows(
+        slots, state_->fitted_spec_verify_rows, k_inkling2_max_tree_nodes,
+        drafter_ != nullptr || cfg_.enable_spec);
+    sampler_.init(arch_.vocab_unpadded, slots, std::max(max_rows, sampler_rows), stream_.get(),
+                  0.0f, std::min(std::max(max_rows, sampler_rows), 32),
+                  seppia::kernels::head::pruned::k_max_top_k);
 }
 
 void Model::init_batch_pool(const PoolConfig& cfg) {
@@ -270,13 +273,13 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
 }
 
 int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    const model::ElasticVmmResult res =
+    const models::ElasticVmmOutcome res =
         state_->kv.grow_pages(target_pages, min_target_pages, elastic_kv_args());
     return res.mapped_pages;
 }
 
 int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    const model::ElasticVmmResult res =
+    const models::ElasticVmmOutcome res =
         state_->kv.shrink_pages(target_pages, release_to_driver, elastic_kv_args());
     return res.mapped_pages;
 }
@@ -284,9 +287,11 @@ int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
 void Model::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "inkling2::reset_slot: invalid slot");
-    model::reset_slot_lifecycle(
-        state_->kv, state_->slots, state_->batch_sampler, slot_id, stream_.get(), [](Stream) {},
-        [this](int32_t id, Stream s) { state_->reset_slot_recurrent_state(id, s); });
+    const Stream s = stream_.get();
+    state_->slots.clear_slot(slot_id);
+    state_->kv.reset_seal_slot(slot_id, s);
+    state_->reset_slot_recurrent_state(slot_id, s);
+    if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
 void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -295,7 +300,7 @@ void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    model::set_slot_modifiers(state_->batch_sampler, slot_id, sampling, history_tokens,
+    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens,
                               stream_.get());
 }
 
@@ -321,8 +326,8 @@ void Model::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     state_->kv.copy_seal_slot(dst, src, s);
     state_->slots.copy_slot_meta(dst, src);
     if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
-        state_->batch_sampler.is_initialized()) {
-        state_->batch_sampler.copy_slot(dst_ref.id, src_ref.id, s);
+        sampler_.is_initialized()) {
+        sampler_.copy_slot(dst_ref.id, src_ref.id, s);
     }
 }
 
@@ -333,7 +338,7 @@ void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const in
 SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                            const uint32_t* bitmask_host,
                                            int bitmask_stride_words) {
-    return model::sample_slot_logits(state_->batch_sampler, slot_id, state_->slots.max_slots,
+    return models::sample_slot_logits(sampler_, slot_id, state_->slots.max_slots,
                                      state_->dev_batch_logits, state_->batch_logits_rows,
                                      scratch_->last_logits_dev, arch_.logits_stride, sampling,
                                      bitmask_host, bitmask_stride_words, stream_.get());
@@ -343,7 +348,7 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
                                           int64_t logits_stride_elems, int row_idx,
                                           const SlotSampling& sampling,
                                           const uint32_t* bitmask_host, int bitmask_stride_words) {
-    return model::sample_logits_row(state_->batch_sampler, slot_id, state_->slots.max_slots,
+    return models::sample_logits_row(sampler_, slot_id, state_->slots.max_slots,
                                     logits_dev, state_->dev_batch_logits, logits_stride_elems,
                                     arch_.logits_stride, row_idx, sampling, bitmask_host,
                                     bitmask_stride_words, stream_.get());
@@ -397,7 +402,7 @@ bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> met
 
 std::size_t Model::measure_batch_scratch_bytes(int max_rows) {
     if (max_rows <= 0) return 4096;
-    auto measure_one = [&](std::uint8_t step_kind, HeadPath head_path, int top_k, bool is_spec,
+    auto measure_one = [&](std::uint8_t step_kind, nn::HeadSamplePath head_path, int top_k, bool is_spec,
                            int rows) {
         nn::Ctx m = nn::Ctx::measure();
         BatchRequest dummy{};
@@ -408,20 +413,20 @@ std::size_t Model::measure_batch_scratch_bytes(int max_rows) {
         dummy.total_rows = rows;
         const std::uint8_t flags = static_cast<std::uint8_t>(
             k_step_flag_record_taps | (is_spec ? k_step_flag_is_spec : 0u));
-        const model::StepKey key =
+        const models::StepKey key =
             make_step_key(step_kind, head_path, dummy.bucket_slots, rows, flags, top_k,
                           (step_kind == k_step_batch_solo) ? 0 : -1);
         forward_step(m, key, &dummy);
         return m.total_bytes();
     };
     std::size_t peak = 4096;
-    const int max_top_k = kernels::head::pruned::k_max_top_k;
-    for (const auto& [hp, tk] : std::array<std::pair<HeadPath, int>, 4>{
-             {{HeadPath::dense_logits, 0},
-              {HeadPath::pruned_argmax, 1},
-              {HeadPath::pruned_topk, max_top_k},
-              {HeadPath::s8tc_q6k_topk, max_top_k}}}) {
-        if (hp == HeadPath::s8tc_q6k_topk &&
+    const int max_top_k = seppia::kernels::head::pruned::k_max_top_k;
+    for (const auto& [hp, tk] : std::array<std::pair<nn::HeadSamplePath, int>, 4>{
+             {{nn::HeadSamplePath::dense_logits, 0},
+              {nn::HeadSamplePath::pruned_argmax, 1},
+              {nn::HeadSamplePath::pruned_topk, max_top_k},
+              {nn::HeadSamplePath::s8tc_q6k_topk, max_top_k}}}) {
+        if (hp == nn::HeadSamplePath::s8tc_q6k_topk &&
             !dense::supports_s8tc_q6k_topk(weights_->unembed, max_rows, max_top_k)) {
             continue;
         }
@@ -467,19 +472,19 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const Stream s = stream_.get();
     const bool supports_s8tc_q6k = dense::supports_s8tc_q6k_topk(weights_->unembed, exec_r, 1);
-    const models::SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
+    const models::SamplerGraphKey sk = sampler_.select_graph_key(
         step_req, pruned_unembed_.ready, supports_s8tc_q6k);
     const std::uint8_t flags = static_cast<std::uint8_t>(
         (step_req.record_taps ? k_step_flag_record_taps : 0u) |
         (step_req.is_spec_verify() ? k_step_flag_is_spec : 0u));
-    const int graph_top_k = (sk.head_path == HeadPath::dense_logits)
+    const int graph_top_k = (sk.head_path == nn::HeadSamplePath::dense_logits)
                                 ? 0
-                                : ((sk.pruned_top_k <= 1) ? 1 : kernels::head::pruned::k_max_top_k);
-    const model::StepKey key = make_step_key(
+                                : ((sk.pruned_top_k <= 1) ? 1 : seppia::kernels::head::pruned::k_max_top_k);
+    const models::StepKey key = make_step_key(
         is_solo_c1 ? k_step_batch_solo : k_step_batch_multi, sk.head_path, exec_b, exec_r, flags,
         graph_top_k, is_solo_c1 ? req.slots[0].slot_id : -1);
 
-    state_->batch_sampler.stage_request(step_req, s);
+    sampler_.stage_request(step_req, s);
     step_io_.wait_in_consumed();
     BatchStepIn* const in_h = step_io_.in_host();
     if (is_solo_c1) {
@@ -499,7 +504,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         }
     }
 
-    const model::GraphCaptureResult replay =
+    const models::GraphCaptureResult replay =
         dispatch_step_graph(key, step_req.allow_graph, step_req.is_spec_verify(), &step_req);
 
     for (int b = 0; b < req.active_slots; ++b) {
@@ -515,10 +520,10 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     }
 
     const float* const logits_for_logprobs =
-        (sk.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits : nullptr;
-    BatchResult res = state_->batch_sampler.download_and_commit(
+        (sk.head_path == nn::HeadSamplePath::dense_logits) ? state_->dev_batch_logits : nullptr;
+    BatchResult res = sampler_.download_and_commit(
         step_req, s, logits_for_logprobs, arch_.logits_stride);
-    res.was_graph_capture = (replay.status == model::GraphReplay::captured);
+    res.was_graph_capture = (replay.status == models::GraphReplay::captured);
     if (step_req.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;
         res.tap_row_stride_elems = k_num_taps * arch_.hidden;
@@ -532,7 +537,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool taps = drafter_ && drafter_->has_taps();
     const bool fast_head =
         pruned_unembed_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
-    const model::WarmGraphPlan plan{
+    const models::WarmGraphPlan plan{
         .graphs_enabled = cfg_.use_cuda_graphs,
         .pool_initialized = state_->batch_pool_initialized,
         .fast_head = fast_head,
@@ -544,11 +549,11 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         .use_extended_decode_flags = true,
         .max_slots = state_->slots.max_slots,
         .max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows),
-        .max_decode_m = kernels::control::k_max_decode_rows,
+        .max_decode_m = seppia::kernels::control::k_max_decode_rows,
         .vram_floor_bytes = vram_floor_bytes,
         .seal_after_warm = true,
     };
-    model::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
         prepare_single_stream_graphs();
         state_->reset(stream_.get());
         scratch_->reset_counters(stream_.get());

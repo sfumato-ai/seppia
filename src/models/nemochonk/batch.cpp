@@ -1,11 +1,12 @@
 #include "models/nemochonk/internal.h"
 
 #include "core/check.h"
-#include "cuda/check.h"
 #include "core/perf.h"
+#include "core/scope.h"
+#include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 
 #include <cuda_runtime.h>
 
@@ -25,7 +26,7 @@ struct BatchSlotFlags {
     bool any_draft = false;
 };
 
-BatchSlotFlags record_batch_slot_pages(model::KvSlots& slots, const BatchRequest& req,
+BatchSlotFlags record_batch_slot_pages(models::KvSlots& slots, const BatchRequest& req,
                                        int indexer_budget) {
     BatchSlotFlags out{};
     for (int i = 0; i < req.active_slots; ++i) {
@@ -42,7 +43,7 @@ BatchSlotFlags record_batch_slot_pages(model::KvSlots& slots, const BatchRequest
     return out;
 }
 
-void finish_batch_gdp_and_positions(State& st, model::KvSlots& slots, SpillMoe* spill,
+void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, SpillMoe* spill,
                                     const BatchRequest& req, const BatchResult& res,
                                     int capture_slots, int exec_rows, bool defer_gdp) {
     if (spill != nullptr && st.pending_spill_settle_rows > 0) {
@@ -56,16 +57,16 @@ void finish_batch_gdp_and_positions(State& st, model::KvSlots& slots, SpillMoe* 
         st.pending_spill_settle_rows = 0;
     }
     if (defer_gdp) {
-        std::array<kernels::SlotInput, k_max_active_slots> b_slots{};
+        std::array<seppia::kernels::SlotInput, k_max_active_slots> b_slots{};
         std::array<int32_t, k_max_active_slots> b_acc{};
-        std::array<kernels::SlotTreeCommit, k_max_active_slots> b_commits{};
+        std::array<seppia::kernels::SlotTreeCommit, k_max_active_slots> b_commits{};
         for (int i = 0; i < req.active_slots; ++i) {
             b_slots[static_cast<std::size_t>(i)] = req.slots[static_cast<std::size_t>(i)];
             const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
                                     ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
                                     : 0;
             b_acc[static_cast<std::size_t>(i)] = acc;
-            kernels::SlotTreeCommit lin{};
+            seppia::kernels::SlotTreeCommit lin{};
             lin.count = static_cast<int8_t>(std::clamp(acc, 0, k_nemochonk_max_tree_nodes));
             for (int j = 0; j < static_cast<int>(lin.count); ++j) lin.path[j] = static_cast<int8_t>(j);
             b_commits[static_cast<std::size_t>(i)] = lin;
@@ -73,9 +74,9 @@ void finish_batch_gdp_and_positions(State& st, model::KvSlots& slots, SpillMoe* 
         const auto n = static_cast<std::size_t>(capture_slots);
         st.pending_gdp.arm_batch(
             0, capture_slots, req.active_slots, true, exec_rows,
-            std::span<const kernels::SlotInput>(b_slots.data(), n),
+            std::span<const seppia::kernels::SlotInput>(b_slots.data(), n),
             std::span<const int32_t>(b_acc.data(), n),
-            std::span<const kernels::SlotTreeCommit>(b_commits.data(), n));
+            std::span<const seppia::kernels::SlotTreeCommit>(b_commits.data(), n));
     }
     for (int i = 0; i < req.active_slots; ++i) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
@@ -93,7 +94,7 @@ void finish_batch_gdp_and_positions(State& st, model::KvSlots& slots, SpillMoe* 
 }  // namespace
 namespace {
 
-constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
+constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
 }  // namespace
 
@@ -102,7 +103,7 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
                                            int bitmask_stride_words) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "nemochonk::sample_slot_logits: init_batch_pool not called");
-    return model::sample_slot_logits(sampler_, slot_id, slots_.max_slots, state_->dev_batch_logits,
+    return models::sample_slot_logits(sampler_, slot_id, slots_.max_slots, state_->dev_batch_logits,
                                      state_->batch_logits_rows, state_->dev_logits,
                                      model_.vocab_size, sampling, bitmask_host,
                                      bitmask_stride_words, stream_.get());
@@ -115,7 +116,7 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "nemochonk::sample_logits_row: init_batch_pool not called");
     flush_pending_gdp_if_needed(stream_.get());
-    return model::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
+    return models::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
                                     state_->dev_batch_logits, logits_stride_elems,
                                     model_.vocab_size, row_idx, sampling, bitmask_host,
                                     bitmask_stride_words, stream_.get());
@@ -143,12 +144,12 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const bool any_draft = slot_flags.any_draft;
 
     const bool has_pruned =
-        pruned_head_.ready && exec_rows <= kernels::head::pruned::k_max_rows;
+        pruned_head_.ready && exec_rows <= seppia::kernels::head::pruned::k_max_rows;
     const SamplerGraphKey sk = sampler_.select_graph_key(plan.effective_req, has_pruned, false);
-    const HeadPath head_path = sk.head_path;
+    const nn::HeadSamplePath head_path = sk.head_path;
 
     sampler_.stage_request(plan.effective_req, stream);
-    kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
+    seppia::kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
                                       sampler_.slot_inputs_dev(), capture_slots, stream);
 
     const spec::BatchStepStage stage{
@@ -179,28 +180,23 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
         (defer_gdp ? static_cast<uint8_t>(k_step_defer_gdp) : uint8_t{0}) |
         (record_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0});
-    const model::StepKey key = make_step_key(
+    const models::StepKey key = make_step_key(
         exec_rows, capture_slots, static_cast<uint8_t>(head_path),
-        static_cast<uint8_t>(model::StepKind::batch_verify), flags);
+        static_cast<uint8_t>(models::StepKind::batch_verify), flags);
 
-    const bool prev_graphs = graphs_enabled_;
+    const core::ScopedRestore<bool> restore_graphs(graphs_enabled_);
     if (!req.allow_graph) {
         if (graphs_enabled_) {
             perf::state().note("batch_graph_bypass", "nemochonk: disabled by batch request");
         }
         graphs_enabled_ = false;
     }
-    struct RestoreGraphs {
-        bool& dst;
-        bool val;
-        ~RestoreGraphs() noexcept { dst = val; }
-    } restore_graphs{graphs_enabled_, prev_graphs};
 
     std::optional<cuda::L2PersistSuspendGuard> l2_suspend;
     if (capture_slots > 1) l2_suspend.emplace(stream);
 
     const bool had_graph = step_graphs_.contains(key);
-    run_or_replay_step(key, [&](nn::Ctx& c) {
+    run_or_replay_step(key, false, [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
                        sampler_.slot_inputs_dev(), capture_slots, false, defer_gdp,
@@ -240,7 +236,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
     const Stream stream = stream_.get();
-    const model::WarmGraphPlan plan{
+    const models::WarmGraphPlan plan{
         .graphs_enabled = graphs_enabled_,
         .pool_initialized = state_->batch_pool_initialized,
         .fast_head = fast,
@@ -258,7 +254,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     };
     const bool warm_sparse_dsa =
         model_.indexer_budget > 0 && kv_.max_ctx > model_.indexer_budget;
-    model::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
         const auto warm_sparse_batch = [&](int slots, int rows, models::WarmHead head,
                                            bool rec_taps) {
             if (!warm_sparse_dsa || slots < 1 || slots > slots_.max_slots) return;
@@ -310,7 +306,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     if (head == models::WarmHead::topk) {
                         sampling[static_cast<std::size_t>(i)].params.top_k =
-                            kernels::head::pruned::k_max_top_k;
+                            seppia::kernels::head::pruned::k_max_top_k;
                     }
                     sampling[static_cast<std::size_t>(i)].has_bitmask = masked;
                 }
@@ -363,7 +359,8 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             }
         }
 
-        const auto warm_solo = [&](int rows, HeadPath head_path, bool sparse_dsa, bool rec_taps) {
+        const auto warm_solo = [&](int rows, nn::HeadSamplePath head_path, bool sparse_dsa,
+                                   bool rec_taps) {
             if (rows < 1 || rows > kv_.max_ctx) return;
             const int pos = sparse_dsa ? model_.indexer_budget : 0;
             if (pos + rows > kv_.max_ctx) return;
@@ -374,10 +371,10 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             if (edit_plan_.is_active()) flags |= k_step_has_edit;
             if (rows > 1) flags |= k_step_defer_gdp;
             if (rec_taps) flags |= k_step_record_taps;
-            const model::StepKey key = make_step_key(
+            const models::StepKey key = make_step_key(
                 rows, 1, static_cast<uint8_t>(head_path),
-                static_cast<uint8_t>(rows > 1 ? model::StepKind::wide_verify
-                                              : model::StepKind::linear_decode),
+                static_cast<uint8_t>(rows > 1 ? models::StepKind::wide_verify
+                                              : models::StepKind::linear_decode),
                 flags);
             if (step_graphs_.contains(key)) return;
             const auto clear = [&] { reset_slot(0); };
@@ -388,14 +385,13 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 set_slot_pages(0, pages);
                 const std::vector<int32_t> tokens(static_cast<std::size_t>(rows), 0);
                 set_inputs(tokens, pos);
-                stage_step_in(stream);
                 if (weights_->embed_on_host) {
                     auto c = nn::Ctx::over(state_->decode_scratch.data(),
                                            state_->decode_scratch.capacity_bytes(), stream);
                     nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
                         .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
                 }
-                run_or_replay_step(key, [&](nn::Ctx& c) {
+                run_or_replay_step(key, true, [&](nn::Ctx& c) {
                     emit_step_body(c, key, rows, pos, state_->step_in_dev->pos,
                                    state_->step_in_dev->tokens,
                                    weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
@@ -412,17 +408,17 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         };
 
         const auto warm_solo_for_row = [&](int rows, bool rec_taps) {
-            warm_solo(rows, HeadPath::dense_logits, false, rec_taps);
-            if (warm_sparse_dsa) warm_solo(rows, HeadPath::dense_logits, true, rec_taps);
+            warm_solo(rows, nn::HeadSamplePath::dense_logits, false, rec_taps);
+            if (warm_sparse_dsa) warm_solo(rows, nn::HeadSamplePath::dense_logits, true, rec_taps);
             if (fast) {
-                const HeadPath hp = select_head_path(HeadQuery{
+                const nn::HeadSamplePath hp = nn::pick_head_path(nn::HeadSampleQuery{
                     .m = rows,
                     .top_k = 1,
-                    .pruned_max_m = kernels::head::pruned::k_max_rows,
-                    .pruned_max_k = kernels::head::pruned::k_max_top_k,
+                    .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
+                    .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
                     .has_pruned = true,
                 });
-                if (hp != HeadPath::dense_logits) {
+                if (hp != nn::HeadSamplePath::dense_logits) {
                     warm_solo(rows, hp, false, rec_taps);
                     if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps);
                 }

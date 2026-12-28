@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace seppia::models::qwen4::kernels_q4 {
+namespace seppia::models::qwen4::kernels {
 
 template <weights::Storage k_fmt>
 inline constexpr bool k_is_ple_uva_storage = supports_ple_uva_storage(k_fmt);
@@ -33,20 +33,20 @@ __device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int
     static_assert(k_is_ple_uva_storage<k_fmt>);
     if constexpr (k_fmt == weights::Storage::f32) {
         (void)fp8_scale;
-        return __float2bfloat16_rn(__uint_as_float(kernels::load_u32_unaligned(bp + off * 4)));
+        return __float2bfloat16_rn(__uint_as_float(seppia::kernels::load_u32_unaligned(bp + off * 4)));
     } else if constexpr (k_fmt == weights::Storage::f16) {
         (void)fp8_scale;
         return __float2bfloat16_rn(
-            kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + off * 2)));
+            seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp + off * 2)));
     } else if constexpr (k_fmt == weights::Storage::bf16) {
         (void)fp8_scale;
-        return __ushort_as_bfloat16(kernels::load_u16_unaligned(bp + off * 2));
+        return __ushort_as_bfloat16(seppia::kernels::load_u16_unaligned(bp + off * 2));
     } else if constexpr (k_fmt == weights::Storage::fp8_e4m3) {
-        const float2 v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
+        const float2 v = seppia::kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(bp[off]));
         return __float2bfloat16_rn(v.x * fp8_scale);
     } else {
         (void)fp8_scale;
-        const float d = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp));
+        const float d = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp));
         if constexpr (k_fmt == weights::Storage::q8_0) {
             return __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + off])) * d);
         } else if constexpr (k_fmt == weights::Storage::q4_0) {
@@ -55,21 +55,21 @@ __device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int
                 (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
             return __float2bfloat16_rn(static_cast<float>(static_cast<int>(nib) - 8) * d);
         } else if constexpr (k_fmt == weights::Storage::q4_1) {
-            const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
+            const float m = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp + 2));
             const uint8_t qb = bp[4 + (off & 15)];
             const uint8_t nib =
                 (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
             return __float2bfloat16_rn(fmaf(static_cast<float>(nib), d, m));
         } else if constexpr (k_fmt == weights::Storage::q5_0) {
-            const uint32_t qh = kernels::load_u32_unaligned(bp + 2);
+            const uint32_t qh = seppia::kernels::load_u32_unaligned(bp + 2);
             const uint8_t qb = bp[6 + (off & 15)];
             const uint32_t nib =
                 (off >= 16) ? static_cast<uint32_t>(qb >> 4) : static_cast<uint32_t>(qb & 0x0Fu);
             const uint32_t xh = ((qh >> off) & 1u) << 4;
             return __float2bfloat16_rn(static_cast<float>(static_cast<int>(nib | xh) - 16) * d);
         } else if constexpr (k_fmt == weights::Storage::q5_1) {
-            const float m = kernels::quant_f16_to_f32(kernels::load_u16_unaligned(bp + 2));
-            const uint32_t qh = kernels::load_u32_unaligned(bp + 4);
+            const float m = seppia::kernels::quant_f16_to_f32(seppia::kernels::load_u16_unaligned(bp + 2));
+            const uint32_t qh = seppia::kernels::load_u32_unaligned(bp + 4);
             const uint8_t qb = bp[8 + (off & 15)];
             const uint32_t nib =
                 (off >= 16) ? static_cast<uint32_t>(qb >> 4) : static_cast<uint32_t>(qb & 0x0Fu);
@@ -79,7 +79,7 @@ __device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int
             const uint8_t qb = bp[2 + (off & 15)];
             const uint8_t nib =
                 (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-            return __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+            return __float2bfloat16_rn(static_cast<float>(seppia::kernels::iq4nl_value(nib)) * d);
         }
     }
 }
@@ -173,4 +173,4 @@ inline bool dispatch_ple_uva_storage(weights::Storage storage, Dispatcher&& fn) 
     }
 }
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}  // namespace seppia::models::qwen4::kernels

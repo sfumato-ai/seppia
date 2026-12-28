@@ -7,8 +7,9 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "models/common/graph.h"
-#include "models/common/head_policy.h"
-#include "models/common/hybrid.h"
+#include "nn/dispatch.h"
+#include "kernels/control/spec.h"
+#include "kernels/norm/norm.h"
 #include "models/common/kv_resident.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
@@ -43,11 +44,10 @@ class Window {
     int uncaught_on_enter_ = 0;
     bool committed_ = false;
 };
-static_assert(!std::is_polymorphic_v<Window>);
 
 }  // namespace seppia::spill
 
-namespace seppia::model {
+namespace seppia::models {
 
 namespace detail {
 
@@ -61,8 +61,8 @@ void memcpy_step_io_async(void* dst, const void* src, std::size_t bytes, cudaMem
 
 template <class In, class Out>
 struct StepIo {
-    static_assert(std::is_trivially_copyable_v<In> && !std::is_polymorphic_v<In>);
-    static_assert(std::is_trivially_copyable_v<Out> && !std::is_polymorphic_v<Out>);
+    static_assert(std::is_trivially_copyable_v<In>);
+    static_assert(std::is_trivially_copyable_v<Out>);
 
     struct HostBlock {
         In in{};
@@ -210,21 +210,19 @@ struct StepRunConfig {
     void* q8_workspace = nullptr;
     std::size_t q8_workspace_bytes = 0;
     KvResident* kv_resident = nullptr;
-    models::SpillMoe* spill_moe = nullptr;
+    SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     int next_spill_settle_rows = 0;
     const char* fallback_note_tag = "decode_graph_fallback";
     const char* fallback_reason = "capture_fallback";
 };
-static_assert(!std::is_polymorphic_v<StepRunConfig>);
 
 namespace detail {
 
-template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops,
-          bool EnforceStepKey, class EmitFn>
+template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class EmitFn>
 GraphCaptureResult dispatch_step_graph(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
-    const Key& key, const StepRunConfig& cfg, EmitFn&& emit_body) {
+    GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache, const Key& key,
+    const StepRunConfig& cfg, EmitFn&& emit_body) {
     auto& metric = cfg.is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
     GraphCaptureResult replay{};
     if (cfg.allow_graph && cfg.graphs_enabled) {
@@ -256,11 +254,9 @@ GraphCaptureResult dispatch_step_graph(
 
 }  // namespace detail
 
-template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops,
-          bool EnforceStepKey, class EmitFn>
-GraphCaptureResult run_step_graph(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
-    const Key& key, const StepRunConfig& cfg, EmitFn&& emit_body) {
+template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class EmitFn>
+GraphCaptureResult run_step_graph(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
+                                  const Key& key, const StepRunConfig& cfg, EmitFn&& emit_body) {
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
@@ -271,12 +267,12 @@ GraphCaptureResult run_step_graph(
     return replay;
 }
 
-template <class In, class Out, class Key, class Payload, std::size_t MaxEntries, class GraphHandle,
-          class Ops, bool EnforceStepKey, class EmitFn>
-GraphCaptureResult run_step_graph(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
-    const Key& key, const StepRunConfig& cfg, StepIo<In, Out>& step_io, In* in_dev,
-    const Out* out_dev, EmitFn&& emit_body) {
+template <class In, class Out, class Key, class Payload, std::size_t MaxEntries,
+          bool EnforceStepKey, class EmitFn>
+GraphCaptureResult run_step_graph(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
+                                  const Key& key, const StepRunConfig& cfg,
+                                  StepIo<In, Out>& step_io, In* in_dev, const Out* out_dev,
+                                  EmitFn&& emit_body) {
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
@@ -305,24 +301,23 @@ struct WarmGraphPlan {
     std::size_t vram_floor_bytes = 0;
     bool seal_after_warm = true;
 };
-static_assert(!std::is_polymorphic_v<WarmGraphPlan>);
 
-template <class Derived, class Key, class Payload, std::size_t MaxEntries, class GraphHandle,
-          class Ops, bool EnforceStepKey, class ExtraWarmFn = std::nullptr_t>
-void warm_runtime_graphs(
-    Derived& model,
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
-    const WarmGraphPlan& plan, std::span<const int> slot_buckets,
-    std::span<const int> verify_row_buckets, ExtraWarmFn&& extra_warm = nullptr) {
+template <class Derived, class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey,
+          class ExtraWarmFn = std::nullptr_t>
+void warm_runtime_graphs(Derived& model,
+                         GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
+                         const WarmGraphPlan& plan, std::span<const int> slot_buckets,
+                         std::span<const int> verify_row_buckets,
+                         ExtraWarmFn&& extra_warm = nullptr) {
     if (!plan.graphs_enabled || !plan.pool_initialized) return;
     cache.prepare(plan.vram_floor_bytes, [&] {
         for (int slots : slot_buckets) {
             if (slots < 1 || slots > plan.max_slots) continue;
-            models::prepare_decode(model, slots, plan.fast_head, plan.record_taps, 0,
-                                   plan.use_extended_decode_flags);
+            prepare_decode(model, slots, plan.fast_head, plan.record_taps, 0,
+                           plan.use_extended_decode_flags);
             if (slots == 1 && plan.warm_second_slot_decode && plan.max_slots > 1) {
-                models::prepare_decode(model, 1, plan.fast_head, plan.record_taps, 1,
-                                       plan.use_extended_decode_flags);
+                prepare_decode(model, 1, plan.fast_head, plan.record_taps, 1,
+                               plan.use_extended_decode_flags);
             }
             for (int rows : verify_row_buckets) {
                 if (rows <= slots || rows > plan.max_verify_rows) continue;
@@ -330,18 +325,16 @@ void warm_runtime_graphs(
                 const bool tree = plan.supports_batch_trees && slots >= 2 &&
                                   slots <= kernels::k_max_batch_tree_slots && rows >= slots * 4;
                 if (plan.warm_topk_verify) {
-                    models::prepare_verify(model, slots, rows, plan.fast_head, plan.record_taps,
-                                           tree, plan.use_extended_decode_flags);
+                    prepare_verify(model, slots, rows, plan.fast_head, plan.record_taps, tree,
+                                   plan.use_extended_decode_flags);
                 } else {
-                    models::prepare_batch(model,
-                                          {slots, rows, models::WarmHead::greedy, plan.record_taps});
+                    prepare_batch(model, {slots, rows, WarmHead::greedy, plan.record_taps});
                     if (!plan.fast_head && plan.warm_dense_verify_when_slow) {
-                        models::prepare_batch(
-                            model, {slots, rows, models::WarmHead::dense, plan.record_taps});
+                        prepare_batch(model, {slots, rows, WarmHead::dense, plan.record_taps});
                     }
                     if (tree) {
-                        models::prepare_batch(
-                            model, {slots, rows, models::WarmHead::greedy, plan.record_taps, true});
+                        prepare_batch(model,
+                                      {slots, rows, WarmHead::greedy, plan.record_taps, true});
                     }
                 }
             }
@@ -353,18 +346,14 @@ void warm_runtime_graphs(
     if (plan.seal_after_warm) cache.seal();
 }
 
-}  // namespace seppia::model
-
-namespace seppia::models {
-
 struct LmHeadEmitArgs {
-    HeadPath path = HeadPath::dense_logits;
+    nn::HeadSamplePath path = nn::HeadSamplePath::dense_logits;
     bool prefill_last = false;
     int top_k = 1;
     const std::int32_t* active_rows_dev = nullptr;
     const kernels::SlotInput* slots_dev = nullptr;
     int capture_slots = 0;
-    const model::PrunedHead* pruned = nullptr;
+    const PrunedHead* pruned = nullptr;
     const std::int32_t* active_k_dev = nullptr;
     bool round_bf16_out = false;
     float* logits_dev = nullptr;
@@ -375,7 +364,6 @@ struct LmHeadEmitArgs {
     const kernels::TreeSpec* batch_slot_trees_dev = nullptr;
     bool apply_logit_modifiers = true;
 };
-static_assert(!std::is_polymorphic_v<LmHeadEmitArgs>);
 
 void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> final_h,
                   const LmHeadEmitArgs& args);

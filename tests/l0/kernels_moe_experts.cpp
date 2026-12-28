@@ -2398,9 +2398,12 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         auto measure_prefill = [&](const nn::MoE& layer, int tok) {
             const float dummy = 0.0f;
             nn::Ctx m = nn::Ctx::measure();
-            layer.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tok, k_q4.hidden}, &dummy,
-                          nn::Tensor<__nv_bfloat16>{nullptr, tok, k_q4.hidden}, {}, nullptr,
-                          RouterScore::softmax);
+            layer.prefill(m, nn::MoePrefillArgs{
+                                 .x = {nullptr, tok, k_q4.hidden},
+                                 .router_logits = &dummy,
+                                 .out = {nullptr, tok, k_q4.hidden},
+                                 .score = RouterScore::softmax,
+                             });
             return m.total_bytes();
         };
         const std::size_t b_nv = measure_prefill(moe_nv, 600), b_fp8 = measure_prefill(moe_fp8, 600);
@@ -2421,9 +2424,14 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
             DeviceArray<uint16_t> d_out_nv(sz(tokens, k_q4.hidden)), d_out_ref(sz(tokens, k_q4.hidden));
             auto run_layer = [&](const nn::MoE& layer, DeviceArray<uint8_t>& scr, DeviceArray<uint16_t>& out) {
                 nn::Ctx c = nn::Ctx::over(scr.get(), scr.bytes(), ctx.stream.get());
-                layer.prefill(c, {reinterpret_cast<const __nv_bfloat16*>(pf.d_x.get()), tokens, k_q4.hidden},
-                              pf.d_logits.get(), {reinterpret_cast<__nv_bfloat16*>(out.get()), tokens, k_q4.hidden},
-                              {}, nullptr, RouterScore::softmax);
+                layer.prefill(c, nn::MoePrefillArgs{
+                                     .x = {reinterpret_cast<const __nv_bfloat16*>(pf.d_x.get()),
+                                           tokens, k_q4.hidden},
+                                     .router_logits = pf.d_logits.get(),
+                                     .out = {reinterpret_cast<__nv_bfloat16*>(out.get()), tokens,
+                                             k_q4.hidden},
+                                     .score = RouterScore::softmax,
+                                 });
             };
             run_layer(moe_nv, scr_nv, d_out_nv);
             run_layer(moe_fp8, scr_ref, d_out_ref);
@@ -3193,7 +3201,12 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
         const nn::Tensor<const __nv_bfloat16> tx{nullptr, tok, sh.hidden};
         const nn::Tensor<__nv_bfloat16> tout{nullptr, tok, sh.hidden};
         const float dummy_r = 0.0f;
-        mod.prefill(mc, tx, &dummy_r, tout, ws);
+        mod.prefill(mc, nn::MoePrefillArgs{
+                            .x = tx,
+                            .router_logits = &dummy_r,
+                            .out = tout,
+                            .ws = ws,
+                        });
         const std::size_t bf16_w_bytes =
             static_cast<std::size_t>(sh.experts) * 2u * sh.inter * sh.hidden * 2u;
         SEPPIA_TEST_CHECK(mc.peak_bytes < bf16_w_bytes / 4u);

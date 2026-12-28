@@ -2,7 +2,7 @@
 #include "engine/kv_pool.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "inkling2_chat_fixture.h"
 #include "models/deepseek/prompt.h"
 #include "models/muse_glimmer/prompt.h"
@@ -286,7 +286,7 @@ class SnapFakeRuntime final : public models::Model {
                                       std::span<const int32_t>, draft::Drafter&,
                                       const std::function<bool(std::span<const int32_t>)>&,
                                       CancelToken, std::span<const int32_t>,
-                                      const models::SpecRoundHook*) override {
+                                      models::SpecRoundSink*) override {
         return {};
     }
     void copy_logits_to_host(const float*, std::span<float> out_host) const override {
@@ -343,7 +343,6 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
 
     serve::ImageOptions img_opts{};
     img_opts.enabled = true;
-    img_opts.limits.tile_px = 40;
     img_opts.limits.grid = image::GridSpec{.tile_px = 40};
 
     serve::ImageCache cache(serve::ImageCacheConfig{.enabled = true, .max_entries = 64, .max_bytes = 64u << 20});
@@ -767,8 +766,7 @@ void test_plan_prefill_split_snapping_matrix() {
 }
 
 void test_image_cache_matrix_and_zdr_invariants() {
-    image::Limits limits{};
-    limits.tile_px = 40;
+    vision::Limits limits{};
     limits.grid = image::GridSpec{.tile_px = 40};
 
     const std::vector<uint8_t> bmp_a = make_bmp_bytes(40, 40, 200, 10, 20, 0);
@@ -828,16 +826,15 @@ void test_image_cache_matrix_and_zdr_invariants() {
         const serve::CachedImage raw_bytes_hit = cache.decode_bytes(bmp_a, limits);
         SEPPIA_TEST_EQ(raw_bytes.rgb.get(), raw_bytes_hit.rgb.get());
 
-        image::Limits alt_limits = limits;
+        vision::Limits alt_limits = limits;
         alt_limits.grid.tile_px = 32;
-        alt_limits.tile_px = 32;
         const uint64_t misses_alt = cache.stats().misses;
         const serve::CachedImage alt_img = cache.decode_data_uri(uri_a, alt_limits);
         SEPPIA_TEST_EQ(cache.stats().misses, misses_alt + 1);
         SEPPIA_TEST_CHECK(alt_img.digest.grid.tile_px == 32);
 
         SEPPIA_TEST_THROWS((void)cache.decode_data_uri("data:image/png;base64,AAAA", limits),
-                           image::Error);
+                           vision::Error);
 
         cache.clear();
         SEPPIA_TEST_EQ(cache.stats().entries, std::size_t{0});
@@ -992,7 +989,7 @@ void test_image_cache_matrix_and_zdr_invariants() {
                                             static_cast<uint8_t>(i));
             const std::string b64 = encode_base64(bmp);
             const std::string uri = "data:image/bmp;base64," + b64;
-            expected_hashes.push_back(image::decode(bmp, limits).hash);
+            expected_hashes.push_back(vision::decode(bmp, limits).hash);
             raws.push_back(bmp);
             b64s.push_back(b64);
             uris.push_back(uri);

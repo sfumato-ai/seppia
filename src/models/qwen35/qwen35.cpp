@@ -10,11 +10,13 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
-#include "models/common/registry.h"
-#include "models/common/vision/layout.h"
 #include "models/common/reclaim.h"
+#include "models/common/registry.h"
+#include "vision/encode.h"
+#include "vision/layout.h"
 #include "weights/layout.h"
 
 #include <cuda_runtime.h>
@@ -41,7 +43,7 @@ void report_cache(const Weights& w, Stream stream) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    model::report_moe_cache_stats("qwen35", stat_ptrs, stream);
+    models::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
 uint64_t hash_edit_plan(const weights::edit::Plan& plan) noexcept {
@@ -56,12 +58,6 @@ uint64_t hash_edit_plan(const weights::edit::Plan& plan) noexcept {
     }
     return h;
 }
-
-struct EncodedImage {
-    int begin = 0;
-    int end = 0;
-    cuda::DeviceBuffer emb;
-};
 
 }  // namespace
 
@@ -131,7 +127,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
                 *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
                 cfg_.profile.precision.vision, stream_.get(),
                 cfg_.vision_mode == gpu::VisionMode::resident,
-                vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+                vision::Config::standard_27l(), cfg_.vision_layout);
         } else if (cfg_.is_vision_explicit) {
             throw std::invalid_argument(
                 "qwen35: explicit vision mode requested without vision weights");
@@ -176,8 +172,8 @@ bool Model::has_native_mtp() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                        cfg_.memory_plan);
+    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                         cfg_.memory_plan);
 }
 
 draft::SharedWeights Model::shared_drafter_weights() const noexcept {
@@ -252,12 +248,12 @@ uint8_t Model::current_step_flags(bool paged, bool draft_ctx_proj) const noexcep
     return f;
 }
 
-model::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
-                                    model::StepHeadKind head_kind, model::StepKind step_kind,
-                                    uint8_t flags) const noexcept {
+models::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
+                                     models::StepHeadKind head_kind, models::StepKind step_kind,
+                                     uint8_t flags) const noexcept {
     const uint64_t fam_bits =
         (num_taps_ > 0 ? uint64_t{1} : uint64_t{0}) | (wants_final_h_ ? uint64_t{2} : uint64_t{0});
-    return model::StepKey{
+    return models::StepKey{
         .bucket_rows = bucket_rows,
         .bucket_slots = bucket_slots,
         .head_kind = static_cast<uint8_t>(head_kind),
@@ -318,9 +314,9 @@ void Model::stage_embed_if_host(std::span<const int32_t> tokens, Stream stream) 
     }
 }
 
-model::GraphCaptureResult Model::run_step_graph(const model::StepKey& key, bool allow_graph,
-                                                const BatchStepSlots* bs,
-                                                const BatchRequest* sample_req) {
+models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, bool allow_graph,
+                                                 const BatchStepSlots* bs,
+                                                 const BatchRequest* sample_req) {
     if (l2_persist_.window_bytes() > 0) {
         const int active_slots = (bs != nullptr && bs->bucket_slots > 1) ? bs->bucket_slots : 1;
         const std::size_t per_slot_gdn_bytes =
@@ -334,18 +330,18 @@ model::GraphCaptureResult Model::run_step_graph(const model::StepKey& key, bool 
         set_l2_window_suspended(suspend_l2);
     }
     Stream stream = stream_.get();
-    const auto mode = static_cast<model::StepKind>(key.step_kind);
+    const auto mode = static_cast<models::StepKind>(key.step_kind);
     const bool is_spec_metric =
-        (mode == model::StepKind::solo_verify_only || mode == model::StepKind::solo_drafter_mega ||
-         (mode == model::StepKind::batch_verify && sample_req != nullptr &&
+        (mode == models::StepKind::solo_verify_only || mode == models::StepKind::solo_drafter_mega ||
+         (mode == models::StepKind::batch_verify && sample_req != nullptr &&
           sample_req->is_spec_verify()));
-    const model::StepRunConfig run_cfg{
+    const models::StepRunConfig run_cfg{
         .stream = stream,
         .allow_graph = allow_graph,
         .graphs_enabled = graphs_enabled_,
         .is_spec_metric = is_spec_metric,
-        .is_mega_graph = (mode == model::StepKind::solo_drafter_mega),
-        .is_batch_tree = (mode == model::StepKind::batch_verify &&
+        .is_mega_graph = (mode == models::StepKind::solo_drafter_mega),
+        .is_batch_tree = (mode == models::StepKind::batch_verify &&
                           has_step_flag(key, k_step_flag_batch_tree)),
         .q8_workspace = q8_workspace_.data(),
         .q8_workspace_bytes = q8_workspace_.bytes(),
@@ -355,13 +351,13 @@ model::GraphCaptureResult Model::run_step_graph(const model::StepKey& key, bool 
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "qwen35: step graph capture failed",
     };
-    return model::run_step_graph(step_graphs_, key, run_cfg, step_io_, dev_step_in_, dev_step_out_,
-                                 [&] {
-                                     nn::Ctx c = nn::Ctx::over(
-                                         decode_scratch_.data(), decode_scratch_.capacity_bytes(),
-                                         stream, {}, {q8_workspace_.data(), q8_workspace_.bytes()});
-                                     forward_step(c, key, bs);
-                                 });
+    return models::run_step_graph(step_graphs_, key, run_cfg, step_io_, dev_step_in_, dev_step_out_,
+                                  [&] {
+                                      nn::Ctx c = nn::Ctx::over(
+                                          decode_scratch_.data(), decode_scratch_.capacity_bytes(),
+                                          stream, {}, {q8_workspace_.data(), q8_workspace_.bytes()});
+                                      forward_step(c, key, bs);
+                                  });
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -394,21 +390,15 @@ const float* Model::run_step(int m) {
     stage_embed_if_host(
         std::span<const int32_t>(last_input_tokens_.data(), static_cast<std::size_t>(m)), stream);
 
-    const model::StepKey key = make_step_key(
-        static_cast<uint16_t>(m), 1u, model::StepHeadKind::dense_logits,
-        model::StepKind::linear_decode, current_step_flags(true));
+    const models::StepKey key = make_step_key(
+        static_cast<uint16_t>(m), 1u, models::StepHeadKind::dense_logits,
+        models::StepKind::linear_decode, current_step_flags(true));
     (void)run_step_graph(key, true, nullptr, nullptr);
     return dev_batch_logits_;
 }
 
 const float* Model::run_step_eager(int m) {
-    const bool prev = graphs_enabled_;
-    graphs_enabled_ = false;
-    struct Restore {
-        bool& dst;
-        bool val;
-        ~Restore() noexcept { dst = val; }
-    } restore{graphs_enabled_, prev};
+    core::ScopedRestore restore(graphs_enabled_, false);
     return run_step(m);
 }
 
@@ -432,10 +422,10 @@ void Model::run_greedy_step1() {
 
     const bool fast_greedy =
         pruned_head_.ready || kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const model::StepKey key = make_step_key(
+    const models::StepKey key = make_step_key(
         1u, 1u,
-        fast_greedy ? model::StepHeadKind::pruned_argmax : model::StepHeadKind::dense_logits,
-        model::StepKind::linear_decode, current_step_flags(true));
+        fast_greedy ? models::StepHeadKind::pruned_argmax : models::StepHeadKind::dense_logits,
+        models::StepKind::linear_decode, current_step_flags(true));
     (void)run_step_graph(key, true, nullptr, nullptr);
 }
 
@@ -481,10 +471,11 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 
     std::vector<int32_t> mrope_thw;
     VramLoan vis_loan;
-    std::vector<EncodedImage> encoded_imgs;
+    std::vector<vision::EncodedImage> encoded_imgs;
     if (has_images) {
+        const int tile_px = vision_->config().tile_px();
         const std::vector<PromptImage> active_imgs =
-            filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_len);
+            vision::filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_len);
         const std::size_t vis_need =
             !active_imgs.empty() ? vision_encode_scratch_bytes(active_imgs) : std::size_t{0};
         ReclaimTargets targets{};
@@ -494,7 +485,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         targets.reservoir = &kv_.reservoir;
         targets.scratch_arenas = {&prefill_scratch_, nullptr, nullptr, nullptr};
-        targets.moe_bank = &weights_->moe_cache;
+        targets.moe_cache = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &pending_spill_settle_rows_;
         targets.model = this;
@@ -505,10 +496,10 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             prefill_scratch_hwm_ = 0;
             prefill_measured_kv_len_ = 0;
         }
-        VisionScratchGuard vis_guard(
+        vision::ScratchScope vis_guard(
             vision_.get(), stream,
-            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
-                                          vis_loan.did_reclaim()));
+            models::should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                                  vis_loan.did_reclaim()));
         mrope_thw.resize(static_cast<std::size_t>(full_len) * 3u);
         const bool incremental_imgs =
             req.start_pos > 0 &&
@@ -523,8 +514,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         for (; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
-                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
+                const int ny = math::ceil_div(im.height_px, tile_px);
+                const int nx = math::ceil_div(im.width_px, tile_px);
                 const int n_im = ny * nx;
                 for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
                     const std::size_t off = static_cast<std::size_t>(c_pos + j) * 3u;
@@ -534,11 +525,11 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 }
                 if (c_pos + n_im > req.start_pos && c_pos < full_len) {
                     if (req.cancel.is_requested()) return PrefillResult{nullptr, 0, true};
-                    encoded_imgs.push_back(EncodedImage{
-                        .begin = c_pos,
-                        .end = c_pos + n_im,
-                        .emb = vision_->encode(im.rgb->data(), im.height_px, im.width_px,
-                                               {q8_workspace_.data(), q8_workspace_.bytes()}),
+                    encoded_imgs.push_back(vision::EncodedImage{
+                        .embeddings = vision_->encode(im.rgb->data(), im.height_px, im.width_px,
+                                                      {q8_workspace_.data(), q8_workspace_.bytes()}),
+                        .begin_pos = c_pos,
+                        .end_pos = c_pos + n_im,
                     });
                 }
                 c_pos += n_im;
@@ -556,8 +547,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     }
 
     std::vector<int32_t> sanitized;
-    if (has_images && draft::has_negative_tokens(req.tokens)) {
-        draft::sanitize_tokens(req.tokens, sanitized, img_pad_id);
+    if (has_images && spec::has_negative_tokens(req.tokens)) {
+        spec::sanitize_tokens(req.tokens, sanitized, img_pad_id);
     }
 
     draft::Drafter* const active_drafter = drafter;
@@ -632,22 +623,22 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         if (!encoded_imgs.empty()) {
             const int hidden = model_.hidden;
             const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-            for (const EncodedImage& ei : encoded_imgs) {
-                const int lo = std::max(pos0, ei.begin);
-                const int hi = std::min(pos0 + n, ei.end);
+            for (const vision::EncodedImage& ei : encoded_imgs) {
+                const int lo = std::max(pos0, ei.begin_pos);
+                const int hi = std::min(pos0 + n, ei.end_pos);
                 for (int t = lo; t < hi; ++t) vis_rows.push_back(t - pos0);
             }
             if (!vis_rows.empty()) {
                 vis_stage.resize(math::align_up(vis_rows.size() * row_b, weights::k_align_bytes));
                 auto* dst = reinterpret_cast<uint16_t*>(vis_stage.data());
                 std::size_t out_idx = 0;
-                for (const EncodedImage& ei : encoded_imgs) {
-                    const int lo = std::max(pos0, ei.begin);
-                    const int hi = std::min(pos0 + n, ei.end);
+                for (const vision::EncodedImage& ei : encoded_imgs) {
+                    const int lo = std::max(pos0, ei.begin_pos);
+                    const int hi = std::min(pos0 + n, ei.end_pos);
                     if (lo >= hi) continue;
                     const std::size_t copy_rows = static_cast<std::size_t>(hi - lo);
-                    const auto* src = reinterpret_cast<const uint16_t*>(ei.emb.data()) +
-                                      static_cast<std::size_t>(lo - ei.begin) * hidden;
+                    const auto* src = reinterpret_cast<const uint16_t*>(ei.embeddings.data()) +
+                                      static_cast<std::size_t>(lo - ei.begin_pos) * hidden;
                     CUDA_CHECK(cudaMemcpyAsync(dst + out_idx * hidden, src, copy_rows * row_b,
                                                cudaMemcpyDeviceToDevice, stream));
                     out_idx += copy_rows;
@@ -692,20 +683,15 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    model::copy_logits_to_host(logits_dev, out_host, model_.vocab_size, stream_.get());
+    models::copy_logits_to_host(logits_dev, out_host, model_.vocab_size, stream_.get());
 }
 
 void Model::clear_caches() {
-    model::clear_runtime_caches(
-        [this] { clear_all_graphs(); },
-        [this] {
-            if (vision_) vision_->release_scratch();
-        },
-        drafter_,
-        [this] {
-            prefill_scratch_hwm_ = 0;
-            prefill_measured_kv_len_ = 0;
-        });
+    clear_all_graphs();
+    if (vision_) vision_->release_scratch();
+    if (drafter_) drafter_->clear_caches();
+    prefill_scratch_hwm_ = 0;
+    prefill_measured_kv_len_ = 0;
 }
 
 }  // namespace seppia::models::qwen35

@@ -4,7 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
-#include "models/common/vision/kernels/device.cuh"
+#include "vision/kernels/device.cuh"
 #include "models/inkling2/kernels/vision/vision.h"
 
 #include <cuda_runtime.h>
@@ -14,19 +14,33 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::vision {
+namespace seppia::models::inkling2::kernels {
 namespace {
 
-namespace vc = vision_common;
+using namespace seppia::kernels;
+namespace vc = seppia::vision::kernels::detail;
+
+constexpr int k_hidden = k_vis_hidden;
+constexpr int k_heads = k_vis_heads;
+constexpr int k_head_dim = k_vis_head_dim;
+constexpr int k_patch_px = k_vis_patch_px;
+constexpr int k_patch_dim = k_vis_patch_dim;
+constexpr int k_pos_grid = k_vis_pos_grid;
+constexpr int k_merged = k_vis_merged;
+constexpr int k_rope_freqs = k_vis_rope_freqs;
+constexpr int k_token_chunk = k_vis_token_chunk;
+constexpr int k_merge_n_chunk = k_vis_merge_n_chunk;
+constexpr int k_weight_group = k_vis_weight_group;
+constexpr float k_ln_eps = k_vis_ln_eps;
 
 constexpr int k_row_threads = 256;
 
 struct InklingFaTraits {
     static constexpr int k_fa_bc = 64;
-    static constexpr int k_head_dim = seppia::kernels::vision::k_head_dim;
-    static constexpr int k_head_dim_pad = k_head_dim;
-    static constexpr int k_hidden = seppia::kernels::vision::k_hidden;
-    static constexpr int k_fa_stride = k_head_dim;
+    static constexpr int k_head_dim = k_vis_head_dim;
+    static constexpr int k_head_dim_pad = k_vis_head_dim;
+    static constexpr int k_hidden = k_vis_hidden;
+    static constexpr int k_fa_stride = k_vis_head_dim;
     static constexpr float k_scale_log2 = 0.125f * 1.4426950408889634f;
 
     __device__ __forceinline__ static int smem_off(int row, int ch) {
@@ -638,12 +652,6 @@ void merge_rows(const float* h_f32, int tiles, int tile_base, int count, uint16_
     CUDA_CHECK(cudaGetLastError());
 }
 
-void gemm_bf16(const uint16_t* x_bf16, int ldx, const uint16_t* w_bf16, int ldw, void* y, int ldy,
-               bool y_f32, int m, int n, int k, const BlasScratch& blas, Stream stream) {
-    blas::bf16_gemm(x_bf16, ldx, w_bf16, ldw, y, ldy, y_f32, m, n, k, blas.workspace,
-                    blas.workspace_bytes, stream, blas.gemm_path, blas.sms);
-}
-
 void attention_block(float* h_f32, int rows, int cols, int seq_padded, weights::QuantFormat fmt,
                      const AttentionWeights& weights, const AttentionScratch& scratch,
                      const BlasScratch& blas, Stream stream,
@@ -744,4 +752,4 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, weights::Qua
     }
 }
 
-}  // namespace seppia::kernels::vision
+}  // namespace seppia::models::inkling2::kernels

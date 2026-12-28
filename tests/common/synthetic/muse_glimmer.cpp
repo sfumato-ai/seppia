@@ -5,7 +5,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/muse_glimmer/arch.h"
-#include "models/muse_glimmer/vision_layout.h"
+#include "models/muse_glimmer/probe.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>

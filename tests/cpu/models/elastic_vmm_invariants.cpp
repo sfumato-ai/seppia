@@ -4,7 +4,7 @@
 #include "pool_case.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/footprint.h"
-#include "models/common/graph_host.h"
+#include "models/common/graph_key.h"
 #include "models/common/reclaim.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
@@ -424,7 +424,7 @@ class StrictVmmMockRuntime final : public models::Model {
         const float*, int start_pos, int max_new_tokens, const Sampling&,
         std::span<const int32_t>, draft::Drafter&,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        std::span<const int32_t>, const models::SpecRoundHook* hook) override {
+        std::span<const int32_t>, models::SpecRoundSink* hook) override {
         models::SpecStats st{};
         int pos = start_pos;
         int generated = 0;
@@ -434,7 +434,7 @@ class StrictVmmMockRuntime final : public models::Model {
                 break;
             }
             const int take = std::min(3, max_new_tokens - generated);
-            if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
+            if (hook != nullptr && !hook->before_round(pos, take)) {
                 st.finish = FinishReason::length;
                 break;
             }
@@ -453,7 +453,7 @@ class StrictVmmMockRuntime final : public models::Model {
             pos += take;
             ++st.rounds;
             st.accepted_tokens += std::max(0, take - 1);
-            if (hook != nullptr && hook->after_round && !hook->after_round(pos, slice)) {
+            if (hook != nullptr && !hook->after_round(pos, slice)) {
                 st.finish = FinishReason::length;
                 break;
             }
@@ -613,7 +613,7 @@ void test_moe_slot_conservation_policy_math() {
 
     {
         std::vector<std::vector<std::size_t>> chunk_storage;
-        std::vector<model::MoePlaneSpec> planes;
+        std::vector<models::MoePlaneSpec> planes;
         std::vector<gpu::CacheLayer> layers;
         std::vector<int> live(40, 256);
         chunk_storage.reserve(80);
@@ -625,7 +625,7 @@ void test_moe_slot_conservation_policy_math() {
                 const std::size_t mapped =
                     math::align_up(static_cast<std::size_t>(256) * stride, k_gran);
                 chunk_storage.emplace_back(mapped / k_gran, k_gran);
-                planes.push_back(model::MoePlaneSpec{
+                planes.push_back(models::MoePlaneSpec{
                     .mapped_bytes = mapped,
                     .stride_bytes = stride,
                     .granularity_bytes = k_gran,
@@ -637,13 +637,13 @@ void test_moe_slot_conservation_policy_math() {
             }
         }
         const std::size_t deficit = 1800 * k_mib;
-        const model::KvPlaneSpec kv_spec{
+        const models::KvPlaneSpec kv_spec{
             .mapped_bytes = 0,
             .page_stride_bytes = deficit,
             .granularity_bytes = k_gran,
             .reserved_bytes = std::numeric_limits<std::size_t>::max(),
         };
-        model::ElasticStepInput grow_in{};
+        models::ElasticRequest grow_in{};
         grow_in.current_mapped_pages = 0;
         grow_in.target_pages = 1;
         grow_in.init_mapped_pages = 0;
@@ -657,7 +657,7 @@ void test_moe_slot_conservation_policy_math() {
                         .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
         }}};
         const auto grow_step =
-            model::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
+            models::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
         SEPPIA_TEST_CHECK(!grow_step.is_noop && grow_step.fit);
         const int min_shrunk =
             *std::min_element(grow_step.counts.begin(), grow_step.counts.end());
@@ -665,13 +665,13 @@ void test_moe_slot_conservation_policy_math() {
         std::size_t released = 0;
         for (auto& mp : planes) {
             const std::size_t next_b =
-                model::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
+                models::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
             released += vram::sat_sub(mp.mapped_bytes, next_b);
             mp.mapped_bytes = next_b;
         }
         SEPPIA_TEST_CHECK(released >= deficit);
 
-        const auto restored = model::fit_cache_prefix(
+        const auto restored = models::fit_cache_prefix(
             gpu::Snapshot{{gpu::Limit{
                 .resource = {gpu::ResourceKind::device, 0},
                 .account = {.free_bytes = released, .floor_bytes = 0},
@@ -682,7 +682,7 @@ void test_moe_slot_conservation_policy_math() {
 
     {
         std::vector<std::vector<std::size_t>> chunk_storage;
-        std::vector<model::MoePlaneSpec> planes;
+        std::vector<models::MoePlaneSpec> planes;
         std::vector<gpu::CacheLayer> layers;
         std::vector<int> live;
         chunk_storage.reserve(56);
@@ -697,7 +697,7 @@ void test_moe_slot_conservation_policy_math() {
                 const std::size_t mapped =
                     math::align_up(static_cast<std::size_t>(8 + layer_cap) * stride, k_gran);
                 chunk_storage.emplace_back(mapped / k_gran, k_gran);
-                planes.push_back(model::MoePlaneSpec{
+                planes.push_back(models::MoePlaneSpec{
                     .mapped_bytes = mapped,
                     .stride_bytes = stride,
                     .granularity_bytes = k_gran,
@@ -708,13 +708,13 @@ void test_moe_slot_conservation_policy_math() {
                 });
             }
         }
-        const model::KvPlaneSpec kv_spec{
+        const models::KvPlaneSpec kv_spec{
             .mapped_bytes = 0,
             .page_stride_bytes = 2000 * k_mib,
             .granularity_bytes = k_gran,
             .reserved_bytes = std::numeric_limits<std::size_t>::max(),
         };
-        model::ElasticStepInput grow_in{};
+        models::ElasticRequest grow_in{};
         grow_in.current_mapped_pages = 0;
         grow_in.target_pages = 1;
         grow_in.init_mapped_pages = 0;
@@ -728,17 +728,17 @@ void test_moe_slot_conservation_policy_math() {
                         .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
         }}};
         const auto grow_step =
-            model::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
+            models::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
         SEPPIA_TEST_CHECK(!grow_step.is_noop && grow_step.fit);
         std::size_t released = 0;
         for (auto& mp : planes) {
             const std::size_t next_b =
-                model::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
+                models::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
             released += vram::sat_sub(mp.mapped_bytes, next_b);
             mp.mapped_bytes = next_b;
         }
         SEPPIA_TEST_CHECK(released >= 2000 * k_mib);
-        const auto restored = model::fit_cache_prefix(
+        const auto restored = models::fit_cache_prefix(
             gpu::Snapshot{{gpu::Limit{
                 .resource = {gpu::ResourceKind::device, 0},
                 .account = {.free_bytes = released, .floor_bytes = 0},
@@ -2013,49 +2013,49 @@ gpu::Snapshot loan_budget(std::size_t spare) {
 void test_elastic_vmm_limits() {
     constexpr std::size_t k_max_bytes = std::numeric_limits<std::size_t>::max();
     constexpr int k_max_slots = std::numeric_limits<int>::max();
-    model::ElasticStepInput in{};
+    models::ElasticRequest in{};
     in.max_pages = 3;
     in.target_pages = 2;
     in.budget = loan_budget(k_max_bytes);
 
-    std::array<model::KvPlaneSpec, 2> kv{{
+    std::array<models::KvPlaneSpec, 2> kv{{
         {.page_stride_bytes = 1, .granularity_bytes = 1},
         {.page_stride_bytes = k_max_bytes / 2 + 1, .granularity_bytes = 1},
     }};
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
     kv[1].page_stride_bytes = k_max_bytes / 2;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
     kv[0].is_fallback = true;
     kv[1].granularity_bytes = 4;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
     kv[1].granularity_bytes = 1;
-    SEPPIA_TEST_EQ(model::plan_elastic_step(in, kv, {}).kv_delta_bytes, k_max_bytes - 1);
+    SEPPIA_TEST_EQ(models::plan_elastic_step(in, kv, {}).kv_delta_bytes, k_max_bytes - 1);
     in.budget.limits.front().account.owned_bytes = 2;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
     in.budget = loan_budget(k_max_bytes);
     kv[1].granularity_bytes = 0;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::invalid_argument);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::invalid_argument);
     in.shrink = true;
-    const auto empty = model::plan_elastic_step(in, kv, {});
+    const auto empty = models::plan_elastic_step(in, kv, {});
     SEPPIA_TEST_CHECK(empty.is_noop);
     SEPPIA_TEST_EQ(empty.clamped_target_pages, 0);
     in.current_mapped_pages = 3;
     kv[1].granularity_bytes = 4;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
     kv.fill({.mapped_bytes = k_max_bytes, .page_stride_bytes = 1, .granularity_bytes = 1});
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::overflow_error);
 
-    model::MoePlaneSpec mp{.stride_bytes = 1, .granularity_bytes = 1, .fetch_scratch_slots = 2};
-    SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, k_max_slots),
+    models::MoePlaneSpec mp{.stride_bytes = 1, .granularity_bytes = 1, .fetch_scratch_slots = 2};
+    SEPPIA_TEST_EQ(models::moe_plane_target_bytes(mp, k_max_slots),
                    static_cast<std::size_t>(k_max_slots) + 2);
     mp.stride_bytes = k_max_bytes / 2;
-    SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 1), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::moe_plane_target_bytes(mp, 1), std::overflow_error);
     mp.granularity_bytes = 4;
-    SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 0), std::overflow_error);
+    SEPPIA_TEST_THROWS(models::moe_plane_target_bytes(mp, 0), std::overflow_error);
     mp.granularity_bytes = 0;
-    SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 0), std::invalid_argument);
-    SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, -1), std::invalid_argument);
-    SEPPIA_TEST_THROWS(model::kv_plane_target_bytes(kv[0], -1), std::invalid_argument);
+    SEPPIA_TEST_THROWS(models::moe_plane_target_bytes(mp, 0), std::invalid_argument);
+    SEPPIA_TEST_THROWS(models::moe_plane_target_bytes(mp, -1), std::invalid_argument);
+    SEPPIA_TEST_THROWS(models::kv_plane_target_bytes(kv[0], -1), std::invalid_argument);
 }
 
 void test_retained_chunks() {
@@ -2072,7 +2072,7 @@ void test_retained_chunks() {
             }
         }
         for (std::size_t used = 0; used <= k_mapped; ++used) {
-            const model::KvPlaneSpec kv{
+            const models::KvPlaneSpec kv{
                 .mapped_bytes = k_mapped,
                 .page_stride_bytes = 2,
                 .granularity_bytes = 4,
@@ -2080,7 +2080,7 @@ void test_retained_chunks() {
                 .chunks = chunks,
                 .reserved_bytes = k_mapped,
             };
-            model::MoePlaneSpec mp{
+            models::MoePlaneSpec mp{
                 .mapped_bytes = k_mapped,
                 .stride_bytes = 2,
                 .granularity_bytes = 4,
@@ -2090,7 +2090,7 @@ void test_retained_chunks() {
                 .chunks = chunks,
                 .reserved_bytes = k_mapped,
             };
-            const std::span<const model::MoePlaneSpec> planes(&mp, 1);
+            const std::span<const models::MoePlaneSpec> planes(&mp, 1);
             const auto retained = [&](int pages) {
                 std::size_t total = 0;
                 for (std::size_t bytes : chunks) {
@@ -2100,27 +2100,27 @@ void test_retained_chunks() {
                 return total;
             };
             for (int pages = 1; pages <= k_pages; ++pages) {
-                model::ElasticStepInput in{};
+                models::ElasticRequest in{};
                 in.shrink = true;
                 in.budget = loan_budget(0);
                 in.current_mapped_pages = k_pages;
                 in.target_pages = pages;
-                const auto step = model::plan_elastic_step(in, std::span(&kv, 1), {});
+                const auto step = models::plan_elastic_step(in, std::span(&kv, 1), {});
                 const std::size_t kept = retained(pages);
                 SEPPIA_TEST_EQ(step.kv_delta_bytes, k_mapped - kept);
-                SEPPIA_TEST_EQ(model::kv_plane_target_bytes(kv, pages), kept);
-                SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, pages - 1), kept);
+                SEPPIA_TEST_EQ(models::kv_plane_target_bytes(kv, pages), kept);
+                SEPPIA_TEST_EQ(models::moe_plane_target_bytes(mp, pages - 1), kept);
             }
-            SEPPIA_TEST_THROWS(model::kv_plane_target_bytes(kv, k_pages + 1), std::length_error);
+            SEPPIA_TEST_THROWS(models::kv_plane_target_bytes(kv, k_pages + 1), std::length_error);
             mp.is_fallback = true;
-            SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, 0), k_mapped);
+            SEPPIA_TEST_EQ(models::moe_plane_target_bytes(mp, 0), k_mapped);
         }
     }
 }
 
 void test_cache_prefix_fit() {
     constexpr std::array<gpu::CacheLayer, 2> layers{{{2, 1, 4, 1}, {4, 1, 4, 1}}};
-    constexpr std::array<model::MoePlaneSpec, 3> planes{{
+    constexpr std::array<models::MoePlaneSpec, 3> planes{{
         {.mapped_bytes = 16, .stride_bytes = 9, .granularity_bytes = 16, .max_slots = 4},
         {.mapped_bytes = 8, .stride_bytes = 4, .granularity_bytes = 8, .max_slots = 4},
         {.mapped_bytes = 8, .stride_bytes = 8, .granularity_bytes = 8, .max_slots = 4,
@@ -2142,7 +2142,7 @@ void test_cache_prefix_fit() {
                     16 * ((a * 9 + 15) / 16) + 8 * ((a * 4 + 7) / 8) + b * 8);
                 if (bytes - 32 <= spare) expected = {a, b};
             }
-            const auto actual = model::fit_cache_prefix(observed, 7, layers, planes);
+            const auto actual = models::fit_cache_prefix(observed, 7, layers, planes);
             SEPPIA_TEST_CHECK(actual == expected);
         }
     }
@@ -2150,11 +2150,11 @@ void test_cache_prefix_fit() {
 
 void test_loan_order_and_limits() {
     constexpr std::size_t g = 4;
-    std::array<model::KvPlaneSpec, 2> kv{{
+    std::array<models::KvPlaneSpec, 2> kv{{
         {.page_stride_bytes = 2 * g, .granularity_bytes = g},
         {.page_stride_bytes = g, .granularity_bytes = g},
     }};
-    model::ElasticStepInput in{.target_pages = 1};
+    models::ElasticRequest in{.target_pages = 1};
     for (bool reverse : {false, true}) {
         for (int first_device : {0, 1}) {
             std::array<cuda::VmmExtent, 2> pool{{{2 * g, first_device}, {g, 0}}};
@@ -2174,7 +2174,7 @@ void test_loan_order_and_limits() {
                               .cap_bytes = process + 4 * g + 2, .pending_bytes = 1,
                               .pending_owned_bytes = 2}},
                         };
-                        const auto plan = model::plan_elastic_step(in, kv, {});
+                        const auto plan = models::plan_elastic_step(in, kv, {});
                         SEPPIA_TEST_EQ(plan.cold_bytes, need);
                         SEPPIA_TEST_EQ(static_cast<bool>(plan.fit),
                                        need <= std::min({free, cap, process}));
@@ -2191,20 +2191,20 @@ void test_loan_order_and_limits() {
     in.reservoir = warm;
     in.budget = loan_budget(0);
     in.budget.limits.front().account.floor_bytes = 1;
-    const auto zero_cold = model::plan_elastic_step(in, kv, {});
+    const auto zero_cold = models::plan_elastic_step(in, kv, {});
     SEPPIA_TEST_EQ(zero_cold.cold_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(zero_cold.fit.status, gpu::FitStatus::fits);
     SEPPIA_TEST_EQ(zero_cold.fit.shortfall_bytes, std::size_t{0});
     in.reservoir = std::span(warm).first(1);
-    const auto debt = model::plan_elastic_step(in, kv, {});
+    const auto debt = models::plan_elastic_step(in, kv, {});
     SEPPIA_TEST_EQ(debt.cold_bytes, 2 * g);
     SEPPIA_TEST_EQ(debt.fit.status, gpu::FitStatus::exhausted);
     SEPPIA_TEST_EQ(debt.fit.shortfall_bytes, 2 * g + 1);
     in.reservoir = warm;
     in.budget.limits.front().is_resolved = false;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::runtime_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::runtime_error);
     kv[0].reserved_bytes = 2 * g - 1;
-    SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::length_error);
+    SEPPIA_TEST_THROWS(models::plan_elastic_step(in, kv, {}), std::length_error);
 }
 
 void test_partial_cache_restoration() {
@@ -2212,16 +2212,16 @@ void test_partial_cache_restoration() {
     constexpr std::array<std::size_t, 4> chunks{g, g, g, g};
     constexpr std::array<gpu::CacheLayer, 1> layers{{{7, 1, 4, 1}}};
     std::array<int, 1> live{4};
-    std::array<model::MoePlaneSpec, 1> cache{{
+    std::array<models::MoePlaneSpec, 1> cache{{
         {.mapped_bytes = 4 * g, .stride_bytes = g, .granularity_bytes = g, .max_slots = 4,
          .chunks = chunks},
     }};
-    const std::array<model::KvPlaneSpec, 1> kv{{
+    const std::array<models::KvPlaneSpec, 1> kv{{
         {.mapped_bytes = g, .page_stride_bytes = g, .granularity_bytes = g},
     }};
-    model::ElasticStepInput in{.current_mapped_pages = 1, .max_pages = 3, .target_pages = 3,
+    models::ElasticRequest in{.current_mapped_pages = 1, .max_pages = 3, .target_pages = 3,
                                .budget = loan_budget(0), .layers = layers, .live = live};
-    const auto loan = model::plan_elastic_step(in, kv, cache);
+    const auto loan = models::plan_elastic_step(in, kv, cache);
     SEPPIA_TEST_CHECK(loan.fit);
     SEPPIA_TEST_EQ(loan.counts.at(0), 2);
     SEPPIA_TEST_EQ(loan.targets.at(1).donated, std::size_t{2});
@@ -2233,7 +2233,7 @@ void test_partial_cache_restoration() {
         in.budget = loan_budget(want == 2 ? g - 1 : g);
         cache[0].mapped_bytes = static_cast<std::size_t>(live[0]) * g;
         cache[0].chunks = std::span(chunks).first(static_cast<std::size_t>(live[0]));
-        const auto restore = model::plan_elastic_step(in, {}, cache);
+        const auto restore = models::plan_elastic_step(in, {}, cache);
         SEPPIA_TEST_EQ(restore.clamped_target_pages, 3);
         SEPPIA_TEST_EQ(restore.is_noop, want == live[0]);
         if (!restore.is_noop) {
@@ -2244,18 +2244,18 @@ void test_partial_cache_restoration() {
     }
     const std::array<gpu::CacheLayer, 2> pair{{{3, 1, 2, 1}, {9, 1, 2, 1}}};
     std::array<int, 2> counts{1, 1};
-    std::array<model::MoePlaneSpec, 2> planes{{
+    std::array<models::MoePlaneSpec, 2> planes{{
         {.mapped_bytes = g, .stride_bytes = g, .granularity_bytes = g, .max_slots = 2},
         {.mapped_bytes = g, .stride_bytes = g, .granularity_bytes = g, .max_slots = 2,
          .layer_index = 1},
     }};
     in.layers = pair;
     in.live = counts;
-    const auto first = model::plan_elastic_step(in, {}, planes);
+    const auto first = models::plan_elastic_step(in, {}, planes);
     SEPPIA_TEST_CHECK((first.counts == std::vector<int>{2, 1}));
     counts[0] = 2;
     planes[0].mapped_bytes = 2 * g;
-    const auto second = model::plan_elastic_step(in, {}, planes);
+    const auto second = models::plan_elastic_step(in, {}, planes);
     SEPPIA_TEST_CHECK((second.counts == std::vector<int>{2, 2}));
 }
 
@@ -2274,13 +2274,13 @@ void test_multi_plane_edges() {
             };
             for (std::size_t cur = 1; cur <= k_pages; ++cur) {
                 const auto before = mapped(cur);
-                const std::array<model::KvPlaneSpec, 3> kv{{
+                const std::array<models::KvPlaneSpec, 3> kv{{
                     {before[0], stride, gran},
                     {before[1], k_strides + 1 - stride, 23},
                     {999, 312, 0, true},
                 }};
                 for (int target = -1; target <= static_cast<int>(k_pages) + 1; ++target) {
-                    model::ElasticStepInput in{};
+                    models::ElasticRequest in{};
                     in.current_mapped_pages = static_cast<int>(cur);
                     in.max_pages = static_cast<int>(k_pages);
                     in.target_pages = target;
@@ -2295,7 +2295,7 @@ void test_multi_plane_edges() {
                             const std::array<cuda::VmmExtent, 1> handle{{{cached, 0}}};
                             in.reservoir = std::span(handle).first(cached ? 1 : 0);
                             in.budget = loan_budget(avail - cached);
-                            const auto step = model::plan_elastic_step(in, kv, {});
+                            const auto step = models::plan_elastic_step(in, kv, {});
                             SEPPIA_TEST_EQ(step.is_noop, grow_to == in.current_mapped_pages);
                             SEPPIA_TEST_EQ(step.clamped_target_pages, grow_to);
                             SEPPIA_TEST_EQ(step.kv_delta_bytes, delta);
@@ -2314,7 +2314,7 @@ void test_multi_plane_edges() {
                     const int shrink_to = std::clamp(target, 1, in.current_mapped_pages);
                     const auto keep = mapped(static_cast<std::size_t>(shrink_to));
                     const std::size_t freed = before[0] + before[1] - keep[0] - keep[1];
-                    const auto step = model::plan_elastic_step(in, kv, {});
+                    const auto step = models::plan_elastic_step(in, kv, {});
                     SEPPIA_TEST_EQ(step.is_noop, shrink_to == in.current_mapped_pages);
                     SEPPIA_TEST_EQ(step.clamped_target_pages, shrink_to);
                     SEPPIA_TEST_EQ(step.kv_delta_bytes, freed);
@@ -2346,18 +2346,18 @@ void test_elastic_vmm_host_15k_fuzz() {
         const int live_slots =
             floor_slots + static_cast<int>(rng() % static_cast<uint64_t>(max_slots - floor_slots + 1));
 
-        std::vector<model::MoePlaneSpec> planes(static_cast<std::size_t>(num_planes));
+        std::vector<models::MoePlaneSpec> planes(static_cast<std::size_t>(num_planes));
         std::size_t max_one_slot_gran_bound = 0;
         const std::size_t gran = k_grans[1 + (rng() % (k_grans.size() - 1))];
         for (int p = 0; p < num_planes; ++p) {
             const std::size_t stride = k_strides[rng() % k_strides.size()];
             const int scratch = static_cast<int>(rng() % 9u);
-            model::MoePlaneSpec mp{};
+            models::MoePlaneSpec mp{};
             mp.stride_bytes = stride;
             mp.granularity_bytes = gran;
             mp.fetch_scratch_slots = scratch;
             mp.max_slots = max_slots;
-            const std::size_t raw_live = model::moe_plane_target_bytes(mp, live_slots);
+            const std::size_t raw_live = models::moe_plane_target_bytes(mp, live_slots);
             mp.mapped_bytes = gran > 0 ? math::align_up(raw_live, gran) : raw_live;
             planes[static_cast<std::size_t>(p)] = mp;
             max_one_slot_gran_bound += (gran > 0 ? math::align_up(stride, gran) : stride);
@@ -2365,7 +2365,7 @@ void test_elastic_vmm_host_15k_fuzz() {
 
         std::size_t max_release = 0;
         for (const auto& mp : planes) {
-            max_release += vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, floor_slots));
+            max_release += vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, floor_slots));
         }
         std::size_t deficit = 0;
         const int mode = trial % 5;
@@ -2393,13 +2393,13 @@ void test_elastic_vmm_host_15k_fuzz() {
         }
         const std::size_t kv_unit =
             planes[0].granularity_bytes > 0 ? planes[0].granularity_bytes : 1;
-        const model::KvPlaneSpec deficit_kv{
+        const models::KvPlaneSpec deficit_kv{
             .mapped_bytes = 0,
             .page_stride_bytes = deficit,
             .granularity_bytes = kv_unit,
             .reserved_bytes = std::numeric_limits<std::size_t>::max(),
         };
-        model::ElasticStepInput shrink_in{};
+        models::ElasticRequest shrink_in{};
         shrink_in.current_mapped_pages = 0;
         shrink_in.target_pages = deficit > 0 ? 1 : 0;
         shrink_in.init_mapped_pages = 0;
@@ -2408,9 +2408,9 @@ void test_elastic_vmm_host_15k_fuzz() {
         shrink_in.live = live_vec;
         shrink_in.budget = loan_budget(0);
         const std::size_t kv_need =
-            deficit > 0 ? model::kv_plane_target_bytes(deficit_kv, 1) : std::size_t{0};
+            deficit > 0 ? models::kv_plane_target_bytes(deficit_kv, 1) : std::size_t{0};
         const auto shrink_step =
-            model::plan_elastic_step(shrink_in, std::span(&deficit_kv, 1), planes);
+            models::plan_elastic_step(shrink_in, std::span(&deficit_kv, 1), planes);
         if (deficit == 0) {
             if (!shrink_step.is_noop) {
                 SEPPIA_TEST_CHECK(shrink_step.fit && !shrink_step.counts.empty());
@@ -2422,14 +2422,14 @@ void test_elastic_vmm_host_15k_fuzz() {
             SEPPIA_TEST_CHECK(next >= floor_slots && next <= live_slots);
             std::size_t rel_next = 0;
             for (const auto& mp : planes) {
-                rel_next += vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, next));
+                rel_next += vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next));
             }
             SEPPIA_TEST_CHECK(rel_next >= kv_need);
             if (next < live_slots) {
                 std::size_t rel_plus1 = 0;
                 for (const auto& mp : planes) {
                     rel_plus1 +=
-                        vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, next + 1));
+                        vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next + 1));
                 }
                 SEPPIA_TEST_CHECK(rel_plus1 < kv_need);
             }
@@ -2443,12 +2443,12 @@ void test_elastic_vmm_host_15k_fuzz() {
         const int max_pages = init_pages + 8 + static_cast<int>(rng() % 128u);
         const int cur_pages = init_pages + static_cast<int>(rng() % static_cast<uint64_t>(max_pages - init_pages));
         const int grow_target = cur_pages + 1 + static_cast<int>(rng() % static_cast<uint64_t>(max_pages - cur_pages));
-        model::KvPlaneSpec kvp{};
+        models::KvPlaneSpec kvp{};
         kvp.page_stride_bytes = kv_stride;
         kvp.granularity_bytes = kv_gran;
         kvp.mapped_bytes = math::align_up(static_cast<std::size_t>(cur_pages) * kv_stride, kv_gran);
 
-        model::ElasticStepInput gin{};
+        models::ElasticRequest gin{};
         gin.current_mapped_pages = cur_pages;
         gin.init_mapped_pages = init_pages;
         gin.max_pages = max_pages;
@@ -2460,23 +2460,23 @@ void test_elastic_vmm_host_15k_fuzz() {
         std::vector<std::vector<std::size_t>> tails(planes.size());
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& mp = planes[i];
-            const auto base = model::moe_plane_target_bytes(mp, floor_slots);
+            const auto base = models::moe_plane_target_bytes(mp, floor_slots);
             if (base) tails[i].push_back(base);
             const auto extra = mp.mapped_bytes - base;
             if (extra) tails[i].push_back(extra);
             mp.chunks = tails[i];
         }
-        const model::ElasticStepPlan gp =
-            model::plan_elastic_step(gin, std::span(&kvp, 1), planes);
+        const models::ElasticStepPlan gp =
+            models::plan_elastic_step(gin, std::span(&kvp, 1), planes);
         SEPPIA_TEST_CHECK(!gp.is_noop);
         SEPPIA_TEST_CHECK(gp.clamped_target_pages >= cur_pages &&
                           gp.clamped_target_pages <= max_pages);
         SEPPIA_TEST_CHECK(gp.counts.at(0) >= floor_slots && gp.counts.at(0) <= live_slots);
         ++grow_hits;
 
-        std::vector<model::MoePlaneSpec> shrunk = planes;
-        for (model::MoePlaneSpec& mp : shrunk) {
-            const std::size_t target_b = model::moe_plane_target_bytes(mp, gp.counts.at(0));
+        std::vector<models::MoePlaneSpec> shrunk = planes;
+        for (models::MoePlaneSpec& mp : shrunk) {
+            const std::size_t target_b = models::moe_plane_target_bytes(mp, gp.counts.at(0));
             const std::size_t aligned =
                 mp.granularity_bytes > 0 ? math::align_up(target_b, mp.granularity_bytes) : target_b;
             if (aligned < mp.mapped_bytes) {
@@ -2487,7 +2487,7 @@ void test_elastic_vmm_host_15k_fuzz() {
         kvp.mapped_bytes =
             math::align_up(static_cast<std::size_t>(gp.clamped_target_pages) * kv_stride, kv_gran);
 
-        model::ElasticStepInput sin{};
+        models::ElasticRequest sin{};
         sin.current_mapped_pages = gp.clamped_target_pages;
         sin.init_mapped_pages = init_pages;
         sin.max_pages = max_pages;
@@ -2497,8 +2497,8 @@ void test_elastic_vmm_host_15k_fuzz() {
         sin.budget = loan_budget(std::size_t{512} << 20);
         sin.layers = restore;
         sin.live = gp.counts;
-        const model::ElasticStepPlan sp =
-            model::plan_elastic_step(sin, std::span(&kvp, 1), shrunk);
+        const models::ElasticStepPlan sp =
+            models::plan_elastic_step(sin, std::span(&kvp, 1), shrunk);
         SEPPIA_TEST_CHECK(!sp.is_noop);
         SEPPIA_TEST_EQ(sp.clamped_target_pages, init_pages);
         SEPPIA_TEST_CHECK(sp.counts.at(0) >= gp.counts.at(0) && sp.counts.at(0) <= max_slots);
@@ -2585,8 +2585,8 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 0, 256, 0);
-        const model::MoeCacheSnapshot bank{};
-        const SpillStats s = model::summarize_spill_stats_plan(bank, nullptr, plan);
+        const models::MoeCacheSnapshot bank{};
+        const SpillStats s = models::summarize_spill_stats_plan(bank, nullptr, plan);
         SEPPIA_TEST_CHECK(!s.is_active);
         SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s.elastic_layers, 0);
@@ -2597,14 +2597,14 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 0, 256, 12);
-        const model::MoeCacheSnapshot before{
+        const models::MoeCacheSnapshot before{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 12,
             .live_slots = 256,
             .max_slots = 256,
         };
-        const SpillStats s_before = model::summarize_spill_stats_plan(before, nullptr, plan);
+        const SpillStats s_before = models::summarize_spill_stats_plan(before, nullptr, plan);
         SEPPIA_TEST_CHECK(!s_before.is_active);
         SEPPIA_TEST_EQ(s_before.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s_before.elastic_layers, 12);
@@ -2612,14 +2612,14 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s_before.min_layer_live_slots, 256);
         SEPPIA_TEST_EQ(s_before.max_layer_slots, 256);
 
-        const model::MoeCacheSnapshot shrunk{
+        const models::MoeCacheSnapshot shrunk{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 12,
             .live_slots = 128,
             .max_slots = 256,
         };
-        const SpillStats s_shrunk = model::summarize_spill_stats_plan(shrunk, nullptr, plan);
+        const SpillStats s_shrunk = models::summarize_spill_stats_plan(shrunk, nullptr, plan);
         SEPPIA_TEST_CHECK(s_shrunk.is_active);
         SEPPIA_TEST_EQ(s_shrunk.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s_shrunk.elastic_layers, 12);
@@ -2630,14 +2630,14 @@ void test_summarize_spill_stats_parity() {
 
     for (int slots : {246, 106}) {
         const gpu::MemoryPlan plan = make_layers(40, 40, slots, 0);
-        const model::MoeCacheSnapshot bank{
+        const models::MoeCacheSnapshot bank{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 40,
             .live_slots = slots,
             .max_slots = slots,
         };
-        const SpillStats s = model::summarize_spill_stats_plan(bank, nullptr, plan);
+        const SpillStats s = models::summarize_spill_stats_plan(bank, nullptr, plan);
         SEPPIA_TEST_CHECK(s.is_active);
         SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s.elastic_layers, 0);
@@ -2645,14 +2645,14 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s.min_layer_live_slots, slots);
         SEPPIA_TEST_EQ(s.max_layer_slots, slots);
 
-        const model::MoeCacheSnapshot degraded{
+        const models::MoeCacheSnapshot degraded{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 40,
             .live_slots = 64,
             .max_slots = slots,
         };
-        const SpillStats s_deg = model::summarize_spill_stats_plan(degraded, nullptr, plan);
+        const SpillStats s_deg = models::summarize_spill_stats_plan(degraded, nullptr, plan);
         SEPPIA_TEST_CHECK(s_deg.is_active);
         SEPPIA_TEST_EQ(s_deg.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s_deg.elastic_layers, 0);
@@ -2663,27 +2663,27 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 20, 246, 10);
-        const model::MoeCacheSnapshot steady{
+        const models::MoeCacheSnapshot steady{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 30,
             .live_slots = 246,
             .max_slots = 246,
         };
-        const SpillStats s_steady = model::summarize_spill_stats_plan(steady, nullptr, plan);
+        const SpillStats s_steady = models::summarize_spill_stats_plan(steady, nullptr, plan);
         SEPPIA_TEST_CHECK(s_steady.is_active);
         SEPPIA_TEST_EQ(s_steady.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s_steady.elastic_layers, 10);
         SEPPIA_TEST_EQ(s_steady.spilled_layers, 20);
 
-        const model::MoeCacheSnapshot shrunk{
+        const models::MoeCacheSnapshot shrunk{
             .has_planes = true,
             .is_degraded = true,
             .table_count = 30,
             .live_slots = 96,
             .max_slots = 246,
         };
-        const SpillStats s_shrunk = model::summarize_spill_stats_plan(shrunk, nullptr, plan);
+        const SpillStats s_shrunk = models::summarize_spill_stats_plan(shrunk, nullptr, plan);
         SEPPIA_TEST_CHECK(s_shrunk.is_active);
         SEPPIA_TEST_EQ(s_shrunk.elastic_layers, 10);
         SEPPIA_TEST_EQ(s_shrunk.spilled_layers, 30);
@@ -2691,8 +2691,8 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 40, 0, 0);
-        const model::MoeCacheSnapshot zero_copy{};
-        const SpillStats s = model::summarize_spill_stats_plan(zero_copy, nullptr, plan);
+        const models::MoeCacheSnapshot zero_copy{};
+        const SpillStats s = models::summarize_spill_stats_plan(zero_copy, nullptr, plan);
         SEPPIA_TEST_CHECK(s.is_active);
         SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
         SEPPIA_TEST_EQ(s.elastic_layers, 0);
@@ -2704,7 +2704,7 @@ void test_summarize_spill_stats_parity() {
 
     {
         const gpu::MemoryPlan plan = make_layers(40, 0, 256, 40);
-        const model::MoeCacheSnapshot direct_snap{
+        const models::MoeCacheSnapshot direct_snap{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 40,
@@ -2712,11 +2712,11 @@ void test_summarize_spill_stats_parity() {
             .max_slots = 256,
             .direct_experts = 40 * 256,
         };
-        const SpillStats s_direct = model::summarize_spill_stats_plan(direct_snap, nullptr, plan);
+        const SpillStats s_direct = models::summarize_spill_stats_plan(direct_snap, nullptr, plan);
         SEPPIA_TEST_CHECK(!s_direct.is_active);
         SEPPIA_TEST_EQ(s_direct.direct_experts, 40 * 256);
 
-        const model::MoeCacheSnapshot remapped_snap{
+        const models::MoeCacheSnapshot remapped_snap{
             .has_planes = true,
             .is_degraded = false,
             .table_count = 40,
@@ -2725,7 +2725,7 @@ void test_summarize_spill_stats_parity() {
             .direct_experts = 0,
         };
         const SpillStats s_remapped =
-            model::summarize_spill_stats_plan(remapped_snap, nullptr, plan);
+            models::summarize_spill_stats_plan(remapped_snap, nullptr, plan);
         SEPPIA_TEST_EQ(s_remapped.min_layer_live_slots, 256);
         SEPPIA_TEST_EQ(s_remapped.direct_experts, 0);
     }
@@ -2739,7 +2739,7 @@ void test_summarize_spill_stats_parity() {
         spill_moe.min_layer_live_slots = 106;
         spill_moe.max_layer_slots = 106;
         const SpillStats s0 =
-            model::summarize_spill_stats_plan(model::MoeCacheSnapshot{}, &spill_moe,
+            models::summarize_spill_stats_plan(models::MoeCacheSnapshot{}, &spill_moe,
                                               plan_no_elastic);
         SEPPIA_TEST_CHECK(s0.is_active);
         SEPPIA_TEST_EQ(s0.mode, SpillMode::hybrid);
@@ -2751,7 +2751,7 @@ void test_summarize_spill_stats_parity() {
         const gpu::MemoryPlan plan_with_elastic = make_layers(40, 32, 106, 8);
         spill_moe.spilled_layers = 32;
         const SpillStats s1 =
-            model::summarize_spill_stats_plan(model::MoeCacheSnapshot{}, &spill_moe,
+            models::summarize_spill_stats_plan(models::MoeCacheSnapshot{}, &spill_moe,
                                               plan_with_elastic);
         SEPPIA_TEST_CHECK(s1.is_active);
         SEPPIA_TEST_EQ(s1.mode, SpillMode::hybrid);
@@ -2763,14 +2763,14 @@ void test_summarize_spill_stats_parity() {
 void test_before_remap_fires_strictly_before_vmm_mutation() {
     constexpr std::size_t k_gran = std::size_t{2} << 20;
     const std::array<std::size_t, 2> init_chunks{k_gran, k_gran};
-    const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+    const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
         .mapped_bytes = 2 * k_gran,
         .page_stride_bytes = k_gran / 4,
         .granularity_bytes = k_gran,
         .chunks = init_chunks,
         .reserved_bytes = 8 * k_gran,
     }};
-    const model::ElasticStepInput grow_in{
+    const models::ElasticRequest grow_in{
         .current_mapped_pages = 8,
         .init_mapped_pages = 4,
         .max_pages = 32,
@@ -2780,18 +2780,17 @@ void test_before_remap_fires_strictly_before_vmm_mutation() {
         .device = 0,
         .budget = loan_budget(16 * k_gran),
     };
-    const auto grow_plan = model::plan_elastic_step(grow_in, kv, {});
+    const auto grow_plan = models::plan_elastic_step(grow_in, kv, {});
     SEPPIA_TEST_CHECK(!grow_plan.is_noop && grow_plan.fit);
 
-    model::ElasticStepper grow_stepper(grow_in);
-    model::ElasticObservation grow_obs{};
-    grow_obs.budget = grow_in.budget;
-    grow_obs.kv_planes = kv;
-    const model::ElasticCmd grow_cmd = grow_stepper.advance(grow_obs);
-    SEPPIA_TEST_EQ(grow_cmd.kind, model::ElasticCmdKind::commit_vmm);
+    models::ElasticState grow_state{};
+    grow_state.budget = grow_in.budget;
+    grow_state.kv_planes = kv;
+    const models::ElasticCmd grow_cmd = models::step_elastic(grow_in, grow_state);
+    SEPPIA_TEST_EQ(grow_cmd.kind, models::ElasticCmdKind::commit_vmm);
     SEPPIA_TEST_CHECK(grow_cmd.prepare_remap);
 
-    const model::ElasticStepInput noop_in{
+    const models::ElasticRequest noop_in{
         .current_mapped_pages = 8,
         .init_mapped_pages = 4,
         .max_pages = 32,
@@ -2801,15 +2800,14 @@ void test_before_remap_fires_strictly_before_vmm_mutation() {
         .device = 0,
         .budget = loan_budget(16 * k_gran),
     };
-    const auto noop_plan = model::plan_elastic_step(noop_in, kv, {});
+    const auto noop_plan = models::plan_elastic_step(noop_in, kv, {});
     SEPPIA_TEST_CHECK(noop_plan.is_noop);
 
-    model::ElasticStepper noop_stepper(noop_in);
-    model::ElasticObservation noop_obs{};
-    noop_obs.budget = noop_in.budget;
-    noop_obs.kv_planes = kv;
-    const model::ElasticCmd noop_cmd = noop_stepper.advance(noop_obs);
-    SEPPIA_TEST_EQ(noop_cmd.kind, model::ElasticCmdKind::done);
+    models::ElasticState noop_state{};
+    noop_state.budget = noop_in.budget;
+    noop_state.kv_planes = kv;
+    const models::ElasticCmd noop_cmd = models::step_elastic(noop_in, noop_state);
+    SEPPIA_TEST_EQ(noop_cmd.kind, models::ElasticCmdKind::done);
     SEPPIA_TEST_CHECK(!noop_cmd.prepare_remap);
 }
 
@@ -2817,14 +2815,14 @@ void test_shrink_zero_cold_converges_below_floor() {
     constexpr std::size_t k_gran = std::size_t{2} << 20;
     const std::array<std::size_t, 4> kv_chunks{k_gran, k_gran, k_gran, k_gran};
     const std::array<std::size_t, 2> moe_chunks{k_gran, k_gran};
-    const std::array<model::KvPlaneSpec, 1> kv{{model::KvPlaneSpec{
+    const std::array<models::KvPlaneSpec, 1> kv{{models::KvPlaneSpec{
         .mapped_bytes = 4 * k_gran,
         .page_stride_bytes = k_gran / 4,
         .granularity_bytes = k_gran,
         .chunks = kv_chunks,
         .reserved_bytes = 16 * k_gran,
     }}};
-    const std::array<model::MoePlaneSpec, 1> moe{{model::MoePlaneSpec{
+    const std::array<models::MoePlaneSpec, 1> moe{{models::MoePlaneSpec{
         .mapped_bytes = 2 * k_gran,
         .stride_bytes = k_gran,
         .granularity_bytes = k_gran,
@@ -2847,7 +2845,7 @@ void test_shrink_zero_cold_converges_below_floor() {
         .is_resolved = true,
     });
 
-    const model::ElasticStepInput shrink_in{
+    const models::ElasticRequest shrink_in{
         .current_mapped_pages = 16,
         .init_mapped_pages = 4,
         .max_pages = 64,
@@ -2858,7 +2856,7 @@ void test_shrink_zero_cold_converges_below_floor() {
         .layers = layers,
         .live = live,
     };
-    const auto plan = model::plan_elastic_step(shrink_in, kv, moe);
+    const auto plan = models::plan_elastic_step(shrink_in, kv, moe);
     SEPPIA_TEST_CHECK(!plan.is_noop);
     SEPPIA_TEST_CHECK(plan.fit);
     SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
@@ -2871,14 +2869,14 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
     constexpr std::size_t k_gran = std::size_t{2} << 20;
     const std::array<std::size_t, 2> kv_chunks{k_gran, k_gran};
     const std::array<std::size_t, 6> moe_chunks{k_gran, k_gran, k_gran, k_gran, k_gran, k_gran};
-    const std::array<model::KvPlaneSpec, 1> kv{{model::KvPlaneSpec{
+    const std::array<models::KvPlaneSpec, 1> kv{{models::KvPlaneSpec{
         .mapped_bytes = 2 * k_gran,
         .page_stride_bytes = k_gran / 4,
         .granularity_bytes = k_gran,
         .chunks = kv_chunks,
         .reserved_bytes = 16 * k_gran,
     }}};
-    const std::array<model::MoePlaneSpec, 1> moe{{model::MoePlaneSpec{
+    const std::array<models::MoePlaneSpec, 1> moe{{models::MoePlaneSpec{
         .mapped_bytes = 6 * k_gran,
         .stride_bytes = k_gran,
         .granularity_bytes = k_gran,
@@ -2901,7 +2899,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
                         .owned_bytes = 8 * k_gran},
             .is_resolved = true,
         });
-        const model::ElasticStepInput grow_in{
+        const models::ElasticRequest grow_in{
             .current_mapped_pages = 8,
             .init_mapped_pages = 8,
             .max_pages = 64,
@@ -2912,7 +2910,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
             .layers = layers,
             .live = live,
         };
-        const auto plan = model::plan_elastic_step(grow_in, kv, moe);
+        const auto plan = models::plan_elastic_step(grow_in, kv, moe);
         SEPPIA_TEST_CHECK(!plan.is_noop);
         SEPPIA_TEST_CHECK(plan.fit);
         SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
@@ -2931,7 +2929,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
                         .owned_bytes = 8 * k_gran},
             .is_resolved = true,
         });
-        const model::ElasticStepInput exact_lend{
+        const models::ElasticRequest exact_lend{
             .current_mapped_pages = 8,
             .init_mapped_pages = 8,
             .max_pages = 64,
@@ -2942,7 +2940,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
             .layers = layers,
             .live = live,
         };
-        const auto plan = model::plan_elastic_step(exact_lend, kv, moe);
+        const auto plan = models::plan_elastic_step(exact_lend, kv, moe);
         SEPPIA_TEST_CHECK(!plan.is_noop);
         SEPPIA_TEST_CHECK(plan.fit);
         SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
@@ -2950,7 +2948,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
         SEPPIA_TEST_EQ(plan.targets.at(1).donated, std::size_t{5});
         SEPPIA_TEST_EQ(plan.targets.at(0).borrowed.size(), std::size_t{5});
 
-        const model::ElasticStepInput too_big{
+        const models::ElasticRequest too_big{
             .current_mapped_pages = 8,
             .init_mapped_pages = 8,
             .max_pages = 64,
@@ -2961,7 +2959,7 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
             .layers = layers,
             .live = live,
         };
-        const auto oom_plan = model::plan_elastic_step(too_big, kv, moe);
+        const auto oom_plan = models::plan_elastic_step(too_big, kv, moe);
         SEPPIA_TEST_CHECK(!oom_plan.fit);
         SEPPIA_TEST_CHECK(oom_plan.cold_bytes > 0);
     }
@@ -2997,20 +2995,19 @@ struct TestElasticEnv {
         return snap;
     }
 
-    model::ElasticApplyResult run(model::ElasticStepInput in,
-                                  std::span<const model::KvPlaneSpec> kv,
-                                  std::span<const model::MoePlaneSpec> moe) {
-        model::ElasticStepper stepper(in);
+    models::ElasticOutcome run(models::ElasticRequest in,
+                               std::span<const models::KvPlaneSpec> kv,
+                               std::span<const models::MoePlaneSpec> moe) {
         std::size_t pre_pool_size = pool.size();
-        model::ElasticObservation obs{};
+        models::ElasticState obs{};
         obs.budget = make_snap();
         obs.pool = pool;
         obs.kv_planes = kv;
         obs.moe_planes = moe;
         for (;;) {
-            const model::ElasticCmd cmd = stepper.advance(obs);
+            const models::ElasticCmd cmd = models::step_elastic(in, obs);
             switch (cmd.kind) {
-                case model::ElasticCmdKind::done: {
+                case models::ElasticCmdKind::done: {
                     returned_release_donated = cmd.release_donated;
                     returned_release_all_pool = cmd.release_all_pool;
                     if (cmd.release_all_pool) {
@@ -3023,15 +3020,15 @@ struct TestElasticEnv {
                         ++trim_calls;
                         free_bytes += trim_gain_bytes;
                     }
-                    return stepper.take_outcome();
+                    return std::move(obs.outcome);
                 }
-                case model::ElasticCmdKind::fail_oom: {
+                case models::ElasticCmdKind::fail_oom: {
                     returned_release_donated = false;
                     returned_release_all_pool = false;
                     returned_pool_size = pool.size();
-                    return stepper.take_outcome();
+                    return std::move(obs.outcome);
                 }
-                case model::ElasticCmdKind::reclaim: {
+                case models::ElasticCmdKind::reclaim: {
                     if (cmd.invalidate_before_remap) ++before_remap_calls;
                     if (cmd.trim_pools) {
                         ++trim_calls;
@@ -3064,13 +3061,13 @@ struct TestElasticEnv {
                     obs.pool = pool;
                     break;
                 }
-                case model::ElasticCmdKind::settle_wddm: {
+                case models::ElasticCmdKind::settle_wddm: {
                     ++wddm_settle_calls;
                     free_bytes += wddm_gain_bytes;
                     obs.budget = make_snap();
                     break;
                 }
-                case model::ElasticCmdKind::commit_vmm: {
+                case models::ElasticCmdKind::commit_vmm: {
                     if (cmd.prepare_remap) ++before_remap_calls;
                     pre_pool_size = pool.size();
                     ++transfer_calls;
@@ -3088,7 +3085,7 @@ void test_m2_apply_elastic_step_matrix() {
     constexpr std::size_t k_page_stride = std::size_t{512} << 10;
 
     const std::array<std::size_t, 4> kv_chunks{k_gran, k_gran, k_gran, k_gran};
-    const std::array<model::KvPlaneSpec, 1> kv_base{{
+    const std::array<models::KvPlaneSpec, 1> kv_base{{
         {.mapped_bytes = 4 * k_gran,
          .page_stride_bytes = k_page_stride,
          .granularity_bytes = k_gran,
@@ -3106,7 +3103,7 @@ void test_m2_apply_elastic_step_matrix() {
         env.reclaim_gain_bytes = 4 * k_gran;
         env.wddm_gain_bytes = 2 * k_gran;
 
-        model::ElasticStepInput in{};
+        models::ElasticRequest in{};
         in.current_mapped_pages = 16;
         in.init_mapped_pages = 16;
         in.max_pages = 128;
@@ -3166,74 +3163,6 @@ void test_m2_apply_elastic_step_matrix() {
         SEPPIA_TEST_EQ(env.before_remap_calls, 1);
         SEPPIA_TEST_EQ(env.transfer_calls, 1);
     }
-}
-
-struct FakeGraphHandle {
-    bool replayed = false;
-    bool destroyed = false;
-    bool throw_after_launch = false;
-
-    bool has_replayed() const noexcept { return replayed; }
-    template <class Fn>
-    void capture(Stream, Fn&& fn) {
-        fn();
-    }
-    void instantiate(Stream) {}
-    void launch(Stream) {
-        replayed = true;
-        if (throw_after_launch) {
-            throw admission::Exhausted({admission::ResourceKind::device, 0}, "post-launch OOM");
-        }
-    }
-    void destroy_handles() noexcept { destroyed = true; }
-    void reset() noexcept {
-        destroyed = true;
-        replayed = false;
-    }
-};
-
-struct FakeGraphOps {
-    static inline int trim_calls = 0;
-    static inline int release_calls = 0;
-    static void with_prepare_budget(std::size_t, const std::function<void()>& fn) { fn(); }
-    static void release_and_trim(Stream, const std::function<void()>& fn) noexcept {
-        ++release_calls;
-        fn();
-        ++trim_calls;
-    }
-    static const char* capture_unsupported_reason(const std::exception&) noexcept {
-        return nullptr;
-    }
-};
-
-void test_m2_basic_graph_cache_post_launch_exhausted() {
-    FakeGraphOps::trim_calls = 0;
-    FakeGraphOps::release_calls = 0;
-    {
-        model::BasicGraphCache<int, std::monostate, 2, FakeGraphHandle, FakeGraphOps> cache;
-        cache.direct_experts = true;
-        cache.clear(nullptr);
-        SEPPIA_TEST_CHECK(cache.direct_experts);
-        SEPPIA_TEST_EQ(FakeGraphOps::trim_calls, 1);
-
-        int exec_count = 0;
-        perf::GraphStats stats{};
-        struct PostLaunchHandle : FakeGraphHandle {
-            PostLaunchHandle() { throw_after_launch = true; }
-        };
-        model::BasicGraphCache<int, std::monostate, 2, PostLaunchHandle, FakeGraphOps> pcache;
-        const auto r = model::replay_or_emit(
-            pcache, 7, nullptr, stats, "test_fb", "pressure", [&] { ++exec_count; });
-        SEPPIA_TEST_EQ(r.status, model::GraphReplay::executed_uncached);
-        SEPPIA_TEST_EQ(exec_count, 1);
-        SEPPIA_TEST_CHECK(!pcache.contains(7));
-    }
-    const int trims_before_empty_dtor = FakeGraphOps::trim_calls;
-    {
-        model::BasicGraphCache<int, std::monostate, 2, FakeGraphHandle, FakeGraphOps> empty_cache;
-        (void)empty_cache;
-    }
-    SEPPIA_TEST_EQ(FakeGraphOps::trim_calls, trims_before_empty_dtor);
 }
 
 void test_m2_reclaim_vram_host_mt12_tsan() {
@@ -3328,7 +3257,7 @@ void test_m2_reclaim_vram_host_mt12_tsan() {
 }
 
 void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
-    model::StartupElasticFillInput in{};
+    models::StartupElasticFillInput in{};
     in.use_cuda_graphs = true;
     in.can_become_direct = false;
     in.num_layers = 40;
@@ -3343,15 +3272,15 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     in.cur_owned_bytes = 15 * k_gib;
     in.budget_cap_bytes = 16 * k_gib;
 
-    const model::StartupElasticFillPlan plan = model::plan_startup_elastic_fill(in);
+    const models::StartupElasticFillPlan plan = models::plan_startup_elastic_fill(in);
     SEPPIA_TEST_CHECK(plan.should_fill);
     SEPPIA_TEST_CHECK(plan.fill_ceilings.cap_bytes.has_value());
     SEPPIA_TEST_CHECK(*plan.fill_ceilings.cap_bytes > in.cur_owned_bytes);
     SEPPIA_TEST_CHECK(*plan.fill_ceilings.cap_bytes <= *in.budget_cap_bytes);
 
-    model::StartupElasticFillInput at_cap = in;
+    models::StartupElasticFillInput at_cap = in;
     at_cap.cur_owned_bytes = 16 * k_gib;
-    const model::StartupElasticFillPlan cap_plan = model::plan_startup_elastic_fill(at_cap);
+    const models::StartupElasticFillPlan cap_plan = models::plan_startup_elastic_fill(at_cap);
     SEPPIA_TEST_CHECK(!cap_plan.should_fill);
 
     std::vector<gpu::CacheLayer> layers{
@@ -3359,7 +3288,7 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
         gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
     };
     const std::array<int, 2> zero_extra_committed{8, 8};
-    model::finalize_startup_fill_max_slots(layers, zero_extra_committed);
+    models::finalize_startup_fill_max_slots(layers, zero_extra_committed);
     SEPPIA_TEST_EQ(layers[0].max_slots, 8);
     SEPPIA_TEST_EQ(layers[1].max_slots, 8);
 
@@ -3368,15 +3297,15 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
         gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
     };
     const std::array<int, 2> partial_committed{64, 8};
-    model::finalize_startup_fill_max_slots(partial_layers, partial_committed);
+    models::finalize_startup_fill_max_slots(partial_layers, partial_committed);
     SEPPIA_TEST_EQ(partial_layers[0].max_slots, 64);
     SEPPIA_TEST_EQ(partial_layers[1].max_slots, 8);
 
     const std::array<int, 1> bad_size{8};
-    SEPPIA_TEST_THROWS(model::finalize_startup_fill_max_slots(partial_layers, bad_size),
+    SEPPIA_TEST_THROWS(models::finalize_startup_fill_max_slots(partial_layers, bad_size),
                        std::invalid_argument);
     const std::array<int, 2> bad_bounds{4, 8};
-    SEPPIA_TEST_THROWS(model::finalize_startup_fill_max_slots(partial_layers, bad_bounds),
+    SEPPIA_TEST_THROWS(models::finalize_startup_fill_max_slots(partial_layers, bad_bounds),
                        std::invalid_argument);
 }
 
@@ -3495,20 +3424,20 @@ void test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard() {
         };
         const std::array<int, 2> desired{20, 20};
         const std::array<int, 2> live_after_inner{8, 8};
-        const std::array<model::MoePlaneSpec, 2> planes{
-            model::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
+        const std::array<models::MoePlaneSpec, 2> planes{
+            models::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
                                 .stride_bytes = k_stride,
                                 .granularity_bytes = k_gran,
                                 .max_slots = 20,
                                 .layer_index = 0},
-            model::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
+            models::MoePlaneSpec{.mapped_bytes = 16 * k_mib,
                                 .stride_bytes = k_stride,
                                 .granularity_bytes = k_gran,
                                 .max_slots = 20,
                                 .layer_index = 1},
         };
         const std::size_t initial_vmm_bytes = 80 * k_mib;
-        const std::vector<int> nested = model::plan_moe_restore_counts(
+        const std::vector<int> nested = models::plan_moe_restore_counts(
             layers, live_after_inner, desired, planes, initial_vmm_bytes, 24 * k_mib);
         SEPPIA_TEST_EQ(nested.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(nested[0] >= live_after_inner[0] && nested[0] < desired[0]);
@@ -3517,12 +3446,12 @@ void test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard() {
             static_cast<std::size_t>(nested[0] + nested[1]) * k_stride;
         SEPPIA_TEST_CHECK(initial_vmm_bytes - restored_mapped >= 24 * k_mib);
 
-        const std::vector<int> full = model::plan_moe_restore_counts(
+        const std::vector<int> full = models::plan_moe_restore_counts(
             layers, nested, desired, planes, initial_vmm_bytes, 0);
         SEPPIA_TEST_EQ(full[0], 20);
         SEPPIA_TEST_EQ(full[1], 20);
 
-        const std::vector<int> downward_only_noop = model::plan_moe_restore_counts(
+        const std::vector<int> downward_only_noop = models::plan_moe_restore_counts(
             layers, desired, desired, planes, initial_vmm_bytes, 24 * k_mib);
         SEPPIA_TEST_EQ(downward_only_noop[0], 20);
         SEPPIA_TEST_EQ(downward_only_noop[1], 20);
@@ -3537,12 +3466,12 @@ void test_issue590_progressive_fill_backoff() {
     constexpr int k_max = 256;
 
     std::vector<gpu::CacheLayer> layers;
-    std::vector<model::MoePlaneSpec> base_planes;
+    std::vector<models::MoePlaneSpec> base_planes;
     layers.reserve(k_layers);
     base_planes.reserve(k_layers);
     for (int i = 0; i < k_layers; ++i) {
         layers.push_back({i, k_floor, k_max, 1});
-        base_planes.push_back(model::MoePlaneSpec{
+        base_planes.push_back(models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_floor) * k_stride,
             .stride_bytes = k_stride,
             .granularity_bytes = k_gran,
@@ -3556,7 +3485,7 @@ void test_issue590_progressive_fill_backoff() {
     const auto total_extra_bytes = [&](std::span<const int> counts) {
         std::size_t bytes = 0;
         for (const auto& p : base_planes) {
-            const std::size_t target = model::moe_plane_target_bytes(p, counts[p.layer_index]);
+            const std::size_t target = models::moe_plane_target_bytes(p, counts[p.layer_index]);
             if (target > p.mapped_bytes) bytes += target - p.mapped_bytes;
         }
         return bytes;
@@ -3591,7 +3520,7 @@ void test_issue590_progressive_fill_backoff() {
         const auto rollback = [&](std::span<const int> counts) {
             mapped_extra = total_extra_bytes(counts);
         };
-        const auto res = model::fill_cache(0, layers, base_planes, observe, apply, rollback);
+        const auto res = models::fill_cache(0, layers, base_planes, observe, apply, rollback);
         SEPPIA_TEST_CHECK(res.partial);
         SEPPIA_TEST_CHECK(res.attempts <= 2);
         const int min_kept = *std::ranges::min_element(res.committed_counts);
@@ -3624,7 +3553,7 @@ void test_issue590_progressive_fill_backoff() {
         const auto rollback = [&](std::span<const int> counts) {
             mapped_extra = total_extra_bytes(counts);
         };
-        const auto res = model::fill_cache(0, layers, base_planes, observe, apply, rollback);
+        const auto res = models::fill_cache(0, layers, base_planes, observe, apply, rollback);
         SEPPIA_TEST_CHECK(res.partial);
         SEPPIA_TEST_CHECK(res.attempts <= 10);
         const int min_kept = *std::ranges::min_element(res.committed_counts);
@@ -3644,7 +3573,7 @@ void test_issue590_progressive_fill_backoff() {
             });
             return snap;
         };
-        const auto res = model::fill_cache(
+        const auto res = models::fill_cache(
             0, layers, base_planes, observe,
             [&](std::span<const int> counts) { mapped_extra = total_extra_bytes(counts); },
             [&](std::span<const int> counts) { mapped_extra = total_extra_bytes(counts); });
@@ -3666,7 +3595,7 @@ void test_issue590_progressive_fill_backoff() {
             });
             return snap;
         };
-        const auto res = model::fill_cache(
+        const auto res = models::fill_cache(
             0, layers, base_planes, observe,
             [&](std::span<const int>) {
                 throw admission::Exhausted({gpu::ResourceKind::device, 0}, "zero headroom");
@@ -3695,16 +3624,16 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             gpu::compute_elastic_fill_headroom_bytes(planned_graph, 10 * k_mib, true);
         SEPPIA_TEST_EQ(fill_headroom, 138 * k_mib);
 
-        const auto ceilings = model::compute_elastic_fill_ceilings(
+        const auto ceilings = models::compute_elastic_fill_ceilings(
             600 * k_mib, 0, 12 * k_gib, 8 * k_gib, fill_headroom);
         SEPPIA_TEST_EQ(ceilings.floor_bytes, 738 * k_mib);
         SEPPIA_TEST_CHECK(!ceilings.cap_bytes.has_value());
 
-        const auto tight_ceilings = model::compute_elastic_fill_ceilings(
+        const auto tight_ceilings = models::compute_elastic_fill_ceilings(
             600 * k_mib, 0, 640 * k_mib, 19 * k_gib, fill_headroom);
         SEPPIA_TEST_EQ(tight_ceilings.floor_bytes, 640 * k_mib);
 
-        const auto cap_ceilings = model::compute_elastic_fill_ceilings(
+        const auto cap_ceilings = models::compute_elastic_fill_ceilings(
             128 * k_mib, 22 * k_gib, 4 * k_gib, 20 * k_gib, 148 * k_mib);
         SEPPIA_TEST_EQ(cap_ceilings.floor_bytes, 276 * k_mib);
         SEPPIA_TEST_CHECK(cap_ceilings.cap_bytes.has_value());
@@ -3718,7 +3647,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         constexpr int k_moe_floor = 64;
         std::vector<std::size_t> kv_chunks(8, k_gran);
         std::vector<std::size_t> moe_chunks(k_moe_max, k_gran);
-        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
             .mapped_bytes = 16 * k_mib,
             .page_stride_bytes = k_kv_stride,
             .granularity_bytes = k_gran,
@@ -3727,7 +3656,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         }};
         const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
         const std::array<int, 1> live{k_moe_max};
-        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+        const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_moe_max) * k_moe_stride,
             .stride_bytes = k_moe_stride,
             .granularity_bytes = k_gran,
@@ -3749,7 +3678,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             true,
         });
 
-        const model::ElasticStepInput grow_with_headroom{
+        const models::ElasticRequest grow_with_headroom{
             .current_mapped_pages = 32,
             .init_mapped_pages = 32,
             .max_pages = 2048,
@@ -3761,7 +3690,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .layers = layers,
             .live = live,
         };
-        const auto plan = model::plan_elastic_step(grow_with_headroom, kv, moe);
+        const auto plan = models::plan_elastic_step(grow_with_headroom, kv, moe);
         SEPPIA_TEST_CHECK(!plan.is_noop);
         SEPPIA_TEST_CHECK(plan.fit);
         SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
@@ -3820,11 +3749,11 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
 
         std::vector<gpu::CacheLayer> layers;
         std::vector<int> live;
-        std::vector<model::MoePlaneSpec> planes;
+        std::vector<models::MoePlaneSpec> planes;
         for (int i = 0; i < 40; ++i) {
             layers.push_back({i, 64, 256, 1});
             live.push_back(229);
-            planes.push_back(model::MoePlaneSpec{
+            planes.push_back(models::MoePlaneSpec{
                 .mapped_bytes = 230 * k_mib,
                 .stride_bytes = 1 * k_mib,
                 .granularity_bytes = k_gran,
@@ -3833,7 +3762,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
                 .layer_index = static_cast<std::size_t>(i),
             });
         }
-        const auto borrow_plan = model::plan_moe_borrow_counts(layers, live, planes, 300 * k_mib);
+        const auto borrow_plan = models::plan_moe_borrow_counts(layers, live, planes, 300 * k_mib);
         SEPPIA_TEST_CHECK(borrow_plan.freed_bytes >= 300 * k_mib);
         const int min_after = *std::ranges::min_element(borrow_plan.counts);
         SEPPIA_TEST_CHECK(min_after >= 218 && min_after < 229);
@@ -3847,7 +3776,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         constexpr int k_moe_degraded = 74;
         const std::vector<std::size_t> kv_chunks(64, k_gran);
         const std::vector<std::size_t> moe_chunks(static_cast<std::size_t>(k_moe_degraded), k_gran);
-        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
             .mapped_bytes = 128 * k_mib,
             .page_stride_bytes = k_kv_stride,
             .granularity_bytes = k_gran,
@@ -3857,7 +3786,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         }};
         const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
         const std::array<int, 1> live{k_moe_degraded};
-        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+        const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_moe_degraded) * k_moe_stride,
             .stride_bytes = k_moe_stride,
             .granularity_bytes = k_gran,
@@ -3879,7 +3808,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             true,
         });
 
-        const model::ElasticStepInput shrink_no_double_headroom{
+        const models::ElasticRequest shrink_no_double_headroom{
             .current_mapped_pages = 256,
             .init_mapped_pages = 64,
             .max_pages = 512,
@@ -3891,16 +3820,16 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .layers = layers,
             .live = live,
         };
-        const auto full_restore = model::plan_elastic_step(shrink_no_double_headroom, kv, moe);
+        const auto full_restore = models::plan_elastic_step(shrink_no_double_headroom, kv, moe);
         SEPPIA_TEST_CHECK(!full_restore.is_noop);
         SEPPIA_TEST_CHECK(full_restore.fit);
         SEPPIA_TEST_EQ(full_restore.cold_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(full_restore.clamped_target_pages, 64);
         SEPPIA_TEST_EQ(full_restore.counts.at(0), k_moe_max);
 
-        model::ElasticStepInput shrink_with_stale_headroom = shrink_no_double_headroom;
+        models::ElasticRequest shrink_with_stale_headroom = shrink_no_double_headroom;
         shrink_with_stale_headroom.elastic_headroom_bytes = 228 * k_mib;
-        const auto degraded = model::plan_elastic_step(shrink_with_stale_headroom, kv, moe);
+        const auto degraded = models::plan_elastic_step(shrink_with_stale_headroom, kv, moe);
         SEPPIA_TEST_CHECK(degraded.fit);
         SEPPIA_TEST_CHECK(degraded.counts.at(0) < k_moe_max);
     }
@@ -3929,7 +3858,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         constexpr std::size_t k_kv_stride = 64 * std::size_t{1024};
         std::vector<std::size_t> kv_chunks(32, k_gran);
         std::vector<std::size_t> moe_chunks(k_peak_slots, k_gran);
-        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
             .mapped_bytes = 64 * k_mib,
             .page_stride_bytes = k_kv_stride,
             .granularity_bytes = k_gran,
@@ -3939,7 +3868,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         }};
         const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 64, k_max_slots, 1}};
         const std::array<int, 1> live{k_peak_slots};
-        const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+        const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_peak_slots) * k_gran,
             .stride_bytes = k_gran,
             .granularity_bytes = k_gran,
@@ -3956,7 +3885,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         env.owned_bytes = 20 * k_gib;
         env.trim_gain_bytes = 64 * k_mib;
 
-        const model::ElasticStepInput shrink_in{
+        const models::ElasticRequest shrink_in{
             .current_mapped_pages = k_peak_pages,
             .init_mapped_pages = k_init_pages,
             .max_pages = 2048,
@@ -3966,7 +3895,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .layers = layers,
             .live = live,
         };
-        const model::ElasticApplyResult res = env.run(shrink_in, kv, moe);
+        const models::ElasticOutcome res = env.run(shrink_in, kv, moe);
         SEPPIA_TEST_CHECK(res.applied);
         SEPPIA_TEST_EQ(env.trim_calls, 1);
         SEPPIA_TEST_EQ(env.reclaim_calls, 0);
@@ -3978,7 +3907,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         constexpr int k_init_pages = 16;
         constexpr int k_peak_pages = 128;
         const std::vector<std::size_t> kv_chunks(8, k_gran);
-        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
             .mapped_bytes = 8 * k_gran,
             .page_stride_bytes = k_gran / 16,
             .granularity_bytes = k_gran,
@@ -3995,7 +3924,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             env.owned_bytes = 16 * k_gib;
             env.pool.assign(11, cuda::VmmExtent{k_gran, 0});
 
-            const model::ElasticStepInput shrink_in{
+            const models::ElasticRequest shrink_in{
                 .current_mapped_pages = k_peak_pages,
                 .init_mapped_pages = k_init_pages,
                 .max_pages = 2048,
@@ -4033,8 +3962,8 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
     }
 
     {
-        const std::array<model::MoePlaneSpec, 2> planes{
-            model::MoePlaneSpec{
+        const std::array<models::MoePlaneSpec, 2> planes{
+            models::MoePlaneSpec{
                 .mapped_bytes = 128 * k_mib,
                 .stride_bytes = 2 * k_mib,
                 .granularity_bytes = 2 * k_mib,
@@ -4044,7 +3973,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
                 .used_bytes = 0,
                 .layer_index = 0,
             },
-            model::MoePlaneSpec{
+            models::MoePlaneSpec{
                 .mapped_bytes = 512 * k_mib,
                 .stride_bytes = 2 * k_mib,
                 .granularity_bytes = 2 * k_mib,
@@ -4055,12 +3984,12 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
                 .layer_index = 1,
             },
         };
-        SEPPIA_TEST_EQ(model::moe_bytes_to_full_direct(planes), std::size_t{384} * k_mib);
+        SEPPIA_TEST_EQ(models::moe_bytes_to_full_direct(planes), std::size_t{384} * k_mib);
     }
 
     {
         const std::vector<std::size_t> kv_chunks(4, 2 * k_mib);
-        const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
             .mapped_bytes = 8 * k_mib,
             .page_stride_bytes = 2 * k_mib,
             .granularity_bytes = 2 * k_mib,
@@ -4073,7 +4002,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         env.floor_bytes = 1024 * k_mib;
         env.owned_bytes = 16 * k_gib;
 
-        const model::ElasticStepInput grow_in{
+        const models::ElasticRequest grow_in{
             .current_mapped_pages = 4,
             .init_mapped_pages = 4,
             .max_pages = 16,
@@ -4088,9 +4017,9 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_EQ(env.reclaim_calls, 0);
         SEPPIA_TEST_EQ(env.trim_calls, 1);
         SEPPIA_TEST_EQ(env.lower_calls, 1);
-        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(false, true));
-        SEPPIA_TEST_CHECK(!model::allow_direct_expert_dispatch(true, false));
-        SEPPIA_TEST_CHECK(model::allow_direct_expert_dispatch(true, true));
+        SEPPIA_TEST_CHECK(!models::allow_direct_expert_dispatch(false, true));
+        SEPPIA_TEST_CHECK(!models::allow_direct_expert_dispatch(true, false));
+        SEPPIA_TEST_CHECK(models::allow_direct_expert_dispatch(true, true));
     }
 }
 
@@ -4099,7 +4028,7 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
     pool.max_slots = 4;
     pool.max_spec_verify_rows = 32;
 
-    model::StartupElasticFillInput base{};
+    models::StartupElasticFillInput base{};
     base.use_cuda_graphs = true;
     base.can_become_direct = true;
     base.num_layers = 48;
@@ -4117,10 +4046,10 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
     bool saw_false = false;
     bool saw_true = false;
     for (std::size_t budget = 20 * k_gib; budget <= 24 * k_gib; budget += 128 * k_mib) {
-        model::StartupElasticFillInput in = base;
+        models::StartupElasticFillInput in = base;
         in.budget_cap_bytes = budget;
         in.cur_free_bytes = (24 * k_gib) - in.cur_owned_bytes;
-        const auto plan = model::plan_startup_elastic_fill(in);
+        const auto plan = models::plan_startup_elastic_fill(in);
         saw_false |= !plan.allow_direct;
         saw_true |= plan.allow_direct;
         std::size_t avail = vram::sat_sub(in.cur_free_bytes, plan.fill_ceilings.floor_bytes);
@@ -4139,7 +4068,7 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
     SEPPIA_TEST_CHECK(saw_true);
 
     const std::vector<std::size_t> kv_chunks(4, 2 * k_mib);
-    const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+    const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
         .mapped_bytes = 8 * k_mib,
         .page_stride_bytes = 2 * k_mib,
         .granularity_bytes = 2 * k_mib,
@@ -4152,7 +4081,7 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
     env.floor_bytes = 512 * k_mib;
     env.pool.assign(6, cuda::VmmExtent{2 * k_mib, 0});
 
-    const model::ElasticStepInput idle_release{
+    const models::ElasticRequest idle_release{
         .current_mapped_pages = 4,
         .init_mapped_pages = 4,
         .max_pages = 16,
@@ -4175,14 +4104,14 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
     const std::array<int, 1> live{2};
     const std::vector<std::size_t> kv_chunks(4, k_gran);
     const std::vector<std::size_t> moe_chunks(2, k_gran);
-    const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+    const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
         .mapped_bytes = 8 * k_mib,
         .page_stride_bytes = k_kv_stride,
         .granularity_bytes = k_gran,
         .is_fallback = false,
         .chunks = kv_chunks,
     }};
-    const std::array<model::MoePlaneSpec, 1> moe{model::MoePlaneSpec{
+    const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
         .mapped_bytes = 4 * k_mib,
         .stride_bytes = k_moe_stride,
         .granularity_bytes = k_gran,
@@ -4204,7 +4133,7 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
         true,
     });
 
-    const model::ElasticStepInput input{
+    const models::ElasticRequest input{
         .current_mapped_pages = 16,
         .init_mapped_pages = 4,
         .max_pages = 16,
@@ -4216,31 +4145,30 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
         .live = live,
     };
 
-    model::ElasticStepper stepper(input);
-    model::ElasticObservation obs{};
+    models::ElasticState obs{};
     obs.budget = budget;
     obs.kv_planes = kv;
     obs.moe_planes = moe;
 
-    model::ElasticCmd first{};
+    models::ElasticCmd first{};
     for (int step = 0; step < 8; ++step) {
-        first = stepper.advance(obs);
-        if (first.kind == model::ElasticCmdKind::commit_vmm) break;
+        first = models::step_elastic(input, obs);
+        if (first.kind == models::ElasticCmdKind::commit_vmm) break;
     }
-    SEPPIA_TEST_EQ(first.kind, model::ElasticCmdKind::commit_vmm);
+    SEPPIA_TEST_EQ(first.kind, models::ElasticCmdKind::commit_vmm);
 
     obs.vmm_commit_failed = true;
     obs.failed_resource = {gpu::ResourceKind::device, 0};
     obs.failed_shortfall_bytes = k_gran;
-    const model::ElasticCmd second = stepper.advance(obs);
-    SEPPIA_TEST_EQ(second.kind, model::ElasticCmdKind::commit_vmm);
+    const models::ElasticCmd second = models::step_elastic(input, obs);
+    SEPPIA_TEST_EQ(second.kind, models::ElasticCmdKind::commit_vmm);
 
     obs.vmm_commit_failed = true;
     obs.failed_resource = {gpu::ResourceKind::device, 0};
     obs.failed_shortfall_bytes = 2 * k_gran;
-    const model::ElasticCmd third = stepper.advance(obs);
-    SEPPIA_TEST_EQ(third.kind, model::ElasticCmdKind::fail_oom);
-    const auto outcome = stepper.take_outcome();
+    const models::ElasticCmd third = models::step_elastic(input, obs);
+    SEPPIA_TEST_EQ(third.kind, models::ElasticCmdKind::fail_oom);
+    const auto outcome = std::move(obs.outcome);
     SEPPIA_TEST_CHECK(!outcome.applied);
     SEPPIA_TEST_CHECK(!outcome.graphs_invalidated);
     SEPPIA_TEST_EQ(outcome.shortfall_bytes.value_or(0), 2 * k_gran);
@@ -4266,7 +4194,6 @@ int main(int argc, char** argv) {
             test_shrink_zero_cold_converges_below_floor();
             test_grow_zero_cold_and_unborrowed_return_below_floor();
             test_m2_apply_elastic_step_matrix();
-            test_m2_basic_graph_cache_post_launch_exhausted();
             test_m2_reclaim_vram_host_mt12_tsan();
             test_issue661a_plan_startup_elastic_fill_wddm_budget_cap();
             test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard();

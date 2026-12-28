@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -387,8 +387,8 @@ inline ModelFixture make_2m_ctx_outlier() {
     return f;
 }
 
-inline dflash2::Config make_dflash2_config(bool with_full_attn = true) {
-    dflash2::Config cfg{};
+inline spec::dflash2::Config make_dflash2_config(bool with_full_attn = true) {
+    spec::dflash2::Config cfg{};
     cfg.hidden_size = 2048;
     cfg.intermediate_size = 6144;
     cfg.num_layers = 5;

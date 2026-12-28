@@ -23,8 +23,8 @@
 namespace seppia::models::inkling2 {
 namespace {
 
-namespace vk = kernels::vision;
-namespace vh = vision_host;
+namespace vk = seppia::models::inkling2::kernels;
+namespace vh = vision;
 
 constexpr const char* k_log_pfx = "vision weights";
 
@@ -36,7 +36,7 @@ void pack_mat(const weights::checkpoint::Bundle& b, std::initializer_list<std::s
 }
 
 VisionWeights load_vision_weights(const std::filesystem::path& path, weights::QuantFormat fmt,
-                                  std::optional<vision_host::Layout> grant, int llm_hidden) {
+                                  std::optional<vision::Layout> grant, int llm_hidden) {
     SEPPIA_CHECK(weights::has_cap(fmt, weights::QuantCap::vision),
                  "load_vision_weights: unsupported vision format");
     const weights::checkpoint::Bundle bundle(path);
@@ -55,12 +55,12 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
     VisionWeights w{};
     w.arch = va;
     w.layout = plan_vision_weights(fmt, va);
-    vision_host::verify_layout(w.layout.footprint(), grant);
-    SEPPIA_CHECK(w.layout.prologue_bytes <= w.layout.stage().slot_stride_bytes,
+    vision::verify_layout(w.layout.tower.footprint(), grant);
+    SEPPIA_CHECK(w.layout.tower.prologue_bytes <= w.layout.tower.stage().slot_stride_bytes,
                  "vision weights: prologue exceeds staging slot");
 
-    std::byte* base =
-        w.storage.alloc_host(w.layout.total_bytes, "inkling2 vision: host weights fell back to pageable");
+    std::byte* base = w.storage.alloc_host(w.layout.tower.total_bytes,
+                                           "inkling2 vision: host weights fell back to pageable");
 
     for (int i = 0; i < va.rope_freqs; ++i) {
         w.inv_freq[static_cast<std::size_t>(i)] =
@@ -76,7 +76,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
         vh::copy_f32_padded(dst, off, read_vec(names, n), n);
     };
 
-    std::byte* pro_base = base + w.layout.prologue_off;
+    std::byte* pro_base = base + w.layout.tower.prologue_off;
     pack_mat(bundle,
              {"model.visual.backbone.embeddings.patch_embedding.weight", "v.patch_embd.weight"},
              vh_dim, static_cast<std::size_t>(va.patch_dim), weights::QuantFormat::bf16,
@@ -96,11 +96,13 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
     put_vec(pro_base, w.layout.prologue.ln_pre_b,
             {"model.visual.backbone.ln_pre.bias", "v.pre_ln.bias"}, vh_dim);
 
-    const bool has_scales = (w.layout.format != weights::QuantFormat::bf16);
-    const std::size_t eb = (w.layout.format == weights::QuantFormat::bf16) ? sizeof(uint16_t) : 1;
+    const bool has_scales = (w.layout.tower.format != weights::QuantFormat::bf16);
+    const std::size_t eb =
+        (w.layout.tower.format == weights::QuantFormat::bf16) ? sizeof(uint16_t) : 1;
 
     auto load_layer = [&](int i) {
-        std::byte* lb = base + w.layout.layers_off + static_cast<std::size_t>(i) * w.layout.layer_stride_bytes;
+        std::byte* lb = base + w.layout.tower.layers_off +
+                        static_cast<std::size_t>(i) * w.layout.tower.layer_stride_bytes;
         const std::string sp = "model.visual.backbone.layers." + std::to_string(i) + ".";
         const std::string gp = "v.blk." + std::to_string(i) + ".";
         auto sc_ptr = [&](std::size_t off) -> float* {
@@ -124,8 +126,8 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
         float* wqkv_s = sc_ptr(w.layout.layer.wqkv_scale);
         for (int part = 0; part < 3; ++part) {
             const auto [sn, gn] = qkv_names[static_cast<std::size_t>(part)];
-            pack_mat(bundle, {sp + "self_attn." + sn + ".weight", gp + gn + ".weight"}, vh_dim, vh_dim,
-                     w.layout.format,
+            pack_mat(bundle, {sp + "self_attn." + sn + ".weight", gp + gn + ".weight"}, vh_dim,
+                     vh_dim, w.layout.tower.format,
                      lb + w.layout.layer.wqkv + static_cast<std::size_t>(part) * vh_dim * vh_dim * eb,
                      wqkv_s ? wqkv_s + static_cast<std::size_t>(part) * vh_dim *
                                            (vh_dim / static_cast<std::size_t>(va.weight_group))
@@ -137,24 +139,26 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
         vh::copy_f32_padded(lb, w.layout.layer.bqkv, bqkv, 3 * vh_dim);
 
         pack_mat(bundle, {sp + "self_attn.out_proj.weight", gp + "attn_out.weight"}, vh_dim, vh_dim,
-                 w.layout.format, lb + w.layout.layer.wo, sc_ptr(w.layout.layer.wo_scale));
-        put_vec(lb, w.layout.layer.bo, {sp + "self_attn.out_proj.bias", gp + "attn_out.bias"}, vh_dim);
+                 w.layout.tower.format, lb + w.layout.layer.wo, sc_ptr(w.layout.layer.wo_scale));
+        put_vec(lb, w.layout.layer.bo, {sp + "self_attn.out_proj.bias", gp + "attn_out.bias"},
+                vh_dim);
         pack_mat(bundle, {sp + "mlp.c_fc.weight", gp + "ffn_up.weight"}, vm_dim, vh_dim,
-                 w.layout.format, lb + w.layout.layer.fc, sc_ptr(w.layout.layer.fc_scale));
+                 w.layout.tower.format, lb + w.layout.layer.fc, sc_ptr(w.layout.layer.fc_scale));
         put_vec(lb, w.layout.layer.bfc, {sp + "mlp.c_fc.bias", gp + "ffn_up.bias"}, vm_dim);
         pack_mat(bundle, {sp + "mlp.c_proj.weight", gp + "ffn_down.weight"}, vh_dim, vm_dim,
-                 w.layout.format, lb + w.layout.layer.proj, sc_ptr(w.layout.layer.proj_scale));
+                 w.layout.tower.format, lb + w.layout.layer.proj,
+                 sc_ptr(w.layout.layer.proj_scale));
         put_vec(lb, w.layout.layer.bproj, {sp + "mlp.c_proj.bias", gp + "ffn_down.bias"}, vh_dim);
     };
 
     auto load_epilogue = [&]() {
-        std::byte* eb_ptr = base + w.layout.epilogue_off;
-        pack_mat(bundle, {"model.visual.proj_in.weight", "mm.proj_in.weight", "mm.0.weight"},
-                 vmg, vmg, w.layout.format, eb_ptr + w.layout.epilogue.proj_in,
+        std::byte* eb_ptr = base + w.layout.tower.epilogue_off;
+        pack_mat(bundle, {"model.visual.proj_in.weight", "mm.proj_in.weight", "mm.0.weight"}, vmg,
+                 vmg, w.layout.tower.format, eb_ptr + w.layout.epilogue.proj_in,
                  has_scales ? reinterpret_cast<float*>(eb_ptr + w.layout.epilogue.proj_in_scale)
                             : nullptr);
         pack_mat(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight", "mm.2.weight"},
-                 static_cast<std::size_t>(va.llm_hidden), vmg, w.layout.format,
+                 static_cast<std::size_t>(va.llm_hidden), vmg, w.layout.tower.format,
                  eb_ptr + w.layout.epilogue.proj_out,
                  has_scales ? reinterpret_cast<float*>(eb_ptr + w.layout.epilogue.proj_out_scale)
                             : nullptr);
@@ -169,7 +173,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, weights::Qu
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
                              const gpu::Paths& paths, std::optional<weights::QuantFormat> fmt,
                              Stream stream, bool allow_resident,
-                             std::optional<vision_host::Layout> grant, int llm_hidden)
+                             std::optional<vision::Layout> grant, int llm_hidden)
     : stream_(stream),
       facts_(facts),
       paths_(paths),
@@ -180,26 +184,26 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
 
 std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
                                      int width_px, uint16_t* out_dev,
-                                     vision_host::LayerStreamer* streamer) const {
+                                     vision::LayerStreamer* streamer) const {
     const VisionWeights& w = weights_;
     const VisionArch& va = w.arch;
     const auto [rows, cols, n_tiles, sp, tiles_padded] =
-        vh::tile_grid(height_px, width_px, vk::k_tile_px, true);
+        vh::tile_grid(height_px, width_px, va.tile_px(), true);
     (void)vh::area(sp, va.hidden);
-    const int ck = std::min(std::max(sp, tiles_padded), vk::k_token_chunk);
-    const bool has_scales = (w.layout.format != weights::QuantFormat::bf16);
-    const vh::StagePlan stage_plan = w.layout.stage();
+    const int ck = std::min(std::max(sp, tiles_padded), vk::k_vis_token_chunk);
+    const bool has_scales = (w.layout.tower.format != weights::QuantFormat::bf16);
+    const vh::StagePlan stage_plan = w.layout.tower.stage();
     const int max_act_cols = std::max(va.mlp_dim, va.merged);
     const std::size_t w_tmp_elems = std::max({
         static_cast<std::size_t>(va.mlp_dim) * static_cast<std::size_t>(va.hidden),
         static_cast<std::size_t>(3 * va.hidden) * static_cast<std::size_t>(va.hidden),
-        static_cast<std::size_t>(std::min(vk::k_merge_n_chunk, va.merged)) *
+        static_cast<std::size_t>(std::min(vk::k_vis_merge_n_chunk, va.merged)) *
             static_cast<std::size_t>(va.merged),
-        static_cast<std::size_t>(std::min(vk::k_merge_n_chunk, va.llm_hidden)) *
+        static_cast<std::size_t>(std::min(vk::k_vis_merge_n_chunk, va.llm_hidden)) *
             static_cast<std::size_t>(va.merged),
     });
 
-    auto inv_freq = c.alloc<float>(1, vk::k_rope_freqs);
+    auto inv_freq = c.alloc<float>(1, vk::k_vis_rope_freqs);
     auto h = c.alloc<float>(sp, va.hidden);
     auto stage_ws = w.storage.is_resident() ? nn::Workspace{} : c.alloc_ws(stage_plan.total_bytes);
     auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
@@ -234,8 +238,8 @@ std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, 
                                        static_cast<std::size_t>(height_px) * width_px * 3,
                                        cudaMemcpyHostToDevice, c.stream));
             const auto pro_lease = streamer->begin_prologue_and_layer0(
-                w.storage, stage, w.layout.prologue_off, w.layout.prologue_bytes, w.layout.layers_off,
-                w.layout.layer_stride_bytes, va.layers, c.stream);
+                w.storage, stage, w.layout.tower.prologue_off, w.layout.tower.prologue_bytes,
+                w.layout.tower.layers_off, w.layout.tower.layer_stride_bytes, va.layers, c.stream);
             const std::byte* pb = pro_lease.data();
 
             const auto* patch_w = reinterpret_cast<const uint16_t*>(pb + w.layout.prologue.patch_w);
@@ -250,7 +254,7 @@ std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, 
                           gemm_f32.data, va.hidden, true, sp, va.hidden, va.patch_dim,
                           blas, c.stream);
             vk::embed_assemble(gemm_f32.data, pos, cls, rows, cols, h.data, sp, c.stream, va);
-            nn::LayerNorm<float, float> ln_pre{ln_pre_w, ln_pre_b, vk::k_ln_eps};
+            nn::LayerNorm<float, float> ln_pre{ln_pre_w, ln_pre_b, vk::k_vis_ln_eps};
             ln_pre.forward(c, h, h);
         }
     }
@@ -267,58 +271,78 @@ std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, 
 
             for (int i = 0; i < va.layers; ++i) {
                 const auto layer_lease = streamer->acquire_layer(
-                    w.storage, i, va.layers, stage, w.layout.layers_off, w.layout.layer_stride_bytes,
-                    c.stream);
+                    w.storage, i, va.layers, stage, w.layout.tower.layers_off,
+                    w.layout.tower.layer_stride_bytes, c.stream);
                 const std::byte* lb = layer_lease.data();
                 auto sc = [&](std::size_t off) -> const float* {
                     return has_scales ? reinterpret_cast<const float*>(lb + off) : nullptr;
                 };
                 vk::AttentionWeights aw{
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ln1_w),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ln1_b),
-                    lb + w.layout.layer.wqkv,
-                    sc(w.layout.layer.wqkv_scale),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.bqkv),
-                    lb + w.layout.layer.wo,
-                    sc(w.layout.layer.wo_scale),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.bo),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ls1),
-                    inv_freq.data,
+                    .ln_w = reinterpret_cast<const float*>(lb + w.layout.layer.ln1_w),
+                    .ln_b = reinterpret_cast<const float*>(lb + w.layout.layer.ln1_b),
+                    .wqkv = lb + w.layout.layer.wqkv,
+                    .wqkv_scale = sc(w.layout.layer.wqkv_scale),
+                    .bqkv = reinterpret_cast<const float*>(lb + w.layout.layer.bqkv),
+                    .wo = lb + w.layout.layer.wo,
+                    .wo_scale = sc(w.layout.layer.wo_scale),
+                    .bo = reinterpret_cast<const float*>(lb + w.layout.layer.bo),
+                    .inv_freq = inv_freq.data,
+                    .ls_gamma = reinterpret_cast<const float*>(lb + w.layout.layer.ls1),
                 };
-                vk::AttentionScratch as{xb_bf16.data, w_bf16.data, gemm_f32.data, q, k, v};
-                vk::attention_block(h.data, rows, cols, sp, w.layout.format, aw, as, blas, c.stream,
-                                    va);
+                vk::AttentionScratch as{
+                    .xb_bf16 = xb_bf16.data,
+                    .w_bf16 = w_bf16.data,
+                    .gemm_f32 = gemm_f32.data,
+                    .q_bf16 = q,
+                    .k_bf16 = k,
+                    .v_bf16 = v,
+                };
+                vk::attention_block(h.data, rows, cols, sp, w.layout.tower.format, aw, as, blas,
+                                    c.stream, va);
 
                 vk::MlpWeights mw{
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ln2_w),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ln2_b),
-                    lb + w.layout.layer.fc,
-                    sc(w.layout.layer.fc_scale),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.bfc),
-                    lb + w.layout.layer.proj,
-                    sc(w.layout.layer.proj_scale),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.bproj),
-                    reinterpret_cast<const float*>(lb + w.layout.layer.ls2),
+                    .ln_w = reinterpret_cast<const float*>(lb + w.layout.layer.ln2_w),
+                    .ln_b = reinterpret_cast<const float*>(lb + w.layout.layer.ln2_b),
+                    .fc = lb + w.layout.layer.fc,
+                    .fc_scale = sc(w.layout.layer.fc_scale),
+                    .bfc = reinterpret_cast<const float*>(lb + w.layout.layer.bfc),
+                    .proj = lb + w.layout.layer.proj,
+                    .proj_scale = sc(w.layout.layer.proj_scale),
+                    .bproj = reinterpret_cast<const float*>(lb + w.layout.layer.bproj),
+                    .ls_gamma = reinterpret_cast<const float*>(lb + w.layout.layer.ls2),
                 };
-                vk::MlpScratch ms{xb_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
-                vk::mlp_block(h.data, sp, w.layout.format, mw, ms, blas, c.stream, va);
+                vk::MlpScratch ms{
+                    .xb_bf16 = xb_bf16.data,
+                    .w_bf16 = w_bf16.data,
+                    .gemm_f32 = gemm_f32.data,
+                    .act_bf16 = act_bf16.data,
+                };
+                vk::mlp_block(h.data, sp, w.layout.tower.format, mw, ms, blas, c.stream, va);
             }
 
             {
                 const auto ep_lease = streamer->acquire_epilogue(
-                    w.storage, stage, w.layout.epilogue_off, w.layout.epilogue_bytes, c.stream);
+                    w.storage, stage, w.layout.tower.epilogue_off, w.layout.tower.epilogue_bytes,
+                    c.stream);
                 const std::byte* eb = ep_lease.data();
                 vk::MergeWeights mgw{
-                    eb + w.layout.epilogue.proj_in,
-                    has_scales ? reinterpret_cast<const float*>(eb + w.layout.epilogue.proj_in_scale)
-                               : nullptr,
-                    eb + w.layout.epilogue.proj_out,
-                    has_scales ? reinterpret_cast<const float*>(eb + w.layout.epilogue.proj_out_scale)
-                               : nullptr,
+                    .proj_in = eb + w.layout.epilogue.proj_in,
+                    .proj_in_scale =
+                        has_scales ? reinterpret_cast<const float*>(eb + w.layout.epilogue.proj_in_scale)
+                                   : nullptr,
+                    .proj_out = eb + w.layout.epilogue.proj_out,
+                    .proj_out_scale =
+                        has_scales ? reinterpret_cast<const float*>(eb + w.layout.epilogue.proj_out_scale)
+                                   : nullptr,
                 };
-                vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
-                vk::merge_project(h.data, n_tiles, tiles_padded, w.layout.format, mgw, mgs, out_dev,
-                                  blas, c.stream, va);
+                vk::MergeScratch mgs{
+                    .in_bf16 = act_bf16.data,
+                    .w_bf16 = w_bf16.data,
+                    .gemm_f32 = gemm_f32.data,
+                    .mid_bf16 = act_bf16.data,
+                };
+                vk::merge_project(h.data, n_tiles, tiles_padded, w.layout.tower.format, mgw, mgs,
+                                  out_dev, blas, c.stream, va);
             }
         }
     }

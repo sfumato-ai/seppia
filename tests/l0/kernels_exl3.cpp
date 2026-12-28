@@ -24,7 +24,7 @@ using namespace seppia;
 using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace kmoe = seppia::kernels::moe;
-namespace kq4 = seppia::models::qwen4::kernels_q4;
+namespace kq4 = seppia::models::qwen4::kernels;
 
 namespace {
 
@@ -638,21 +638,19 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
             DeviceArray<float> d_wts(h_wts);
             DeviceArray<float> d_out(static_cast<std::size_t>(m) * hidden);
 
+            const nn::MoeDecodeArgs dargs{
+                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, hidden},
+                .idx = d_idx.get(),
+                .wts = d_wts.get(),
+                .out_f32 = d_out.get(),
+            };
             nn::Ctx meas_ctx = nn::Ctx::measure();
-            moe_layer.decode(
-                meas_ctx,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, hidden},
-                d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+            moe_layer.decode(meas_ctx, dargs);
             SEPPIA_TEST_CHECK(meas_ctx.peak_bytes >= kmoe::exl3_v2_scratch_bytes(m, shape));
             DeviceArray<uint8_t> d_ws(meas_ctx.peak_bytes);
             dirty_fill(d_ws, stream);
             nn::Ctx run_ctx = nn::Ctx::over(d_ws.get(), d_ws.bytes(), stream);
-            moe_layer.decode(
-                run_ctx,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, hidden},
-                d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+            moe_layer.decode(run_ctx, dargs);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto got_out = d_out.download();
 
@@ -850,20 +848,18 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         moe_layer.facts = &facts;
         moe_layer.paths = &paths;
 
+        const nn::MoeDecodeArgs dargs{
+            .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, hidden},
+            .idx = d_idx.get(),
+            .wts = d_wts.get(),
+            .out_f32 = d_out.get(),
+        };
         nn::Ctx meas_ctx = nn::Ctx::measure();
-        moe_layer.decode(
-            meas_ctx,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m,
-                                            hidden},
-            d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+        moe_layer.decode(meas_ctx, dargs);
         DeviceArray<uint8_t> d_ws(meas_ctx.peak_bytes);
         dirty_fill(d_ws, stream);
         nn::Ctx run_ctx = nn::Ctx::over(d_ws.get(), d_ws.bytes(), stream);
-        moe_layer.decode(
-            run_ctx,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m,
-                                            hidden},
-            d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+        moe_layer.decode(run_ctx, dargs);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto got_out = d_out.download();
 
@@ -1029,26 +1025,19 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
 
         auto run_prefill = [&](const nn::MoE& m_mod, const kmoe::cache::Table* c_tbl,
                                DeviceArray<uint16_t>& d_out) {
+            const nn::MoePrefillArgs pargs{
+                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, hidden},
+                .router_logits = d_logits.get(),
+                .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, hidden},
+                .ws = mws,
+                .cache = c_tbl,
+            };
             nn::Ctx mctx = nn::Ctx::measure();
-            m_mod.prefill(
-                mctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                tokens, hidden},
-                d_logits.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
-                                          hidden},
-                mws, c_tbl);
+            m_mod.prefill(mctx, pargs);
             DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
             dirty_fill(ws_buf, stream);
             nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
-            m_mod.prefill(
-                rctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                tokens, hidden},
-                d_logits.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
-                                          hidden},
-                mws, c_tbl);
+            m_mod.prefill(rctx, pargs);
         };
         run_prefill(moe_res, nullptr, d_out_res);
         run_prefill(moe_lru, &tbl, d_out_lru);
@@ -1064,20 +1053,19 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
         kmoe::cache::fill(tbl, facts.sms, stream, false);
 
         auto run_dec = [&](const nn::MoE& m_mod, const int32_t* idx_p, DeviceArray<float>& d_out) {
+            const nn::MoeDecodeArgs dargs{
+                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), 3, hidden},
+                .idx = idx_p,
+                .wts = d_wts.get(),
+                .out_f32 = d_out.get(),
+                .ws = mws,
+            };
             nn::Ctx mctx = nn::Ctx::measure();
-            m_mod.decode(
-                mctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                3, hidden},
-                idx_p, d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, mws);
+            m_mod.decode(mctx, dargs);
             DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
             dirty_fill(ws_buf, stream);
             nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
-            m_mod.decode(
-                rctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                3, hidden},
-                idx_p, d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, mws);
+            m_mod.decode(rctx, dargs);
         };
         run_dec(moe_res, d_idx.get(), d_dec_res);
         run_dec(moe_lru, d_idx_remap.get(), d_dec_lru);
@@ -1277,26 +1265,20 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
 
         auto run_prefill = [&](const nn::MoE& m_mod, const kmoe::cache::Table* c_tbl,
                                DeviceArray<uint16_t>& d_out, int32_t* idx_out) {
+            const nn::MoePrefillArgs pargs{
+                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, hidden},
+                .router_logits = d_logits.get(),
+                .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, hidden},
+                .ws = mws,
+                .cache = c_tbl,
+                .top_idx_out = idx_out,
+            };
             nn::Ctx mctx = nn::Ctx::measure();
-            m_mod.prefill(
-                mctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                tokens, hidden},
-                d_logits.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
-                                          hidden},
-                mws, c_tbl, std::nullopt, nullptr, nullptr, idx_out);
+            m_mod.prefill(mctx, pargs);
             DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
             dirty_fill(ws_buf, stream);
             nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
-            m_mod.prefill(
-                rctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                tokens, hidden},
-                d_logits.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
-                                          hidden},
-                mws, c_tbl, std::nullopt, nullptr, nullptr, idx_out);
+            m_mod.prefill(rctx, pargs);
         };
         run_prefill(moe_res, nullptr, d_out_res, d_top_idx.get());
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1358,22 +1340,19 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
         {
             const int cmp_m = 10;
             DeviceArray<float> d_dec_cmp(static_cast<std::size_t>(cmp_m) * hidden);
+            const nn::MoeDecodeArgs dargs{
+                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), cmp_m, hidden},
+                .idx = d_top_idx.get(),
+                .wts = d_top_wts.get(),
+                .out_f32 = d_dec_cmp.get(),
+                .ws = mws,
+            };
             nn::Ctx mctx = nn::Ctx::measure();
-            moe_res.decode(
-                mctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                cmp_m, hidden},
-                d_top_idx.get(), d_top_wts.get(), nullptr, nullptr, d_dec_cmp.get(), nullptr,
-                nullptr, mws);
+            moe_res.decode(mctx, dargs);
             DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
             dirty_fill(ws_buf, stream);
             nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
-            moe_res.decode(
-                rctx,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
-                                                cmp_m, hidden},
-                d_top_idx.get(), d_top_wts.get(), nullptr, nullptr, d_dec_cmp.get(), nullptr,
-                nullptr, mws);
+            moe_res.decode(rctx, dargs);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto got_dec = d_dec_cmp.download();
             for (int t = 0; t < cmp_m; ++t) {

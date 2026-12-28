@@ -7,7 +7,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/common/registry.h"
-#include "models/common/vision/layout.h"
+#include "vision/layout.h"
 #include "models/common/reclaim.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/internal.h"
@@ -30,8 +30,8 @@
 namespace seppia::models::inkling2 {
 namespace {
 
-namespace ctrl = kernels::control;
-namespace head = kernels::head;
+namespace ctrl = seppia::kernels::control;
+namespace head = seppia::kernels::head;
 
 void append_proj_layout(std::vector<int>& out, bool full, bool single_input,
                         const ArchParams& arch) {
@@ -43,13 +43,13 @@ void append_proj_layout(std::vector<int>& out, bool full, bool single_input,
 }
 
 std::size_t head_blas_ws_bytes(const ArchParams& arch) noexcept {
-    return arch.is_prod() ? kernels::blas::k_default_workspace_bytes : (std::size_t{2} << 20);
+    return arch.is_prod() ? seppia::kernels::blas::k_default_workspace_bytes : (std::size_t{2} << 20);
 }
 
 }  // namespace
 
 Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
-    : cfg_(cfg), edit_plan_hash_(edit_plan.hash), edit_(std::move(edit_plan)) {
+    : cfg_(cfg), edit_plan_hash_(edit_plan.hash), edit_plan_(std::move(edit_plan)) {
     if (cfg_.cap_ctx_tokens < 16) {
         throw std::invalid_argument("inkling2::Model: cap_ctx_tokens must be at least 16");
     }
@@ -76,8 +76,8 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     }
 
     state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get(), arch_);
-    state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-    kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+    state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+    seppia::kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
                                       stream_.get());
 
     init_segments();
@@ -147,14 +147,14 @@ nn::LmHead Model::make_lm_head(const gpu::Paths* paths_override) const noexcept 
     };
 }
 
-model::ElasticKvArgs Model::elastic_kv_args() {
+models::ElasticKvArgs Model::elastic_kv_args() {
     const bool is_wddm = cfg_.facts.is_wddm;
     const std::optional<std::size_t> retry_floor =
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{
                   vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
-    return model::ElasticKvArgs{
+    return models::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
         .model = this,
@@ -169,11 +169,11 @@ model::ElasticKvArgs Model::elastic_kv_args() {
     };
 }
 
-model::StepKey Model::make_step_key(std::uint8_t step_kind, HeadPath head_path, int bucket_slots,
+models::StepKey Model::make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
                                     int rows, std::uint8_t flags, int top_k,
                                     int solo_slot_id) const noexcept {
     if (pruned_unembed_.ready) flags |= k_step_flag_pruned_ready;
-    return model::StepKey{
+    return models::StepKey{
         .bucket_rows = static_cast<std::uint16_t>(rows),
         .bucket_slots = static_cast<std::uint16_t>(bucket_slots),
         .head_kind = static_cast<std::uint8_t>(head_path),
@@ -194,7 +194,7 @@ bool Model::has_width(int m) const noexcept {
 }
 
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
-    return measure_vision_request(images, vision_.get());
+    return vision::measure_vision_request(images, vision_.get());
 }
 
 draft::SharedWeights Model::shared_drafter_weights() const noexcept {
@@ -218,12 +218,12 @@ std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
                                                            int max_ctx_tokens) {
     const draft::SharedWeights sw = shared_drafter_weights();
     if (sw.embed.data == nullptr) return nullptr;
-    return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
+    return make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
                                         cfg_.model_path, sw, max_ctx_tokens, stream_.get(),
                                         cfg_.vram_floor_bytes, arch_);
 }
 
-kernels::head::pruned::Handle Model::pruned_unembed() const noexcept {
+seppia::kernels::head::pruned::Handle Model::pruned_unembed() const noexcept {
     return pruned_unembed_.handle();
 }
 
@@ -252,23 +252,21 @@ bool Model::can_sleep_to_ram() const noexcept {
 }
 
 bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (weights_ == nullptr) return false;
-    return model::sleep_heap_to_ram(
-        weights_->heap, ram_floor_bytes, stream_.get(), [](Stream) {}, [this] { clear_caches(); });
+    if (weights_ == nullptr || !weights_->heap.can_park_to_host()) return false;
+    clear_caches();
+    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
 }
 
 bool Model::wake_from_ram() {
     if (weights_ == nullptr) return false;
-    return model::wake_heap_from_ram(weights_->heap, stream_.get());
+    return weights_->heap.restore_from_host(stream_.get());
 }
 
 void Model::clear_caches() {
-    model::clear_runtime_caches(
-        [this] { invalidate_kv_graphs(); }, [] {}, drafter_,
-        [this] {
-            wide_.dev_buf.reset();
-            wide_.initialized = false;
-        });
+    invalidate_kv_graphs();
+    if (drafter_) drafter_->clear_caches();
+    wide_.dev_buf.reset();
+    wide_.initialized = false;
 }
 
 void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
@@ -335,7 +333,7 @@ void Model::prepare_single_stream_graphs() {
         }
         if (slot == 0 && (pruned_unembed_.ready ||
                           (weights_->unembed.format == weights::QuantFormat::bf16 &&
-                           kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
+                           seppia::kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
                                       {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             emit_topk_head1(c, 1, pruned_unembed_.ready);
@@ -345,9 +343,9 @@ void Model::prepare_single_stream_graphs() {
         const std::uint8_t base_flags =
             static_cast<std::uint8_t>((hist ? k_step_flag_history : 0u) |
                                       (record_taps ? k_step_flag_record_taps : 0u));
-        const model::StepKey dense_key =
-            make_step_key(k_step_solo_decode, HeadPath::dense_logits, 1, m, base_flags);
-        (void)model::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
+        const models::StepKey dense_key =
+            make_step_key(k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, m, base_flags);
+        (void)models::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
                                       {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             forward_step(c, dense_key);
@@ -356,9 +354,9 @@ void Model::prepare_single_stream_graphs() {
         if (slot == 0 && pruned_unembed_.ready) {
             const std::uint8_t g_flags =
                 static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
-            const model::StepKey greedy_key =
-                make_step_key(k_step_solo_decode, HeadPath::pruned_argmax, 1, 1, g_flags);
-            (void)model::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
+            const models::StepKey greedy_key =
+                make_step_key(k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, 1, g_flags);
+            (void)models::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
                 nn::Ctx c = nn::Ctx::over(
                     scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
                     {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
@@ -406,7 +404,7 @@ void Model::prepare_single_stream_graphs() {
                             ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
                                               scratch_->pos_dev, 0, m, s);
                         } else {
-                            dyn::verify_save(state_->control_ptrs(), scratch_->backup,
+                            kernels::verify_save(state_->control_ptrs(), scratch_->backup,
                                              scratch_->pos_dev, 0, m, arch_, s);
                         }
                         run_decode(m, scratch_->pos_dev, true, record_taps, s, nullptr, nullptr,
@@ -418,7 +416,7 @@ void Model::prepare_single_stream_graphs() {
 
                 if (drafter_->supports_device_overlap() && has_width(2) && has_width(4) &&
                     has_width(8) && tree_spec_.record_host.data() != nullptr) {
-                    const auto* tprop = static_cast<const kernels::draft::TreeProposal*>(
+                    const auto* tprop = static_cast<const seppia::models::inkling2::kernels::TreeProposal*>(
                         drafter_->native_tree_proposal_dev());
                     if (tprop != nullptr) {
                         for (int wm : {4, 8}) {
@@ -434,7 +432,7 @@ void Model::prepare_single_stream_graphs() {
                         tree_spec_.verify_graph = cuda::Graph::capture_switch(
                             capture_stream_.get(), stream_.get(), 5,
                             [&](Stream s, cuda::Graph::ConditionalHandle h) {
-                                kernels::draft::tree_verify_select(
+                                seppia::models::inkling2::kernels::tree_verify_select(
                                     tprop, scratch_->token_dev, &mapped_dev->selected_width,
                                     tree_spec_.branch_dev(), static_cast<uint64_t>(h), s);
                             },
@@ -445,7 +443,7 @@ void Model::prepare_single_stream_graphs() {
                                     ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
                                                       scratch_->pos_dev, 0, bm, s);
                                 } else {
-                                    dyn::verify_save(state_->control_ptrs(), scratch_->backup,
+                                    kernels::verify_save(state_->control_ptrs(), scratch_->backup,
                                                      scratch_->pos_dev, 0, bm, arch_, s);
                                 }
                                 run_decode(bm, scratch_->pos_dev, true, record_taps, s,
@@ -472,7 +470,7 @@ void Model::prepare_single_stream_graphs() {
 #endif
         if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
             has_width(k_inkling2_max_tree_nodes)) {
-            const TreeModeGuard tg{*drafter_};
+            const spec::TreeModeGuard tg{*drafter_};
             drafter_->set_tree_config(draft::TreeConfig{
                 .enabled = true,
                 .target_nodes = k_inkling2_max_tree_nodes,
@@ -483,20 +481,20 @@ void Model::prepare_single_stream_graphs() {
             });
             const draft::Proposal tprop = drafter_->proposal_buffers();
             if (const auto* tree_spec =
-                    static_cast<const kernels::TreeSpec*>(tprop.tree_spec_dev)) {
+                    static_cast<const seppia::kernels::TreeSpec*>(tprop.tree_spec_dev)) {
                 ensure_dflash_tree(stream_.get());
                 dflash_tree_.bound_tree_spec = tree_spec;
                 const bool copy_in_graph = dflash_tree_.host_pinned;
                 const std::uint8_t tflags = static_cast<std::uint8_t>(
                     k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
                     (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
-                const HeadPath hp =
-                    pruned_unembed_.ready ? HeadPath::pruned_argmax : HeadPath::dense_logits;
-                const model::StepKey tree_key =
+                const nn::HeadSamplePath hp =
+                    pruned_unembed_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
+                const models::StepKey tree_key =
                     make_step_key(k_step_dflash_tree, hp, 1, k_inkling2_max_tree_nodes, tflags, 0);
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
                                       scratch_->pos_dev, stream_.get());
-                (void)model::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
+                (void)models::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
                     nn::Ctx c = nn::Ctx::over(
                         scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
                         {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
@@ -527,7 +525,7 @@ void Model::set_inputs(std::span<const int32_t> tokens, int position) {
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    model::copy_logits_to_host(logits_dev, out_host, arch_.vocab_unpadded, stream_.get());
+    models::copy_logits_to_host(logits_dev, out_host, arch_.vocab_unpadded, stream_.get());
 }
 
 void Model::init_segments() {
@@ -549,9 +547,9 @@ void Model::init_segments() {
     seg_full_ = base + off2;
 
     tree_spec_.dev_buf = cuda::DeviceBuffer(64);
-    if (auto mapped = cuda::try_map(sizeof(kernels::draft::TreeAcceptRecord))) {
+    if (auto mapped = cuda::try_map(sizeof(seppia::models::inkling2::kernels::TreeAcceptRecord))) {
         tree_spec_.record_host = std::move(*mapped);
-        std::memset(tree_spec_.record_host.data(), 0, sizeof(kernels::draft::TreeAcceptRecord));
+        std::memset(tree_spec_.record_host.data(), 0, sizeof(seppia::models::inkling2::kernels::TreeAcceptRecord));
     }
 }
 
@@ -578,10 +576,13 @@ void Model::verify_logits(const float* logits_dev, int m, const draft::Proposal&
                    arch_.logits_stride, vsc, hws);
 }
 
-std::unique_ptr<models::Model> open(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
+namespace {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg,
+                                            weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
+}  // namespace
 
-void register_family() { register_factory(ArchFamily::inkling2, &open); }
+void register_family() { register_factory(ArchFamily::inkling2, &make_runtime); }
 
 }  // namespace seppia::models::inkling2

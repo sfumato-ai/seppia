@@ -192,6 +192,21 @@ class Trace:
         self.close(base, reserved, fixed)
         return reserved + (steps - sliding) * sum(sizes)
 
+    def check_other_families(self):
+        g = self.granule
+        for _ in range(5):
+            base = self.reserve(2 * g)
+            chunks = self.bind_range([(base, g, None), (base + g, g, None)])
+            self.fill(base, 0, 2 * g)
+            self.expect("fence", self.stream)
+            self.drop(chunks[1:])
+            del chunks[1:]
+            chunks.extend(self.bind_range([(base + g, g, None)]))
+            self.fill(base + g, 0, g)
+            self.expect("fence", self.stream)
+            self.close(base, 2 * g, chunks)
+        return 2 * g
+
     def check_transfer(self):
         g = self.granule
         source = self.reserve(5 * g)
@@ -304,14 +319,15 @@ class Trace:
             raise ValueError("invalid driver granularity")
         self.stream = self.expect("fence", None)[0]
         state_bytes = self.check_state()
+        other_families_bytes = self.check_other_families()
         transfer_bytes = self.check_transfer()
         pinned_bytes = self.check_upload(page, file_id)
         self.expect("end")
         if self.index != len(self.events) or any(self.live.values()):
             raise ValueError(f"unfinished trace at event {self.index}")
         expected = {
-            "device": max(state_bytes, transfer_bytes, 8 * page + 14),
-            "virtual": max(state_bytes, 9 * self.granule),
+            "device": max(state_bytes, other_families_bytes, transfer_bytes, 8 * page + 14),
+            "virtual": max(state_bytes, other_families_bytes, 9 * self.granule),
             "transfer": transfer_bytes,
             "pinned": pinned_bytes, "host": pinned_bytes, "disk": 2 * page,
             "file_map": 2 * page - 7,

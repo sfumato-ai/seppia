@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::kernels::draft {
+namespace seppia::models::inkling2::kernels {
 namespace {
 
 constexpr int k_q_per_kv = k_q_heads / k_kv_heads;
@@ -217,8 +217,8 @@ __global__ void __launch_bounds__(k_attn_threads)
             const bool live = key < kend;
             const std::size_t at =
                 (std::size_t(live ? key : 0) * k_kv_heads + g) * k_head_dim + 16 * piece;
-            dst.k = live ? l2::ld_kv<l2::Evict::none>(k_cache + at, 0) : make_uint4(0, 0, 0, 0);
-            dst.v = live ? l2::ld_kv<l2::Evict::none>(v_cache + at, 0) : make_uint4(0, 0, 0, 0);
+            dst.k = live ? seppia::kernels::l2::ld_kv<seppia::kernels::l2::Evict::none>(k_cache + at, 0) : make_uint4(0, 0, 0, 0);
+            dst.v = live ? seppia::kernels::l2::ld_kv<seppia::kernels::l2::Evict::none>(v_cache + at, 0) : make_uint4(0, 0, 0, 0);
         };
 
         auto store_fp8 = [&](const Fp8TileRegs& src, int buf) {
@@ -370,4 +370,4 @@ void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_
                chunks, out_bf16);
 }
 
-}  // namespace seppia::kernels::draft
+}  // namespace seppia::models::inkling2::kernels

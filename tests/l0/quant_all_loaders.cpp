@@ -377,12 +377,16 @@ void test_moe_all_quant_formats(const GpuContext& gpu, weights::Q8WorkspaceView 
 
         kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
         nn::Ctx mc = nn::Ctx::measure();
-        moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                   nullptr, ws);
+        moe.decode(mc, nn::MoeDecodeArgs{.x = {nullptr, k_m, k_h}, .ws = ws});
         cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
         nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
-        moe.decode(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
-                   d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
+        moe.decode(c, nn::MoeDecodeArgs{
+                          .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h},
+                          .idx = d_idx.get(),
+                          .wts = d_wts.get(),
+                          .out_f32 = d_out.get(),
+                          .ws = ws,
+                      });
         gpu.sync();
 
         std::vector<double> ref(sz(k_m, k_h), 0.0);
@@ -597,7 +601,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     cuda::Uploader uploader(std::size_t{4} << 20);
     std::vector<std::byte> raw_scratch;
 
-    const weights::Dense wq = model::upload_gguf_nvfp4_dense(
+    const weights::Dense wq = models::upload_gguf_nvfp4_dense(
         bundle, bundle.require("blk.0.attn_q.weight"), k_rows, k_cols, heap, uploader,
         gpu.stream.get(), raw_scratch);
     std::vector<double> q_ref(sz(k_rows, k_cols));
@@ -614,7 +618,7 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
         math::align_up(sz(k_slice_rows, k_cols / 2), std::size_t{256}) +
         math::align_up(sz(k_slice_rows, k_cols / 16), std::size_t{256});
     cuda::DeviceBuffer dq_stage(dq_stage_bytes);
-    model::dequant_gguf_nvfp4_rows_to_bf16(
+    models::dequant_gguf_nvfp4_rows_to_bf16(
         bundle, bundle.require("blk.0.attn_q.weight"), k_slice_first, k_slice_rows, k_cols,
         std::span<std::byte>(static_cast<std::byte*>(dq_stage.data()), dq_stage.bytes()),
         d_dq_slice.get(), uploader, gpu.stream.get(), raw_scratch);
@@ -626,11 +630,11 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
                                      q_ref.begin() + static_cast<std::ptrdiff_t>(sz(k_slice_first + k_slice_rows, k_cols)));
     SEPPIA_TEST_CHECK(rel_l2(got_dq_f32, dq_ref) <= 1.0e-2 && cosine(got_dq_f32, dq_ref) >= 0.9999);
 
-    const std::array<model::TensorUploadPart, 2> kv_parts = {{
+    const std::array<models::TensorUploadPart, 2> kv_parts = {{
         {&bundle.require("blk.0.attn_k.weight"), k_part_rows},
         {&bundle.require("blk.0.attn_v.weight"), k_part_rows},
     }};
-    const weights::Dense wkv = model::upload_gguf_nvfp4_dense_parts(
+    const weights::Dense wkv = models::upload_gguf_nvfp4_dense_parts(
         bundle, kv_parts, 2 * k_part_rows, k_cols, heap, uploader, gpu.stream.get(), raw_scratch);
     std::vector<double> kv_ref(sz(2 * k_part_rows, k_cols));
     for (int r = 0; r < k_part_rows; ++r) {
@@ -641,8 +645,8 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     }
     run_linear_parity(gpu, q8_ws, rng, "gguf_nvfp4_kv", wkv, kv_ref, 3.0e-2);
 
-    const model::GgufNvfp4SeparateGateUpOut gu_dev =
-        model::upload_gguf_nvfp4_separate_gate_up_experts(
+    const models::GgufNvfp4SeparateGateUpOut gu_dev =
+        models::upload_gguf_nvfp4_separate_gate_up_experts(
             bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
             bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, heap, nullptr, uploader,
             gpu.stream.get());
@@ -650,8 +654,8 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
 
     std::vector<cuda::PinnedHost> pinned_planes;
     const void* pinned_w13_host = nullptr;
-    const model::GgufNvfp4SeparateGateUpOut gu_pin =
-        model::upload_gguf_nvfp4_separate_gate_up_experts(
+    const models::GgufNvfp4SeparateGateUpOut gu_pin =
+        models::upload_gguf_nvfp4_separate_gate_up_experts(
             bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
             bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, heap, &pinned_planes,
             uploader, gpu.stream.get(), &pinned_w13_host);
@@ -724,12 +728,16 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
 
     nn::Ctx mc = nn::Ctx::measure();
-    moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-               nullptr, ws);
+    moe.decode(mc, nn::MoeDecodeArgs{.x = {nullptr, k_m, k_h}, .ws = ws});
     cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
     nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
-    moe.decode(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
-               d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
+    moe.decode(c, nn::MoeDecodeArgs{
+                      .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h},
+                      .idx = d_idx.get(),
+                      .wts = d_wts.get(),
+                      .out_f32 = d_out.get(),
+                      .ws = ws,
+                  });
     gpu.sync();
 
     std::vector<double> w13_ref(sz(k_e, 2 * k_i, k_h));
@@ -920,13 +928,17 @@ void test_modelopt_nvfp4_moe_loader_interleaved_parity(const GpuContext& gpu,
     kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
 
     nn::Ctx mc = nn::Ctx::measure();
-    moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-               nullptr, ws);
+    moe.decode(mc, nn::MoeDecodeArgs{.x = {nullptr, k_m, k_h}, .ws = ws});
     cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 4096u));
     nn::Ctx rc = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
                                q8_ws);
-    moe.decode(rc, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
-               d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
+    moe.decode(rc, nn::MoeDecodeArgs{
+                       .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h},
+                       .idx = d_idx.get(),
+                       .wts = d_wts.get(),
+                       .out_f32 = d_out.get(),
+                       .ws = ws,
+                   });
     gpu.sync();
 
     std::vector<double> g_ref(sz(k_e, k_i) * sz(k_h));

@@ -13,10 +13,9 @@
 #include "lora/lora.h"
 #include "mem/layout.h"
 #include "models/common/adapter_stage.h"
-#include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
-#include "models/common/spill/host.h"
-#include "models/common/vision/probe.h"
+#include "models/common/spill/cpu.h"
+#include "vision/probe.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
@@ -222,7 +221,6 @@ struct FamilyFootprintSpec {
     int min_prefill_chunk_tokens = 0;
     int min_verify_rows = 0;
 };
-static_assert(!std::is_polymorphic_v<FamilyFootprintSpec>);
 
 void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept;
@@ -244,7 +242,6 @@ struct TensorNamingSchema {
 };
 
 static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
-static_assert(!std::is_polymorphic_v<TensorNamingSchema>);
 
 inline constexpr std::array<std::string_view, 7> k_default_embed_stems = {
     "token_embd",
@@ -519,8 +516,8 @@ inline weights::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linea
     using F = weights::QuantFormat;
     if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
     const int rows = target.rows, cols = target.cols;
-    const auto stage = model::projection_fold_stage(bundle, *tensor.adapters, target.key, rows,
-                                                     cols, policy.fold_scratch);
+    const auto stage = projection_fold_stage(bundle, *tensor.adapters, target.key, rows,
+                                             cols, policy.fold_scratch);
     tensor.fold_bytes = stage.bytes();
     const auto dense = in.profile.precision.dense;
     const bool head = tensor.role == DenseRole::head;
@@ -854,22 +851,25 @@ inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
 
 inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
-    int target_vocab = 0,
-    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0,
-    SidecarDrafter sidecar_drafter = nullptr) {
+    int target_vocab = 0, bool use_strips_shortlist = false, int vocab_override = 0,
+    SidecarDrafter sidecar_drafter = nullptr,
+    const std::optional<DraftFootprint>& precomputed = std::nullopt,
+    DraftFootprintProbeFn probe_draft_footprint = nullptr) {
     SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
     const auto format = profile.precision.draft.value_or(
         profile.precision.dense == weights::QuantFormat::bf16 ? weights::QuantFormat::bf16
                                                               : weights::QuantFormat::int8);
     gpu::DrafterLayout layout;
-    if (dflash2::is_dflash2_checkpoint(drafter_path)) {
-        const auto cfg = dflash2::load_config(drafter_path);
-        const auto sizes = dflash2::estimate_dflash2_runtime_footprint(
-            cfg, format, mode, vocab_override, target_vocab, profile.ctx.tokens);
-        layout.storage = {sizes.bytes, vram::sat_add(sizes.bytes, sizes.headroom_bytes)};
-        layout.neural_slot_bytes = sizes.neural_slot_bytes;
-        layout.max_neural_slots = sizes.max_neural_slots;
-        layout.tap_count = cfg.num_taps();
+    std::optional<DraftFootprint> probed = precomputed;
+    if (!probed.has_value() && probe_draft_footprint != nullptr) {
+        probed = probe_draft_footprint(drafter_path, format, use_strips_shortlist, vocab_override,
+                                       target_vocab, profile.ctx.tokens);
+    }
+    if (probed.has_value()) {
+        layout.storage = {probed->bytes, vram::sat_add(probed->bytes, probed->headroom_bytes)};
+        layout.neural_slot_bytes = probed->neural_slot_bytes;
+        layout.max_neural_slots = probed->max_neural_slots;
+        layout.tap_count = probed->tap_count;
         return layout;
     }
 
@@ -961,10 +961,11 @@ inline gpu::ModelFootprint probe_standard_footprint(
     for (const std::filesystem::path& extra : in.extra_weights) {
         if (!extra.empty()) extras.push_back(extra);
     }
-    const bool has_ple_override = in.ple_path.has_value() && !in.ple_path->empty();
-    if (has_ple_override &&
-        std::find(extras.begin(), extras.end(), *in.ple_path) == extras.end()) {
-        extras.push_back(*in.ple_path);
+    const bool has_host_table_override =
+        in.host_table_path.has_value() && !in.host_table_path->empty();
+    if (has_host_table_override &&
+        std::find(extras.begin(), extras.end(), *in.host_table_path) == extras.end()) {
+        extras.push_back(*in.host_table_path);
     }
 
     if (in.model_path.empty()) {
@@ -977,8 +978,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
-                *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
-                in.drafter_vocab_override, schema.sidecar_drafter);
+                *in.drafter_path, profile, cfg.vocab_size, false, in.drafter_vocab_override,
+                schema.sidecar_drafter, in.draft_footprint, in.probe_draft_footprint);
         }
         if (in.has_drafter && fp.drafter.tap_count == 0 && in.drafter_tap_count > 0) {
             fp.drafter.tap_count = in.drafter_tap_count;
@@ -988,8 +989,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
         return fp;
     }
 
-    weights::checkpoint::Bundle bundle(in.model_path, extras,
-                              weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
+    weights::checkpoint::Bundle bundle(
+        in.model_path, extras,
+        weights::checkpoint::BundleOptions{.allow_override = has_host_table_override});
     std::optional<lora::Stack> adapters;
     if (!in.loras.empty()) {
         if constexpr (std::is_same_v<OpenAdapters, std::nullptr_t>) {
@@ -1131,13 +1133,11 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
 
     if (in.has_drafter) {
-        const auto mode = selected_head.format == weights::QuantFormat::exl3
-                              ? dflash2::ShortlistMode::strips
-                              : dflash2::ShortlistMode::compact_q4;
+        const bool use_strips = selected_head.format == weights::QuantFormat::exl3;
         if (in.drafter_path && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
-                *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override,
-                schema.sidecar_drafter);
+                *in.drafter_path, profile, cfg.vocab_size, use_strips, in.drafter_vocab_override,
+                schema.sidecar_drafter, in.draft_footprint, in.probe_draft_footprint);
         } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
             fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};

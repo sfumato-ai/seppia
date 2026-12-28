@@ -1,7 +1,7 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_dequant.cuh"
 #include "models/qwen4/kernels/ple_tree.h"
-#include "models/common/hybrid/kernels/device.cuh"
+#include "kernels/common/norm_rope.cuh"
 
 #include "core/check.h"
 #include "cuda/check.h"
@@ -17,15 +17,15 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::qwen4::kernels_q4 {
+namespace seppia::models::qwen4::kernels {
 namespace {
 
 constexpr int k_threads = 256;
 constexpr int k_idx_threads = 128;
 constexpr int k_ple_uva_warps = 4;
 constexpr int k_ple_uva_threads = k_ple_uva_warps * 32;
-using seppia::models::hybrid_ops::detail::find_slot_row;
-using seppia::models::hybrid_ops::detail::slot_rmsnorm_neox_rope;
+using seppia::kernels::detail::find_slot_row;
+using seppia::kernels::detail::slot_rmsnorm_neox_rope;
 
 __device__ __forceinline__ float select_slot9(int slot, float o0, float o1, float o2, float o3,
                                               float o4, float o5, float o6, float o7, float o8) {
@@ -47,17 +47,17 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                        int64_t state_slot_stride_elems,
                                        __nv_bfloat16* __restrict__ hc_state,
                                        __nv_bfloat16* __restrict__ conv_in_stash,
-                                       const kernels::SlotInput* __restrict__ slots,
-                                       const kernels::TreeSpec* __restrict__ slot_trees,
+                                       const seppia::kernels::SlotInput* __restrict__ slots,
+                                       const seppia::kernels::TreeSpec* __restrict__ slot_trees,
                                        int channels, uint32_t zero_opaque) {
     const int tx = static_cast<int>(threadIdx.x);
     const int c = static_cast<int>(blockIdx.x) * k_threads + tx;
     const int b = static_cast<int>(blockIdx.y);
 
-    kernels::pdl_wait_fenced(zero_opaque);
-    const kernels::SlotInput s = slots[b];
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
+    const seppia::kernels::SlotInput s = slots[b];
     if (s.slot_id < 0) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -71,11 +71,11 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
         __shared__ int8_t s_ple_anc[k_qwen4_max_tree_nodes][3];
         const int nt = min(n_tok, k_qwen4_max_tree_nodes);
         if (tx == 0) {
-            const kernels::TreeSpec& ts = slot_trees[b];
+            const seppia::kernels::TreeSpec& ts = slot_trees[b];
             for (int t = 0; t < nt; ++t) {
                 s_par[t] = (t == 0)
                                ? int8_t{-1}
-                               : static_cast<int8_t>(kernels::pdl_load_gpu_relaxed_u8(
+                               : static_cast<int8_t>(seppia::kernels::pdl_load_gpu_relaxed_u8(
                                      reinterpret_cast<const uint8_t*>(&ts.parent[t])));
             }
             for (int t = 0; t < nt; ++t) {
@@ -84,7 +84,7 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
         }
         __syncthreads();
         if (c >= channels) {
-            kernels::pdl_launch_dependents();
+            seppia::kernels::pdl_launch_dependents();
             return;
         }
         const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
@@ -105,12 +105,12 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
             const float acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0 * a0)));
             const float gv = __bfloat162float(gated_val[off]);
             const float h = __bfloat162float(hc_state[off]);
-            hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+            hc_state[off] = __float2bfloat16_rn(h + gv + seppia::kernels::silu_f32(acc));
         }
     } else {
         (void)slot_trees;
         if (c >= channels) {
-            kernels::pdl_launch_dependents();
+            seppia::kernels::pdl_launch_dependents();
             return;
         }
         const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
@@ -135,7 +135,7 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
             const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
             const float gv = __bfloat162float(gated_val[off]);
             const float h = __bfloat162float(hc_state[off]);
-            hc_state[off] = __float2bfloat16_rn(h + gv + kernels::silu_f32(acc));
+            hc_state[off] = __float2bfloat16_rn(h + gv + seppia::kernels::silu_f32(acc));
 
             s0 = s1;
             s1 = s2;
@@ -148,24 +148,24 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
             s8 = xt;
         }
     }
-    kernels::pdl_launch_dependents();
+    seppia::kernels::pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
                                      float* state_base, int64_t state_slot_stride_elems,
-                                     int channels, const kernels::SlotInput* __restrict__ slots,
+                                     int channels, const seppia::kernels::SlotInput* __restrict__ slots,
                                      const int32_t* __restrict__ slot_accepted,
-                                     const kernels::SlotTreeCommit* __restrict__ slot_commits,
+                                     const seppia::kernels::SlotTreeCommit* __restrict__ slot_commits,
                                      uint32_t zero_opaque) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.y);
 
-    kernels::pdl_wait_fenced(zero_opaque);
-    const kernels::SlotInput s = slots[b];
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
+    const seppia::kernels::SlotInput s = slots[b];
     const int acc = (s.slot_id >= 0) ? slot_accepted[b] : 0;
     if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens || c >= channels) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -184,7 +184,7 @@ ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_s
     auto resolve = [&](int j) -> float {
         const int src_i = acc - 9 + j;
         if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
-        const int src_dt = (slot_commits != nullptr && src_i < kernels::k_max_tree_nodes)
+        const int src_dt = (slot_commits != nullptr && src_i < seppia::kernels::k_max_tree_nodes)
                                ? static_cast<int>(slot_commits[b].path[src_i])
                                : src_i;
         const int64_t row = static_cast<int64_t>(s.offset_rows + src_dt);
@@ -200,7 +200,7 @@ ple_dilated_conv_commit_slots_kernel(const __nv_bfloat16* __restrict__ conv_in_s
     st[6 * ch + c] = resolve(6);
     st[7 * ch + c] = resolve(7);
     st[8 * ch + c] = resolve(8);
-    kernels::pdl_launch_dependents();
+    seppia::kernels::pdl_launch_dependents();
 }
 
 __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
@@ -222,7 +222,7 @@ __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
         int32_t t = -1;
         if (!cut) {
             if (node >= 0) {
-                node = (tree_parent != nullptr && node < kernels::k_max_tree_nodes)
+                node = (tree_parent != nullptr && node < seppia::kernels::k_max_tree_nodes)
                            ? static_cast<int>(tree_parent[node])
                            : (node - 1);
             }
@@ -255,8 +255,8 @@ ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
                                     const int32_t* __restrict__ tokens_dev,
                                     const int32_t* __restrict__ slot_prev_tokens_dev,
                                     int prev_stride_elems,
-                                    const kernels::SlotInput* __restrict__ slots_dev,
-                                    const kernels::TreeSpec* __restrict__ slot_trees_dev,
+                                    const seppia::kernels::SlotInput* __restrict__ slots_dev,
+                                    const seppia::kernels::TreeSpec* __restrict__ slot_trees_dev,
                                     int bucket_slots, int max_rows,
                                     __nv_bfloat16* __restrict__ out_bf16, uint32_t zero_opaque) {
     constexpr int k_block_bytes = ple_block_bytes<k_fmt>();
@@ -267,9 +267,9 @@ ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
     const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
     const int total_out_rows = max_rows * params.n_heads;
 
-    kernels::pdl_wait_fenced(zero_opaque);
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
     if (row_linear >= total_out_rows) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -280,11 +280,11 @@ ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
     if (lane == 0) b = find_slot_row(slots_dev, bucket_slots, row_idx);
     b = __shfl_sync(0xFFFFFFFFu, b, 0);
     if (b < 0) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
-    const kernels::SlotInput s = slots_dev[b];
+    const seppia::kernels::SlotInput s = slots_dev[b];
     const int32_t* const prev =
         slot_prev_tokens_dev
             ? (slot_prev_tokens_dev + static_cast<int64_t>(s.slot_id) * prev_stride_elems)
@@ -305,7 +305,7 @@ ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
     const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(src_addr >> 32), 0);
     src_addr = (static_cast<std::uintptr_t>(hi) << 32) | static_cast<std::uintptr_t>(lo);
     if (src_addr == 0) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -318,7 +318,7 @@ ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
         dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
         __syncwarp();
     }
-    kernels::pdl_launch_dependents();
+    seppia::kernels::pdl_launch_dependents();
 }
 
 
@@ -326,8 +326,8 @@ __global__ void __launch_bounds__(k_idx_threads)
 qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                           const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
                           __nv_bfloat16* __restrict__ k_out,
-                          const kernels::SlotInput* __restrict__ slots_dev,
-                          const kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
+                          const seppia::kernels::SlotInput* __restrict__ slots_dev,
+                          const seppia::kernels::TreeSpec* __restrict__ slot_trees_dev, int bucket_slots,
                           int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
                           int head_dim, int rotary_dim, float eps, double neg_2_log2_theta_over_d,
                           uint32_t zero_opaque) {
@@ -340,14 +340,14 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
     const int slot = blk - row_idx * total_slots;
     const int tid = static_cast<int>(threadIdx.x);
 
-    kernels::pdl_wait_fenced(zero_opaque);
+    seppia::kernels::pdl_wait_fenced(zero_opaque);
     if (tid == 0) {
         const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
-            const kernels::SlotInput si = slots_dev[b];
+            const seppia::kernels::SlotInput si = slots_dev[b];
             const int dt = row_idx - si.offset_rows;
             const int pos_off =
-                (slot_trees_dev != nullptr && dt >= 0 && dt < kernels::k_max_tree_nodes)
+                (slot_trees_dev != nullptr && dt >= 0 && dt < seppia::kernels::k_max_tree_nodes)
                     ? static_cast<int>(slot_trees_dev[b].depth[dt])
                     : dt;
             s_pos = static_cast<int64_t>(si.seq_tokens) + pos_off;
@@ -357,7 +357,7 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
     }
     __syncthreads();
     if (s_pos < 0) {
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -370,7 +370,7 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                 (static_cast<int64_t>(row_idx) * idx_kv_heads + kh) * head_dim + tid;
             k_out[dst_off] = qk_src[src_off];
         }
-        kernels::pdl_launch_dependents();
+        seppia::kernels::pdl_launch_dependents();
         return;
     }
 
@@ -379,7 +379,7 @@ qsa_idx_prep_slots_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
     __nv_bfloat16* dst = q_out + (static_cast<int64_t>(row_idx) * idx_q_heads + slot) * head_dim;
     slot_rmsnorm_neox_rope<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
                                           neg_2_log2_theta_over_d, s_pos, true, smem, s_rot);
-    kernels::pdl_launch_dependents();
+    seppia::kernels::pdl_launch_dependents();
 }
 
 }  // namespace
@@ -388,43 +388,43 @@ void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_b
                                        const float* conv_w, const float* state_base,
                                        int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
                                        __nv_bfloat16* conv_in_stash,
-                                       const kernels::SlotInput* slots_dev, int bucket_slots,
+                                       const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
                                        int channels, int conv_k, int dilation, cudaStream_t stream,
-                                       const kernels::TreeSpec* slot_trees_dev) {
+                                       const seppia::kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || channels <= 0) return;
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4::ple_dilated_conv1d_deferred_slots: requires conv_k=4, dilation=3");
     const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
                     static_cast<unsigned>(bucket_slots));
     if (slot_trees_dev != nullptr) {
-        CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<true>, grid,
-                                       dim3(k_threads), 0, stream, kernels::pdl_device_enabled(),
+        CUDA_CHECK(seppia::kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<true>, grid,
+                                       dim3(k_threads), 0, stream, seppia::kernels::pdl_device_enabled(),
                                        x_norm, gated_val, conv_w, state_base,
                                        state_slot_stride_elems, hc_state, conv_in_stash, slots_dev,
                                        slot_trees_dev, channels, 0u));
     } else {
-        CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<false>, grid,
-                                       dim3(k_threads), 0, stream, kernels::pdl_device_enabled(),
+        CUDA_CHECK(seppia::kernels::pdl_launch(ple_dilated_conv_deferred_slots_kernel<false>, grid,
+                                       dim3(k_threads), 0, stream, seppia::kernels::pdl_device_enabled(),
                                        x_norm, gated_val, conv_w, state_base,
                                        state_slot_stride_elems, hc_state, conv_in_stash, slots_dev,
-                                       static_cast<const kernels::TreeSpec*>(nullptr), channels,
+                                       static_cast<const seppia::kernels::TreeSpec*>(nullptr), channels,
                                        0u));
     }
 }
 
 void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
                                      int64_t state_slot_stride_elems, int channels,
-                                     const kernels::SlotInput* slots_dev,
+                                     const seppia::kernels::SlotInput* slots_dev,
                                      const int32_t* slot_accepted_dev, int bucket_slots,
                                      cudaStream_t stream,
-                                     const kernels::SlotTreeCommit* slot_commits_dev) {
+                                     const seppia::kernels::SlotTreeCommit* slot_commits_dev) {
     if (bucket_slots <= 0 || channels <= 0) return;
     SEPPIA_CHECK(conv_in_stash && state_base && slots_dev && slot_accepted_dev,
                  "qwen4::ple_dilated_conv1d_commit_slots: null pointer");
     const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
                     static_cast<unsigned>(bucket_slots));
-    CUDA_CHECK(kernels::pdl_launch(ple_dilated_conv_commit_slots_kernel, grid, dim3(k_threads), 0,
-                                   stream, kernels::pdl_device_enabled(), conv_in_stash, state_base,
+    CUDA_CHECK(seppia::kernels::pdl_launch(ple_dilated_conv_commit_slots_kernel, grid, dim3(k_threads), 0,
+                                   stream, seppia::kernels::pdl_device_enabled(), conv_in_stash, state_base,
                                    state_slot_stride_elems, channels, slots_dev, slot_accepted_dev,
                                    slot_commits_dev, 0u));
 }
@@ -440,15 +440,15 @@ struct PleUvaSlotsLauncher {
     const int32_t* tokens_dev;
     const int32_t* slot_prev_tokens_dev;
     int prev_stride_elems;
-    const kernels::SlotInput* slots_dev;
-    const kernels::TreeSpec* slot_trees_dev;
+    const seppia::kernels::SlotInput* slots_dev;
+    const seppia::kernels::TreeSpec* slot_trees_dev;
     int bucket_slots;
     int max_rows;
     __nv_bfloat16* out_bf16;
 
     template <weights::Storage k_fmt>
     void operator()() const {
-        CUDA_CHECK(kernels::pdl_launch(
+        CUDA_CHECK(seppia::kernels::pdl_launch(
             ple_uva_gather_dequant_slots_kernel<k_fmt>, grid, dim3(k_ple_uva_threads), 0, stream,
             use_pdl, table, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev,
             slot_trees_dev, bucket_slots, max_rows, out_bf16, 0u));
@@ -460,9 +460,9 @@ struct PleUvaSlotsLauncher {
 void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& table,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
-                                  const kernels::SlotInput* slots_dev, int bucket_slots,
+                                  const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
                                   int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream,
-                                  const kernels::TreeSpec* slot_trees_dev) {
+                                  const seppia::kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     SEPPIA_CHECK(table.active() && tokens_dev && slots_dev && out_bf16,
                  "qwen4::ple_uva_gather_dequant_slots: null pointer");
@@ -481,7 +481,7 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& ta
     }
     const int total_out_rows = max_rows * params.n_heads;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps)));
-    const bool use_pdl = kernels::pdl_device_enabled();
+    const bool use_pdl = seppia::kernels::pdl_device_enabled();
     const bool dispatched = dispatch_ple_uva_storage(
         storage, PleUvaSlotsLauncher{grid, stream, use_pdl, table, params, tokens_dev,
                                      slot_prev_tokens_dev, prev_stride_elems, slots_dev,
@@ -492,10 +492,10 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& ta
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                             const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                             const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
                              int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
-                             cudaStream_t stream, const kernels::TreeSpec* slot_trees_dev) {
+                             cudaStream_t stream, const seppia::kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0 || (!prepare_q && !copy_k)) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int total_slots = q_slots + (copy_k ? idx_kv_heads : 0);
@@ -504,11 +504,11 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                           static_cast<double>(rotary_dim))
                        : 0.0;
     const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
-    CUDA_CHECK(kernels::pdl_launch(qsa_idx_prep_slots_kernel, grid, dim3(k_idx_threads), 0, stream,
-                                   kernels::pdl_device_enabled(), qk_src, src_row_stride, q_norm_w,
+    CUDA_CHECK(seppia::kernels::pdl_launch(qsa_idx_prep_slots_kernel, grid, dim3(k_idx_threads), 0, stream,
+                                   seppia::kernels::pdl_device_enabled(), qk_src, src_row_stride, q_norm_w,
                                    q_out, k_out, slots_dev, slot_trees_dev, bucket_slots,
                                    idx_q_heads, idx_kv_heads, q_slots, total_slots, head_dim,
                                    rotary_dim, eps, neg_2_log2_theta_over_d, 0u));
 }
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}  // namespace seppia::models::qwen4::kernels

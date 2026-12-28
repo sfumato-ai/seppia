@@ -17,16 +17,16 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
 #include "models/common/graph.h"
-#include "models/common/head_policy.h"
+#include "nn/dispatch.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/pending_commits.h"
-#include "models/common/spec/policy.h"
-#include "models/common/spec/verify.h"
+#include "spec/pending_commits.h"
+#include "spec/gate.h"
+#include "spec/verify.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
 #include "models/nemochonk/arch.h"
@@ -64,7 +64,7 @@
 
 namespace seppia::models::nemochonk {
 
-struct NemochonkSpecOps;
+class NemochonkVerify;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
@@ -95,6 +95,7 @@ enum StepFlags : uint8_t {
     k_step_tree_verify = 1u << 4,
     k_step_record_taps = 1u << 5,
     k_step_kv_resident = 1u << 6,
+    k_step_device_handoff = 1u << 7,
 };
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
@@ -120,15 +121,13 @@ struct StepInDev {
     int32_t active_slots = 1;
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
-static_assert(!std::is_polymorphic_v<StepInDev>);
 
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};
     int32_t mtp_draft_tokens[k_max_decode_m]{};
-    kernels::TreeCommit tree_commit{};
+    seppia::kernels::TreeCommit tree_commit{};
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
-static_assert(!std::is_polymorphic_v<StepOutDev>);
 
 struct ProjSlice {
     int run_idx = 0;
@@ -151,7 +150,7 @@ struct StackedProjGroup {
     void forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const gpu::Facts& facts,
                  const gpu::Paths& paths, std::span<__nv_bfloat16*> out_slices,
                  int contiguous_prefix_slices = 0,
-                 const kernels::dense::Q8Scratch* q8_in = nullptr) const;
+                 const seppia::kernels::dense::Q8Scratch* q8_in = nullptr) const;
 };
 
 struct WideResWeights {
@@ -192,8 +191,8 @@ struct LatentMoeWeights {
     weights::Dense latent_up{};
     const float* routed_norm = nullptr;
     weights::Expert experts{};
-    kernels::moe::ExpertLora expert_lora{};
-    kernels::moe::cache::Table cache{};
+    seppia::kernels::moe::ExpertLora expert_lora{};
+    seppia::kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_w1{};
     weights::Dense shared_w2{};
@@ -229,7 +228,7 @@ struct Weights {
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCache moe_cache;
+    models::MoeCache moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -305,7 +304,7 @@ struct State {
     std::vector<__nv_bfloat16*> gdp_conv_in_stash;
     std::vector<__nv_bfloat16*> gdp_a_stash;
     std::vector<__nv_bfloat16*> gdp_b_stash;
-    kernels_nc::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
+    kernels::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
     spec::PendingCommits pending_gdp;
 
     cuda::OwnedStream prefetch_stream_;
@@ -321,7 +320,7 @@ struct State {
     cuda::Arena slot_meta_arena;
     cuda::DeviceBuffer q8_workspace;
     int32_t* dev_batch_tokens = nullptr;
-    kernels::SlotInput* dev_batch_slots = nullptr;
+    seppia::kernels::SlotInput* dev_batch_slots = nullptr;
     float* dev_batch_logits = nullptr;
     int batch_logits_rows = 0;
 
@@ -335,7 +334,7 @@ struct State {
     int32_t* dev_argmax = nullptr;
     int32_t* dev_topk_ids = nullptr;
     float* dev_topk_vals = nullptr;
-    kernels::head::AcceptResult* dev_accept = nullptr;
+    seppia::kernels::head::AcceptResult* dev_accept = nullptr;
     void* head_scratch = nullptr;
     std::size_t head_scratch_bytes = 0;
     uint32_t* head_counters = nullptr;
@@ -369,8 +368,8 @@ struct State {
     int32_t* host_out_token_pinned = nullptr;
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_special_ids_pinned = nullptr;
-    kernels::head::AcceptResult* host_accept_pinned = nullptr;
-    kernels::TreeCommit* host_tree_commit_pinned = nullptr;
+    seppia::kernels::head::AcceptResult* host_accept_pinned = nullptr;
+    seppia::kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
@@ -386,8 +385,8 @@ struct State {
     cuda::Arena prefill_taps_arena;
     __nv_bfloat16* dev_prefill_taps = nullptr;
     int dev_prefill_taps_cap_rows = 0;
-    kernels::TreeSpec* dev_tree_spec = nullptr;
-    kernels::TreeCommit* dev_tree_commit = nullptr;
+    seppia::kernels::TreeSpec* dev_tree_spec = nullptr;
+    seppia::kernels::TreeCommit* dev_tree_commit = nullptr;
     int32_t* dev_tree_emitted = nullptr;
 
     SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
@@ -427,7 +426,7 @@ class Model final : public models::Model {
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
-    image::GridSpec vision_grid() const noexcept override {
+    vision::GridSpec vision_grid() const noexcept override {
         return vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     }
     bool supports_sliced_vision() const noexcept override { return true; }
@@ -463,6 +462,12 @@ class Model final : public models::Model {
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
+    bool slot_has_modifiers(int32_t slot_id) const noexcept override {
+        return sampler_.is_initialized() && sampler_.slot_has_modifiers(slot_id);
+    }
+    void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
+        if (sampler_.is_initialized()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
+    }
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
@@ -472,7 +477,7 @@ class Model final : public models::Model {
                             std::size_t len_bytes, std::byte* dst) const override;
     void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
                               std::size_t len_bytes, const std::byte* src) override;
-    KvResidentRuntimeStats kv_resident_stats() const noexcept override;
+    KvResidentStats kv_resident_stats() const noexcept override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
@@ -503,7 +508,7 @@ class Model final : public models::Model {
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                              const SpecRoundHook* hook = nullptr) override;
+                              SpecRoundSink* sink = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     bool can_sleep_to_ram() const noexcept override {
@@ -518,11 +523,11 @@ class Model final : public models::Model {
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
-    model::MoeCache* expert_cache() noexcept override {
+    models::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
-        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
+        return weights_ ? models::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
                         : ElasticCacheState{};
     }
@@ -538,18 +543,18 @@ class Model final : public models::Model {
     const Weights& weights() const noexcept { return *weights_; }
     State& state_mut() noexcept { return *state_; }
     const State& state() const noexcept { return *state_; }
-    const model::PagedKv& kv() const noexcept { return kv_; }
-    const model::KvSlots& slots() const noexcept { return slots_; }
-    const model::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
+    const models::PagedKv& kv() const noexcept { return kv_; }
+    const models::KvSlots& slots() const noexcept { return slots_; }
+    const models::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
 
-    model::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
+    models::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
                                  uint8_t step_kind, uint8_t flags,
                                  uint64_t family_bits = 0) const noexcept {
-        return model::StepKey{
+        return models::StepKey{
             .bucket_rows = static_cast<uint16_t>(bucket_rows),
             .bucket_slots = static_cast<uint16_t>(bucket_slots),
             .head_kind = head_kind,
@@ -571,7 +576,7 @@ class Model final : public models::Model {
             .w = head_override != nullptr ? *head_override : weights_->lm_head,
             .facts = &facts(),
             .paths = &paths(),
-            .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+            .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
             .output_multiplier = 1.0f,
             .softcap = weights_->arch.softmax_tanh_gating,
             .valid_vocab = head_override != nullptr ? head_override->rows : model_.vocab_size,
@@ -582,7 +587,7 @@ class Model final : public models::Model {
         return spec::GqaCommitTarget{
             .format = kv_.format,
             .num_full_layers = state_ != nullptr ? state_->num_dsa : 0,
-            .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
+            .shape = seppia::kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
             .kv_k = kv_.k_ptrs.data(),
             .kv_v = kv_.v_ptrs.data(),
             .kv_aux = kv_.aux_ptrs.data(),
@@ -603,16 +608,17 @@ class Model final : public models::Model {
         step_graphs_.clear(stream_.get());
     }
 
-    void emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int pos0,
+    void emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int pos0,
                         const int64_t* pos_dev, const int32_t* tok_dev,
-                        const __nv_bfloat16* embed_override, const kernels::SlotInput* slots_dev,
+                        const __nv_bfloat16* embed_override, const seppia::kernels::SlotInput* slots_dev,
                         int bucket_slots, bool is_prefill, bool defer_gdp,
                         const int32_t* block_table, int max_pages, float* logits_out,
                         __nv_bfloat16* y_final_out, int slot_id = 0,
                         __nv_bfloat16* taps_out = nullptr,
-                        const kernels::TreeSpec* tree_spec_dev = nullptr);
+                        const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
 
-    void run_or_replay_step(const model::StepKey& key, const std::function<void(nn::Ctx&)>& emit);
+    void run_or_replay_step(const models::StepKey& key, bool emit_step_io,
+                            const std::function<void(nn::Ctx&)>& emit);
 
     void stage_step_in(Stream s);
 
@@ -626,12 +632,12 @@ class Model final : public models::Model {
                              nn::Tensor<__nv_bfloat16> shared_out,
                              nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
                              LatentMoeFork* pre = nullptr,
-                             const kernels::dense::Q8Scratch* x_shared_q8 = nullptr,
+                             const seppia::kernels::dense::Q8Scratch* x_shared_q8 = nullptr,
                              const void* next_dense_weight = nullptr,
                              std::size_t next_dense_bytes = 0);
 
   private:
-    model::ElasticKvArgs make_elastic_kv_args();
+    models::ElasticKvArgs make_elastic_kv_args();
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots,
                              int max_verify_rows = 0);
@@ -653,28 +659,28 @@ class Model final : public models::Model {
                                 nn::Tensor<__nv_bfloat16> moe_routed_out, int rows, int pos0,
                                 const int64_t* pos_dev, bool is_prefill, bool defer_gdp,
                                 bool sparse_dsa, const int32_t* block_table, int max_pages,
-                                const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                                const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
                                 bool pre_loaded_x = false,
-                                const kernels::dense::Q8Scratch* x_q8_buf = nullptr,
+                                const seppia::kernels::dense::Q8Scratch* x_q8_buf = nullptr,
                                 const LayerWeights* next_lw = nullptr,
                                 nn::Tensor<__nv_bfloat16> final_y_out = {},
                                 __nv_bfloat16* taps_out = nullptr,
-                                const kernels::TreeSpec* tree_spec_dev = nullptr);
+                                const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
-                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
-                       const kernels::TreeSpec* tree_spec_dev = nullptr);
+                       const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                       const seppia::kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                        bool is_prefill, bool sparse_dsa, const int32_t* block_table, int max_pages,
-                       const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
-                       const kernels::TreeSpec* tree_spec_dev = nullptr);
+                       const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
+                       const seppia::kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 
-    friend struct NemochonkSpecOps;
+    friend class NemochonkVerify;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -682,19 +688,20 @@ class Model final : public models::Model {
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<VisionEncoder> vision_;
-    model::PagedKv kv_;
-    model::KvSlots slots_;
-    models::Sampler sampler_;
-    model::PrunedHead pruned_head_;
-    model::StepIo<StepInDev, StepOutDev> step_io_;
+    models::PagedKv kv_;
+    models::KvSlots slots_;
+    mutable models::Sampler sampler_;
+    models::PrunedHead pruned_head_;
+    models::StepIo<StepInDev, StepOutDev> step_io_;
     std::unique_ptr<State> state_;
     draft::Drafter* drafter_ = nullptr;
-    draft::DraftCostModel solo_draft_policy_{};
+    spec::DraftCostModel solo_draft_cost_{};
+    spec::DraftHostIo draft_host_io_;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
-    model::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
+    models::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };

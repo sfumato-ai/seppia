@@ -638,10 +638,18 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
     return wb;
 }
 
-void MoE::decode(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const float* wts,
-                 const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
-                 const std::uint64_t* tree_mask, const kernels::moe::Workspace& ws,
-                 Event down_ready, const std::int32_t* lora_idx) const {
+void MoE::decode(Ctx& c, const MoeDecodeArgs& args) const {
+    const Tensor<const Bf16> x = args.x;
+    const std::int32_t* const idx = args.idx;
+    const float* const wts = args.wts;
+    const float* const conv_w = args.conv_w;
+    float* const conv_state = args.conv_state;
+    float* const out_f32 = args.out_f32;
+    float* const conv_hist_f32 = args.conv_hist_f32;
+    const std::uint64_t* const tree_mask = args.tree_mask;
+    const kernels::moe::Workspace& ws = args.ws;
+    const Event down_ready = args.down_ready;
+    const std::int32_t* const lora_idx = args.lora_idx;
     if ((experts.gate_up == weights::GateUpLayout::nongated) !=
         (shape.act == Activation::squared_relu_tanh)) {
         throw std::invalid_argument("MoE::decode: gate_up layout and activation mismatch");
@@ -745,16 +753,22 @@ void MoE::decode(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx, const fl
     }
 }
 
-void MoE::decode_chunked(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx,
-                         const float* wts, float* out_f32, const kernels::moe::Workspace& ws,
-                         const std::int32_t* lora_idx) const {
+void MoE::decode_chunked(Ctx& c, const MoeDecodeArgs& args) const {
+    const Tensor<const Bf16> x = args.x;
     if (x.rows <= 0) return;
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
     const int step = kernels::moe::decode_chunk_limit(
         experts, shape, {.has_lora_up = has_lora_up, .has_lora_down = has_lora_down});
     if (x.rows <= step) {
-        decode(c, x, idx, wts, nullptr, nullptr, out_f32, nullptr, nullptr, ws, nullptr, lora_idx);
+        decode(c, MoeDecodeArgs{
+                      .x = x,
+                      .idx = args.idx,
+                      .wts = args.wts,
+                      .out_f32 = args.out_f32,
+                      .ws = args.ws,
+                      .lora_idx = args.lora_idx,
+                  });
         return;
     }
     for (int r0 = 0; r0 < x.rows; r0 += step) {
@@ -767,10 +781,14 @@ void MoE::decode_chunked(Ctx& c, Tensor<const Bf16> x, const std::int32_t* idx,
             static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
         const std::size_t out_off =
             static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.hidden);
-        decode(c, x_slice, idx != nullptr ? (idx + pair_off) : nullptr,
-               wts != nullptr ? (wts + pair_off) : nullptr, nullptr, nullptr,
-               out_f32 != nullptr ? (out_f32 + out_off) : nullptr, nullptr, nullptr, ws, nullptr,
-               lora_idx != nullptr ? (lora_idx + pair_off) : nullptr);
+        decode(c, MoeDecodeArgs{
+                      .x = x_slice,
+                      .idx = args.idx != nullptr ? (args.idx + pair_off) : nullptr,
+                      .wts = args.wts != nullptr ? (args.wts + pair_off) : nullptr,
+                      .out_f32 = args.out_f32 != nullptr ? (args.out_f32 + out_off) : nullptr,
+                      .ws = args.ws,
+                      .lora_idx = args.lora_idx != nullptr ? (args.lora_idx + pair_off) : nullptr,
+                  });
     }
 }
 
@@ -787,17 +805,12 @@ bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache
     return !use_nvfp4_bf16tc;
 }
 
-void MoE::prefill_routed(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
-                         Tensor<Bf16> down_out, Tensor<float> wts_out,
-                         const kernels::moe::Workspace& ws,
-                         const kernels::moe::cache::Table* cache,
-                         std::optional<RouterScore> score,
-                         const std::uint8_t* alt_bias_mask,
-                         const weights::PrefillMissStage* prefill_miss_stage,
-                         std::int32_t* top_idx_out) const {
+void MoE::prefill_routed(Ctx& c, const MoePrefillArgs& args) const {
+    const Tensor<const Bf16> x = args.x;
     const int tokens = x.rows;
-    if (x.cols != shape.hidden || down_out.rows != tokens * shape.top_k ||
-        down_out.cols != shape.hidden || wts_out.rows != tokens || wts_out.cols != shape.top_k) {
+    if (x.cols != shape.hidden || args.down_out.rows != tokens * shape.top_k ||
+        args.down_out.cols != shape.hidden || args.wts_out.rows != tokens ||
+        args.wts_out.cols != shape.top_k) {
         throw std::invalid_argument("MoE::prefill_routed: shape mismatch");
     }
     if ((experts.gate_up == weights::GateUpLayout::nongated) !=
@@ -805,19 +818,24 @@ void MoE::prefill_routed(Ctx& c, Tensor<const Bf16> x, const float* router_logit
         throw std::invalid_argument("MoE::prefill_routed: gate_up layout and activation mismatch");
     }
     if (x.empty()) return;
-    if (!c.is_measuring() && router_logits == nullptr && router_w == nullptr) {
+    if (!c.is_measuring() && args.router_logits == nullptr && router_w == nullptr) {
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
     }
-    run_prefill_routed_impl(*this, c, x, router_logits, down_out, wts_out, {}, ws, cache, score,
-                            alt_bias_mask, prefill_miss_stage, top_idx_out);
+    run_prefill_routed_impl(*this, c, x, args.router_logits, args.down_out, args.wts_out, {},
+                            args.ws, args.cache, args.score, args.alt_bias_mask,
+                            args.prefill_miss_stage, args.top_idx_out);
 }
 
-void MoE::prefill(Ctx& c, Tensor<const Bf16> x, const float* router_logits,
-                  Tensor<Bf16> out, const kernels::moe::Workspace& ws,
-                  const kernels::moe::cache::Table* cache, std::optional<RouterScore> score,
-                  const std::uint8_t* alt_bias_mask,
-                  const weights::PrefillMissStage* prefill_miss_stage,
-                  std::int32_t* top_idx_out) const {
+void MoE::prefill(Ctx& c, const MoePrefillArgs& args) const {
+    const Tensor<const Bf16> x = args.x;
+    const float* const router_logits = args.router_logits;
+    const Tensor<Bf16> out = args.out;
+    const kernels::moe::Workspace& ws = args.ws;
+    const kernels::moe::cache::Table* const cache = args.cache;
+    const std::optional<RouterScore> score = args.score;
+    const std::uint8_t* const alt_bias_mask = args.alt_bias_mask;
+    const weights::PrefillMissStage* const prefill_miss_stage = args.prefill_miss_stage;
+    std::int32_t* const top_idx_out = args.top_idx_out;
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }

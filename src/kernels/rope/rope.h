@@ -50,14 +50,15 @@ struct Args2d {
 };
 
 static_assert(std::is_trivially_copyable_v<Params>);
-static_assert(!std::is_polymorphic_v<Params>);
 static_assert(std::is_trivially_copyable_v<Args>);
-static_assert(!std::is_polymorphic_v<Args>);
 static_assert(std::is_trivially_copyable_v<Args2d>);
-static_assert(!std::is_polymorphic_v<Args2d>);
 
 void apply_neox(const Args& args, cudaStream_t stream);
 void apply_interleaved(const Args& args, cudaStream_t stream);
 void apply_2d_neox(const Args2d& args, cudaStream_t stream);
+
+void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
+                            int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
+                            float rope_theta, cudaStream_t stream);
 
 }

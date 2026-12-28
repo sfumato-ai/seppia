@@ -2,14 +2,14 @@
 #include "core/convert.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "kernels/dense/dense.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/registry.h"
-#include "models/common/spec/window.h"
+#include "spec/window.h"
 #include "models/nemochonk/arch.h"
-#include "models/nemochonk/load_host.h"
+#include "models/nemochonk/names.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/prompt.h"
@@ -567,7 +567,7 @@ void test_nemochonk_concurrent_host_paths() {
                     if (d.tool_framing != text::ToolFraming::control_token_json) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
-                    const auto rz = image::resize_bicubic_opencv(img, 16, 16, 28, 28);
+                    const auto rz = vision::resize_bicubic_opencv(img, 16, 16, 28, 28);
                     if (rz.size() != 28 * 28 * 3) failures.fetch_add(1, std::memory_order_relaxed);
                     (void)t;
                 }
@@ -1603,8 +1603,8 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
                 for (const std::size_t usable_vram : {2u * k_gib, 8u * k_gib, 32u * k_gib}) {
                     for (const int target : {1, 8, 16, 32, 64}) {
                         const int target_extra =
-                            target > 1 ? (target - 1) : (models::k_mtp_max_batch_slots - 1);
-                        const models::MtpRingSizing ring = models::plan_mtp_ring_ctx(
+                            target > 1 ? (target - 1) : (spec::k_mtp_max_batch_slots - 1);
+                        const spec::MtpRingSizing ring = spec::plan_mtp_ring_ctx(
                             fitted_ctx, 64, k_page_tokens, page_bytes, usable_vram, k_pro6000_vram,
                             target_extra, pending_h_bytes, sizeof(int32_t));
                         const nc::KvLayerBytes kb0 =
@@ -1612,18 +1612,18 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
                         const nc::KvLayerBytes kbe =
                             nc::single_layer_kv_bytes(fmt, ring.extra_slot_ctx_tokens, cfg);
 
-                        models::MtpSlotPoolSpec spec{};
-                        spec.max_slots = models::k_mtp_max_neural_slots;
+                        spec::MtpSlotPoolSpec spec{};
+                        spec.max_slots = spec::k_mtp_max_neural_slots;
                         spec.min_slots = 2;
                         spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
                         spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
-                        spec.slot0_planes = models::MtpPlaneBytes{
+                        spec.slot0_planes = spec::MtpPlaneBytes{
                             .k_bytes = kb0.k,
                             .v_bytes = kb0.v,
                             .aux_bytes = kb0.aux,
                             .extra_plane_bytes = kb0.pool,
                         };
-                        spec.extra_planes = models::MtpPlaneBytes{
+                        spec.extra_planes = spec::MtpPlaneBytes{
                             .k_bytes = kbe.k,
                             .v_bytes = kbe.v,
                             .aux_bytes = kbe.aux,
@@ -1636,11 +1636,11 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
 
                         int planned_slots = 0;
                         const draft::SlotCaps caps =
-                            models::plan_mtp_slot_caps(spec, target, usable_vram, planned_slots);
+                            spec::plan_mtp_slot_caps(spec, target, usable_vram, planned_slots);
                         SEPPIA_TEST_EQ(planned_slots, target);
                         SEPPIA_TEST_EQ(caps.max_neural_slots, target);
                         if (target > 1) {
-                            const std::size_t per_extra = models::mtp_extra_slot_bytes(spec);
+                            const std::size_t per_extra = spec::mtp_extra_slot_bytes(spec);
                             SEPPIA_TEST_CHECK(per_extra * static_cast<std::size_t>(target - 1) <=
                                               spec.extra_vram_budget_bytes);
                         }
@@ -1650,15 +1650,15 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
 
             const std::size_t tight_post_bind_vram = std::size_t{64} << 20;
             constexpr int k_bound_neural_slots = 32;
-            const models::MtpRingSizing tight_ring = models::plan_mtp_ring_ctx(
+            const spec::MtpRingSizing tight_ring = spec::plan_mtp_ring_ctx(
                 131072, 64, k_page_tokens, page_bytes, tight_post_bind_vram, k_pro6000_vram,
                 k_bound_neural_slots - 1, pending_h_bytes, sizeof(int32_t));
             const nc::KvLayerBytes kb0 =
                 nc::single_layer_kv_bytes(fmt, tight_ring.slot0_ctx_tokens, cfg);
             const nc::KvLayerBytes kbe =
                 nc::single_layer_kv_bytes(fmt, tight_ring.extra_slot_ctx_tokens, cfg);
-            models::MtpSlotPoolSpec bound_spec{};
-            bound_spec.max_slots = models::k_mtp_max_neural_slots;
+            spec::MtpSlotPoolSpec bound_spec{};
+            bound_spec.max_slots = spec::k_mtp_max_neural_slots;
             bound_spec.min_slots = k_bound_neural_slots;
             bound_spec.slot0_ctx_tokens = tight_ring.slot0_ctx_tokens;
             bound_spec.extra_slot_ctx_tokens = tight_ring.extra_slot_ctx_tokens;
@@ -1669,7 +1669,7 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
             bound_spec.paged_kv = true;
             bound_spec.kv_page_tokens = k_page_tokens;
             int bound_planned = 0;
-            const draft::SlotCaps bound_caps = models::plan_mtp_slot_caps(
+            const draft::SlotCaps bound_caps = spec::plan_mtp_slot_caps(
                 bound_spec, k_bound_neural_slots, tight_post_bind_vram, bound_planned);
             SEPPIA_TEST_EQ(bound_planned, k_bound_neural_slots);
             SEPPIA_TEST_EQ(bound_caps.max_neural_slots, k_bound_neural_slots);

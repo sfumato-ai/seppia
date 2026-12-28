@@ -4,10 +4,10 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/hybrid.h"
+#include "kernels/control/spec.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/round.h"
-#include "models/common/spec/verify.h"
+#include "spec/round.h"
+#include "spec/verify.h"
 #include "models/inkling2/arch.h"
 #include "nn/head.h"
 
@@ -150,7 +150,7 @@ std::vector<double> probs_oracle(const float* logits, int n, const head::Samplin
 }
 
 void test_active_topk_graph(const GpuContext& ctx, bool fast) {
-    using models::hybrid_ops::SoloStepArgs;
+    using seppia::kernels::control::SoloStepArgs;
     constexpr int m = 8;
     constexpr int rows = 257;
     constexpr int cols = 512;
@@ -214,7 +214,7 @@ void test_active_topk_graph(const GpuContext& ctx, bool fast) {
             }
             verify(full, nullptr);
             verify(prefix, &args.get()->top_k);
-            models::hybrid_ops::verify_accept_tree_topk_dev(
+            kernels::control::verify_accept_tree_topk_dev(
                 prefix.ids.get(), prefix.vals.get(), stride, spec.get(), args.get(),
                 prefix.accept.get(), prefix.commit.get(), prefix.emitted.get(), ctx.stream.get());
         });
@@ -916,10 +916,6 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     const std::vector<int32_t> prompt_ids = {10, 10, 20};
     models::Sampler sampler;
     sampler.init(k_mod_v, 1, 1, ctx.stream.get());
-    models::spec::Target slot0_target{};
-    slot0_target.stream = ctx.stream.get();
-    slot0_target.vocab_size = k_mod_v;
-    models::spec::bind_sampler_slot0(slot0_target, sampler, k_mod_v);
     DeviceArray<float> d_dst(std::vector<float>(k_mod_v, 2.0f));
 
     struct ModCase {
@@ -939,10 +935,13 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
         sp_cfg.frequency_penalty = 0.5f;
         sp_cfg.repeat_penalty = 1.0f;
         sp_cfg.repeat_last_n = mc.rln;
-        slot0_target.begin_modifiers(slot0_target, sp_cfg, prompt_ids);
+        const std::span<const int32_t> seed_hist =
+            (sp_cfg.repeat_last_n == -1) ? std::span<const int32_t>(prompt_ids)
+                                         : std::span<const int32_t>{};
+        sampler.set_slot_modifiers(0, sp_cfg, seed_hist, ctx.stream.get());
         for (int32_t tok : mc.gen) {
             const int32_t one[1] = {tok};
-            slot0_target.commit_modifiers(slot0_target, std::span<const int32_t>(one, 1));
+            sampler.commit_slot_tokens(0, std::span<const int32_t>(one, 1), ctx.stream.get());
         }
         d_dst.upload(std::vector<float>(k_mod_v, 2.0f));
         const std::array<models::SlotInput, 1> sin{
@@ -962,8 +961,101 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
         const auto out = d_dst.download();
         for (const auto& [tok, want] : mc.expect) rln_ok &= (std::fabs(out[sz(tok)] - want) < 1e-5f);
     }
-    std::printf("%s bind_sampler_slot0 repeat_last_n={0, 2, -1} semantics\n", rln_ok ? "PASS" : "FAIL");
-    return counts_ok && math_ok && equiv_ok && rln_ok;
+    std::printf("%s sampler slot0 repeat_last_n={0, 2, -1} semantics\n", rln_ok ? "PASS" : "FAIL");
+
+    int graph_clears = 0;
+    const bool grew_to_spec = sampler.ensure_spec_rows(
+        k_mod_v, 1, 16, ctx.stream.get(), 0.0f, kernels::head::pruned::k_max_top_k,
+        [&] { ++graph_clears; });
+    const bool noop_same = sampler.ensure_spec_rows(
+        k_mod_v, 1, 16, ctx.stream.get(), 0.0f, kernels::head::pruned::k_max_top_k,
+        [&] { ++graph_clears; });
+    const bool noop_smaller = sampler.ensure_spec_rows(
+        k_mod_v, 1, 4, ctx.stream.get(), 0.0f, kernels::head::pruned::k_max_top_k,
+        [&] { ++graph_clears; });
+    bool resize_ok = grew_to_spec && !noop_same && !noop_smaller && graph_clears == 1 &&
+                     sampler.max_rows() >= 16;
+
+    models::Sampler mod_sampler;
+    mod_sampler.init(k_mod_v, 2, 2, ctx.stream.get(), 0.0f,
+                     kernels::head::pruned::k_max_batch_rows,
+                     kernels::head::pruned::k_max_top_k);
+    Sampling s0_cfg{};
+    s0_cfg.presence_penalty = 1.0f;
+    s0_cfg.frequency_penalty = 0.5f;
+    s0_cfg.repeat_penalty = 1.5f;
+    s0_cfg.repeat_last_n = -1;
+    s0_cfg.logit_bias.emplace_back(7, -1000.0f);
+    const std::array<int32_t, 2> s0_hist{11, 11};
+    mod_sampler.set_slot_modifiers(0, s0_cfg, s0_hist, ctx.stream.get());
+
+    Sampling s1_cfg{};
+    s1_cfg.presence_penalty = 1.0f;
+    s1_cfg.repeat_last_n = -1;
+    s1_cfg.logit_bias.emplace_back(9, -1000.0f);
+    const std::array<int32_t, 1> s1_hist{13};
+    mod_sampler.set_slot_modifiers(1, s1_cfg, s1_hist, ctx.stream.get());
+
+    int mod_clears = 0;
+    resize_ok &= mod_sampler.ensure_spec_rows(
+        k_mod_v, 2, 128, ctx.stream.get(), 0.0f, kernels::head::pruned::k_max_top_k,
+        [&] { ++mod_clears; });
+    resize_ok &= (mod_clears == 1 && mod_sampler.max_rows() == 128 &&
+                  mod_sampler.slot_has_modifiers(0) && mod_sampler.slot_has_modifiers(1));
+
+    // Also exercise slot-count growth path while preserving active modifiers.
+    resize_ok &= mod_sampler.ensure_spec_rows(
+        k_mod_v, 4, 128, ctx.stream.get(), 0.0f, kernels::head::pruned::k_max_top_k,
+        [&] { ++mod_clears; });
+    resize_ok &= (mod_clears == 2 && mod_sampler.max_slots() == 4 &&
+                  mod_sampler.slot_has_modifiers(0) && mod_sampler.slot_has_modifiers(1));
+
+    std::vector<float> two_row_logits(sz(2, k_mod_v), 0.0f);
+    two_row_logits[7] = 10.0f;
+    two_row_logits[11] = 2.0f;
+    two_row_logits[25] = 2.0f;
+    two_row_logits[sz(1, k_mod_v) + 9] = 10.0f;
+    two_row_logits[sz(1, k_mod_v) + 13] = 2.0f;
+    two_row_logits[sz(1, k_mod_v) + 26] = 2.0f;
+    DeviceArray<float> d_two_logits(two_row_logits);
+    const std::array<models::SlotInput, 2> sin2{
+        models::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 2, .draft_tokens = 0, .offset_rows = 0},
+        models::SlotInput{.slot_id = 1, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 1},
+    };
+    std::array<models::SlotSampling, 2> ssamp2{};
+    ssamp2[0].params.temperature = 0.0f;
+    ssamp2[0].has_modifiers = true;
+    ssamp2[1].params.temperature = 0.0f;
+    ssamp2[1].has_modifiers = true;
+    models::BatchRequest breq2{};
+    breq2.bucket_slots = 2;
+    breq2.active_slots = 2;
+    breq2.total_rows = 2;
+    breq2.slots = sin2;
+    breq2.sampling = ssamp2;
+    mod_sampler.stage_request(breq2, ctx.stream.get());
+    mod_sampler.emit_apply_and_sample(d_two_logits.get(), k_mod_v, breq2, ctx.stream.get(), true);
+    const models::BatchResult bres2 = mod_sampler.download_and_commit(breq2, ctx.stream.get());
+    resize_ok &= (bres2.sampled_tokens.size() >= 2 && bres2.sampled_tokens[0] == 25 &&
+                  bres2.sampled_tokens[1] == 26);
+
+    const std::array<models::SlotInput, 1> sin64{
+        models::SlotInput{.slot_id = 2, .token_id = 0, .seq_tokens = 1, .draft_tokens = 63, .offset_rows = 0},
+    };
+    std::array<models::SlotSampling, 1> ssamp64{};
+    ssamp64[0].params.temperature = 0.0f;
+    models::BatchRequest breq64{};
+    breq64.bucket_slots = 1;
+    breq64.verify_bucket_rows = 64;
+    breq64.active_slots = 1;
+    breq64.total_rows = 64;
+    breq64.slots = sin64;
+    breq64.sampling = ssamp64;
+    const models::SamplerGraphKey sk64 = mod_sampler.select_graph_key(breq64, true, false);
+    resize_ok &= (sk64.head_path == nn::HeadSamplePath::dense_logits);
+    std::printf("%s sampler ensure_spec_rows (#688/#689) preserves modifiers & pruned_max_m\n",
+                resize_ok ? "PASS" : "FAIL");
+    return counts_ok && math_ok && equiv_ok && rln_ok && resize_ok;
 }
 
 bool test_min_p_sampling(GpuContext& ctx, Rng& rng) {
@@ -1095,7 +1187,7 @@ struct StubWideDrafter final : seppia::draft::Drafter {
 
 bool test_wide_verify_policy() {
     bool ok = true;
-    const models::WideVerifyConfig pol{};
+    const spec::WideVerifyConfig pol{};
     for (const auto& [in, want] : std::array<std::pair<int, int>, 10>{
              {{0, 0}, {14, 0}, {15, 15}, {30, 15}, {31, 31}, {62, 31}, {63, 63}, {126, 63}, {127, 127}, {200, 127}}}) {
         ok &= (pol.bucket_draft_tokens(in) == want);
@@ -1112,7 +1204,7 @@ bool test_wide_verify_policy() {
     ok &= (pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, &raw) == 15 && raw == 19);
     ok &= (pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, &raw) == 0 && raw == 9 &&
            pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr) == 0);
-    models::WideVerifyConfig greedy_only = pol;
+    spec::WideVerifyConfig greedy_only = pol;
     greedy_only.allow_sampled = false;
     ok &= (greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, &raw) == 0 && raw == 0);
 
@@ -1120,10 +1212,10 @@ bool test_wide_verify_policy() {
     const std::array<int32_t, 5> hit_mm = {10, 20, 77, 40, 50}, hit_all = {10, 20, 30, 40, 88};
     int acc = 0;
     int32_t next_tok = -1;
-    ok &= (models::match_wide_slice(hit_mm, batch, 0, acc, next_tok) && acc == 2 && next_tok == 77);
+    ok &= (spec::match_wide_slice(hit_mm, batch, 0, acc, next_tok) && acc == 2 && next_tok == 77);
     acc = 0;
     next_tok = -1;
-    ok &= (!models::match_wide_slice(hit_all, batch, 0, acc, next_tok) && acc == 4 && next_tok == 88);
+    ok &= (!spec::match_wide_slice(hit_all, batch, 0, acc, next_tok) && acc == 4 && next_tok == 88);
     std::printf("%s WideVerifyConfig bucketing & bounds\n", ok ? "PASS" : "FAIL");
     return ok;
 }

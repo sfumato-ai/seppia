@@ -717,7 +717,7 @@ void test_zdr_csprng_salt_and_caches(const text::ChatFormat& fmt, MatrixLedger& 
         "data:image/png;base64,"
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     serve::Caches non_zdr_caches(serve::Zdr::make(false), serve::ImageCacheConfig{.enabled = true});
-    const image::Limits lim{};
+    const vision::Limits lim{};
     (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, ta1.ns);
     (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, ta1.ns);
     (void)non_zdr_caches.image_cache().decode_data_uri(k_1x1_png_uri, lim, tb.ns);

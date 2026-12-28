@@ -1,7 +1,7 @@
 #include "l0_harness.h"
 
 #include "core/perf.h"
-#include "models/common/logprob_capture.h"
+#include "models/common/logprob.h"
 #include "models/common/sampler.h"
 #include "weights/io/checkpoint.h"
 
@@ -28,11 +28,9 @@ void test_capture_drain_k_positive(DeviceArray<float>& dev0, DeviceArray<float>&
     dev1.upload(row1);
     cap.capture(dev1.get(), ctx.stream.get());
 
-    std::vector<TokenLogprob> seen;
     const std::vector<int32_t> toks = {0, 2};
-    cap.drain(toks, [&](std::span<const TokenLogprob> rows) {
-        seen.assign(rows.begin(), rows.end());
-    });
+    const auto rows = cap.drain(toks);
+    std::vector<TokenLogprob> seen(rows.begin(), rows.end());
     SEPPIA_TEST_EQ(seen.size(), std::size_t{2});
     SEPPIA_TEST_EQ(seen[0].token_id, 0);
     SEPPIA_TEST_EQ(seen[0].top.size(), std::size_t{2});
@@ -41,11 +39,7 @@ void test_capture_drain_k_positive(DeviceArray<float>& dev0, DeviceArray<float>&
     SEPPIA_TEST_EQ(seen[1].token_id, 2);
     SEPPIA_TEST_EQ(seen[1].top[0].token_id, 0);
 
-    seen.clear();
-    cap.drain(toks, [&](std::span<const TokenLogprob> rows) {
-        seen.assign(rows.begin(), rows.end());
-    });
-    SEPPIA_TEST_EQ(seen.size(), std::size_t{0});
+    SEPPIA_TEST_EQ(cap.drain(toks).size(), std::size_t{0});
 }
 
 void test_capture_drain_k_zero(DeviceArray<float>& dev, GpuContext& ctx) {
@@ -54,11 +48,8 @@ void test_capture_drain_k_zero(DeviceArray<float>& dev, GpuContext& ctx) {
     SEPPIA_TEST_CHECK(cap.active());
     dev.upload(std::vector<float>{0.5f, 1.5f, 2.5f, -0.5f});
     cap.capture(dev.get(), ctx.stream.get());
-    std::vector<TokenLogprob> seen;
     const std::vector<int32_t> toks = {2};
-    cap.drain(toks, [&](std::span<const TokenLogprob> rows) {
-        seen.assign(rows.begin(), rows.end());
-    });
+    const auto seen = cap.drain(toks);
     SEPPIA_TEST_EQ(seen.size(), std::size_t{1});
     SEPPIA_TEST_EQ(seen[0].token_id, 2);
     SEPPIA_TEST_EQ(seen[0].top.size(), std::size_t{0});
@@ -80,11 +71,8 @@ void test_ring_wraparound(DeviceArray<float>& dev0, DeviceArray<float>& dev1, Gp
             dev.upload(std::vector<float>{base, base + 1.0f, base + 2.0f, base + 3.0f});
             cap.capture(dev.get(), ctx.stream.get());
         }
-        std::vector<TokenLogprob> seen;
         const std::vector<int32_t> toks = {1, 0};
-        cap.drain(toks, [&](std::span<const TokenLogprob> rows) {
-            seen.assign(rows.begin(), rows.end());
-        });
+        const auto seen = cap.drain(toks);
         SEPPIA_TEST_EQ(seen.size(), std::size_t{2});
         SEPPIA_TEST_EQ(seen[0].token_id, 1);
         SEPPIA_TEST_EQ(seen[1].token_id, 0);
@@ -109,11 +97,7 @@ void test_overflow_guard(DeviceArray<float>& dev, GpuContext& ctx) {
 void test_inactive_is_inert() {
     models::LogprobCapture cap;
     SEPPIA_TEST_CHECK(!cap.active());
-    bool emitted = false;
-    cap.drain(std::span<const int32_t>(), [&](std::span<const TokenLogprob>) {
-        emitted = true;
-    });
-    SEPPIA_TEST_CHECK(!emitted);
+    SEPPIA_TEST_CHECK(cap.drain(std::span<const int32_t>()).empty());
     cap.capture(nullptr, nullptr);
 }
 

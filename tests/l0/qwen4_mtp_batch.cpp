@@ -3,7 +3,7 @@
 
 #include "cuda/check.h"
 #include "core/perf.h"
-#include "models/common/spec/window.h"
+#include "spec/window.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
@@ -222,7 +222,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     st.min_confidence = 0.0f;
     st.min_confidence_explicit = true;
 
-    auto mtp = std::make_unique<q4::MtpDrafter>(rt, st, 64);
+    auto mtp = q4::make_mtp_drafter(rt, draft::Kind::mtp, st, 64);
     SEPPIA_TEST_CHECK(mtp != nullptr);
 
     mtp->init_slots(8, 0, stream);
@@ -244,7 +244,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
     auto compute_solo_ref = [&](int slot_idx, int32_t anchor, int pos, float temp, uint64_t seed,
                                 int top_k, float top_p, int start_pos, int64_t rope_delta) {
-        auto solo_u = std::make_unique<q4::MtpDrafter>(rt, st, 64);
+        auto solo_u = q4::make_mtp_drafter(rt, draft::Kind::mtp, st, 64);
         solo_u->set_sampling(top_k, top_p);
         solo_u->reset(stream);
         solo_u->note_prompt(prompts[static_cast<std::size_t>(slot_idx)],
@@ -268,7 +268,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     };
 
     auto compute_paged_solo_ref = [&](int slot_idx, int32_t anchor, int pos) {
-        auto solo_p = std::make_unique<q4::MtpDrafter>(rt, st, 64);
+        auto solo_p = q4::make_mtp_drafter(rt, draft::Kind::mtp, st, 64);
         solo_p->init_slots(8, 0, stream);
         solo_p->reset_slot(slot_idx, stream);
         solo_p->observe_slot(slot_idx, 0, prompts[static_cast<std::size_t>(slot_idx)],
@@ -450,19 +450,19 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     }
 
     {
-        mtp->resize_ctx(96);
-        mtp->reset(stream);
-        mtp->note_prompt(prompts[0], taps[0].get(), 0, stream);
-        mtp->save_checkpoint(stream);
-        const auto spans = mtp->checkpoint_read_spans();
+        auto mtp_96 = q4::make_mtp_drafter(rt, draft::Kind::mtp, st, 96);
+        mtp_96->reset(stream);
+        mtp_96->note_prompt(prompts[0], taps[0].get(), 0, stream);
+        mtp_96->save_checkpoint(stream);
+        const auto spans = mtp_96->checkpoint_read_spans();
         SEPPIA_TEST_CHECK(!spans.empty());
-        mtp->restore_checkpoint(stream);
+        mtp_96->restore_checkpoint(stream);
     }
 
     {
         perf::state().reset_request();
-        mtp->init_slots(models::k_mtp_max_batch_slots, 0, stream);
-        for (int s = 0; s < models::k_mtp_max_batch_slots; ++s) {
+        mtp->init_slots(spec::k_mtp_max_batch_slots, 0, stream);
+        for (int s = 0; s < spec::k_mtp_max_batch_slots; ++s) {
             mtp->observe_slot(s, 0, prompts[static_cast<std::size_t>(s % 8)],
                               taps[static_cast<std::size_t>(s % 8)].get(), stream);
         }
@@ -471,7 +471,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
             for (int i = 0; i < count; ++i) {
                 const int slot_id =
                     (i == 0) ? -1
-                             : ((i == 1) ? 99 : ((i - 2) % models::k_mtp_max_batch_slots));
+                             : ((i == 1) ? 99 : ((i - 2) % spec::k_mtp_max_batch_slots));
                 const std::size_t prompt_idx =
                     static_cast<std::size_t>((slot_id >= 0 ? slot_id : 0) % 8);
                 reqs[static_cast<std::size_t>(i)] = draft::ProposeSlot{
@@ -497,7 +497,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
         {
             perf::state().reset_request();
-            constexpr int k_over_count = models::k_mtp_max_batch_slots + 4;
+            constexpr int k_over_count = spec::k_mtp_max_batch_slots + 4;
             const auto over_reqs = make_propose_reqs(k_over_count);
             std::vector<int32_t> ot(static_cast<std::size_t>(k_over_count) * 2u, -1);
             std::vector<int32_t> oc(static_cast<std::size_t>(k_over_count), -1);
@@ -517,7 +517,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         draft::ProposeSlot near_end{
             .slot_id = 2,
             .anchor_token_id = 33,
-            .token_pos = mtp->max_ctx() - 1,
+            .token_pos = 64 - 1,
             .max_draft_tokens = 4,
         };
         std::vector<int32_t> ot(4, -1), oc(1, -1);
@@ -619,15 +619,15 @@ float max_abs_diff_f32(std::span<const float> a, std::span<const float> b) {
 void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path& gguf_path,
                              const ModelConfig& m) {
     constexpr int k_slots = 8;
-    constexpr int k_max_rows = models::k_mtp_max_batch_observe_rows;
+    constexpr int k_max_rows = spec::k_mtp_max_batch_observe_rows;
     q4::Model rt(make_runtime_cfg(gguf_path, ctx, m, false), weights::edit::Plan{});
     rt.init_batch_pool(
         models::PoolConfig{.max_slots = k_slots, .reserved_kv_pages = 8, .initial_kv_pages = 8});
     const Stream stream = rt.stream();
     draft::Settings settings{};
     settings.max_tokens = 4;
-    q4::MtpDrafter mtp(rt, settings, 64);
-    mtp.init_slots(k_slots, 0, stream);
+    auto mtp = q4::make_mtp_drafter(rt, draft::Kind::mtp, settings, 64);
+    mtp->init_slots(k_slots, 0, stream);
 
     constexpr std::size_t k_max_tokens = static_cast<std::size_t>(k_max_rows + k_slots);
     const int hc_dim = m.hc_count * m.hidden;
@@ -638,7 +638,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
         std::vector<draft::ObserveSlot> slots;
         int offset_rows = 0;
         for (int slot_id = 0; slot_id < k_slots; ++slot_id) {
-            mtp.reset_slot(slot_id, stream);
+            mtp->reset_slot(slot_id, stream);
             const int accepted = 1 + rows / k_slots + (slot_id < rows % k_slots ? 1 : 0);
             slots.push_back({.slot_id = slot_id,
                              .start_pos = 1,
@@ -646,7 +646,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
                              .accepted_tokens = accepted});
             offset_rows += accepted;
         }
-        mtp.observe_slots(slots, tokens, taps.get(), hc_dim, stream);
+        mtp->observe_slots(slots, tokens, taps.get(), hc_dim, stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     SEPPIA_TEST_CHECK(!has_note("mtp_batch_observe_fallback"));
@@ -851,17 +851,17 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     {
         draft::Settings ds{};
         ds.max_tokens = 2;
-        q4::MtpDrafter mtp_short(rt, ds, 256);
+        auto mtp_short = q4::make_mtp_drafter(rt, draft::Kind::mtp, ds, 256);
         const int h_dim = m.hc_count * m.hidden;
         DeviceArray<uint16_t> d_taps(std::vector<uint16_t>(128u * static_cast<std::size_t>(h_dim),
                                                            f32_to_bf16(0.05f)));
         for (int plen : {1, 2, 7, 16, 30, 48, 60, 64, 128}) {
             std::vector<int32_t> p(static_cast<std::size_t>(plen));
             for (int i = 0; i < plen; ++i) p[static_cast<std::size_t>(i)] = 10 + (i % 50);
-            mtp_short.reset(rt.stream());
-            mtp_short.note_prompt(p, d_taps.get(), 0, rt.stream());
+            mtp_short->reset(rt.stream());
+            mtp_short->note_prompt(p, d_taps.get(), 0, rt.stream());
             const auto prop =
-                mtp_short.propose(p.back(), plen, 0.0f, 42u, rt.stream());
+                mtp_short->propose(p.back(), plen, 0.0f, 42u, rt.stream());
             CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
             SEPPIA_TEST_CHECK(prop.tokens_dev != nullptr);
         }

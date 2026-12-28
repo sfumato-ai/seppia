@@ -2,7 +2,7 @@
 
 #include "mem/layout.h"
 #include "models/common/model.h"
-#include "models/common/vision/layout.h"
+#include "vision/layout.h"
 
 #include <filesystem>
 #include <memory>
@@ -34,11 +34,26 @@ constexpr bool embed_needs_host_stage(EmbedResidency residency) noexcept {
     return residency == EmbedResidency::pinned_host;
 }
 
+struct DraftFootprint {
+    std::size_t bytes = 0;
+    std::size_t headroom_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+    int tap_count = 0;
+};
+static_assert(std::is_trivially_copyable_v<DraftFootprint>);
+
+using DraftFootprintProbeFn = std::optional<DraftFootprint> (*)(
+    const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,
+    bool use_strips_shortlist, int vocab_override, int target_vocab, int ctx_tokens);
+
 struct FootprintProbeInput {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
-    std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> host_table_path;
     std::optional<std::filesystem::path> drafter_path;
+    std::optional<DraftFootprint> draft_footprint;
+    DraftFootprintProbeFn probe_draft_footprint = nullptr;
     std::vector<std::filesystem::path> extra_weights;
     std::vector<lora::File> loras;
     ModelConfig config{};
@@ -57,7 +72,7 @@ struct FootprintProbeInput {
 
 struct VisionSource {
     std::optional<std::filesystem::path> path;
-    vision_host::Layout layout{};
+    vision::Layout layout{};
 };
 
 using MakeRuntimeFn = std::unique_ptr<Model> (*)(const RuntimeConfig&, weights::edit::Plan);
@@ -75,11 +90,10 @@ struct Family {
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};
     draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
-    vision_host::Layout (*probe_vision)(const weights::checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
+    vision::Layout (*probe_vision)(const weights::checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
-static_assert(!std::is_polymorphic_v<Family>);
 
 std::span<const Family> families() noexcept;
 const Family* find_family(ArchFamily id) noexcept;

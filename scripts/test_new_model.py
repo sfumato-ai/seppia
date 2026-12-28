@@ -134,8 +134,8 @@ def assert_template_invariants(
     assert "void clear_caches() override" in internal_h
     assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
     assert "class Model final : public models::Model" in internal_h, f"{family}: must use flat Model final : public models::Model"
-    assert "model::StepGraphCache<" in internal_h, f"{family}: must use model::StepGraphCache"
-    assert "model::PagedKv kv;" in internal_h and "model::KvSlots slots{};" in internal_h, (
+    assert "models::StepGraphCache<" in internal_h, f"{family}: must use models::StepGraphCache"
+    assert "models::PagedKv kv;" in internal_h and "models::KvSlots slots{};" in internal_h, (
         f"{family}: must hold flat PagedKv + KvSlots"
     )
     assert "StepGraphKey" not in internal_h, f"{family}: must not define legacy StepGraphKey"
@@ -148,8 +148,8 @@ def assert_template_invariants(
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     assert "void Model::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
-    assert "model::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
-        f"{family}: warm_batch_graphs must use model::warm_runtime_graphs with seal_after_warm = true"
+    assert "models::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
+        f"{family}: warm_batch_graphs must use models::warm_runtime_graphs with seal_after_warm = true"
     )
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
@@ -159,24 +159,24 @@ def assert_template_invariants(
     assert f".id = models::ArchFamily::{family}" in syn_cpp
     assert not (root / "tests" / "cpu" / "models" / f"{family}.cpp").exists()
     if is_moe:
-        load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
-        assert "plan.has_spilled_experts" in load_host and "plan.spill_experts" not in load_host
+        assert not (fam_dir / "load_host.h").exists() and not (fam_dir / "load_host.cpp").exists()
+        assert "plan.has_spilled_experts" in load_cpp and "plan.spill_experts" not in load_cpp
         fwd_file = fam_dir / ("decode.cpp" if multi_phase else "forward.cpp")
         fwd_src = fwd_file.read_text(encoding="utf-8")
         assert "kernels::moe::decode_chunk_limit(" in fwd_src, f"{family}: MoE scaffold must use SSOT decode_chunk_limit"
         assert "k_max_decode_m" not in fwd_src
     if drafter == "mtp":
         mtp_h = (fam_dir / "mtp.h").read_text(encoding="utf-8")
-        assert "models/common/spec/mtp.h" in mtp_h and "spec::MtpOps" in mtp_h
+        assert "spec/mtp.h" in mtp_h and "spec::MtpBackend" in mtp_h
         assert not (fam_dir / "mtp" / "slots.cpp").exists()
         mtp_load = (fam_dir / "mtp" / "load.cpp").read_text(encoding="utf-8")
         assert "spec::mtp_kv_scratch_probe_tokens(" in mtp_load
         mtp_fwd = (fam_dir / "mtp" / "forward.cpp").read_text(encoding="utf-8")
-        assert "spec::MtpHost" in mtp_fwd and "spec::SuffixHybridDrafter<spec::MtpHost>" in mtp_fwd
+        assert "spec::MtpDrafter" in mtp_fwd and "spec::SuffixHybridDrafter" in mtp_fwd
     if drafter != "none":
         assert "spec::PendingCommits" in internal_h
         spec_cpp = (fam_dir / "spec.cpp").read_text(encoding="utf-8")
-        assert "spec::Verify::run(" in spec_cpp and "spec::Target" in spec_cpp
+        assert "spec::Verify::run(" in spec_cpp and "spec::VerifyModel" in spec_cpp
 
 
 def test_scaffold_combinations_and_linters() -> None:
@@ -215,8 +215,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/helios/prompt.cpp",
                 "src/models/helios/names.h",
                 "src/models/helios/names.cpp",
-                "src/models/helios/load_host.h",
-                "src/models/helios/load_host.cpp",
                 "src/models/helios/helios.h",
                 "src/models/helios/helios.cpp",
                 "src/models/helios/internal.h",
@@ -246,8 +244,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/orion/prompt.cpp",
                 "src/models/orion/names.h",
                 "src/models/orion/names.cpp",
-                "src/models/orion/load_host.h",
-                "src/models/orion/load_host.cpp",
                 "src/models/orion/orion.h",
                 "src/models/orion/orion.cpp",
                 "src/models/orion/internal.h",

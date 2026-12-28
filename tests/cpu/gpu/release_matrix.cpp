@@ -4,7 +4,7 @@
 #include "engine/plan.h"
 #include "pool_case.h"
 #include "models/common/batch.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "seppia/draft.h"
@@ -14,7 +14,7 @@
 #include "seppia/vram.h"
 #include "test_support.h"
 #ifdef SEPPIA_HAS_CUDA
-#include "models/common/dflash2.h"
+#include "spec/dflash2/dflash2.h"
 #endif
 
 #include <algorithm>
@@ -756,9 +756,10 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     in.profile.precision.kv = kv::Format::seal3;
     in.has_drafter = true;
     in.drafter_path = df.path();
+    in.probe_draft_footprint = &spec::dflash2::probe_draft_footprint;
     auto fp = models::probe_footprint(detected, in);
-    const auto cfg = dflash2::parse_config_json(k_qwen4_dflash2_json);
-    const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8,
+    const auto cfg = spec::dflash2::parse_config_json(k_qwen4_dflash2_json);
+    const auto base = spec::dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int8,
                                                            cfg.sliding_window, false);
     log.check(fp.drafter.storage.minimum_bytes > base && fp.default_kv_format == kv::Format::int8,
               k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
@@ -1157,9 +1158,9 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                             "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
                             "tap_mode": "block_readout", "target_layer_ids": [0,10,19,29,39]}
         })");
-        const dflash2::Config cfg = dflash2::load_config(df_tmp.path());
+        const spec::dflash2::Config cfg = spec::dflash2::load_config(df_tmp.path());
         const std::size_t df_i4_uva =
-            dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int4, 0, true);
+            spec::dflash2::estimate_dflash2_vram_bytes(cfg, weights::QuantFormat::int4, 0, true);
         log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
                   "estimate_dflash2_vram_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
                       " MiB out of [400, 440] MiB");
@@ -1184,7 +1185,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
 }
 
 void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
-    using namespace seppia::dflash2;
+    using namespace seppia::spec::dflash2;
 
     const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::QuantFormat::int4);
     const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::QuantFormat::int8);
@@ -1306,7 +1307,7 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                         log.check(true, "inv4_dflash2_draft_ws", {});
                     }
 
-                    if (dflash2::kernels::supports_compact_q4_head(unembed)) {
+                    if (spec::dflash2::kernels::supports_compact_q4_head(unembed)) {
                         const std::size_t ws_q4 = measure_draft_scratch_bytes(
                             cfg, fallback_fmt, unembed, cfg.vocab_size, false, 0, slot_count,
                             block_tokens, true, spec_ptr);

@@ -238,13 +238,13 @@ void load_fused_qkv_slot(const weights::checkpoint::Bundle& b, const ResolvedLin
 
 void load_f32_vec(const weights::checkpoint::Bundle& b, std::initializer_list<std::string_view> names,
                   std::size_t n, float fill_val, std::byte* dst) {
-    const weights::checkpoint::TensorInfo* ti = vision_host::find_first(b, names);
+    const weights::checkpoint::TensorInfo* ti = vision::find_first(b, names);
     auto* out = reinterpret_cast<float*>(dst);
     if (ti == nullptr) {
         std::fill_n(out, n, fill_val);
         return;
     }
-    const std::vector<float> vals = vision_host::read_f32(b, names, n, "muse_glimmer::vision");
+    const std::vector<float> vals = vision::read_f32(b, names, n, "muse_glimmer::vision");
     std::memcpy(out, vals.data(), n * sizeof(float));
 }
 
@@ -256,7 +256,7 @@ void load_patch_weight_still(const weights::checkpoint::Bundle& b, int hidden, i
     const std::size_t still_numel = static_cast<std::size_t>(hidden) * c_hw;
     auto* out = reinterpret_cast<__nv_bfloat16*>(dst);
 
-    const weights::checkpoint::TensorInfo* hf_ti = vision_host::find_first(
+    const weights::checkpoint::TensorInfo* hf_ti = vision::find_first(
         b, {"model.vision_tower.patch_embedder.patch_embedding.weight",
             "vision_tower.patch_embedder.patch_embedding.weight"});
     if (hf_ti != nullptr) {
@@ -280,10 +280,10 @@ void load_patch_weight_still(const weights::checkpoint::Bundle& b, int hidden, i
     }
 
     const std::vector<float> w0 =
-        vision_host::read_f32(b, {"v.patch_embd.weight"}, still_numel, "muse_glimmer::vision");
+        vision::read_f32(b, {"v.patch_embd.weight"}, still_numel, "muse_glimmer::vision");
     const weights::checkpoint::TensorInfo* w1_ti = b.find("v.patch_embd.weight.1");
     if (w1_ti != nullptr) {
-        const std::vector<float> w1 = vision_host::read_f32(b, {"v.patch_embd.weight.1"},
+        const std::vector<float> w1 = vision::read_f32(b, {"v.patch_embd.weight.1"},
                                                             still_numel, "muse_glimmer::vision");
         for (std::size_t i = 0; i < still_numel; ++i) {
             out[i] = __float2bfloat16_rn(w0[i] + w1[i]);
@@ -300,37 +300,41 @@ void load_patch_weight_still(const weights::checkpoint::Bundle& b, int hidden, i
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& cfg,
                              int llm_hidden, const gpu::Facts& facts, const gpu::Paths& paths,
                              Stream stream, bool allow_resident,
-                             std::optional<vision_host::Layout> grant)
+                             std::optional<vision::Layout> grant)
     : cfg_(cfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
     weights::checkpoint::Bundle bundle(path);
     interleaved_rope_ = (bundle.container() == weights::Container::gguf);
     auto plan = plan_vision_weights(bundle, cfg_, llm_hidden_);
     layout_ = std::move(plan.layout);
     const int d = cfg_.hidden;
-    const int pos_entries = vision_host::area(cfg_.pos_emb_size, cfg_.pos_emb_size);
-    vision_host::verify_layout(layout_.footprint(), grant);
-    std::byte* host = storage_.alloc_host(layout_.total_bytes, "muse_glimmer_vision_unpinned", true);
+    const int pos_entries = vision::area(cfg_.pos_emb_size, cfg_.pos_emb_size);
+    vision::verify_layout(layout_.footprint(), grant);
+    std::byte* host =
+        storage_.alloc_host(layout_.tower.total_bytes, "muse_glimmer_vision_unpinned", true);
 
-    load_patch_weight_still(bundle, d, cfg_.patch_size, host + layout_.prologue_off + layout_.patch_w.data_off);
+    load_patch_weight_still(bundle, d, cfg_.patch_size,
+                            host + layout_.tower.prologue_off + layout_.patch_w.data_off);
     {
-        const weights::checkpoint::TensorInfo& pos_ti = vision_host::require_first(
+        const weights::checkpoint::TensorInfo& pos_ti = vision::require_first(
             bundle,
             {"model.vision_tower.patch_embedder.position_embedding_table.weight",
              "vision_tower.patch_embedder.position_embedding_table.weight", "v.position_embd.weight"},
             "muse_glimmer::vision");
         pack_bf16_from_bundle(bundle, pos_ti.name,
                               static_cast<std::size_t>(pos_entries) * static_cast<std::size_t>(d),
-                              host + layout_.prologue_off + layout_.pos_table_off);
+                              host + layout_.tower.prologue_off + layout_.pos_table_off);
     }
     load_f32_vec(bundle,
                  {"model.vision_tower.ln_pre.weight", "vision_tower.ln_pre.weight",
                   "v.pre_ln.weight"},
-                 static_cast<std::size_t>(d), 1.0f, host + layout_.prologue_off + layout_.ln_pre_w_off);
+                 static_cast<std::size_t>(d), 1.0f,
+                 host + layout_.tower.prologue_off + layout_.ln_pre_w_off);
     load_f32_vec(bundle,
                  {"model.vision_tower.ln_pre.bias", "vision_tower.ln_pre.bias", "v.pre_ln.bias"},
-                 static_cast<std::size_t>(d), 0.0f, host + layout_.prologue_off + layout_.ln_pre_b_off);
+                 static_cast<std::size_t>(d), 0.0f,
+                 host + layout_.tower.prologue_off + layout_.ln_pre_b_off);
 
-    vision_host::run_parallel_load(
+    vision::run_parallel_load(
         cfg_.num_layers,
         [&](int l) {
             VisionLayerOffsets& ld = layout_.layers[static_cast<std::size_t>(l)];
@@ -359,7 +363,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
             load_linear_slot(bundle, lp.fc2, ld.fc2, lb);
         },
         [&] {
-            std::byte* eb = host + layout_.epilogue_off;
+            std::byte* eb = host + layout_.tower.epilogue_off;
             load_f32_vec(bundle,
                          {"model.vision_tower.ln_post.weight", "vision_tower.ln_post.weight",
                           "v.post_ln.weight"},
@@ -382,8 +386,8 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
 }
 
 void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host,
-                                const vision_host::EncodeGrid& p, Bf16* out_dev,
-                                const vision_host::StageBuffer& stage) {
+                                const vision::EncodeGrid& p, Bf16* out_dev,
+                                const vision::StageBuffer& stage) {
     auto outer = c.scope();
     const int n_patches = p.n_patches;
     const int grid_h = p.grid_h;
@@ -418,22 +422,23 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         auto patches = c.alloc<__nv_bfloat16>(n_patches, patch_in);
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
 
-        vision_host::LayerStreamer::Pin pro_lease;
-        const std::byte* pro_base = meas_base + layout_.prologue_off;
+        vision::LayerStreamer::Pin pro_lease;
+        const std::byte* pro_base = meas_base + layout_.tower.prologue_off;
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data, rgb_norm_host.data(),
                                        rgb_norm_host.size() * sizeof(float), cudaMemcpyHostToDevice,
                                        c.stream));
-            kernels_mg::vit_patchify_bf16(rgb_dev.data, patches.data, grid_h, grid_w,
+            kernels::vit_patchify_bf16(rgb_dev.data, patches.data, grid_h, grid_w,
                                           cfg_.patch_size, c.stream);
             pro_lease = streamer_.begin_prologue_and_layer0(
-                storage_, stage, layout_.prologue_off, layout_.prologue_bytes, layout_.layers_off, layout_.layer_stride_bytes,
-                cfg_.num_layers, c.stream);
+                storage_, stage, layout_.tower.prologue_off, layout_.tower.prologue_bytes,
+                layout_.tower.layers_off, layout_.tower.layer_stride_bytes, cfg_.num_layers,
+                c.stream);
             pro_base = pro_lease.data();
         }
         make_lin(layout_.patch_w, pro_base).forward(c, patches, proj_out);
         if (!c.is_measuring()) {
-            kernels_mg::vit_add_pos_emb_bilinear_bf16(
+            kernels::vit_add_pos_emb_bilinear_bf16(
                 proj_out.data, pro_base + layout_.pos_table_off, grid_h, grid_w, cfg_.pos_emb_size, d,
                 c.stream);
         }
@@ -445,11 +450,12 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const VisionLayerOffsets& ld = layout_.layers[static_cast<std::size_t>(l)];
-        vision_host::LayerStreamer::Pin layer_lease;
+        vision::LayerStreamer::Pin layer_lease;
         const std::byte* lb = meas_base + ld.layer_off;
         if (!c.is_measuring()) {
-            layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
-                                                  layout_.layer_stride_bytes, c.stream);
+            layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage,
+                                                  layout_.tower.layers_off,
+                                                  layout_.tower.layer_stride_bytes, c.stream);
             lb = layer_lease.data();
         }
 
@@ -471,10 +477,10 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                     __nv_bfloat16* const qp = qkv.data;
                     __nv_bfloat16* const kp = qkv.data + d;
                     __nv_bfloat16* const vp = qkv.data + 2 * d;
-                    kernels_mg::vit_rope_2d_axial_bf16(qp, kp, grid_h, grid_w, cfg_.heads,
+                    kernels::vit_rope_2d_axial_bf16(qp, kp, grid_h, grid_w, cfg_.heads,
                                                        cfg_.head_dim, cfg_.rope_theta,
                                                        interleaved_rope_, c.stream, 3 * d);
-                    kernels_mg::vit_attn_bf16_f32accum(qp, kp, vp, xn.data, grid_h, grid_w,
+                    kernels::vit_attn_bf16_f32accum(qp, kp, vp, xn.data, grid_h, grid_w,
                                                        cfg_.heads, cfg_.head_dim, win, c.stream,
                                                        3 * d);
                 }
@@ -487,10 +493,10 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                 make_lin(ld.wv, lb).forward(c, xn, v);
 
                 if (!c.is_measuring()) {
-                    kernels_mg::vit_rope_2d_axial_bf16(q.data, k.data, grid_h, grid_w, cfg_.heads,
+                    kernels::vit_rope_2d_axial_bf16(q.data, k.data, grid_h, grid_w, cfg_.heads,
                                                        cfg_.head_dim, cfg_.rope_theta,
                                                        interleaved_rope_, c.stream);
-                    kernels_mg::vit_attn_bf16_f32accum(q.data, k.data, v.data, xn.data, grid_h,
+                    kernels::vit_attn_bf16_f32accum(q.data, k.data, v.data, xn.data, grid_h,
                                                        grid_w, cfg_.heads, cfg_.head_dim, win,
                                                        c.stream);
                 }
@@ -518,7 +524,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                 ln2.forward(c, x_sub, xn_sub);
                 lin_fc1.forward(c, xn_sub, mid_sub);
                 if (!c.is_measuring()) {
-                    kernels::norm::gelu_exact(mid_sub.data, mid_sub.numel(), c.stream);
+                    seppia::kernels::norm::gelu_exact(mid_sub.data, mid_sub.numel(), c.stream);
                 }
                 lin_fc2.add_to(c, mid_sub, x_sub);
             }
@@ -527,11 +533,11 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
 
     {
         auto ep_sc = c.scope();
-        vision_host::LayerStreamer::Pin ep_lease;
-        const std::byte* eb = meas_base + layout_.epilogue_off;
+        vision::LayerStreamer::Pin ep_lease;
+        const std::byte* eb = meas_base + layout_.tower.epilogue_off;
         if (!c.is_measuring()) {
-            ep_lease = streamer_.acquire_epilogue(storage_, stage, layout_.epilogue_off, layout_.epilogue_bytes,
-                                                  c.stream);
+            ep_lease = streamer_.acquire_epilogue(storage_, stage, layout_.tower.epilogue_off,
+                                                  layout_.tower.epilogue_bytes, c.stream);
             eb = ep_lease.data();
         }
 
@@ -543,20 +549,20 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
 
         auto shuffled = c.alloc<__nv_bfloat16>(merged_tokens, merge_in);
         if (!c.is_measuring()) {
-            kernels_mg::vit_pixel_shuffle_2x2_bf16(xn.data, shuffled.data, grid_h, grid_w, d,
+            kernels::vit_pixel_shuffle_2x2_bf16(xn.data, shuffled.data, grid_h, grid_w, d,
                                                    c.stream);
         }
 
         auto a1 = c.alloc<__nv_bfloat16>(merged_tokens, adapter_d);
         make_lin(layout_.adapter_fc1, eb).forward(c, shuffled, a1);
         if (!c.is_measuring()) {
-            kernels::norm::gelu_exact(a1.data, a1.numel(), c.stream);
+            seppia::kernels::norm::gelu_exact(a1.data, a1.numel(), c.stream);
         }
 
         auto a2 = c.alloc<__nv_bfloat16>(merged_tokens, adapter_d);
         make_lin(layout_.adapter_fc2, eb).forward(c, a1, a2);
         if (!c.is_measuring()) {
-            kernels::norm::gelu_exact(a2.data, a2.numel(), c.stream);
+            seppia::kernels::norm::gelu_exact(a2.data, a2.numel(), c.stream);
         }
 
         nn::Tensor<Bf16> out_t{out_dev, merged_tokens, llm_hidden_};
@@ -565,32 +571,32 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     }
 }
 
-vision_host::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) {
-    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+vision::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) {
+    const auto grid = vision::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
                                                cfg_.merge_size, cfg_.patch_size);
     return measure_grid(grid);
 }
 
-vision_host::ImageMemory VisionEncoder::measure_grid(const vision_host::EncodeGrid& grid) {
-    const auto output = vision_host::embedding_bytes(grid.merged_tokens, llm_hidden_);
+vision::ImageMemory VisionEncoder::measure_grid(const vision::EncodeGrid& grid) {
+    const auto output = vision::embedding_bytes(grid.merged_tokens, llm_hidden_);
     nn::Ctx m = nn::Ctx::measure();
     run_forward(m, {}, grid, nullptr, {});
-    const auto stage = storage_.is_resident() ? 0u : layout_.stage().total_bytes;
-    return {output, 0, vision_host::growth(m.total_bytes(), scratch_buf_.bytes()),
-            vision_host::growth(stage, stage_buf_.bytes())};
+    const auto stage = storage_.is_resident() ? 0u : layout_.tower.stage().total_bytes;
+    return {output, 0, vision::growth(m.total_bytes(), scratch_buf_.bytes()),
+            vision::growth(stage, stage_buf_.bytes())};
 }
 
-EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px,
-                                         weights::Q8WorkspaceView q8_ws) {
+vision::EncodedImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px,
+                                           weights::Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(rgb != nullptr, "muse_glimmer::VisionEncoder::encode: null image");
-    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+    const auto grid = vision::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
                                                cfg_.merge_size, cfg_.patch_size);
     const auto memory = measure_grid(grid);
     const auto rgb_norm = resize_lanczos3_norm(rgb, height_px, width_px, grid.target_h, grid.target_w);
-    auto stage_buffer = vision_host::take_workspace(stage_buf_, memory.stage_growth_bytes);
-    auto scratch = vision_host::take_workspace(scratch_buf_, memory.scratch_growth_bytes);
-    const vision_host::StageBuffer stage{
-        static_cast<std::byte*>(stage_buffer.data()), layout_.stage().slot_stride_bytes,
+    auto stage_buffer = vision::take_workspace(stage_buf_, memory.stage_growth_bytes);
+    auto scratch = vision::take_workspace(scratch_buf_, memory.scratch_growth_bytes);
+    const vision::StageBuffer stage{
+        static_cast<std::byte*>(stage_buffer.data()), layout_.tower.stage().slot_stride_bytes,
         stage_buffer.bytes(),
     };
     cuda::DeviceBuffer out(memory.output_bytes);
@@ -599,7 +605,12 @@ EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     cuda::sync_setup(stream_);
     stage_buf_ = std::move(stage_buffer);
     scratch_buf_ = std::move(scratch);
-    return {std::move(out), grid.merged_h, grid.merged_w, grid.total_tokens};
+    return vision::EncodedImage{
+        .embeddings = std::move(out),
+        .merged_h = grid.merged_h,
+        .merged_w = grid.merged_w,
+        .total_tokens = grid.total_tokens,
+    };
 }
 
 }  // namespace seppia::models::muse_glimmer

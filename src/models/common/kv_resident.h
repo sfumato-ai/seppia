@@ -8,7 +8,7 @@
 #include "cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/kv_resident.h"
-#include "models/common/kv_mirror.h"
+#include "models/common/kv_slabs.h"
 #include "nn/ctx.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
@@ -17,13 +17,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <variant>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models {
 
 struct KvResidentConfig {
     int num_layers = 0;
@@ -78,12 +79,11 @@ struct KvResidentPrefillSlice {
 };
 static_assert(std::is_trivially_copyable_v<KvResidentPrefillSlice>);
 
-struct KvResidentStats {
-    bool is_active = false;
-    int resident_pages = 0;
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    double hit_pct = 0.0;
+struct KvSlabEntry {
+    std::variant<cuda::MappedHost, cuda::PinnedHost> storage;
+    std::byte* host_ptr = nullptr;
+    std::uint64_t device_addr = 0;
+    std::size_t bytes = 0;
 };
 
 class KvResident {
@@ -103,7 +103,7 @@ class KvResident {
 
     bool is_active() const noexcept { return active_; }
     bool uses_pinned_slabs() const noexcept;
-    int slab_count() const noexcept { return mirror_.slab_count(); }
+    [[maybe_unused]] int slab_count() const noexcept;
     int max_pages() const noexcept { return max_pages_; }
     int page_tokens() const noexcept { return page_tokens_; }
     int layer_sparse_block_tokens(int layer) const;
@@ -330,6 +330,8 @@ class KvResident {
                                                        int top_blocks, int max_pages, int row_align,
                                                        Stream compute_stream);
     void flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, int count, int first_hpid);
+    const KvResidentLayerLayout& layer_layout(int layer) const;
+    std::byte* host_plane_ptr(int layer, int hpid, KvPlaneKind kind) const;
 
     bool active_ = false;
     int device_ = -1;
@@ -341,8 +343,9 @@ class KvResident {
     std::size_t headroom_bytes_ = 0;
     int fail_slab_index_ = -1;
 
-    std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;
-    KvMirror mirror_{};
+    KvSlabLayout layout_{};
+    mutable std::mutex slabs_mu_;
+    std::vector<KvSlabEntry> slabs_;
 
     cuda::PinnedHost d_chunks_stage_;
     cuda::PinnedHost inv_stage_;
@@ -378,7 +381,7 @@ class KvResident {
     uint64_t last_overflows_ = 0;
 };
 
-}  // namespace seppia::model
+}  // namespace seppia::models
 
 namespace seppia::models::detail {
 
@@ -389,31 +392,34 @@ std::optional<cuda::PinnedHost> default_try_pin_silent(std::size_t bytes,
                                                        std::string* error_out);
 
 template <class PinFn = decltype(&default_try_pin_silent)>
-model::KvSlab alloc_wsl_kv_slab(std::size_t bytes, std::size_t headroom_bytes,
-                                    std::vector<KvSlabStorage>& slabs,
-                                    PinFn&& pin_fn = default_try_pin_silent) {
+KvSlabEntry alloc_wsl_kv_slab(std::size_t bytes, std::size_t headroom_bytes,
+                              PinFn&& pin_fn = default_try_pin_silent) {
     std::string pin_err;
     auto pinned = pin_fn(bytes, headroom_bytes, &pin_err);
     if (pinned.has_value() && pinned->is_pinned() && pinned->device_ptr() != nullptr) {
-        model::KvSlab out{
-            .host_ptr = pinned->data(),
-            .device_addr = reinterpret_cast<std::uint64_t>(pinned->device_ptr()),
-            .bytes = pinned->bytes(),
+        std::byte* const hptr = pinned->data();
+        const auto daddr = reinterpret_cast<std::uint64_t>(pinned->device_ptr());
+        const std::size_t sz = pinned->bytes();
+        return KvSlabEntry{
+            .storage = std::move(*pinned),
+            .host_ptr = hptr,
+            .device_addr = daddr,
+            .bytes = sz,
         };
-        slabs.emplace_back(std::move(*pinned));
-        return out;
     }
     pinned.reset();
     cuda::MappedHost host(bytes, headroom_bytes);
-    model::KvSlab out{
-        .host_ptr = static_cast<std::byte*>(host.data()),
-        .device_addr = reinterpret_cast<std::uint64_t>(host.device_ptr()),
-        .bytes = host.bytes(),
-    };
-    slabs.emplace_back(std::move(host));
+    std::byte* const hptr = static_cast<std::byte*>(host.data());
+    const auto daddr = reinterpret_cast<std::uint64_t>(host.device_ptr());
+    const std::size_t sz = host.bytes();
     perf::state().note("kv_resident_wsl_mapped_fallback",
                        "kv_resident: WSL2 try_pin unavailable; fell back to MappedHost");
-    return out;
+    return KvSlabEntry{
+        .storage = std::move(host),
+        .host_ptr = hptr,
+        .device_addr = daddr,
+        .bytes = sz,
+    };
 }
 
 }  // namespace seppia::models::detail

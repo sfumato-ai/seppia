@@ -2,10 +2,10 @@
 #include "weights/tile_layout.h"
 #include "core/os.h"
 #include "weights/io/safetensors.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "seppia/weights.h"
 #include "kernels/dense/dense.h"
-#include "models/common/expert_tier_host.h"
+#include "models/common/expert_tier_plan.h"
 #include "models/common/registry.h"
 #include "weights/layout.h"
 #include "models/deepseek/arch.h"
@@ -329,9 +329,9 @@ void test_vision_grid_spec() {
     const int h_px = n_h * k_vision_grid.tile_px;
     const int w_px = n_w * k_vision_grid.tile_px;
     SEPPIA_TEST_EQ(k_vision_grid.tokens(h_px, w_px), n_h * (n_w + 1) + 2);
-    SEPPIA_TEST_EQ(image::tokens(h_px, w_px, k_vision_grid), n_h * (n_w + 1) + 2);
+    SEPPIA_TEST_EQ(vision::tokens(h_px, w_px, k_vision_grid), n_h * (n_w + 1) + 2);
 
-    const auto [fit_h, fit_w] = image::fit(2000, 1000, k_vision_grid);
+    const auto [fit_h, fit_w] = vision::fit(2000, 1000, k_vision_grid);
     SEPPIA_TEST_CHECK(fit_h % k_vision_grid.tile_px == 0);
     SEPPIA_TEST_CHECK(fit_w % k_vision_grid.tile_px == 0);
     SEPPIA_TEST_CHECK(k_vision_grid.tokens(fit_h, fit_w) <= k_vision_grid.max_tokens);

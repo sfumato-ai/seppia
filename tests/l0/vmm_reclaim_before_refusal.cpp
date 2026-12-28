@@ -7,6 +7,7 @@
 #include "l0_harness.h"
 #include "models/common/elastic.h"
 #include "models/common/reclaim.h"
+#include "vision/encode.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>
@@ -33,11 +34,11 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
         cuda::Heap kv_heap;
         kv_heap.reserve(static_cast<std::size_t>(k_max_pages) * k_page_stride + 4 * k_mib);
         cuda::VmmReservoir reservoir(16 * k_mib);
-        const std::array<model::KvVmmPlane, 1> planes{{
+        const std::array<models::KvVmmPlane, 1> planes{{
             {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = k_page_stride},
         }};
 
-        const model::ElasticVmmContext init_ctx{
+        const models::ElasticVmmContext init_ctx{
             .kv_planes = planes,
             .reservoir = &reservoir,
             .stream = ctx.stream.get(),
@@ -47,7 +48,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
             .is_initial_map = true,
             .log_prefix = "reclaim_test",
         };
-        const model::ElasticVmmResult r0 = model::elastic_vmm_grow(init_ctx, 8);
+        const models::ElasticVmmOutcome r0 = models::elastic_vmm_grow(init_ctx, 8);
         SEPPIA_TEST_EQ(r0.mapped_pages, 8);
 
         auto& ledger = cuda::memory_ledger();
@@ -63,7 +64,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 ledger, std::vector<admission::Ledger::Ceiling>{
                             {{admission::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
             std::uint32_t remap_calls = 0;
-            const model::ElasticVmmContext grow_ctx{
+            const models::ElasticVmmContext grow_ctx{
                 .kv_planes = planes,
                 .reservoir = &reservoir,
                 .kv_generation = &remap_calls,
@@ -78,14 +79,14 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .invalidate_before_remap = true,
                 .log_prefix = "reclaim_test",
             };
-            const model::ElasticVmmResult partial =
-                model::elastic_vmm_grow(grow_ctx, k_max_pages);
+            const models::ElasticVmmOutcome partial =
+                models::elastic_vmm_grow(grow_ctx, k_max_pages);
             SEPPIA_TEST_CHECK(partial.mapped_pages >= 16);
             SEPPIA_TEST_CHECK(partial.mapped_pages < k_max_pages);
             SEPPIA_TEST_CHECK(partial.oom_clamped);
             SEPPIA_TEST_EQ(remap_calls, 1u);
 
-            const model::ElasticVmmContext shrink_ctx{
+            const models::ElasticVmmContext shrink_ctx{
                 .kv_planes = planes,
                 .reservoir = &reservoir,
                 .stream = ctx.stream.get(),
@@ -95,7 +96,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .release_to_driver = true,
                 .log_prefix = "reclaim_test",
             };
-            const model::ElasticVmmResult shrunk = model::elastic_vmm_shrink(shrink_ctx, 8);
+            const models::ElasticVmmOutcome shrunk = models::elastic_vmm_shrink(shrink_ctx, 8);
             SEPPIA_TEST_EQ(shrunk.mapped_pages, 8);
             SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
         }
@@ -134,7 +135,7 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
                     if (order) order->push_back(2);
                 }
             } loan{&unwind_order};
-            models::VisionScratchGuard<FakeEncoder> guard(&enc, ctx.stream.get());
+            vision::ScratchScope<FakeEncoder> guard(&enc, ctx.stream.get());
             throw std::runtime_error("injected encode throw");
         } catch (const std::runtime_error&) {
             caught = true;

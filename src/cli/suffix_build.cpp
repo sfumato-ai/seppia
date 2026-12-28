@@ -2,7 +2,7 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "core/os.h"
-#include "models/common/spec/suffix.h"
+#include "spec/suffix.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>
@@ -180,7 +180,7 @@ int suffix_build(int argc, char** argv) {
             corpus.add(t.snippet.text, t.snippet.tool, *t.tally);
         }
 
-        draft::SuffixIndex::build_corpus_file(flags.out_path, corpus.tokens());
+        spec::SuffixIndex::build_corpus_file(flags.out_path, corpus.tokens());
         const std::uintmax_t out_bytes = fs::file_size(flags.out_path);
         std::size_t snippets = 0;
         std::size_t redactions = 0;

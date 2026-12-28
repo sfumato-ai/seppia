@@ -90,7 +90,6 @@ PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 UNCHECKED_JSON_PARSE_ALLOWED_FILES = {"src/core/json.h"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/lora/stack_parse.cpp": 1,
-    "src/models/common/spec/make.cpp": 1,
 }
 STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {}
 
@@ -3265,11 +3264,11 @@ C1A_CACHE_PREPARE_RE = re.compile(
     r"\b(?:step_graphs_|batch_graphs_|draft_graphs_|batch_draft_graphs_|batch_commit_graphs_|cache)\s*\.\s*prepare\s*\("
 )
 C1A_PREPARE_ALLOWED_FILES: frozenset[str] = frozenset({
-    "src/models/common/graph_host.h",
+    "src/models/common/graph.h",
     "src/models/common/step_graph.h",
     "src/models/common/step_graph.cpp",
-    "src/models/common/dflash2/slots.cpp",
-    "src/models/common/spec/mtp_pool.h",
+    "src/spec/dflash2/slots.cpp",
+    "src/spec/mtp_pool.h",
 })
 
 
@@ -3416,11 +3415,11 @@ def find_c1b_spec_drafter_hazards(
     raw_lines: list[str],
 ) -> list[Finding]:
     """Enforce Wave C1-B speculative verify / MTP drafter invariants."""
-    if not rel.startswith("src/models/"):
+    if not rel.startswith(("src/models/", "src/spec/")):
         return []
     findings: list[Finding] = []
 
-    if rel != "src/models/common/spec/pending_commits.cpp":
+    if rel != "src/spec/pending_commits.cpp":
         for m in C1B_DEFERRED_UNPINNED_H2D_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if not is_allowed(raw_lines, ln - 1):

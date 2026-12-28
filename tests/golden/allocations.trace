@@ -286,6 +286,116 @@ trace release 0 2
 trace unmap 0 67108864 251658240
 trace release 0 1
 trace unreserve 0 67108864 515899392
+trace reserve 0 587202560 4194304 0 0 0
+trace create 0 101 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 101 0
+trace create 0 102 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 102 0
+trace access 0 587202560 4194304 1 1 0 3
+trace fill 0 587202560 0 4194304 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 102
+trace create 0 103 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 103 0
+trace access 0 589299712 2097152 1 1 0 3
+trace fill 0 589299712 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 103
+trace unmap 0 587202560 2097152
+trace release 0 101
+trace unreserve 0 587202560 4194304
+trace reserve 0 587202560 4194304 0 0 0
+trace create 0 104 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 104 0
+trace create 0 105 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 105 0
+trace access 0 587202560 4194304 1 1 0 3
+trace fill 0 587202560 0 4194304 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 105
+trace create 0 106 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 106 0
+trace access 0 589299712 2097152 1 1 0 3
+trace fill 0 589299712 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 106
+trace unmap 0 587202560 2097152
+trace release 0 104
+trace unreserve 0 587202560 4194304
+trace reserve 0 587202560 4194304 0 0 0
+trace create 0 107 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 107 0
+trace create 0 108 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 108 0
+trace access 0 587202560 4194304 1 1 0 3
+trace fill 0 587202560 0 4194304 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 108
+trace create 0 109 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 109 0
+trace access 0 589299712 2097152 1 1 0 3
+trace fill 0 589299712 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 109
+trace unmap 0 587202560 2097152
+trace release 0 107
+trace unreserve 0 587202560 4194304
+trace reserve 0 587202560 4194304 0 0 0
+trace create 0 110 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 110 0
+trace create 0 111 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 111 0
+trace access 0 587202560 4194304 1 1 0 3
+trace fill 0 587202560 0 4194304 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 111
+trace create 0 112 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 112 0
+trace access 0 589299712 2097152 1 1 0 3
+trace fill 0 589299712 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 112
+trace unmap 0 587202560 2097152
+trace release 0 110
+trace unreserve 0 587202560 4194304
+trace reserve 0 587202560 4194304 0 0 0
+trace create 0 113 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 113 0
+trace create 0 114 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 114 0
+trace access 0 587202560 4194304 1 1 0 3
+trace fill 0 587202560 0 4194304 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 114
+trace create 0 115 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 115 0
+trace access 0 589299712 2097152 1 1 0 3
+trace fill 0 589299712 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 589299712 2097152
+trace release 0 115
+trace unmap 0 587202560 2097152
+trace release 0 113
+trace unreserve 0 587202560 4194304
 trace reserve 0 629145600 10485760 0 0 0
 trace create 0 39 4194304 1 1 0 0
 trace map 0 629145600 4194304 0 39 0

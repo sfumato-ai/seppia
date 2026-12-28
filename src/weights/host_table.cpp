@@ -992,7 +992,7 @@ void HostTablePrefetchWorker::run_loop() noexcept {
         std::exception_ptr step_err;
         if (!skip_for_err) {
             try {
-                if (item.job.before_gather) item.job.before_gather();
+                if (stage_fn_ != nullptr) stage_fn_(item.job, false);
                 if (item.job.table != nullptr) {
                     if (!item.job.row_ids_u64.empty()) {
                         item.job.table->gather_rows_u64(item.job.row_ids_u64, item.job.host_dst);
@@ -1000,7 +1000,7 @@ void HostTablePrefetchWorker::run_loop() noexcept {
                         item.job.table->gather_rows_raw(item.job.row_ids, item.job.host_dst);
                     }
                 }
-                if (item.job.after_gather) item.job.after_gather();
+                if (stage_fn_ != nullptr) stage_fn_(item.job, true);
             } catch (...) {
                 step_err = std::current_exception();
             }

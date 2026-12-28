@@ -56,7 +56,7 @@ struct StepIn {
     std::array<int32_t, k_max_step_rows> pos{};
     std::array<int64_t, k_max_step_rows> pos64{};
     std::array<int32_t, k_max_step_rows> batch_slot_ids{};
-    std::array<kernels::SlotInput, k_max_step_rows> slots{};
+    std::array<seppia::kernels::SlotInput, k_max_step_rows> slots{};
 };
 static_assert(std::is_trivially_copyable_v<StepIn>);
 
@@ -108,12 +108,12 @@ struct KvSourceCache {
     void* compressed_kv_data() const noexcept { return compressed_kv_heap.base(); }
     void* indexer_k_data() const noexcept { return indexer_k_heap.base(); }
 
-    kernels::attn::mla::CompressState compress_state_for_slot(int phys_slot, int dim,
+    seppia::kernels::attn::mla::CompressState compress_state_for_slot(int phys_slot, int dim,
                                                               bool record_verify = false) noexcept {
         const auto su = static_cast<std::size_t>(phys_slot);
         const auto du = static_cast<std::size_t>(dim);
         const std::size_t hist_off = su * static_cast<std::size_t>(verify_hist_cap) * du;
-        return kernels::attn::mla::CompressState{
+        return seppia::kernels::attn::mla::CompressState{
             .state_kv = static_cast<float*>(state_kv.data()) + su * du,
             .state_score = static_cast<float*>(state_score.data()) + su * du,
             .state_valid = static_cast<int32_t*>(state_valid.data()) + su,
@@ -127,8 +127,8 @@ struct KvSourceCache {
         };
     }
 
-    kernels::attn::mla::CompressState compress_state_base(int dim) noexcept {
-        return kernels::attn::mla::CompressState{
+    seppia::kernels::attn::mla::CompressState compress_state_base(int dim) noexcept {
+        return seppia::kernels::attn::mla::CompressState{
             .state_kv = static_cast<float*>(state_kv.data()),
             .state_score = static_cast<float*>(state_score.data()),
             .state_valid = static_cast<int32_t*>(state_valid.data()),
@@ -151,7 +151,7 @@ struct DraftCheckpoint {
 struct RuntimeState {
     ModelConfig cfg{};
     Schedule schedule{};
-    kernels::attn::mla::LatentKvFormat kv_fmt = kernels::attn::mla::LatentKvFormat::fp8_fp4;
+    seppia::kernels::attn::mla::LatentKvFormat kv_fmt = seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4;
     int page_tokens = 16;
     int max_ctx = 0;
     int max_batch = k_step_batch_tokens;
@@ -169,7 +169,7 @@ struct RuntimeState {
     uint32_t kv_generation = 0;
 
     cuda::VmmReservoir kv_reservoir;
-    std::unique_ptr<model::KvResident> kv_resident;
+    std::unique_ptr<models::KvResident> kv_resident;
 
     std::vector<cuda::DeviceBuffer> window_rings;
     std::vector<KvSourceCache> kv_sources;
@@ -189,7 +189,7 @@ struct RuntimeState {
     cuda::Arena scratch;
     cuda::Arena prefill_io_arena;
     cuda::DeviceBuffer block_tables_dev;
-    model::StepIo<StepIn, StepOut> step_io;
+    models::StepIo<StepIn, StepOut> step_io;
     cuda::DeviceBuffer step_in_dev;
     cuda::DeviceBuffer step_out_dev;
     cuda::DeviceBuffer taps_dev;
@@ -209,10 +209,9 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    model::StepGraphCache<std::monostate, 128> graphs;
-    model::PrunedHead pruned_head;
+    models::PrunedHead pruned_head;
 
-    model::KvSlots slots;
+    models::KvSlots slots;
     std::vector<std::vector<int32_t>> slot_recent_tokens;
     Stream main_stream = nullptr;
     bool kv_fallback_noted = false;
@@ -263,7 +262,6 @@ struct RuntimeState {
     void reset_slot_family(int32_t slot_id, Stream stream);
     void reset_slot(int32_t slot_id, Stream stream);
     void reset(Stream stream);
-    void clear_graphs(Stream stream) noexcept { graphs.clear(stream); }
 };
 
 }  // namespace seppia::models::deepseek

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "seppia/weights.h"
-#include "models/common/expert_tier_host.h"
+#include "models/common/expert_tier_plan.h"
 #include "weights/layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/model_config.h"
@@ -132,7 +132,7 @@ inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& 
                              .gate_up = weights::GateUpLayout::split};
     const weights::MoeShape shape{.hidden = hidden, .inter = inter, .experts = experts,
                                   .top_k = cfg.top_k, .softcap_act = false};
-    const auto rows = kernels::moe::decode_chunk_limit(ex, shape);
+    const auto rows = seppia::kernels::moe::decode_chunk_limit(ex, shape);
     const auto slots = checked::narrow<int>(checked::mul(rows, cfg.top_k));
     if (slots >= experts) layout.resident_only = true;
     if (!layout.resident_only) layout.fetch_slots = slots;

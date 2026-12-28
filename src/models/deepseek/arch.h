@@ -2,6 +2,7 @@
 
 #include "seppia/engine.h"
 #include "seppia/model_config.h"
+#include "vision/image.h"
 
 #include <algorithm>
 #include <array>
@@ -90,7 +91,7 @@ inline constexpr int k_vit_inter = 2816;
 inline constexpr int k_vit_patch_size = 14;
 inline constexpr int k_vit_merge_size = 3;
 
-inline constexpr image::GridSpec k_vision_grid{
+inline constexpr vision::GridSpec k_vision_grid{
     .tile_px = k_vit_patch_size * k_vit_merge_size,
     .row_extra_tokens = 1,
     .image_extra_tokens = 2,

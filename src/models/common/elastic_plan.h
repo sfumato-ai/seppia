@@ -16,7 +16,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace seppia::model {
+namespace seppia::models {
 
 struct MoePlaneSpec {
     std::size_t mapped_bytes = 0;
@@ -43,7 +43,7 @@ struct KvPlaneSpec {
 };
 static_assert(std::is_trivially_copyable_v<KvPlaneSpec>);
 
-struct ElasticStepInput {
+struct ElasticRequest {
     int current_mapped_pages = 0;
     int init_mapped_pages = 1;
     int max_pages = 1;
@@ -73,7 +73,7 @@ struct ElasticStepPlan {
     gpu::Fit fit{};
 };
 
-struct ElasticApplyResult {
+struct ElasticOutcome {
     ElasticStepPlan plan{};
     bool applied = false;
     bool graphs_invalidated = false;
@@ -104,7 +104,17 @@ struct ElasticCmd {
     bool release_all_pool = false;
 };
 
-struct ElasticObservation {
+enum class ElasticPhase : uint8_t {
+    initial = 0,
+    after_partial_restore_reclaim,
+    after_reclaim_or_settle,
+    primary_vmm_committed,
+    kv_only_shrink_committed,
+    bisect_moe_restore,
+    finished,
+};
+
+struct ElasticState {
     gpu::Snapshot budget{};
     std::span<const cuda::VmmExtent> pool{};
     std::span<const KvPlaneSpec> kv_planes{};
@@ -112,51 +122,26 @@ struct ElasticObservation {
     bool vmm_commit_failed = false;
     admission::Resource failed_resource{};
     std::optional<std::size_t> failed_shortfall_bytes{};
+
+    ElasticOutcome outcome{};
+    ElasticPhase phase = ElasticPhase::initial;
+    bool tried_drop_unborrowed = false;
+    bool tried_before_remap = false;
+    bool tried_soft_reclaim = false;
+    bool tried_cache_reclaim = false;
+    bool tried_wddm_settle = false;
+    bool remap_prepared = false;
+    bool pools_trimmed = false;
+
+    int bisect_mapped_pages = 0;
+    int bisect_lo = 0;
+    int bisect_hi = 0;
+    int bisect_pending_mid = 0;
+    std::vector<int> bisect_committed_counts;
+    std::vector<int> bisect_pending_counts;
 };
 
-class ElasticStepper {
-  public:
-    explicit ElasticStepper(ElasticStepInput input);
-
-    ElasticCmd advance(const ElasticObservation& obs);
-    const ElasticApplyResult& outcome() const noexcept { return outcome_; }
-    ElasticApplyResult take_outcome() noexcept { return std::move(outcome_); }
-
-  private:
-    enum class Phase : uint8_t {
-        initial,
-        after_partial_restore_reclaim,
-        after_reclaim_or_settle,
-        primary_vmm_committed,
-        kv_only_shrink_committed,
-        bisect_moe_restore,
-        finished,
-    };
-
-    bool is_partial_full_restore(std::span<const KvPlaneSpec> kv_planes) const noexcept;
-    ElasticCmd finish_done(bool release_donated) noexcept;
-    ElasticCmd evaluate_plan(const ElasticObservation& obs);
-    ElasticCmd start_bisect_moe_restore(int mapped_pages_now, const ElasticObservation& obs);
-    ElasticCmd step_bisect_moe_restore(const ElasticObservation& obs);
-
-    ElasticStepInput input_{};
-    ElasticApplyResult outcome_{};
-    Phase phase_ = Phase::initial;
-    bool tried_drop_unborrowed_ = false;
-    bool tried_before_remap_ = false;
-    bool tried_soft_reclaim_ = false;
-    bool tried_cache_reclaim_ = false;
-    bool tried_wddm_settle_ = false;
-    bool remap_prepared_ = false;
-    bool pools_trimmed_ = false;
-
-    int bisect_mapped_pages_ = 0;
-    int bisect_lo_ = 0;
-    int bisect_hi_ = 0;
-    int bisect_pending_mid_ = 0;
-    std::vector<int> bisect_committed_counts_;
-    std::vector<int> bisect_pending_counts_;
-};
+ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state);
 
 struct ElasticFillCeilings {
     std::size_t floor_bytes = 0;
@@ -191,7 +176,7 @@ struct StartupElasticFillPlan {
     ElasticFillCeilings fill_ceilings{};
 };
 
-struct CacheFillResult {
+struct CacheFill {
     std::vector<int> requested_counts;
     std::vector<int> committed_counts;
     std::size_t requested_extra_slots = 0;
@@ -236,10 +221,9 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
                                          std::size_t target_lent_bytes);
 
 template <typename ObserveFn, typename ApplyFn, typename RollbackFn>
-CacheFillResult fill_cache(int device, std::span<const gpu::CacheLayer> layers,
-                                   std::span<const MoePlaneSpec> base_planes,
-                                   ObserveFn&& observe_snapshot, ApplyFn&& apply_prefix,
-                                   RollbackFn&& rollback_to_prefix) {
+CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
+                     std::span<const MoePlaneSpec> base_planes, ObserveFn&& observe_snapshot,
+                     ApplyFn&& apply_prefix, RollbackFn&& rollback_to_prefix) {
     constexpr int k_max_backoff_probes = 8;
     const gpu::CacheSchedule schedule(layers);
     const auto extra_of = [&](std::span<const int> counts) {
@@ -255,7 +239,7 @@ CacheFillResult fill_cache(int device, std::span<const gpu::CacheLayer> layers,
     const std::vector<int> requested =
         fit_cache_prefix(observe_snapshot(), device, layers, base_planes);
     const std::size_t requested_extra = extra_of(requested);
-    CacheFillResult out{
+    CacheFill out{
         .requested_counts = requested,
         .committed_counts = requested,
         .requested_extra_slots = requested_extra,
@@ -318,12 +302,12 @@ CacheFillResult fill_cache(int device, std::span<const gpu::CacheLayer> layers,
     return out;
 }
 
-ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
+ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
                                   std::span<const MoePlaneSpec> moe_planes);
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
-    const ElasticStepInput& base, int min_pages, int max_pages,
+    const ElasticRequest& base, int min_pages, int max_pages,
     std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes);
 
 struct MoeCacheSnapshot {
@@ -337,8 +321,8 @@ struct MoeCacheSnapshot {
 };
 static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
 
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& bank,
+SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
                                       const gpu::MemoryPlan& plan) noexcept;
 
-}  // namespace seppia::model
+}  // namespace seppia::models

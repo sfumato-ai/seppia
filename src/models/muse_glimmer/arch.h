@@ -105,11 +105,10 @@ struct StepInDev {
     int32_t active_slots = 1;
     const int32_t* dev_draft_tokens = nullptr;
     int32_t dev_draft_stride = 0;
-    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
+    const seppia::kernels::TreeSpec* dev_draft_slot_trees = nullptr;
     int8_t draft_src_idx[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
-static_assert(!std::is_polymorphic_v<StepInDev>);
 
 struct PrefillIoLayout {
     std::size_t tok_off = 0;
@@ -117,7 +116,6 @@ struct PrefillIoLayout {
     std::size_t total_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<PrefillIoLayout>);
-static_assert(!std::is_polymorphic_v<PrefillIoLayout>);
 
 inline PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
     const int rows = std::max(target, 64);
@@ -151,7 +149,7 @@ constexpr bool is_default_sliding_layer(int layer_idx,
 }
 
 constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return kernels::attn::gqa_supports_kv_format(fmt);
+    return seppia::kernels::attn::gqa_supports_kv_format(fmt);
 }
 
 constexpr kv::Format default_kv_format(bool has_fp8) noexcept {
@@ -400,14 +398,14 @@ inline std::size_t estimate_swa_stash_arena_bytes(const ArchParams& arch) noexce
             sizeof(uint16_t),
         k_align);
     const std::size_t desc_b = math::align_up(
-        static_cast<std::size_t>(num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
+        static_cast<std::size_t>(num_swa) * sizeof(kernels::SwaLayerRingArgs), k_align);
     return static_cast<std::size_t>(num_swa) * 2u * stash_plane_b + desc_b;
 }
 
 inline std::size_t estimate_slot_meta_fixed_bytes() noexcept {
     Bump mb;
     (void)weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
-    (void)weights::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
+    (void)weights::bump_offset(mb, seppia::kernels::k_max_batch_tree_slots * sizeof(seppia::kernels::TreeSpec));
     return mb.offset;
 }
 
@@ -416,7 +414,7 @@ inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcep
     const int hidden = std::max(1, arch.hidden);
     const int bitmask_words = math::ceil_div(v, 32);
     const int bitmask_stride_words = math::align_up(bitmask_words, 8);
-    const auto head_ws = kernels::head::workspace_bytes(k_max_step_rows);
+    const auto head_ws = seppia::kernels::head::workspace_bytes(k_max_step_rows);
     const std::size_t head_scratch_bytes = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
     const std::size_t head_counter_bytes = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
@@ -431,18 +429,18 @@ inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcep
                                      static_cast<std::size_t>(v) * sizeof(float));
     (void)weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
     (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                     kernels::head::pruned::k_max_top_k * sizeof(int32_t));
+                                     seppia::kernels::head::pruned::k_max_top_k * sizeof(int32_t));
     (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                     kernels::head::pruned::k_max_top_k * sizeof(float));
-    (void)weights::bump_offset(fb, sizeof(kernels::head::AcceptResult));
+                                     seppia::kernels::head::pruned::k_max_top_k * sizeof(float));
+    (void)weights::bump_offset(fb, sizeof(seppia::kernels::head::AcceptResult));
     (void)weights::bump_offset(fb, head_scratch_bytes);
     (void)weights::bump_offset(fb, head_counter_bytes);
     (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bitmask_stride_words) *
                                      sizeof(uint32_t));
-    (void)weights::bump_offset(fb, sizeof(kernels::TreeSpec));
-    (void)weights::bump_offset(fb, sizeof(kernels::TreeCommit));
-    (void)weights::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
+    (void)weights::bump_offset(fb, sizeof(seppia::kernels::TreeSpec));
+    (void)weights::bump_offset(fb, sizeof(seppia::kernels::TreeCommit));
+    (void)weights::bump_offset(fb, seppia::kernels::k_max_commit_tokens * sizeof(int32_t));
     return fb.offset;
 }
 

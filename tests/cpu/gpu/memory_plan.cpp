@@ -6,8 +6,8 @@
 #include "engine/plan.h"
 #include "pool_case.h"
 #include "gguf_writer.h"
-#include "models/common/dflash2_config.h"
-#include "models/common/expert_tier_host.h"
+#include "spec/dflash2/config.h"
+#include "models/common/expert_tier_plan.h"
 #include "models/common/footprint.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
@@ -1437,6 +1437,7 @@ void test_external_drafter_path_probing() {
     models::FootprintProbeInput in{};
     in.model_path = q4_gguf;
     in.drafter_path = dflash_dir;
+    in.probe_draft_footprint = &spec::dflash2::probe_draft_footprint;
     in.profile = gpu::pick(make_dev(0, 24, 22).facts, gpu::Preset::auto_pick, {}, det.config);
 
     in.has_drafter = true;
@@ -2484,10 +2485,10 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
                 }
             })";
         }
-        const dflash2::Config dcfg = dflash2::load_config(df_dir);
-        const std::size_t real_drafter_bytes = dflash2::estimate_dflash2_vram_bytes(
+        const spec::dflash2::Config dcfg = spec::dflash2::load_config(df_dir);
+        const std::size_t real_drafter_bytes = spec::dflash2::estimate_dflash2_vram_bytes(
             dcfg, weights::QuantFormat::int8, 0, false, 0);
-        const std::size_t real_int8_host_cb_bytes = dflash2::estimate_dflash2_vram_bytes(
+        const std::size_t real_int8_host_cb_bytes = spec::dflash2::estimate_dflash2_vram_bytes(
             dcfg, weights::QuantFormat::int8, 262144, true, 0);
         SEPPIA_TEST_CHECK(real_drafter_bytes > real_int8_host_cb_bytes);
 
@@ -2520,11 +2521,11 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
             const models::DetectedModel detected{.family = models::ArchFamily::qwen4,
                                                   .config = q4_cfg};
             PlanHardware hw{{card}, host64};
-            hw.measure_drafter = [](const dflash2::PlacementInput& in) {
-                const auto cfg = dflash2::load_config(in.drafter_path);
-                const auto bytes = dflash2::estimate_dflash2_vram_bytes(
+            hw.measure_drafter = [](const spec::dflash2::PlacementInput& in) {
+                const auto cfg = spec::dflash2::load_config(in.drafter_path);
+                const auto bytes = spec::dflash2::estimate_dflash2_vram_bytes(
                     cfg, in.format, in.max_ctx_tokens, true, in.full_ring_cap);
-                const auto pin = dflash2::plan_codebook_layout(
+                const auto pin = spec::dflash2::plan_codebook_layout(
                     cfg.vocab_size, cfg.selector_rank, in.format);
                 return std::vector<draft::Placement>{{.format = in.format,
                                                       .codebook_format = in.format,
@@ -2561,14 +2562,14 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         SEPPIA_TEST_EQ(free_above_floor, free_bytes - draft_reserve);
         for (const auto bytes : {free_above_floor - 1, free_above_floor, free_above_floor + 1}) {
             const auto codebooks = 300 * k_mib;
-            SEPPIA_TEST_EQ(dflash2::should_use_host_codebooks(std::nullopt, free_above_floor, 0,
+            SEPPIA_TEST_EQ(spec::dflash2::should_use_host_codebooks(std::nullopt, free_above_floor, 0,
                                                              bytes - codebooks, codebooks),
                            bytes > free_above_floor);
-            SEPPIA_TEST_EQ(dflash2::should_use_host_codebooks(std::nullopt, free_bytes,
+            SEPPIA_TEST_EQ(spec::dflash2::should_use_host_codebooks(std::nullopt, free_bytes,
                                                              draft_reserve, bytes - codebooks,
                                                              codebooks),
                            bytes > free_above_floor);
-            SEPPIA_TEST_EQ(dflash2::should_build_compact_q4(free_bytes, draft_reserve, bytes),
+            SEPPIA_TEST_EQ(spec::dflash2::should_build_compact_q4(free_bytes, draft_reserve, bytes),
                            bytes <= free_above_floor);
         }
     }
@@ -2578,21 +2579,21 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
         constexpr std::size_t k_ws = 17 * k_mib;
         constexpr std::size_t k_floor = 512 * k_mib;
         constexpr std::size_t k_headroom = 256 * k_mib;
-        SEPPIA_TEST_CHECK(model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(models::PrunedHead::fits_vram(
             k_floor + k_idx + k_ws, 0, false, k_floor, k_headroom, k_idx, k_ws));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(
             k_floor + k_idx + k_ws - 1, 0, false, k_floor, k_headroom, k_idx, k_ws));
-        SEPPIA_TEST_CHECK(model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(models::PrunedHead::fits_vram(
             k_headroom + k_idx + k_ws, 0, false, 0, k_headroom, k_idx, k_ws));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(
             k_headroom + k_idx + k_ws - 1, 0, false, 0, k_headroom, k_idx, k_ws));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(
             10 * k_gib, k_floor + k_idx + k_ws - 1, true, k_floor, k_headroom, k_idx, k_ws));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(10 * k_gib, 0, false, k_floor, k_headroom,
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(10 * k_gib, 0, false, k_floor, k_headroom,
                                                         0, k_ws));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(10 * k_gib, 0, false, k_floor, k_headroom,
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(10 * k_gib, 0, false, k_floor, k_headroom,
                                                         k_idx, 0));
-        SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(
+        SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(
             10 * k_gib, 0, false, k_floor, k_headroom, std::numeric_limits<std::size_t>::max(),
             k_ws));
     }
@@ -3378,16 +3379,16 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
             PromptImage{16, 128, 128, rgb},
         };
         const auto active =
-            models::filter_active_prompt_images(imgs, image::GridSpec{.tile_px = 32}, 10, 40);
+            vision::filter_active_prompt_images(imgs, image::GridSpec{.tile_px = 32}, 10, 40);
         SEPPIA_TEST_EQ(active.size(), std::size_t{1});
         SEPPIA_TEST_EQ(active[0].token_pos, 16);
 
         struct Encoder {
-            models::vision_host::ImageMemory measure_image(int h, int w) const {
+            vision::ImageMemory measure_image(int h, int w) const {
                 return {4096, static_cast<std::size_t>(h) * w * 16u};
             }
         } encoder;
-        SEPPIA_TEST_EQ(models::measure_vision_request(imgs, &encoder), 8192u + 128u * 128u * 16u);
+        SEPPIA_TEST_EQ(vision::measure_vision_request(imgs, &encoder), 8192u + 128u * 128u * 16u);
     }
 
     {

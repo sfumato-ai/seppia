@@ -268,10 +268,10 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
             SEPPIA_CHECK(sc_ti->bytes == expect_s,
                          "deepseek::load: nvfp4 scale size mismatch for " + sc_ti->name);
             loader.flush();
-            const std::size_t swz_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
+            const std::size_t swz_bytes = seppia::kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
             auto* swz =
                 static_cast<uint8_t*>(loader.heap().alloc(swz_bytes, weights::k_align_bytes));
-            kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(d.scales), rows,
+            seppia::kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(d.scales), rows,
                                                        cols, swz, loader.stream());
             d.swizzled_scales = swz;
         }
@@ -400,8 +400,8 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
 
     if (meta.w1_ti) {
         if (meta.w1_ti->storage == weights::Storage::nvfp4_ggml) {
-            const model::GgufNvfp4SeparateGateUpOut res =
-                model::upload_gguf_nvfp4_separate_gate_up_experts(
+            const models::GgufNvfp4SeparateGateUpOut res =
+                models::upload_gguf_nvfp4_separate_gate_up_experts(
                     b, *meta.w1_ti, *meta.w3_ti, experts, inter, hidden, loader.heap(), nullptr,
                     loader.uploader(), loader.stream());
             ex.w13 = res.w13;
@@ -441,13 +441,15 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     out->cfg = cfg.model;
     out->schedule = sched;
     const bool allow_nvfp4_lt =
-        facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
+        facts.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm();
 
     std::vector<std::filesystem::path> extras = cfg.extra_weights;
-    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
-    if (has_ple_override) extras.push_back(*cfg.ple_path);
+    const bool has_table_override =
+        cfg.host_table_path.has_value() && !cfg.host_table_path->empty();
+    if (has_table_override) extras.push_back(*cfg.host_table_path);
     out->backing_bundle = std::make_unique<weights::checkpoint::Bundle>(
-        cfg.model_path, extras, weights::checkpoint::BundleOptions{.allow_override = has_ple_override});
+        cfg.model_path, extras,
+        weights::checkpoint::BundleOptions{.allow_override = has_table_override});
     const weights::checkpoint::Bundle& bundle = *out->backing_bundle;
 
     const GlobalTensorMap gm = resolve_global_tensors(bundle);
@@ -595,16 +597,16 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             hcfg.layer_ordinal = engram_ord++;
             const EngramParams ep = EngramParams::from_bundle(hcfg, bundle, vocab_pieces);
             lw.has_engram =
-                lw.engram_host.load_from_shards(ep, bundle, tm.engram_table_shards, false);
+                load_engram_shards(lw.engram, ep, bundle, tm.engram_table_shards, false);
             if (lw.has_engram && cfg.ple_io != PleIoPreference::mmap) {
-                const std::size_t tbl_bytes = lw.engram_host.total_bytes();
+                const std::size_t tbl_bytes = lw.engram.table.total_bytes();
                 const std::optional<std::size_t> per_table_req =
                     cfg.ple_cache_bytes.has_value()
                         ? std::optional<std::size_t>(*cfg.ple_cache_bytes / n_engram)
                         : std::nullopt;
                 const std::size_t cache_bytes = weights::plan_host_table_cache_bytes(
                     tbl_bytes, per_table_req, "engram_cache_clamped", "deepseek_engram");
-                (void)lw.engram_host.enable_direct_io(cache_bytes);
+                (void)lw.engram.table.enable_direct_io(cache_bytes, "engram_cache_alloc_failed");
             }
             lw.engram_gpu.wkv =
                 load_dense(loader, tm.engram_wkv, (hc + 1) * d, out->cfg.ple_embed_dim, true,
@@ -708,7 +710,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                     ti, std::span<const int32_t>(init_ids.data(), static_cast<std::size_t>(r_cnt)));
             }
             if (lw.experts_in_graph_cache) {
-                kernels::moe::cache::seed(lw.moe_cache, stream);
+                seppia::kernels::moe::cache::seed(lw.moe_cache, stream);
             } else {
                 const int v_cnt = tier_descs[ti].fetch_scratch_slots + tier_descs[ti].lru_slots;
                 out->expert_tier->seed_lru_experts(

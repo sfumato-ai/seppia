@@ -2,7 +2,7 @@
 
 #include "core/os.h"
 #include "core/json.h"
-#include "image/image.h"
+#include "vision/image.h"
 #include "models/common/registry.h"
 
 #include <nlohmann/json.hpp>
@@ -457,7 +457,7 @@ serve::ModelSpec plan_preset_spec(const PresetModel& pm, const std::vector<std::
     for (std::string& a : args) argv.push_back(a.data());
     try {
         sap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        check_flags(sap, sf, image::k_max_tokens);
+        check_flags(sap, sf, vision::k_max_tokens);
         serve::ModelSpec spec;
         spec.id = pm.id;
         spec.engine_options = build_engine_options(sap, sf.engine);

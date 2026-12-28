@@ -4,8 +4,7 @@
 #include "cuda/dma.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/spec/suffix.h"
-#include "models/common/spec/suffix_drafter.h"
+#include "spec/suffix.h"
 #include "models/qwen4/internal.h"
 
 #include <algorithm>
@@ -230,11 +229,11 @@ void kernels_by_width(const GpuContext& gpu, kv::Format fmt, bool graph) {
     constexpr std::array<int, 8> buckets{7, 8, 16, 20, 24, 32, 48, 64};
     for (int live = 7; live <= 64; ++live) {
         const int bucket = *std::lower_bound(buckets.begin(), buckets.end(), live);
-        const model::StepKey key{
+        const models::StepKey key{
             .bucket_rows = static_cast<uint16_t>(q4::pick_solo_verify_rows(live)),
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::pruned_argmax),
-            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
+            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
             .flags = q4::k_step_flag_paged,
         };
         SEPPIA_TEST_EQ(key.bucket_rows, bucket);
@@ -270,7 +269,7 @@ void write_corpus(const std::filesystem::path& path) {
         corpus.insert(corpus.end(), tokens.begin(), tokens.end());
         corpus.push_back(-1);
     }
-    draft::SuffixIndex::build_corpus_file(path, corpus);
+    spec::SuffixIndex::build_corpus_file(path, corpus);
 }
 
 models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path& path,
@@ -369,7 +368,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
     SEPPIA_TEST_CHECK(rt.pruned_unembed_active());
     draft::Settings settings{};
     settings.suffix_corpus_path = corpus;
-    auto drafter = draft::make_suffix_drafter(settings, 1024, rt.stream(), k_vocab);
+    auto drafter = spec::make_suffix_drafter(settings, 1024, rt.stream(), k_vocab);
     DeviceArray<float> first(k_vocab);
     for (int width : {16, 32, 64, 7, 8}) {
         int count = 0;

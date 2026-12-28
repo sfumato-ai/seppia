@@ -130,7 +130,7 @@ std::size_t measure_moe(int rows, weights::QuantFormat fmt, const gpu::Facts& fa
     nn::Ctx mc = nn::Ctx::measure();
     const nn::Tensor<const __nv_bfloat16> x{nullptr, rows, 2048};
     const nn::Tensor<__nv_bfloat16> out{nullptr, rows, 2048};
-    moe.prefill(mc, x, nullptr, out);
+    moe.prefill(mc, nn::MoePrefillArgs{.x = x, .out = out});
     return mc.total_bytes();
 }
 

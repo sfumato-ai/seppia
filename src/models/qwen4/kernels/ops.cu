@@ -1,7 +1,7 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_dequant.cuh"
 #include "models/qwen4/kernels/ple_tree.h"
-#include "models/common/hybrid/kernels/device.cuh"
+#include "kernels/common/norm_rope.cuh"
 
 #include "cuda/check.h"
 #include "core/check.h"
@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::qwen4::kernels_q4 {
+namespace seppia::models::qwen4::kernels {
 namespace {
 
 constexpr int k_threads = 256;
@@ -38,12 +38,12 @@ using seppia::kernels::silu_f32;
 using seppia::kernels::sincos_cody_waite;
 using seppia::kernels::softplus_f32;
 using seppia::kernels::store_bf16x4;
-using seppia::models::hybrid_ops::detail::Bf16x8;
-using seppia::models::hybrid_ops::detail::emit_q8_1_lane4;
-using seppia::models::hybrid_ops::detail::emit_q8_1_warp32;
-using seppia::models::hybrid_ops::detail::is_aligned_16;
-using seppia::models::hybrid_ops::detail::rmsnorm_neox_rope_head;
-using seppia::models::hybrid_ops::detail::u4_to_bf16x8;
+using seppia::kernels::detail::Bf16x8;
+using seppia::kernels::detail::emit_q8_1_lane4;
+using seppia::kernels::detail::emit_q8_1_warp32;
+using seppia::kernels::detail::is_aligned_16;
+using seppia::kernels::detail::rmsnorm_neox_rope_head;
+using seppia::kernels::detail::u4_to_bf16x8;
 
 
 template <class VecT>
@@ -444,7 +444,7 @@ ple_dilated_conv_k4d3_tree_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                   const float* __restrict__ state_in,
                                   __nv_bfloat16* __restrict__ hc_state,
                                   __nv_bfloat16* __restrict__ conv_in_stash, int tokens,
-                                  int channels, const kernels::TreeSpec* __restrict__ tree_spec) {
+                                  int channels, const seppia::kernels::TreeSpec* __restrict__ tree_spec) {
     __shared__ int8_t s_par[k_qwen4_max_tree_nodes];
     __shared__ int8_t s_ple_anc[k_qwen4_max_tree_nodes][3];
 
@@ -506,7 +506,7 @@ __device__ __forceinline__ float select_slot9(int slot, float o0, float o1, floa
 __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_k4d3_commit_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
                                     float* __restrict__ state, int channels,
-                                    const kernels::TreeCommit* __restrict__ commit_dev,
+                                    const seppia::kernels::TreeCommit* __restrict__ commit_dev,
                                     int linear_count,
                                     const int32_t* __restrict__ linear_count_dev) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
@@ -746,7 +746,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
                                           const float* state_in, __nv_bfloat16* hc_state,
                                           __nv_bfloat16* conv_in_stash, int tokens, int channels,
                                           int conv_k, int dilation,
-                                          const kernels::TreeSpec* tree_spec, cudaStream_t stream) {
+                                          const seppia::kernels::TreeSpec* tree_spec, cudaStream_t stream) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4: ple_dilated_conv1d_silu_add_deferred requires conv_k=4, dilation=3");
@@ -767,7 +767,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 }
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
-                               const kernels::TreeCommit* commit_dev, int linear_count,
+                               const seppia::kernels::TreeCommit* commit_dev, int linear_count,
                                cudaStream_t stream, const int32_t* linear_count_dev) {
     if (channels <= 0 ||
         (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
@@ -1223,4 +1223,4 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
         head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_dev, tree_depth_dev));
 }
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}  // namespace seppia::models::qwen4::kernels

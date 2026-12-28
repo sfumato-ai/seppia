@@ -1,6 +1,6 @@
 #include "contract_runtime.h"
 
-#include "image/image.h"
+#include "vision/image.h"
 
 #include <algorithm>
 #include <chrono>
@@ -256,7 +256,7 @@ GenerateStats ContractEngine::generate(
     const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
     const std::function<void(int, int)>& on_prefill_progress) {
     int img_tokens = 0;
-    for (const PromptImage& img : prompt.images) img_tokens += image::tokens(img.height_px, img.width_px, config_.vision_grid);
+    for (const PromptImage& img : prompt.images) img_tokens += vision::tokens(img.height_px, img.width_px, config_.vision_grid);
     std::size_t call_idx = 0;
     {
         std::lock_guard lk(mu_);

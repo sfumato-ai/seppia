@@ -1,5 +1,5 @@
 #include "models/nemochonk/internal.h"
-#include "models/nemochonk/load_host.h"
+#include "models/nemochonk/names.h"
 #include "models/nemochonk/mtp.h"
 #include "models/nemochonk/state.h"
 
@@ -80,8 +80,8 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) const {
         const int probe_pos0 =
             kv::is_sealed(kv_.format) ? std::max(0, std::min(kv_.max_ctx, 16384) - p) : 0;
         for (bool sp : {false, true}) {
-            const model::StepKey key = make_step_key(
-                0, 1, k_head_prefill_last, static_cast<uint8_t>(model::StepKind::linear_decode),
+            const models::StepKey key = make_step_key(
+                0, 1, k_head_prefill_last, static_cast<uint8_t>(models::StepKind::linear_decode),
                 sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
             nn::Ctx m = nn::Ctx::measure();
             const_cast<Model*>(this)->emit_step_body(
@@ -131,11 +131,16 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
     VramLoan vis_loan;
-    std::vector<EncodedVisionImage> enc_imgs;
+    std::vector<PromptImage> active_imgs;
+    std::vector<vision::EncodedImage> enc_imgs;
     if (!req.images.empty()) {
+        active_imgs = vision::filter_active_prompt_images(req.images, vision_grid(), req.start_pos,
+                                                          req.start_pos + n_tok);
+    }
+    if (!active_imgs.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
-        const std::size_t vis_need = vision_encode_scratch_bytes(req.images);
+        const std::size_t vis_need = vision_encode_scratch_bytes(active_imgs);
         ReclaimTargets targets{};
         targets.stream = s;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
@@ -144,7 +149,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         targets.reservoir = &kv_.reservoir;
         targets.scratch_arenas = {&state_->prefill_scratch, &state_->prefill_io_arena,
                                   &state_->prefill_taps_arena, nullptr};
-        targets.moe_bank = &weights_->moe_cache;
+        targets.moe_cache = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
         targets.model = this;
@@ -153,12 +158,12 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         if (state_->prefill_io_arena.capacity_bytes() == 0) {
             release_prefill_scratch(*state_);
         }
-        VisionScratchGuard vis_guard(
+        vision::ScratchScope vis_guard(
             vision_.get(), s,
-            should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
-                                          vis_loan.did_reclaim()));
-        enc_imgs.reserve(req.images.size());
-        for (const PromptImage& img : req.images) {
+            models::should_release_vision_scratch(cfg_.vision_mode, vis_loan.is_armed(),
+                                                  vis_loan.did_reclaim()));
+        enc_imgs.reserve(active_imgs.size());
+        for (const PromptImage& img : active_imgs) {
             if (req.cancel.is_requested()) {
                 out.cancelled = true;
                 return out;
@@ -280,7 +285,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         scratch_targets.mode =
             cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
         scratch_targets.reservoir = &kv_.reservoir;
-        scratch_targets.moe_bank = &weights_->moe_cache;
+        scratch_targets.moe_cache = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
         scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
         scratch_targets.model = this;
@@ -292,7 +297,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         ensure_prefill_taps_cap(exec_chunk);
     }
 
-    if (!req.images.empty()) {
+    if (!active_imgs.empty()) {
         state_->host_special_ids_pinned[0] = weights_->arch.vision.image_break_id;
         state_->host_special_ids_pinned[1] = weights_->arch.vision.image_end_id;
         CUDA_CHECK(cudaMemcpyAsync(state_->vision_special_tok_dev, state_->host_special_ids_pinned,
@@ -340,16 +345,16 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                        cudaMemcpyHostToDevice, s));
             embed_tokens_to_bf16(ec, chunk_tok_dev, {}, cur, dst_emb);
         }
-        for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
-            const PromptImage& pi = req.images[ii];
-            const EncodedVisionImage& ev = enc_imgs[ii];
+        for (std::size_t ii = 0; ii < active_imgs.size(); ++ii) {
+            const PromptImage& pi = active_imgs[ii];
+            const vision::EncodedImage& ev = enc_imgs[ii];
             const int img_begin = pi.token_pos;
             const int img_end = pi.token_pos + ev.total_tokens;
             const int ov_begin = std::max(pos0, img_begin);
             const int ov_end = std::min(pos0 + cur, img_end);
             if (ov_begin < ov_end) {
-                kernels_nc::pixtral_scatter_image_tokens(
-                    dst_emb.data, ev.patch_embeddings.data(), state_->vision_break_emb_dev,
+                kernels::pixtral_scatter_image_tokens(
+                    dst_emb.data, ev.embeddings.data(), state_->vision_break_emb_dev,
                     state_->vision_end_emb_dev, ov_begin - pos0, ov_begin - img_begin,
                     ov_end - ov_begin, ev.merged_h, ev.merged_w, model_.hidden, s);
             }
@@ -469,7 +474,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                     float* st_ptr = pass_streams + static_cast<std::size_t>(chunk_offset) *
                                                        static_cast<std::size_t>(model_.hc_count) *
                                                        static_cast<std::size_t>(dim);
-                    kernels_nc::wide_res_init(emb_t.data, st_ptr, cur, dim, s);
+                    kernels::wide_res_init(emb_t.data, st_ptr, cur, dim, s);
                 }
 
                 for (int b = 0; b < n_blocks; ++b) {
@@ -522,7 +527,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                         pass_streams + static_cast<std::size_t>(chunk_offset) *
                                            static_cast<std::size_t>(model_.hc_count) *
                                            static_cast<std::size_t>(dim);
-                    kernels_nc::wide_res_read_norm(st_ptr, weights_->hc_head_read,
+                    kernels::wide_res_read_norm(st_ptr, weights_->hc_head_read,
                                                    weights_->output_norm, chunk_y_dev, cur, dim,
                                                    model_.rms_norm_eps, s);
                     if (is_last && req.wants_logits) {
@@ -596,9 +601,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                                   : uint8_t{0}) |
             (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
             (capture_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0});
-        const model::StepKey key =
+        const models::StepKey key =
             make_step_key(0, 1, (is_last && req.wants_logits) ? k_head_prefill_last : k_head_none,
-                          static_cast<uint8_t>(model::StepKind::linear_decode), flags);
+                          static_cast<uint8_t>(models::StepKind::linear_decode), flags);
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s, {},

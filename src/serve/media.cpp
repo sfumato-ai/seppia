@@ -60,7 +60,6 @@ std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.max_side_px)));
     h = math::splitmix64(h ^ static_cast<uint64_t>(k.max_pixels));
     h = math::splitmix64(h ^ static_cast<uint64_t>(k.max_decoded_bytes));
-    h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.tile_px)));
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.grid_tile_px)));
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.grid_row_extra_tokens)));
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.grid_image_extra_tokens)));
@@ -73,7 +72,7 @@ std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
 }
 
 ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8_t> payload,
-                                     const image::Limits& limits, uint64_t tenant_ns) noexcept {
+                                     const vision::Limits& limits, uint64_t tenant_ns) noexcept {
     return Key{
         .tenant_ns = tenant_ns,
         .kind = kind,
@@ -83,7 +82,6 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
         .max_side_px = limits.max_side_px,
         .max_pixels = limits.max_pixels,
         .max_decoded_bytes = limits.max_decoded_bytes,
-        .tile_px = limits.tile_px,
         .grid_tile_px = limits.grid.tile_px,
         .grid_row_extra_tokens = limits.grid.row_extra_tokens,
         .grid_image_extra_tokens = limits.grid.image_extra_tokens,
@@ -95,7 +93,7 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
     };
 }
 
-CachedImage ImageCache::wrap_decoded(image::Image img) {
+CachedImage ImageCache::wrap_decoded(vision::Image img) {
     CachedImage out{};
     out.width_px = img.width_px;
     out.height_px = img.height_px;
@@ -136,7 +134,7 @@ void ImageCache::evict_to_fit_locked(std::size_t incoming_bytes) noexcept {
 
 template <class DecodeFn>
 CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint8_t> payload,
-                                      const image::Limits& limits, uint64_t tenant_ns,
+                                      const vision::Limits& limits, uint64_t tenant_ns,
                                       DecodeFn&& decode_fn) {
     bool bypass = false;
     {
@@ -193,26 +191,26 @@ CachedImage ImageCache::get_or_decode(ImageSourceKind kind, std::span<const uint
     return decoded;
 }
 
-CachedImage ImageCache::decode_data_uri(std::string_view uri, const image::Limits& limits,
+CachedImage ImageCache::decode_data_uri(std::string_view uri, const vision::Limits& limits,
                                         uint64_t tenant_ns) {
     return get_or_decode(ImageSourceKind::data_uri, as_bytes(uri), limits, tenant_ns,
-                         [&] { return image::decode_data_uri(uri, limits); });
+                         [&] { return vision::decode_data_uri(uri, limits); });
 }
 
-CachedImage ImageCache::decode_base64(std::string_view b64, const image::Limits& limits,
+CachedImage ImageCache::decode_base64(std::string_view b64, const vision::Limits& limits,
                                       uint64_t tenant_ns) {
     return get_or_decode(ImageSourceKind::base64, as_bytes(b64), limits, tenant_ns, [&] {
-        const std::string raw = image::decode_base64(b64);
+        const std::string raw = vision::decode_base64(b64);
         const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()),
                                             raw.size());
-        return image::decode(view, limits);
+        return vision::decode(view, limits);
     });
 }
 
-CachedImage ImageCache::decode_bytes(std::span<const uint8_t> bytes, const image::Limits& limits,
+CachedImage ImageCache::decode_bytes(std::span<const uint8_t> bytes, const vision::Limits& limits,
                                      uint64_t tenant_ns) {
     return get_or_decode(ImageSourceKind::raw_bytes, bytes, limits, tenant_ns,
-                         [&] { return image::decode(bytes, limits); });
+                         [&] { return vision::decode(bytes, limits); });
 }
 
 void ImageCache::set_enabled(bool enabled) noexcept {

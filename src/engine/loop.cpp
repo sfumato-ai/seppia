@@ -416,7 +416,7 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
         if (!ops_.query_vram_bytes) return;
         const auto [free_vram, total_vram] = ops_.query_vram_bytes();
         if (total_vram == 0 || free_vram > total_vram) return;
-        const std::size_t need_free = models::vision_host::sum(cfg_.vram_floor_bytes, vis_need);
+        const std::size_t need_free = vision::sum(cfg_.vram_floor_bytes, vis_need);
         if (free_vram >= need_free) return;
         deficit = need_free - free_vram;
     }

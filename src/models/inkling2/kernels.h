@@ -11,14 +11,14 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace seppia::models::inkling2::dyn {
+namespace seppia::models::inkling2::kernels {
 
-void mix(const kernels::dense::Mix& args, int hidden, Stream stream);
+void mix(const seppia::kernels::dense::Mix& args, int hidden, Stream stream);
 
-void mix_pair(const kernels::dense::Mix& primary, const kernels::dense::Mix& msg, int hidden,
+void mix_pair(const seppia::kernels::dense::Mix& primary, const seppia::kernels::dense::Mix& msg, int hidden,
               Stream stream);
 
-void gate_inputs(const kernels::dense::GateRows& rows, int num_gates, int tokens, int hidden,
+void gate_inputs(const seppia::kernels::dense::GateRows& rows, int num_gates, int tokens, int hidden,
                  void* gin_bf16, Stream stream);
 
 void gate_apply(const float* h, const float* msg, const float* f, const float* g,
@@ -110,7 +110,7 @@ void attn_eval(const AttnEvalArgs& args, Stream stream);
 
 struct AttnPagedStepArgs {
     const float* proj = nullptr;
-    const kernels::SlotInput* slots_dev = nullptr;
+    const seppia::kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
     int max_rows = 0;
     const float* q_scale = nullptr;
@@ -151,13 +151,13 @@ struct AttnPagedStepArgs {
 
 void attn_decode_paged(const AttnPagedStepArgs& args, Stream stream);
 
-void commit_conv_kv_slots(int num_visits, int max_rows, const kernels::SlotInput* slots_dev,
+void commit_conv_kv_slots(int num_visits, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                           const int32_t* slot_accepted_dev, int bucket_slots,
                           const float* conv_k_stash_base, const float* conv_v_stash_base,
                           float* conv_k_state_base, float* conv_v_state_base,
                           int64_t conv_slot_stride_elems, int kv_dim, Stream stream);
 
-void commit_sliding_slots(int num_rings, int max_rows, const kernels::SlotInput* slots_dev,
+void commit_sliding_slots(int num_rings, int max_rows, const seppia::kernels::SlotInput* slots_dev,
                           const int32_t* slot_accepted_dev, int bucket_slots,
                           const void* kv_stash_base, void* k_ring_base, void* v_ring_base,
                           int64_t* kpos_base, int64_t ring_slot_stride_elems,
@@ -165,7 +165,7 @@ void commit_sliding_slots(int num_rings, int max_rows, const kernels::SlotInput*
                           Stream stream);
 
 void commit_full_kv_slots(kv::Format format, int full_visits, int max_rows,
-                          const kernels::SlotInput* slots_dev, const int32_t* slot_accepted_dev,
+                          const seppia::kernels::SlotInput* slots_dev, const int32_t* slot_accepted_dev,
                           int bucket_slots, const int32_t* block_tables, int max_pages_per_slot,
                           const void* kv_stash_base, void* const* k_cache, void* const* v_cache,
                           int64_t k_page_stride_bytes, int64_t v_page_stride_bytes,
@@ -174,12 +174,12 @@ void commit_full_kv_slots(kv::Format format, int full_visits, int max_rows,
                           void* const* v_win_base, int64_t win_slot_stride_elems,
                           const ArchParams& arch, Stream stream);
 
-void verify_save(const kernels::control::StatePtrs& state,
-                 const kernels::control::VerifyBackup& backup, const int64_t* pos_dev,
+void verify_save(const seppia::kernels::control::StatePtrs& state,
+                 const seppia::kernels::control::VerifyBackup& backup, const int64_t* pos_dev,
                  int pos_host, int m, const ArchParams& arch, Stream stream);
 
-void verify_rollback(const kernels::control::StatePtrs& state,
-                     const kernels::control::VerifyBackup& backup, const float* const hist[4],
+void verify_rollback(const seppia::kernels::control::StatePtrs& state,
+                     const seppia::kernels::control::VerifyBackup& backup, const float* const hist[4],
                      const int64_t* pos_dev, int pos_host, const int32_t* accepted_dev,
                      int commit_host, int m, const ArchParams& arch, Stream stream);
 
@@ -195,4 +195,4 @@ void compact_kv_rings(int64_t pos0, int m, const uint8_t* path, int path_len, ui
 void compact_conv(float* const conv[4], const float* const backup[4], const float* const hist[4],
                   int m, const uint8_t* path, int path_len, const ArchParams& arch, Stream stream);
 
-}  // namespace seppia::models::inkling2::dyn
+}  // namespace seppia::models::inkling2::kernels

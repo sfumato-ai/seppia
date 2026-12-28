@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace seppia::model {
+namespace seppia::models {
 
 namespace {
 
@@ -23,9 +23,9 @@ const void* byte_add_const(const void* base, std::size_t idx, std::size_t stride
     return static_cast<const std::byte*>(base) + idx * stride_bytes;
 }
 
-ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_target_pages,
-                                      bool is_grow, bool release_to_driver,
-                                      const ElasticKvArgs& args) {
+ElasticVmmOutcome run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_target_pages,
+                                       bool is_grow, bool release_to_driver,
+                                       const ElasticKvArgs& args) {
     const bool kv_res = kv.resident.is_active();
     const bool is_initial = is_grow && kv.mapped_pages == 0;
     const int prev_pages = kv.mapped_pages;
@@ -36,7 +36,7 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
     const ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv.reservoir,
-        .moe_bank = kv_res ? nullptr : args.moe_cache,
+        .moe_cache = kv_res ? nullptr : args.moe_cache,
         .spill_moe = kv_res ? nullptr : args.spill_moe,
         .model = args.model,
         .drafter = args.drafter,
@@ -57,7 +57,7 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
         .log_prefix = args.log_prefix,
     };
 
-    const ElasticVmmResult res =
+    const ElasticVmmOutcome res =
         is_grow ? elastic_vmm_grow(ctx, target_pages) : elastic_vmm_shrink(ctx, target_pages);
     if (kv_res && is_grow && res.mapped_pages > prev_pages) {
         try {
@@ -70,7 +70,7 @@ ElasticVmmResult run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_tar
             rb.kv_generation = nullptr;
             rb.invalidate_before_remap = false;
             (void)elastic_vmm_shrink(rb, std::max(1, prev_pages));
-            return ElasticVmmResult{
+            return ElasticVmmOutcome{
                 .mapped_pages = prev_pages,
                 .prev_moe_slots = res.prev_moe_slots,
                 .next_moe_slots = res.prev_moe_slots,
@@ -124,32 +124,32 @@ bool PagedKv::is_moe_degraded(const ElasticKvArgs& args) const noexcept {
     return args.moe_cache != nullptr && args.moe_cache->is_degraded();
 }
 
-ElasticVmmResult PagedKv::grow_pages(int target_pages, int min_target_pages,
-                                     const ElasticKvArgs& args) {
+ElasticVmmOutcome PagedKv::grow_pages(int target_pages, int min_target_pages,
+                                      const ElasticKvArgs& args) {
     if (num_layers <= 0) {
         const int clamped = std::clamp(target_pages, 0, max_pages);
         mapped_pages = std::max(mapped_pages, clamped);
         mapped_ctx = std::min(max_ctx, mapped_pages * page_tokens);
-        return ElasticVmmResult{.mapped_pages = mapped_pages};
+        return ElasticVmmOutcome{.mapped_pages = mapped_pages};
     }
     const int clamped = std::clamp(target_pages, std::max(1, init_mapped_pages), max_pages);
     if (clamped <= mapped_pages && !is_moe_degraded(args)) {
-        return ElasticVmmResult{.mapped_pages = mapped_pages};
+        return ElasticVmmOutcome{.mapped_pages = mapped_pages};
     }
     return run_paged_kv_elastic(*this, clamped, min_target_pages, true, false, args);
 }
 
-ElasticVmmResult PagedKv::shrink_pages(int target_pages, bool release_to_driver,
-                                       const ElasticKvArgs& args) {
+ElasticVmmOutcome PagedKv::shrink_pages(int target_pages, bool release_to_driver,
+                                        const ElasticKvArgs& args) {
     if (num_layers <= 0) {
         const int clamped = std::clamp(target_pages, init_mapped_pages, max_pages);
         mapped_pages = std::min(mapped_pages, clamped);
         mapped_ctx = std::min(max_ctx, mapped_pages * page_tokens);
-        return ElasticVmmResult{.mapped_pages = mapped_pages};
+        return ElasticVmmOutcome{.mapped_pages = mapped_pages};
     }
     const int clamped = std::clamp(target_pages, std::max(1, init_mapped_pages), max_pages);
     if (clamped >= mapped_pages && !is_moe_degraded(args)) {
-        return ElasticVmmResult{.mapped_pages = mapped_pages};
+        return ElasticVmmOutcome{.mapped_pages = mapped_pages};
     }
     return run_paged_kv_elastic(*this, clamped, 0, false, release_to_driver, args);
 }
@@ -300,8 +300,8 @@ void PagedKv::copy_seal_slot(int dst_phys_slot, int src_phys_slot, Stream stream
     }
 }
 
-models::KvMemoryStats PagedKv::kv_memory_stats(std::size_t extra_committed_bytes,
-                                               std::size_t extra_reserved_bytes) const noexcept {
+KvMemoryStats PagedKv::kv_memory_stats(std::size_t extra_committed_bytes,
+                                       std::size_t extra_reserved_bytes) const noexcept {
     std::size_t committed = extra_committed_bytes;
     std::size_t reserved = extra_reserved_bytes;
     auto accumulate = [&](const std::vector<cuda::Heap>& heaps) {
@@ -314,7 +314,7 @@ models::KvMemoryStats PagedKv::kv_memory_stats(std::size_t extra_committed_bytes
     accumulate(v_heaps);
     accumulate(aux_heaps);
     accumulate(index_heaps);
-    return models::KvMemoryStats{committed, reserved};
+    return KvMemoryStats{committed, reserved};
 }
 
 void PagedKv::invalidate_kv_pages(std::span<const std::int32_t> page_ids, Stream stream) {
@@ -337,16 +337,8 @@ void PagedKv::unpack_host_kv_pages(std::span<const std::int32_t> page_ids, std::
     }
 }
 
-models::KvResidentRuntimeStats PagedKv::kv_resident_stats() const noexcept {
-    if (!resident.is_active()) return {};
-    const KvResidentStats st = resident.cached_stats();
-    return models::KvResidentRuntimeStats{
-        .is_active = st.is_active,
-        .resident_pages = st.resident_pages,
-        .hits = st.hits,
-        .misses = st.misses,
-        .hit_pct = st.hit_pct,
-    };
+KvResidentStats PagedKv::kv_resident_stats() const noexcept {
+    return resident.is_active() ? resident.cached_stats() : KvResidentStats{};
 }
 
 KvSlots::~KvSlots() noexcept { drain_uploads(); }
@@ -487,8 +479,8 @@ void KvSlots::copy_slot_meta(int dst_slot, int src_slot) noexcept {
     }
 }
 
-int KvSlots::resolve_phys_slot(models::SlotRef ref) const {
-    if (ref.kind == models::SlotKind::checkpoint) {
+int KvSlots::resolve_phys_slot(SlotRef ref) const {
+    if (ref.kind == SlotKind::checkpoint) {
         SEPPIA_CHECK(ref.id >= 0 && ref.id < checkpoint_slots,
                      "KvSlots::resolve_phys_slot: checkpoint slot out of range");
         return max_slots + ref.id;
@@ -503,46 +495,44 @@ bool wake_heap_from_ram(cuda::Heap& weight_heap, Stream stream) {
     return weight_heap.restore_from_host(stream);
 }
 
-models::SlotSampleResult sample_slot_logits(models::Sampler& sampler, std::int32_t slot_id,
-                                            int max_slots, const float* batch_logits_dev,
-                                            int batch_logits_rows,
-                                            const float* fallback_logits_dev, int vocab_size,
-                                            const models::SlotSampling& sampling,
-                                            const std::uint32_t* bitmask_host,
-                                            int bitmask_stride_words, Stream stream) {
+SlotSampleResult sample_slot_logits(Sampler& sampler, std::int32_t slot_id, int max_slots,
+                                    const float* batch_logits_dev, int batch_logits_rows,
+                                    const float* fallback_logits_dev, int vocab_size,
+                                    const SlotSampling& sampling,
+                                    const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                    Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "model::sample_slot_logits: slot_id out of range");
+                 "models::sample_slot_logits: slot_id out of range");
     const float* const logits_ptr =
         (batch_logits_dev != nullptr && slot_id < batch_logits_rows)
             ? (batch_logits_dev +
                static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(vocab_size))
             : fallback_logits_dev;
-    SEPPIA_CHECK(logits_ptr != nullptr, "model::sample_slot_logits: null logits pointer");
+    SEPPIA_CHECK(logits_ptr != nullptr, "models::sample_slot_logits: null logits pointer");
     return sampler.sample_single_logits(slot_id, logits_ptr, vocab_size, sampling, bitmask_host,
                                         bitmask_stride_words, stream);
 }
 
-models::SlotSampleResult sample_logits_row(models::Sampler& sampler, std::int32_t slot_id,
-                                           int max_slots, const float* logits_dev,
-                                           const float* fallback_logits_dev,
-                                           std::int64_t logits_stride_elems, int vocab_size,
-                                           int row_idx, const models::SlotSampling& sampling,
-                                           const std::uint32_t* bitmask_host,
-                                           int bitmask_stride_words, Stream stream) {
+SlotSampleResult sample_logits_row(Sampler& sampler, std::int32_t slot_id, int max_slots,
+                                   const float* logits_dev, const float* fallback_logits_dev,
+                                   std::int64_t logits_stride_elems, int vocab_size, int row_idx,
+                                   const SlotSampling& sampling,
+                                   const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                   Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "model::sample_logits_row: slot_id out of range");
+                 "models::sample_logits_row: slot_id out of range");
     const float* const base = logits_dev != nullptr ? logits_dev : fallback_logits_dev;
     const std::int64_t stride =
         logits_stride_elems > 0 ? logits_stride_elems : static_cast<std::int64_t>(vocab_size);
     SEPPIA_CHECK(base != nullptr && row_idx >= 0 && stride > 0,
-                 "model::sample_logits_row: invalid logits");
+                 "models::sample_logits_row: invalid logits");
     const float* const logits_ptr =
         base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
     return sampler.sample_single_logits(slot_id, logits_ptr, static_cast<int>(stride), sampling,
                                         bitmask_host, bitmask_stride_words, stream);
 }
 
-void set_slot_modifiers(models::Sampler& sampler, std::int32_t slot_id, const Sampling& sampling,
+void set_slot_modifiers(Sampler& sampler, std::int32_t slot_id, const Sampling& sampling,
                         std::span<const std::int32_t> history_tokens, Stream stream) {
     if (!sampler.is_initialized()) return;
     sampler.set_slot_modifiers(slot_id, sampling, history_tokens, stream);
@@ -553,10 +543,10 @@ void copy_logits_to_host(const float* logits_dev, std::span<float> out_host, int
     if (out_host.empty()) return;
     SEPPIA_CHECK(logits_dev != nullptr &&
                      out_host.size() >= static_cast<std::size_t>(std::max(0, min_vocab_size)),
-                 "model::copy_logits_to_host: invalid logits buffer");
+                 "models::copy_logits_to_host: invalid logits buffer");
     CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev, out_host.size() * sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
     cuda::sync_download(stream);
 }
 
-}  // namespace seppia::model
+}  // namespace seppia::models

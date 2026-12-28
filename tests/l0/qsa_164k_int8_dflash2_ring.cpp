@@ -6,9 +6,10 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/dflash2.h"
-#include "models/common/dflash2/kernels.h"
-#include "models/common/hybrid.h"
+#include "spec/dflash2/dflash2.h"
+#include "spec/dflash2/kernels.h"
+#include "kernels/attn/qsa_prep.h"
+#include "kernels/control/spec.h"
 #include "models/qwen4/internal.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -38,8 +39,9 @@ namespace {
 using namespace seppia;
 using namespace seppia::test::l0;
 namespace attn = seppia::kernels::attn;
-namespace df2 = seppia::dflash2;
-namespace hybrid = seppia::models::hybrid_ops;
+namespace df2 = seppia::spec::dflash2;
+namespace kattn = seppia::kernels::attn;
+namespace kctrl = seppia::kernels::control;
 namespace q4 = seppia::models::qwen4;
 
 constexpr int k_qsa_r = attn::k_qsa_compress_ratio;
@@ -470,7 +472,7 @@ void test_qsa_164k_paged_kv_formats_direct_store_and_decode(const GpuContext& gp
         DeviceArray<uint8_t> d_vc_dir(d_vc.download());
         DeviceArray<uint8_t> d_ac_dir(d_ac.download());
 
-        hybrid::qsa_qkv_prep_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k_in),
+        kattn::qsa_qkv_prep_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k_in),
                                   k_kv_heads * k_hd, bf16_c(d_v_in), k_kv_heads * k_hd, d_qw.get(),
                                   d_kw.get(), bf16_m(d_q_ref), bf16_m(d_k_ref), bf16_m(d_v_ref),
                                   k_tree_m, k_q_heads, k_kv_heads, k_hd, k_rot, k_eps, k_theta, 0,
@@ -492,7 +494,7 @@ void test_qsa_164k_paged_kv_formats_direct_store_and_decode(const GpuContext& gp
         pk_tail.shape = shape;
         attn::gqa_pack_kv_paged(pk_tail, gpu.stream.get());
 
-        hybrid::QsaDirectKvStore dir_store{};
+        kattn::QsaDirectKvStore dir_store{};
         dir_store.k_cache = d_kc_dir.get();
         dir_store.v_cache = d_vc_dir.get();
         dir_store.aux_cache = a_pb > 0 ? d_ac_dir.get() : nullptr;
@@ -503,7 +505,7 @@ void test_qsa_164k_paged_kv_formats_direct_store_and_decode(const GpuContext& gp
         dir_store.k_page_stride_bytes = static_cast<int64_t>(k_pb);
         dir_store.v_page_stride_bytes = static_cast<int64_t>(v_pb);
         dir_store.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-        hybrid::qsa_qkv_prep_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k_in),
+        kattn::qsa_qkv_prep_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k_in),
                                   k_kv_heads * k_hd, bf16_c(d_v_in), k_kv_heads * k_hd, d_qw.get(),
                                   d_kw.get(), bf16_m(d_q_dir), nullptr, nullptr, k_tree_m,
                                   k_q_heads, k_kv_heads, k_hd, k_rot, k_eps, k_theta, 0,
@@ -715,7 +717,7 @@ void test_qsa_164k_ragged_batch_slots_and_tree_compact(const GpuContext& gpu) {
     DeviceArray<float> d_qw(h_qw), d_kw(h_kw);
     DeviceArray<uint16_t> d_q(static_cast<std::size_t>(k_ragged_rows) * k_q_heads * k_hd);
 
-    hybrid::QsaDirectKvStore dir{};
+    kattn::QsaDirectKvStore dir{};
     dir.k_cache = d_kc.get();
     dir.v_cache = d_vc.get();
     dir.aux_cache = d_ac.get();
@@ -725,7 +727,7 @@ void test_qsa_164k_ragged_batch_slots_and_tree_compact(const GpuContext& gpu) {
     dir.k_page_stride_bytes = static_cast<int64_t>(k_pb);
     dir.v_page_stride_bytes = static_cast<int64_t>(v_pb);
     dir.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
-    hybrid::qsa_qkv_prep_slots_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k),
+    kattn::qsa_qkv_prep_slots_bf16(bf16_c(d_qg), k_q_heads * 2 * k_hd, bf16_c(d_k),
                                     k_kv_heads * k_hd, bf16_c(d_v), k_kv_heads * k_hd, d_qw.get(),
                                     d_kw.get(), bf16_m(d_q), nullptr, nullptr, d_ragged_slots.get(),
                                     k_slots, k_ragged_rows, k_q_heads, k_kv_heads, k_hd, k_rot,
@@ -900,8 +902,8 @@ void test_qsa_164k_ragged_batch_slots_and_tree_compact(const GpuContext& gpu) {
     tc.path[4] = 7;
     DeviceArray<kernels::TreeCommit> d_tc(std::vector<kernels::TreeCommit>{tc});
     DeviceArray<uint16_t*> d_ptrs(std::vector<uint16_t*>{d_c0.get(), d_c1.get()});
-    hybrid::compact_rows_u16(d_c0.get(), k_cmp_cols, d_tc.get(), gpu.stream.get());
-    hybrid::compact_batch_rows_u16(d_ptrs.get(), 2, k_cmp_cols, d_tc.get(), gpu.stream.get());
+    kctrl::compact_rows_u16(d_c0.get(), k_cmp_cols, d_tc.get(), gpu.stream.get());
+    kctrl::compact_batch_rows_u16(d_ptrs.get(), 2, k_cmp_cols, d_tc.get(), gpu.stream.get());
     gpu.sync();
 
     const auto c1_h = d_c1.download();
@@ -1471,18 +1473,18 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     });
 
     for (const uint16_t rows : {uint16_t{16}, uint16_t{32}, uint16_t{48}}) {
-        const model::StepKey b_dense{
+        const models::StepKey b_dense{
             .bucket_rows = rows,
             .bucket_slots = 2,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(model::StepKind::batch_verify),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(models::StepKind::batch_verify),
             .flags = q4::k_step_flag_paged,
         };
-        const model::StepKey b_sparse{
+        const models::StepKey b_sparse{
             .bucket_rows = rows,
             .bucket_slots = 2,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(model::StepKind::batch_verify),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(models::StepKind::batch_verify),
             .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
         };
         const std::size_t sz_bd = rt.measure_step_scratch_bytes(b_dense);
@@ -1490,18 +1492,18 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
         SEPPIA_TEST_CHECK(sz_bd > 0);
         SEPPIA_TEST_EQ(sz_bd, sz_bs);
 
-        const model::StepKey w_dense{
+        const models::StepKey w_dense{
             .bucket_rows = rows,
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
             .flags = q4::k_step_flag_paged,
         };
-        const model::StepKey w_sparse{
+        const models::StepKey w_sparse{
             .bucket_rows = rows,
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
             .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
         };
         const std::size_t sz_wd = rt.measure_step_scratch_bytes(w_dense);

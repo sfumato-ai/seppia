@@ -16,7 +16,7 @@
 #include "weights/qcache.h"
 #include "weights/layout.h"
 #include "models/inkling2/internal.h"
-#include "models/inkling2/load_host.h"
+#include "models/inkling2/names.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/probe.h"
 
@@ -42,11 +42,7 @@ constexpr int k_unembed_slice_rows = 16384;
 constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
 constexpr double k_gib_bytes = 1024.0 * 1024.0 * 1024.0;
 
-using seppia::model::GptqNames;
-using seppia::model::TensorRole;
-using seppia::model::canonical_name;
 using seppia::weights::dequant_row_f32;
-using seppia::model::gptq_names;
 using seppia::weights::is_float_storage;
 
 struct QuantizedRecord {
@@ -115,9 +111,9 @@ void quantize_rows(const weights::Dense& dst, int row_begin, const void* src_bf1
                   static_cast<std::size_t>(row_begin) * static_cast<std::size_t>(dst.cols);
     auto* s_dst = static_cast<float*>(const_cast<void*>(dst.scales)) + row_begin;
     if (dst.format == weights::QuantFormat::int8) {
-        kernels::dense::quantize_int8_rows(src_bf16, count, dst.cols, q_dst, s_dst, stream);
+        seppia::kernels::dense::quantize_int8_rows(src_bf16, count, dst.cols, q_dst, s_dst, stream);
     } else {
-        kernels::dense::quantize_fp8_rows(src_bf16, count, dst.cols, q_dst, s_dst, stream);
+        seppia::kernels::dense::quantize_fp8_rows(src_bf16, count, dst.cols, q_dst, s_dst, stream);
     }
 }
 
@@ -212,7 +208,7 @@ void dequant_quant_rows_to_bf16(LoadContext& ctx, const weights::checkpoint::Ten
                                 int first_row, int rows, int cols,
                                 const lora::FoldLayout::Buffers& bufs) {
     if (t.storage == weights::Storage::nvfp4_ggml) {
-        model::dequant_gguf_nvfp4_rows_to_bf16(
+        models::dequant_gguf_nvfp4_rows_to_bf16(
             ctx.ld.bundle(), t, first_row, rows, cols, bufs.raw, dst_bf16, ctx.ld.uploader(),
             ctx.ld.stream(), ctx.cold_raw);
         return;
@@ -234,11 +230,11 @@ void dequant_quant_rows_to_bf16(LoadContext& ctx, const weights::checkpoint::Ten
         const std::size_t n_blk = elems / 32u;
         SEPPIA_CHECK(q_bytes == n_blk * 34u, "inkling2 load: q8_0 LoRA base size mismatch");
         std::byte* qs = raw_base + raw_a;
-        kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, ctx.ld.stream());
+        seppia::kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, ctx.ld.stream());
         src = weights::Dense{qs, qs + elems, nullptr, nullptr, rows, cols, 0,
                              weights::QuantFormat::q8_0};
     }
-    kernels::dense::dequant_rows(src, dst_bf16, ctx.ld.stream());
+    seppia::kernels::dense::dequant_rows(src, dst_bf16, ctx.ld.stream());
 }
 
 std::optional<weights::Dense> try_load_cached(LoadContext& ctx, TensorRole role, int layer,
@@ -414,7 +410,7 @@ weights::Dense load_dense_single(LoadContext& ctx, TensorRole role, int layer, i
                                     .allow_exl3 = false});
             }
             if (is_nvfp4_ggml) {
-                return model::upload_gguf_nvfp4_dense(
+                return models::upload_gguf_nvfp4_dense(
                     ctx.ld.bundle(), t, rows, cols, ctx.ld.heap(), ctx.ld.uploader(),
                     ctx.ld.stream(), ctx.cold_raw, static_cast<int>(copy_rows));
             }
@@ -615,14 +611,14 @@ weights::Dense load_wproj(LoadContext& ctx, int layer, bool full, weights::Quant
             if (fused.data != nullptr) return fused;
         }
         if (first_st == weights::Storage::nvfp4_ggml) {
-            std::array<model::TensorUploadPart, k_num_segs> parts{};
+            std::array<models::TensorUploadPart, k_num_segs> parts{};
             for (int s = 0; s < nseg; ++s) {
                 const auto su = static_cast<std::size_t>(s);
-                parts[su] = model::TensorUploadPart{segs[su], ctx.arch.seg_rows[su]};
+                parts[su] = models::TensorUploadPart{segs[su], ctx.arch.seg_rows[su]};
             }
-            return model::upload_gguf_nvfp4_dense_parts(
+            return models::upload_gguf_nvfp4_dense_parts(
                 ctx.ld.bundle(),
-                std::span<const model::TensorUploadPart>(parts.data(),
+                std::span<const models::TensorUploadPart>(parts.data(),
                                                          static_cast<std::size_t>(nseg)),
                 r_rows, h, ctx.ld.heap(), ctx.ld.uploader(), ctx.ld.stream(), ctx.cold_raw);
         }
@@ -692,7 +688,7 @@ weights::Dense load_wproj(LoadContext& ctx, int layer, bool full, weights::Quant
                     ? weights::read_gguf_nvfp4_dense_scale(ctx.ld.bundle(), segs[su]->name)
                     : 1.0f;
             const void* raw_seg =
-                model::read_cold_tensor(*segs[su], ctx.cold_raw, ctx.ld.uploader());
+                models::read_cold_tensor(*segs[su], ctx.cold_raw, ctx.ld.uploader());
             std::vector<float> tmp_f32(static_cast<std::size_t>(h));
             std::vector<uint16_t> tmp_bf16(static_cast<std::size_t>(ctx.arch.seg_rows[su]) *
                                            static_cast<std::size_t>(h));
@@ -789,11 +785,11 @@ weights::Expert load_experts(LoadContext& ctx, int layer) {
         const weights::checkpoint::TensorInfo& w13 = ctx.require_role(TensorRole::experts_w13, layer);
         const weights::checkpoint::TensorInfo& w2 = ctx.require_role(TensorRole::experts_w2, layer);
         if (ex.w13_factor == nullptr &&
-            ctx.ld.bundle().contains(model::gguf_scale_name(w13.name))) {
+            ctx.ld.bundle().contains(gguf_scale_name(w13.name))) {
             ex.w13_factor = ctx.ld.upload_f32(weights::read_gguf_nvfp4_expert_scales(
                 ctx.ld.bundle(), w13.name, ctx.arch.experts, false));
         }
-        if (ex.w2_factor == nullptr && ctx.ld.bundle().contains(model::gguf_scale_name(w2.name))) {
+        if (ex.w2_factor == nullptr && ctx.ld.bundle().contains(gguf_scale_name(w2.name))) {
             ex.w2_factor = ctx.ld.upload_f32(weights::read_gguf_nvfp4_expert_scales(
                 ctx.ld.bundle(), w2.name, ctx.arch.experts, false));
         }
@@ -844,18 +840,18 @@ weights::Expert load_experts(LoadContext& ctx, int layer) {
     return ex;
 }
 
-kernels::moe::ExpertLora load_experts_lora(LoadContext& ctx, int layer) {
-    kernels::moe::ExpertLora out{};
+seppia::kernels::moe::ExpertLora load_experts_lora(LoadContext& ctx, int layer) {
+    seppia::kernels::moe::ExpertLora out{};
     if (ctx.lora == nullptr) return out;
     auto alloc_dev = [&](std::size_t bytes) -> void* { return ctx.ld.heap().alloc(bytes, 256); };
     auto on_applied = [&](std::string_view key, std::size_t bytes) { ctx.record_lora(key, bytes); };
-    model::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w1"), ctx.arch.inter, out.w1,
+    models::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w1"), ctx.arch.inter, out.w1,
                                  out.n_w1, alloc_dev, ctx.ld.stream(), &ctx.ld.uploader(),
                                  on_applied, "inkling2 load");
-    model::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w3"), ctx.arch.inter, out.w3,
+    models::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w3"), ctx.arch.inter, out.w3,
                                  out.n_w3, alloc_dev, ctx.ld.stream(), &ctx.ld.uploader(),
                                  on_applied, "inkling2 load");
-    model::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w2"), ctx.arch.hidden, out.w2,
+    models::load_expert_lora_proj(*ctx.lora, lora_expert_key(layer, "w2"), ctx.arch.hidden, out.w2,
                                  out.n_w2, alloc_dev, ctx.ld.stream(), &ctx.ld.uploader(),
                                  on_applied, "inkling2 load");
     return out;

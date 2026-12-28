@@ -1,4 +1,4 @@
-#include "image/image.h"
+#include "vision/image.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -6,7 +6,7 @@
 
 namespace {
 
-using namespace seppia::image;
+using namespace seppia::vision;
 
 void expect_grid(const GridSpec& spec, int h, int w, GridDims expected) {
     const auto actual = spec.dims(h, w);

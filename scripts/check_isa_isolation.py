@@ -34,7 +34,7 @@ SPILL_OBJ_REL = Path("CMakeFiles/seppia_models_common_host.dir/src/models/common
 CANDIDATE_LINKED_BINS: tuple[str, ...] = ("test_models_spill_all_quants", "test_spill_moe_host", "seppia")
 
 SPILL_OBJ_POLICIES: dict[str, dict[str, object]] = {
-    "host.cpp.o": {"tier": "scalar", "ban_weak_text": False, "global_tag": None},
+    "cpu.cpp.o": {"tier": "scalar", "ban_weak_text": False, "global_tag": None},
     "quant_scalar.cpp.o": {"tier": "scalar", "ban_weak_text": False, "global_tag": None},
     "avx2.cpp.o": {"tier": "avx2", "ban_weak_text": True, "global_tag": "avx2"},
     "quant_avx2.cpp.o": {"tier": "avx2", "ban_weak_text": True, "global_tag": "avx2"},

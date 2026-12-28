@@ -80,9 +80,9 @@ void test_round_trip_and_atomic_overwrite() {
     const auto unembed_s = make_scales(12, 2.0f);
 
     const std::vector<weights::qcache::TensorBlob> blobs = {
-        {static_cast<uint32_t>(model::TensorRole::attn_wproj), 0, weights::QuantFormat::int8, 16, 32, wproj_q, wproj_s},
-        {static_cast<uint32_t>(model::TensorRole::attn_wo), 0, weights::QuantFormat::fp8, 8, 16, wo_q, wo_s},
-        {static_cast<uint32_t>(model::TensorRole::unembed), -1, weights::QuantFormat::int8, 12, 16, unembed_q, unembed_s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::attn_wproj), 0, weights::QuantFormat::int8, 16, 32, wproj_q, wproj_s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::attn_wo), 0, weights::QuantFormat::fp8, 8, 16, wo_q, wo_s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::unembed), -1, weights::QuantFormat::int8, 12, 16, unembed_q, unembed_s},
     };
 
     SEPPIA_TEST_CHECK(weights::qcache::save(file_path, k, blobs));
@@ -93,7 +93,7 @@ void test_round_trip_and_atomic_overwrite() {
         SEPPIA_TEST_EQ(loaded->size(), std::size_t{3});
         SEPPIA_TEST_EQ(loaded->cache_key(), k);
 
-        const auto* e0 = loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wproj), 0);
+        const auto* e0 = loaded->find(static_cast<uint32_t>(models::inkling2::TensorRole::attn_wproj), 0);
         SEPPIA_TEST_CHECK(e0 != nullptr);
         SEPPIA_TEST_EQ(e0->rows, 16);
         SEPPIA_TEST_EQ(e0->cols, 32);
@@ -105,24 +105,24 @@ void test_round_trip_and_atomic_overwrite() {
         SEPPIA_TEST_CHECK(std::memcmp(e0->data, wproj_q.data(), wproj_q.size()) == 0);
         SEPPIA_TEST_CHECK(std::memcmp(e0->scales, wproj_s.data(), wproj_s.size()) == 0);
 
-        const auto* e2 = loaded->find(static_cast<uint32_t>(model::TensorRole::unembed), -1);
+        const auto* e2 = loaded->find(static_cast<uint32_t>(models::inkling2::TensorRole::unembed), -1);
         SEPPIA_TEST_CHECK(e2 != nullptr);
         SEPPIA_TEST_CHECK(std::memcmp(e2->data, unembed_q.data(), unembed_q.size()) == 0);
         SEPPIA_TEST_CHECK(std::memcmp(e2->scales, unembed_s.data(), unembed_s.size()) == 0);
-        SEPPIA_TEST_CHECK(loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wo), 5) == nullptr);
+        SEPPIA_TEST_CHECK(loaded->find(static_cast<uint32_t>(models::inkling2::TensorRole::attn_wo), 5) == nullptr);
     }
 
     const auto v2_q = make_bytes(16 * 32, 200);
     const auto v2_s = make_scales(16, 9.0f);
     const std::vector<weights::qcache::TensorBlob> v2_blobs = {
-        {static_cast<uint32_t>(model::TensorRole::attn_wproj), 0, weights::QuantFormat::int8, 16, 32, v2_q, v2_s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::attn_wproj), 0, weights::QuantFormat::int8, 16, 32, v2_q, v2_s},
     };
     SEPPIA_TEST_CHECK(weights::qcache::save(file_path, k, v2_blobs));
 
     const auto loaded2 = weights::qcache::load(file_path, k);
     SEPPIA_TEST_CHECK(loaded2.has_value());
     SEPPIA_TEST_EQ(loaded2->size(), std::size_t{1});
-    const auto* e0_v2 = loaded2->find(static_cast<uint32_t>(model::TensorRole::attn_wproj), 0);
+    const auto* e0_v2 = loaded2->find(static_cast<uint32_t>(models::inkling2::TensorRole::attn_wproj), 0);
     SEPPIA_TEST_CHECK(e0_v2 != nullptr);
     SEPPIA_TEST_CHECK(std::memcmp(e0_v2->data, v2_q.data(), v2_q.size()) == 0);
 
@@ -138,7 +138,7 @@ void test_invalidation_cases() {
     const auto q = make_bytes(8 * 16, 3);
     const auto s = make_scales(8, 1.0f);
     const std::vector<weights::qcache::TensorBlob> blobs = {
-        {static_cast<uint32_t>(model::TensorRole::attn_wo), 1, weights::QuantFormat::fp8, 8, 16, q, s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::attn_wo), 1, weights::QuantFormat::fp8, 8, 16, q, s},
     };
     SEPPIA_TEST_CHECK(weights::qcache::save(file_path, k, blobs));
 
@@ -252,7 +252,7 @@ void test_readonly_and_env_defaults() {
     const auto q = make_bytes(4 * 8, 11);
     const auto s = make_scales(4, 0.25f);
     const std::vector<weights::qcache::TensorBlob> blobs = {
-        {static_cast<uint32_t>(model::TensorRole::attn_wo), 0, weights::QuantFormat::int8, 4, 8, q, s},
+        {static_cast<uint32_t>(models::inkling2::TensorRole::attn_wo), 0, weights::QuantFormat::int8, 4, 8, q, s},
     };
 
     const auto blocker = tmp.child("not_a_dir");

@@ -4,7 +4,7 @@
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
 #include "models/common/model.h"
-#include "models/common/spec/policy.h"
+#include "spec/gate.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"
@@ -68,7 +68,7 @@ struct LoopConfig {
     bool use_multi_slot_spec = true;
     bool sync_bg_park = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
-    draft::SpecGateConfig spec_policy{};
+    spec::SpecGateConfig spec_policy{};
     gpu::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;
 };
@@ -439,8 +439,8 @@ class Loop {
     ClockFn clock_{};
 
     models::BatchSpec batch_spec_{};
-    draft::DraftCostModel batch_draft_policy_{};
-    draft::BatchSpecGate spec_gate_{};
+    spec::DraftCostModel batch_draft_policy_{};
+    spec::BatchSpecGate spec_gate_{};
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;

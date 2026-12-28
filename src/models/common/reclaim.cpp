@@ -18,12 +18,10 @@
 
 namespace seppia::models {
 
-void drain_reclaim_teardown(Stream stream) noexcept { cuda::drain_teardown(stream); }
-
 VramLoan::~VramLoan() noexcept { release(); }
 
 VramLoan::VramLoan(VramLoan&& other) noexcept
-    : moe_bank_(std::exchange(other.moe_bank_, nullptr)),
+    : moe_cache_(std::exchange(other.moe_cache_, nullptr)),
       spill_moe_(std::exchange(other.spill_moe_, nullptr)),
       stream_(std::exchange(other.stream_, nullptr)),
       prev_lent_bytes_(std::exchange(other.prev_lent_bytes_, 0)),
@@ -34,7 +32,7 @@ VramLoan::VramLoan(VramLoan&& other) noexcept
 VramLoan& VramLoan::operator=(VramLoan&& other) noexcept {
     if (this == &other) return *this;
     release();
-    moe_bank_ = std::exchange(other.moe_bank_, nullptr);
+    moe_cache_ = std::exchange(other.moe_cache_, nullptr);
     spill_moe_ = std::exchange(other.spill_moe_, nullptr);
     stream_ = std::exchange(other.stream_, nullptr);
     prev_lent_bytes_ = std::exchange(other.prev_lent_bytes_, 0);
@@ -56,15 +54,15 @@ void VramLoan::release() noexcept {
             if (spill_moe_->lent_bytes() > prev_lent_bytes_) {
                 (void)spill_moe_->set_kv_lend_bytes(prev_lent_bytes_, stream_);
             }
-        } else if (moe_bank_ != nullptr) {
-            if (moe_bank_->lent_bytes() > prev_lent_bytes_) {
-                moe_bank_->restore_vram(prev_lent_bytes_, stream_);
+        } else if (moe_cache_ != nullptr) {
+            if (moe_cache_->lent_bytes() > prev_lent_bytes_) {
+                moe_cache_->restore_vram(prev_lent_bytes_, stream_);
             }
         }
     } catch (...) {
         (void)cudaGetLastError();
     }
-    moe_bank_ = nullptr;
+    moe_cache_ = nullptr;
     spill_moe_ = nullptr;
     stream_ = nullptr;
     prev_lent_bytes_ = 0;
@@ -77,10 +75,10 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
 
     SpillMoe* const spill =
         targets.spill_moe ? targets.spill_moe
-                          : (targets.moe_bank ? targets.moe_bank->spill : nullptr);
-    model::MoeCache* const bank =
-        (spill == nullptr && targets.moe_bank && targets.moe_bank->has_planes())
-            ? targets.moe_bank
+                          : (targets.moe_cache ? targets.moe_cache->spill : nullptr);
+    MoeCache* const cache =
+        (spill == nullptr && targets.moe_cache && targets.moe_cache->has_planes())
+            ? targets.moe_cache
             : nullptr;
 
     const auto has_live_scratch = [&]() noexcept {
@@ -105,9 +103,9 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
             !caches_cleared && (targets.model != nullptr || targets.drafter != nullptr);
         const bool can_moe =
             !moe_lent && ((spill != nullptr && !spill->is_fallback_vmm()) ||
-                          (bank != nullptr && bank->has_planes()));
+                          (cache != nullptr && cache->has_planes()));
         const std::size_t prev_lent =
-            can_moe ? (spill != nullptr ? spill->lent_bytes() : bank->lent_bytes())
+            can_moe ? (spill != nullptr ? spill->lent_bytes() : cache->lent_bytes())
                     : std::size_t{0};
 
         const ReclaimStep step = next_reclaim_step(ReclaimState{
@@ -159,19 +157,19 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                     actual = spill->set_kv_lend_bytes(step.target_lent_bytes, targets.stream);
                     if (actual > prev_lent) {
                         loan.spill_moe_ = spill;
-                        loan.moe_bank_ = nullptr;
+                        loan.moe_cache_ = nullptr;
                         loan.stream_ = targets.stream;
                         loan.prev_lent_bytes_ = prev_lent;
                         loan.lent_bytes_ = actual;
                         loan.armed_ = true;
                         loan.did_reclaim_ = true;
                     }
-                } else if (bank != nullptr) {
-                    actual = bank->lend_vram(step.target_lent_bytes, targets.stream,
-                                             targets.reservoir);
+                } else if (cache != nullptr) {
+                    actual = cache->lend_vram(step.target_lent_bytes, targets.stream,
+                                              targets.reservoir);
                     if (actual > prev_lent) {
                         loan.spill_moe_ = nullptr;
-                        loan.moe_bank_ = bank;
+                        loan.moe_cache_ = cache;
                         loan.stream_ = targets.stream;
                         loan.prev_lent_bytes_ = prev_lent;
                         loan.lent_bytes_ = actual;

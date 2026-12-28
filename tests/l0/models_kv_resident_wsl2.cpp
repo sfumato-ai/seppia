@@ -33,12 +33,12 @@ bool has_perf_note(std::string_view tag) {
     return false;
 }
 
-model::KvResidentConfig make_test_config(std::span<const model::KvResidentPlaneSpec> planes) {
-    return model::KvResidentConfig{
+models::KvResidentConfig make_test_config(std::span<const models::KvResidentPlaneSpec> planes) {
+    return models::KvResidentConfig{
         .num_layers = static_cast<int>(planes.size()),
-        .max_pages = model::k_kv_resident_slab_pages,
+        .max_pages = models::k_kv_resident_slab_pages,
         .resident_pages = 1024,
-        .initial_pages = model::k_kv_resident_slab_pages,
+        .initial_pages = models::k_kv_resident_slab_pages,
         .max_active_slots = 1,
         .sparse_block_tokens = 4,
         .max_selected_blocks_per_row = 64,
@@ -75,14 +75,14 @@ void verify_uva_roundtrip(std::byte* host_ptr, std::uint64_t device_addr, std::s
 void test_case1_wsl2_pinned_slab_happy_path() {
     test::VramScope vram;
     perf::state().reset();
-    const std::array<model::KvResidentPlaneSpec, 1> planes{
-        model::KvResidentPlaneSpec{4096, 4096, 0},
+    const std::array<models::KvResidentPlaneSpec, 1> planes{
+        models::KvResidentPlaneSpec{4096, 4096, 0},
     };
-    const model::KvResidentConfig cfg = make_test_config(planes);
+    const models::KvResidentConfig cfg = make_test_config(planes);
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        model::KvResident res;
+        models::KvResident res;
         res.init(cfg, stream.get());
         SEPPIA_TEST_CHECK(res.is_active());
         SEPPIA_TEST_CHECK(res.uses_pinned_slabs());
@@ -100,13 +100,10 @@ void test_case1_wsl2_pinned_slab_happy_path() {
         res.pack_host_pages(page_ids, 0, total_bytes, dst.data());
         SEPPIA_TEST_CHECK(std::memcmp(dst.data(), src.data(), total_bytes) == 0);
 
-        std::vector<models::detail::KvSlabStorage> direct_slabs;
-        const model::KvSlab slab =
-            models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, 0, direct_slabs);
-        SEPPIA_TEST_EQ(direct_slabs.size(), std::size_t{1});
-        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::PinnedHost>(direct_slabs[0]));
+        const models::KvSlabEntry slab =
+            models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, 0);
+        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::PinnedHost>(slab.storage));
         verify_uva_roundtrip(slab.host_ptr, slab.device_addr, slab.bytes);
-        direct_slabs.clear();
 
         res.release();
     }
@@ -120,14 +117,14 @@ void test_case2_k_pin_quota_exhaustion_throws_without_false_fallback() {
     perf::state().reset();
     test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
 
-    const std::array<model::KvResidentPlaneSpec, 1> planes{
-        model::KvResidentPlaneSpec{4096, 4096, 0},
+    const std::array<models::KvResidentPlaneSpec, 1> planes{
+        models::KvResidentPlaneSpec{4096, 4096, 0},
     };
-    const model::KvResidentConfig cfg = make_test_config(planes);
+    const models::KvResidentConfig cfg = make_test_config(planes);
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        model::KvResident res;
+        models::KvResident res;
         SEPPIA_TEST_THROWS(res.init(cfg, stream.get()), admission::Exhausted);
         SEPPIA_TEST_CHECK(!res.is_active());
         SEPPIA_TEST_CHECK(!res.uses_pinned_slabs());
@@ -145,26 +142,22 @@ void test_case3_fallback_seam_and_no_double_charge() {
 
     {
         perf::state().reset();
-        std::vector<models::detail::KvSlabStorage> slabs;
-        const model::KvSlab slab = models::detail::alloc_wsl_kv_slab(
-            k_slab_bytes, 0, slabs,
+        const models::KvSlabEntry slab = models::detail::alloc_wsl_kv_slab(
+            k_slab_bytes, 0,
             [](std::size_t, std::size_t, std::string* err) -> std::optional<cuda::PinnedHost> {
                 if (err) *err = "simulated PinUnavailable";
                 return std::nullopt;
             });
-        SEPPIA_TEST_EQ(slabs.size(), std::size_t{1});
-        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::MappedHost>(slabs[0]));
+        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::MappedHost>(slab.storage));
         verify_uva_roundtrip(slab.host_ptr, slab.device_addr, slab.bytes);
         SEPPIA_TEST_CHECK(has_perf_note("kv_resident_wsl_mapped_fallback"));
-        slabs.clear();
-        cuda::memory_ledger().verify();
     }
+    cuda::memory_ledger().verify();
 
     {
         perf::state().reset();
-        std::vector<models::detail::KvSlabStorage> slabs;
-        const model::KvSlab slab = models::detail::alloc_wsl_kv_slab(
-            k_slab_bytes, 0, slabs,
+        const models::KvSlabEntry slab = models::detail::alloc_wsl_kv_slab(
+            k_slab_bytes, 0,
             [](std::size_t bytes, std::size_t headroom,
                std::string* err) -> std::optional<cuda::PinnedHost> {
                 auto host = cuda::PinnedHost::unpinned(bytes);
@@ -175,13 +168,11 @@ void test_case3_fallback_seam_and_no_double_charge() {
                 SEPPIA_TEST_CHECK(host.device_ptr() == nullptr);
                 return host;
             });
-        SEPPIA_TEST_EQ(slabs.size(), std::size_t{1});
-        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::MappedHost>(slabs[0]));
+        SEPPIA_TEST_CHECK(std::holds_alternative<cuda::MappedHost>(slab.storage));
         verify_uva_roundtrip(slab.host_ptr, slab.device_addr, slab.bytes);
         SEPPIA_TEST_CHECK(has_perf_note("kv_resident_wsl_mapped_fallback"));
-        slabs.clear();
-        cuda::memory_ledger().verify();
     }
+    cuda::memory_ledger().verify();
 
     vram.check_clean("case3_fallback_seam_and_no_double_charge");
 }
@@ -189,15 +180,15 @@ void test_case3_fallback_seam_and_no_double_charge() {
 void test_case4_max_headroom_no_wraparound_or_overflow() {
     test::VramScope vram;
     constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-    const std::array<model::KvResidentPlaneSpec, 1> planes{
-        model::KvResidentPlaneSpec{4096, 4096, 0},
+    const std::array<models::KvResidentPlaneSpec, 1> planes{
+        models::KvResidentPlaneSpec{4096, 4096, 0},
     };
 
     for (std::size_t huge_headroom : {k_max, k_max - 1024}) {
-        model::KvResidentConfig cfg = make_test_config(planes);
+        models::KvResidentConfig cfg = make_test_config(planes);
         cfg.headroom_bytes = huge_headroom;
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        model::KvResident res;
+        models::KvResident res;
         bool threw_runtime = false;
         bool threw_overflow = false;
         try {
@@ -215,11 +206,10 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
     }
 
     {
-        std::vector<models::detail::KvSlabStorage> slabs;
         bool threw_exhausted = false;
         bool threw_overflow = false;
         try {
-            (void)models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, k_max, slabs);
+            (void)models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, k_max);
         } catch (const std::overflow_error&) {
             threw_overflow = true;
         } catch (const admission::Exhausted&) {
@@ -227,7 +217,6 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
         }
         SEPPIA_TEST_CHECK(!threw_overflow);
         SEPPIA_TEST_CHECK(threw_exhausted);
-        SEPPIA_TEST_CHECK(slabs.empty());
         cuda::memory_ledger().verify();
     }
 
@@ -237,17 +226,17 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
 void test_case5_fault_injection_chunk3_rollback() {
     test::VramScope vram;
     const std::size_t pinned_before = cuda::PinnedHost::total_pinned_bytes();
-    const std::array<model::KvResidentPlaneSpec, 2> planes{{
+    const std::array<models::KvResidentPlaneSpec, 2> planes{{
         {1024, 1024, 64},
         {1024, 512, 0},
     }};
-    model::KvResidentConfig cfg = make_test_config(planes);
+    models::KvResidentConfig cfg = make_test_config(planes);
     cfg.max_pages = 2048;
-    cfg.initial_pages = model::k_kv_resident_slab_pages;
+    cfg.initial_pages = models::k_kv_resident_slab_pages;
 
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
-        model::KvResident res;
+        models::KvResident res;
         res.init(cfg, stream.get());
         SEPPIA_TEST_EQ(res.slab_count(), 1);
         const std::size_t pinned_after_slab0 = cuda::PinnedHost::total_pinned_bytes();

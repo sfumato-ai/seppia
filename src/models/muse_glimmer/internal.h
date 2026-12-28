@@ -10,19 +10,16 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "models/common/graph.h"
-#include "models/common/head_policy.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
-#include "models/common/spec/pending_commits.h"
-#include "models/common/spec/policy.h"
-#include "models/common/spec/verify.h"
 #include "models/common/step_graph.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/probe.h"
 #include "nn/ctx.h"
+#include "nn/dispatch.h"
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
@@ -32,6 +29,10 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
+#include "spec/gate.h"
+#include "spec/pending_commits.h"
+#include "spec/verify.h"
+#include "vision/image.h"
 
 #include <cuda_bf16.h>
 
@@ -50,6 +51,7 @@
 namespace seppia::models::muse_glimmer {
 
 class VisionEncoder;
+class MuseGlimmerVerify;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_step_graph_cache_cap = 320;
@@ -63,14 +65,14 @@ enum StepFlags : uint8_t {
     k_step_record_taps = 1u << 4,
     k_step_swa_staged = 1u << 5,
     k_step_batch_tree = 1u << 6,
+    k_step_device_handoff = 1u << 7,
 };
 
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};
-    kernels::TreeCommit tree_commit{};
+    seppia::kernels::TreeCommit tree_commit{};
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
-static_assert(!std::is_polymorphic_v<StepOutDev>);
 
 struct BlockWeights {
     const float* attn_norm = nullptr;
@@ -103,9 +105,9 @@ struct KvLayerBytes {
 inline KvLayerBytes single_full_layer_kv_bytes(kv::Format fmt, int tokens,
                                                const ArchParams& arch) noexcept {
     return KvLayerBytes{
-        .k = kernels::attn::gqa_k_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
-        .v = kernels::attn::gqa_v_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
-        .aux = kernels::attn::gqa_aux_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
+        .k = seppia::kernels::attn::gqa_k_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
+        .v = seppia::kernels::attn::gqa_v_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
+        .aux = seppia::kernels::attn::gqa_aux_bytes(fmt, tokens, arch.kv_heads, arch.head_dim),
     };
 }
 
@@ -131,7 +133,7 @@ class Model final : public models::Model {
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
-    image::GridSpec vision_grid() const noexcept override;
+    vision::GridSpec vision_grid() const noexcept override;
     std::size_t vision_encode_scratch_bytes(
         std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
@@ -158,6 +160,12 @@ class Model final : public models::Model {
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
+    bool slot_has_modifiers(int32_t slot_id) const noexcept override {
+        return sampler_.slot_has_modifiers(slot_id);
+    }
+    void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
+        if (!tokens.empty()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
+    }
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
@@ -192,7 +200,7 @@ class Model final : public models::Model {
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                              const SpecRoundHook* hook = nullptr) override;
+                              SpecRoundSink* sink = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     bool can_sleep_to_ram() const noexcept override { return weight_heap_.can_park_to_host(); }
@@ -219,10 +227,10 @@ class Model final : public models::Model {
         };
     }
 
-    model::StepKey make_step_key(int bucket_rows, int bucket_slots, HeadPath head_path,
-                                 model::StepKind step_kind, uint8_t flags,
+    models::StepKey make_step_key(int bucket_rows, int bucket_slots, nn::HeadSamplePath head_path,
+                                 models::StepKind step_kind, uint8_t flags,
                                  uint64_t family_bits = 0) const noexcept {
-        return model::StepKey{
+        return models::StepKey{
             .bucket_rows = static_cast<uint16_t>(bucket_rows),
             .bucket_slots = static_cast<uint16_t>(bucket_slots),
             .head_kind = static_cast<uint8_t>(head_path),
@@ -239,20 +247,23 @@ class Model final : public models::Model {
 
     void forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, const int64_t* pos_dev,
                       const int32_t* tok_dev, const __nv_bfloat16* embed_override,
-                      const kernels::SlotInput* slots_dev, int bucket_slots, bool is_prefill,
+                      const seppia::kernels::SlotInput* slots_dev, int bucket_slots, bool is_prefill,
                       bool defer_swa, const int32_t* block_table, int max_pages, bool skip_head,
                       bool prefill_last, const LmHeadEmitArgs& head_args,
                       __nv_bfloat16* y_final_out, int slot_id = 0,
                       __nv_bfloat16* taps_out = nullptr,
-                      const kernels::TreeSpec* tree_spec_dev = nullptr,
+                      const seppia::kernels::TreeSpec* tree_spec_dev = nullptr,
                       bool embed_already_normed = false) const;
 
-    model::GraphCaptureResult run_or_replay_step(const model::StepKey& key, bool allow_graph,
-                                                 const std::function<void(nn::Ctx&)>& emit);
+    models::GraphCaptureResult run_or_replay_step(const models::StepKey& key, bool allow_graph,
+                                                  bool emit_step_io,
+                                                  const std::function<void(nn::Ctx&)>& emit);
     void stage_step_in(Stream s);
     void upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_host, Stream s);
 
   private:
+    friend class MuseGlimmerVerify;
+
     void load_weights();
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots, int max_verify_rows = 0);
@@ -267,9 +278,7 @@ class Model final : public models::Model {
     void ensure_taps_buffers();
     void ensure_prefill_taps_cap(int rows);
     const int32_t* slot0_block_table() const noexcept;
-    model::ElasticKvArgs make_elastic_kv_args(std::span<const Stream> aux_streams);
-    spec::VerifyStepOutcome run_solo_verify_step(const spec::VerifyStepRequest& req);
-    void commit_solo_spec_state(const spec::StateCommit& sc);
+    models::ElasticKvArgs make_elastic_kv_args(std::span<const Stream> aux_streams);
 
     RuntimeConfig cfg_{};
     ArchParams arch_{};
@@ -292,8 +301,8 @@ class Model final : public models::Model {
     uint64_t active_lora_hash_ = 0;
     bool has_vision_weights_ = false;
 
-    model::PagedKv kv_;
-    model::KvSlots slots_{};
+    models::PagedKv kv_;
+    models::KvSlots slots_{};
     int num_swa_ = 0;
     bool kv_grow_active_ = false;
     bool batch_pool_initialized_ = false;
@@ -306,7 +315,7 @@ class Model final : public models::Model {
     cuda::Arena swa_stash_arena_{};
     std::vector<void*> swa_k_stash_{};
     std::vector<void*> swa_v_stash_{};
-    kernels_mg::SwaLayerRingArgs* dev_swa_descs_ = nullptr;
+    kernels::SwaLayerRingArgs* dev_swa_descs_ = nullptr;
     int swa_stash_max_rows_ = 0;
     spec::PendingCommits pending_swa_{};
 
@@ -318,22 +327,22 @@ class Model final : public models::Model {
     cuda::DeviceBuffer q8_workspace_{};
     std::size_t decode_scratch_min_bytes_ = 0;
     int32_t* dev_batch_tokens_ = nullptr;
-    kernels::TreeSpec* dev_batch_slot_trees_ = nullptr;
+    seppia::kernels::TreeSpec* dev_batch_slot_trees_ = nullptr;
     float* dev_batch_logits_ = nullptr;
     int batch_logits_rows_ = 0;
-    models::Sampler batch_sampler_{};
+    mutable models::Sampler sampler_{};
 
     cuda::Arena fixed_io_arena_{};
     StepInDev* step_in_dev_ = nullptr;
     int64_t* dev_swa_staged_pos_ = nullptr;
-    model::StepIo<StepInDev, StepOutDev> step_io_{};
+    mutable models::StepIo<StepInDev, StepOutDev> step_io_{};
     __nv_bfloat16* dev_embed_stage_ = nullptr;
     __nv_bfloat16* dev_y_final_ = nullptr;
     float* dev_logits_ = nullptr;
     int32_t* dev_argmax_ = nullptr;
     int32_t* dev_topk_ids_ = nullptr;
     float* dev_topk_vals_ = nullptr;
-    kernels::head::AcceptResult* dev_accept_ = nullptr;
+    seppia::kernels::head::AcceptResult* dev_accept_ = nullptr;
     void* head_scratch_ = nullptr;
     std::size_t head_scratch_bytes_ = 0;
     uint32_t* head_counters_ = nullptr;
@@ -341,8 +350,8 @@ class Model final : public models::Model {
     uint32_t* dev_bitmask_ = nullptr;
     int bitmask_words_ = 0;
     int bitmask_stride_words_ = 0;
-    kernels::TreeSpec* dev_tree_spec_ = nullptr;
-    kernels::TreeCommit* dev_tree_commit_ = nullptr;
+    seppia::kernels::TreeSpec* dev_tree_spec_ = nullptr;
+    seppia::kernels::TreeCommit* dev_tree_commit_ = nullptr;
     int32_t* dev_tree_emitted_ = nullptr;
 
     cuda::Arena decode_scratch_{};
@@ -354,16 +363,17 @@ class Model final : public models::Model {
     cuda::PinnedHost io_pinned_{};
     int32_t* host_out_token_pinned_ = nullptr;
     int32_t* host_batch_tokens_pinned_ = nullptr;
-    kernels::head::AcceptResult* host_accept_pinned_ = nullptr;
-    kernels::TreeCommit* host_tree_commit_pinned_ = nullptr;
+    seppia::kernels::head::AcceptResult* host_accept_pinned_ = nullptr;
+    seppia::kernels::TreeCommit* host_tree_commit_pinned_ = nullptr;
     int32_t* host_tree_emitted_pinned_ = nullptr;
-    kernels::TreeSpec* host_batch_slot_trees_pinned_ = nullptr;
+    seppia::kernels::TreeSpec* host_batch_slot_trees_pinned_ = nullptr;
     int32_t* host_solo_accepted_pinned_ = nullptr;
     SlotError* host_solo_error_pinned_ = nullptr;
     int32_t* host_h2d_i32_ring_pinned_ = nullptr;
     int host_h2d_i32_ring_pos_ = 0;
     uint32_t* host_bitmask_pinned_ = nullptr;
-    draft::DraftCostModel solo_draft_cost_{};
+    spec::DraftCostModel solo_draft_cost_{};
+    spec::DraftHostIo draft_host_io_{};
 
     cuda::Arena taps_arena_{};
     __nv_bfloat16* dev_taps_ = nullptr;
@@ -373,7 +383,7 @@ class Model final : public models::Model {
     __nv_bfloat16* dev_prefill_taps_ = nullptr;
     int dev_prefill_taps_cap_rows_ = 0;
 
-    model::PrunedHead pruned_unembed_{};
+    models::PrunedHead pruned_unembed_{};
 
     int cur_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_set_tokens_{};
@@ -384,7 +394,7 @@ class Model final : public models::Model {
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 16> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    model::StepGraphCache<std::monostate, k_step_graph_cache_cap> step_graphs_{};
+    models::StepGraphCache<std::monostate, k_step_graph_cache_cap> step_graphs_{};
     uint64_t step_graph_captures_ = 0;
 };
 

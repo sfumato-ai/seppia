@@ -26,7 +26,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::test::l0;
 namespace nc = seppia::models::nemochonk;
-namespace knc = seppia::models::nemochonk::kernels_nc;
+namespace knc = seppia::models::nemochonk::kernels;
 
 template <class T>
 cuda::DeviceBuffer upload(const std::vector<T>& v, Stream stream) {
@@ -553,7 +553,7 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
          static_cast<std::size_t>(seq_pad_56 - n_patches_56) * fb_cfg.hidden) *
         sizeof(uint16_t);
     const std::size_t expected_fb_upper =
-        models::vision_host::k_blas_ws_bytes +
+        vision::k_blas_ws_bytes +
         static_cast<std::size_t>(6u) * n_patches_56 * fb_cfg.hidden * sizeof(uint16_t) + 8192u;
     SEPPIA_TEST_CHECK(fb_scratch < expected_fb_upper);
     SEPPIA_TEST_CHECK(fb_scratch + pad_overhead > expected_fb_upper);
@@ -576,7 +576,7 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
 
     const std::size_t fa_scratch_56 = fa_enc.measure_image(56, 56).temporary_bytes;
     const std::size_t fa_pad_min =
-        models::vision_host::k_blas_ws_bytes +
+        vision::k_blas_ws_bytes +
         3u * static_cast<std::size_t>(fa_cfg.heads) * seq_pad_56 * fa_cfg.head_dim *
             sizeof(uint16_t);
     SEPPIA_TEST_CHECK(fa_scratch_56 >= fa_pad_min);
@@ -591,11 +591,11 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
             rgb[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
         }
         const uint64_t fb_before = fallback_note_count();
-        const nc::EncodedVisionImage enc_out = fa_enc.encode(rgb.data(), s.h, s.w);
+        const vision::EncodedImage enc_out = fa_enc.encode(rgb.data(), s.h, s.w);
         SEPPIA_TEST_EQ(fallback_note_count(), fb_before);
         const std::size_t out_elems =
             static_cast<std::size_t>(enc_out.merged_h) * enc_out.merged_w * llm_hidden;
-        const auto emb = download<uint16_t>(enc_out.patch_embeddings, out_elems, stream);
+        const auto emb = download<uint16_t>(enc_out.embeddings, out_elems, stream);
         double l2 = 0.0;
         for (uint16_t u : emb) {
             const float f = bf16_to_f32(u);

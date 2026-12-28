@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace seppia::model {
+namespace seppia::models {
 
 struct PrunedHead {
     cuda::DeviceBuffer index_buf;
@@ -151,4 +151,4 @@ struct PrunedHead {
     }
 };
 
-}  // namespace seppia::model
+}  // namespace seppia::models

@@ -2,11 +2,11 @@
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "pool_case.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/registry.h"
-#include "models/common/spec/auto_budget.h"
-#include "models/common/spec/policy.h"
+#include "spec/gate.h"
+#include "spec/gate.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "cli/plan_format.h"
@@ -261,7 +261,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                     const std::size_t deficit = vram::sat_sub(full_kv_bytes, free_boot);
                     if (deficit > 0) {
                         std::vector<std::vector<std::size_t>> chunk_storage;
-                        std::vector<model::MoePlaneSpec> specs;
+                        std::vector<models::MoePlaneSpec> specs;
                         std::vector<gpu::CacheLayer> layers;
                         std::vector<int> live;
                         chunk_storage.reserve(static_cast<std::size_t>(el));
@@ -270,7 +270,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                                            2 * k_mib);
                         for (int i = 0; i < el; ++i) {
                             chunk_storage.emplace_back(mapped_per_layer / (2 * k_mib), 2 * k_mib);
-                            specs.push_back(model::MoePlaneSpec{
+                            specs.push_back(models::MoePlaneSpec{
                                 .mapped_bytes = mapped_per_layer,
                                 .stride_bytes = q4.fp.moe_layers[0].expert_slab_bytes,
                                 .granularity_bytes = 2 * k_mib,
@@ -282,13 +282,13 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                             layers.push_back({i, 64, 256, 1});
                             live.push_back(256);
                         }
-                        const model::KvPlaneSpec kv_spec{
+                        const models::KvPlaneSpec kv_spec{
                             .mapped_bytes = 0,
                             .page_stride_bytes = deficit,
                             .granularity_bytes = 2 * k_mib,
                             .reserved_bytes = std::numeric_limits<std::size_t>::max(),
                         };
-                        model::ElasticStepInput step_in{};
+                        models::ElasticRequest step_in{};
                         step_in.current_mapped_pages = 0;
                         step_in.target_pages = 1;
                         step_in.init_mapped_pages = 0;
@@ -305,7 +305,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                                         .owned_bytes = total_expert_bytes},
                         }}};
                         const auto step =
-                            model::plan_elastic_step(step_in, std::span(&kv_spec, 1), specs);
+                            models::plan_elastic_step(step_in, std::span(&kv_spec, 1), specs);
                         const int next_slots =
                             step.counts.empty()
                                 ? 64
@@ -459,8 +459,8 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     const auto run = [&](const gpu::DeviceSnapshot& card, gpu::ModelFootprint fp,
                          weights::QuantFormat preference, int block) {
         fp.drafter = {};
-        for (const auto format : dflash2_formats(preference, false)) {
-            const auto bytes = dflash2::estimate_dflash2_vram_bytes(cfg, format, 2048, false);
+        for (const auto format : spec::dflash2_formats(preference, false)) {
+            const auto bytes = spec::dflash2::estimate_dflash2_vram_bytes(cfg, format, 2048, false);
             fp.drafter.choices.push_back({.format = format, .device_bytes = bytes,
                                           .load_peak_bytes = bytes});
         }
@@ -469,9 +469,9 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
         req.max_decode_m = 8;
         req.ctx = {gpu::CtxMode::fixed, 2048};
         const auto plan = gpu::plan_memory(std::span(&card, 1), host, fp, req);
-        if (!plan.is_feasible) return AutoSpecPlan{.max_verify_nodes = 0};
+        if (!plan.is_feasible) return spec::AutoSpecPlan{.max_verify_nodes = 0};
         const auto& choice = plan.drafter_placement.value();
-        return solve_auto_spec_budget({.drafter_kind = Kind::hybrid,
+        return spec::plan_auto_spec_budget({.drafter_kind = Kind::hybrid,
                                        .has_dflash2_checkpoint = true,
                                        .checkpoint_block_size = block,
                                        .drafter_format = choice.format});
@@ -496,7 +496,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
 
     for (int cap : {7, 8, 16}) {
         for (int depth : {6, 7, 8}) {
-            const auto p = solve_auto_spec_budget({.drafter_kind = Kind::hybrid,
+            const auto p = spec::plan_auto_spec_budget({.drafter_kind = Kind::hybrid,
                                                    .model_max_verify_nodes = cap,
                                                    .model_max_mtp_depth = depth,
                                                    .drafter_format = weights::QuantFormat::int4});
@@ -506,14 +506,14 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     }
 
     {
-        MleDepthEstimator mle{};
+        spec::MleDepthEstimator mle{};
         mle.set_initial_depth(3);
         for (int i = 0; i < 12; ++i) mle.observe(6, 6);
         for (int64_t ctx : {int64_t{4096}, int64_t{131072}, int64_t{262144}, int64_t{700000},
                             int64_t{1048576}}) {
-            const int d = mle.choose_depth(6, 1, ctx, false);
+            const int d = mle.pick_depth(6, 1, ctx, false);
             std::ostringstream os;
-            os << "MleDepthEstimator ctx=" << ctx << " returned depth=" << d << " (want >=4)";
+            os << "spec::MleDepthEstimator ctx=" << ctx << " returned depth=" << d << " (want >=4)";
             b_mle_1m.record(d >= 4, os.str());
         }
     }
@@ -564,7 +564,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     }
 
     for (std::size_t free_gb : {24u, 32u, 40u, 47u, 48u, 64u}) {
-        const int cap = dflash2::default_full_ring_cap(free_gb * k_gib);
+        const int cap = spec::dflash2::default_full_ring_cap(free_gb * k_gib);
         std::ostringstream os;
         os << "free_vram=" << free_gb << "GiB -> default_full_ring_cap=" << cap;
         b_ring_cliff.record(cap == 0 || cap >= 65536, os.str());
@@ -572,7 +572,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
 
     std::mt19937 rng(42);
     for (int i = 0; i < 2000; ++i) {
-        AutoSpecInput in{};
+        spec::AutoSpecInput in{};
         in.max_tokens_explicit = (rng() & 1u) != 0;
         in.explicit_max_tokens = i % 10 == 0 ? std::numeric_limits<int>::max()
                                              : static_cast<int>(rng() % 64) - 16;
@@ -584,7 +584,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
         in.checkpoint_block_size = static_cast<int>(rng() % 33);
         in.model_max_verify_nodes = static_cast<int>(rng() % 33);
         in.model_max_mtp_depth = static_cast<int>(rng() % 12);
-        const AutoSpecPlan p = solve_auto_spec_budget(in);
+        const spec::AutoSpecPlan p = spec::plan_auto_spec_budget(in);
         b_outliers.record(p.max_verify_nodes >= 1 && p.max_verify_nodes <= 16 &&
                           p.initial_mtp_depth >= 0 && p.initial_mtp_depth <= 16,
                           "outlier solve_auto_spec_budget out of bounds");

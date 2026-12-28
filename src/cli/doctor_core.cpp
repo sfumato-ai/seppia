@@ -3,7 +3,7 @@
 #include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/json.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/common/registry.h"
 
 #include <nlohmann/json.hpp>
@@ -202,7 +202,8 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
         }
         return {};
     };
-    m.dflash2_path = find_sidecar([](const fs::path& p) { return dflash2::discover_checkpoint(p); });
+    m.dflash2_path =
+        find_sidecar([](const fs::path& p) { return spec::dflash2::discover_checkpoint(p); });
     m.mmproj_path = find_sidecar(find_mmproj_sidecar);
     m.ple_env = os::env_var("SEPPIA_PLE_PATH");
     return m;

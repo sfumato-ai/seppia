@@ -145,7 +145,7 @@ struct ExpandedImageSpan {
     int token_count = 0;
 };
 
-CachedImage decode_uncached_image(image::Image img) {
+CachedImage decode_uncached_image(vision::Image img) {
     CachedImage out{};
     out.width_px = img.width_px;
     out.height_px = img.height_px;
@@ -187,7 +187,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                         image_cache
                             ? image_cache->decode_data_uri(*part.uri, options.limits, tenant_ns)
                             : decode_uncached_image(
-                                  image::decode_data_uri(*part.uri, options.limits)));
+                                  vision::decode_data_uri(*part.uri, options.limits)));
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
                     if (log::is_zdr()) {
                         throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
@@ -210,7 +210,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                     const std::span<const uint8_t> view(fetched.data(), fetched.size());
                     decoded.push_back(
                         image_cache ? image_cache->decode_bytes(view, options.limits, tenant_ns)
-                                    : decode_uncached_image(image::decode(view, options.limits)));
+                                    : decode_uncached_image(vision::decode(view, options.limits)));
                 } else {
                     throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
                                      "messages");
@@ -220,13 +220,13 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                     image_cache
                         ? image_cache->decode_base64(*part.base64, options.limits, tenant_ns)
                         : decode_uncached_image([&] {
-                              const std::string raw = image::decode_base64(*part.base64);
+                              const std::string raw = vision::decode_base64(*part.base64);
                               const std::span<const uint8_t> view(
                                   reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-                              return image::decode(view, options.limits);
+                              return vision::decode(view, options.limits);
                           }()));
             }
-        } catch (const image::Error& e) {
+        } catch (const vision::Error& e) {
             throw BadRequest(part.where + ": " + e.what(), "messages");
         }
         total_image_tokens += decoded.back().token_count;
@@ -266,7 +266,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
         for (int k = 0; k < img.token_count; ++k) {
-            expanded.push_back(image::token_id(img.pixel_hash, k));
+            expanded.push_back(vision::token_id(img.pixel_hash, k));
         }
         if (image_end_id >= 0) expanded.push_back(image_end_id);
         spans_out.push_back(ExpandedImageSpan{

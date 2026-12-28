@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/internal.h"
-#include "models/common/dflash2_config.h"
+#include "spec/dflash2/config.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/mtp.h"
 #include "models/nemochonk/state.h"
@@ -29,11 +29,11 @@ std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::e
 
 void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
     if (stream == nullptr) return;
-    kernels::moe::cache::Stats sum{};
+    seppia::kernels::moe::cache::Stats sum{};
     int layers = 0;
     for (const LayerWeights& lw : w.layers) {
         if (!lw.moe.cache.is_backed()) continue;
-        kernels::moe::cache::Stats st{};
+        seppia::kernels::moe::cache::Stats st{};
         if (cudaMemcpyAsync(&st, lw.moe.cache.stats, sizeof(st), cudaMemcpyDeviceToHost, stream) !=
             cudaSuccess) {
             (void)cudaGetLastError();
@@ -69,6 +69,9 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     (void)require_kv_format(cfg_.profile.precision.kv);
+    state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+    seppia::kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes(), stream_.get());
 
     if (edit_plan_.is_active()) {
         if (edit_plan_.kind != weights::edit::Kind::steer) {
@@ -113,7 +116,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
             stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
-    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
     const int max_ctx = std::max(cfg_.max_ctx_tokens, pt);
     const int res_pages = math::ceil_div(max_ctx, pt);
     const int init_tokens =
@@ -166,8 +169,8 @@ std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     std::size_t total = static_cast<std::size_t>(arch.schedule.num_dsa) * lb.sum();
     if (kv::is_sealed(kv_.format)) {
         total += static_cast<std::size_t>(arch.schedule.num_dsa) *
-                 (2u * kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
-                  2u * kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim));
+                 (2u * seppia::kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
+                  2u * seppia::kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim));
     }
     total += slot_gdp_bytes(arch);
     return total;
@@ -188,7 +191,7 @@ draft::SharedWeights Model::shared_drafter_weights() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
                                         cfg_.memory_plan);
 }
 
