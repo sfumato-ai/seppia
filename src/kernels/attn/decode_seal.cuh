@@ -171,7 +171,8 @@ seal_decode_kernel(const SealDecodeParams p) {
     SealSoft<k_ntn> st;
     st.init();
 
-    auto fix_score = [&](int key, int row, float sc, int kbase, bool own, bool near) -> float {
+    auto fix_score = [&](int key, int row, float sc, int kbase, bool own, bool near,
+                         int dt_lo = 0, int dt_hi = M) -> float {
         const int t = row / k_gqa;
         int d;
         bool ok;
@@ -183,11 +184,11 @@ seal_decode_kernel(const SealDecodeParams p) {
                 ok = row < k_rows && valid_key && (((tree.mask(t) >> key) & 1u) != 0u) && d >= 0;
             } else {
                 d = p0 + dt - (kbase + key);
-                ok = row < k_rows && (kbase + key < p0);
+                ok = row < k_rows && (kbase + key < p0) && dt >= dt_lo && dt < dt_hi;
             }
         } else {
             d = own ? (t - key) : (p0 + t - (kbase + key));
-            ok = row < k_rows && (own ? (key <= t) : (kbase + key < p0));
+            ok = row < k_rows && (own ? (key <= t) : ((kbase + key < p0) && t >= dt_lo && t < dt_hi));
         }
         if (near && ok && d < k_rel_extent) {
             const float* rl = f32(L::k_reld) + row * k_rel_dim;
@@ -235,6 +236,11 @@ seal_decode_kernel(const SealDecodeParams p) {
                 const int kbase = bi * k_seal_blk;
                 const int valid = min(k_seal_blk, p0 - kbase);
                 const bool near = !is_sink || (p0 - kbase - (k_seal_blk - 1) < k_rel_extent);
+                const int dt_hi =
+                    (M > 1 && !is_sink && bi == nb_seal_end &&
+                     p0 + M - 1 > kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens)
+                        ? (1 + ((-p0) & (k_seal_blk - 1)))
+                        : M;
                 const uint16_t* kb =
                     is_sink ? (ks_g + kbase * k_d)
                             : (kw_g + ((kbase - k_seal_sink) & (k_seal_ring - 1)) * k_d);
@@ -244,7 +250,7 @@ seal_decode_kernel(const SealDecodeParams p) {
                 attend_bf16_block<k_ntn>(
                     kb, vb, valid, qfrag,
                     [&](int key, int row, float sc) {
-                        return fix_score(key, row, sc, kbase, false, near);
+                        return fix_score(key, row, sc, kbase, false, near, 0, dt_hi);
                     },
                     st, lane);
             }
@@ -277,13 +283,19 @@ seal_decode_kernel(const SealDecodeParams p) {
             st, lane);
     }
 
+    const int nb_seal_hi =
+        (M > 1 && p0 + M - 1 > kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens &&
+         (M - 1) >= (1 + ((-p0) & (k_seal_blk - 1))))
+            ? (nb_seal_end + 1)
+            : nb_seal_end;
 #pragma unroll 1
-    for (; bi < nb_seal_end; bi += stride) {
+    for (; bi < nb_seal_hi; bi += stride) {
         const int kbase = bi * k_seal_blk;
+        const int dt_lo = (M > 1 && bi >= nb_seal_end) ? (1 + ((-p0) & (k_seal_blk - 1))) : 0;
         attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
             blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
             [&](int key, int row, float sc) {
-                return fix_score(key, row, sc, kbase, false, true);
+                return fix_score(key, row, sc, kbase, false, true, dt_lo, M);
             },
             st, lane);
     }

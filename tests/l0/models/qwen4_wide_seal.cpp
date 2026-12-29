@@ -378,7 +378,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
     settings.suffix_corpus_path = corpus;
     auto drafter = spec::make_suffix_drafter(settings, 1024, rt.stream(), k_vocab);
     DeviceArray<float> first(k_vocab);
-    for (int width : {16, 32, 64, 7, 8}) {
+    for (int width : {16, 32, 7, 8}) {
         int count = 0;
         std::array<bool, 2> seen{};
         auto check = [&](int keep, bool stop = false) {
@@ -405,6 +405,43 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
         }
         std::printf("runtime fmt=%s graph=%d width=%d rounds=%d\n",
                     kv::name_of(fmt).data(), graph, width, count);
+    }
+    {
+        const Trial t{117, 32, 32, 8, k_anchor + 64, 0x3A};
+        const auto stream = rt.stream();
+        std::vector<int32_t> pages(32);
+        std::iota(pages.rbegin(), pages.rend(), 0);
+        rt.reset_slot(0);
+        rt.set_slot_pages(0, pages);
+        std::vector<float> logits(k_vocab);
+        logits[t.anchor] = 1.0f;
+        first.upload(logits);
+        std::vector<int32_t> prompt(t.pos);
+        std::iota(prompt.end() - 12, prompt.end(), 300 + t.anchor - k_anchor);
+        drafter->reset(stream);
+        drafter->note_prompt(prompt, nullptr, 0, stream);
+        drafter->on_wide_round(15, 15);
+        drafter->on_wide_round(31, 31);
+        Sampling sample{};
+        sample.temperature = 0;
+        sample.seed = 1;
+        int seen_ids = 0;
+        const auto on_tok = [&](std::span<const int32_t> out) {
+            seen_ids += static_cast<int>(out.size());
+            return seen_ids == 1;
+        };
+        const auto stats = rt.run_spec_decode(
+            models::SpecRequest{
+                .first_logits_dev = first.get(),
+                .start_pos = t.pos,
+                .max_new_tokens = 65,
+                .sampling = sample,
+                .drafter = drafter.get(),
+            },
+            on_tok);
+        cuda::sync_download(stream);
+        SEPPIA_TEST_EQ(stats.rounds, 1);
+        SEPPIA_TEST_EQ(stats.draft_tokens, 31);
     }
 }
 

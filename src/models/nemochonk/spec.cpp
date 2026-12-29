@@ -32,9 +32,13 @@ class NemochonkVerify final : public models::ModelVerify {
         const State& st = m_.state();
         const bool greedy_plain =
             (s.temperature <= 0.0f) && !has_modifiers && s.forced.empty() && m_.pruned_head().ready;
-        spec::VerifyCaps caps = spec::VerifyCaps::sealed_kv_wide;
+        const bool seal_wide_ready = !kv::is_sealed(m_.kv_.format);
+        spec::VerifyCaps caps =
+            seal_wide_ready ? spec::VerifyCaps::sealed_kv_wide : spec::VerifyCaps::none;
         if (greedy_plain) {
-            caps = caps | spec::VerifyCaps::wide_linear_verify;
+            if (seal_wide_ready) {
+                caps = caps | spec::VerifyCaps::wide_linear_verify;
+            }
             if (!m_.weights().embed_on_host) {
                 caps = caps | spec::VerifyCaps::device_draft_handoff;
             }
@@ -50,8 +54,9 @@ class NemochonkVerify final : public models::ModelVerify {
         out.caps = caps;
         out.allow_branching_tree = true;
         out.prepared_wide_rows =
-            want_wide_tokens > k_max_decode_m ? m_.ensure_wide_verify_ready(want_wide_tokens)
-                                              : k_max_decode_m;
+            (seal_wide_ready && want_wide_tokens > k_max_decode_m)
+                ? m_.ensure_wide_verify_ready(want_wide_tokens)
+                : k_max_decode_m;
         return out;
     }
 
@@ -62,6 +67,9 @@ class NemochonkVerify final : public models::ModelVerify {
         const int rows = req.m;
         const int k_draft = std::max(0, rows - 1);
         const int vocab = m_.config().vocab_size;
+        SEPPIA_CHECK(
+            !kv::is_sealed(m_.kv_.format) || rows <= k_max_decode_m,
+            "nemochonk::verify_step: sealed KV verify width exceeds k_max_decode_m");
 
         m_.flush_pending_gdp_if_needed(s);
         m_.ensure_mapped_ctx(req.pos + rows, s);
@@ -435,11 +443,11 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .max_ctx_tokens = kv_.max_ctx,
         .logits_stride_elems = model_.vocab_size,
         .max_decode_m = k_max_decode_m,
-        .max_wide_rows = k_max_wide_verify_m,
+        .max_wide_rows = kv::is_sealed(kv_.format) ? k_max_decode_m : k_max_wide_verify_m,
         .max_tree_nodes = k_nemochonk_max_tree_nodes,
         .evict_tree_nodes = 0,
         .has_taps = drafter.has_taps(),
-        .seal_wide_ready = true,
+        .seal_wide_ready = !kv::is_sealed(kv_.format),
         .has_offloaded_experts = (weights_->moe_host_layers > 0),
         .use_decode_logits_for_m1 = true,
         .use_spec_gate = true,

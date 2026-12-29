@@ -141,12 +141,11 @@ std::array<double, k_d> decode_sealed_row(const std::vector<uint8_t>& cache,
     return out;
 }
 
-std::array<double, k_d> read_3region_row(const std::vector<uint8_t>& cache,
-                                         const std::vector<uint8_t>& aux,
-                                         const std::vector<uint16_t>& sink,
-                                         const std::vector<uint16_t>& win, kv::Format fmt,
-                                         bool is_val, int n_total, int g, int pos) {
-    const int m_cut = kv::seal_boundary(n_total);
+std::array<double, k_d> read_3region_row_cut(const std::vector<uint8_t>& cache,
+                                             const std::vector<uint8_t>& aux,
+                                             const std::vector<uint16_t>& sink,
+                                             const std::vector<uint16_t>& win, kv::Format fmt,
+                                             bool is_val, int m_cut, int g, int pos) {
     std::array<double, k_d> out{};
     if (pos < k_p) {
         const std::size_t off = (static_cast<std::size_t>(g) * k_p + pos) * k_d;
@@ -161,6 +160,15 @@ std::array<double, k_d> read_3region_row(const std::vector<uint8_t>& cache,
     const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
     for (int d = 0; d < k_d; ++d) out[d] = static_cast<double>(bf16_to_f32(win[off + d]));
     return out;
+}
+
+std::array<double, k_d> read_3region_row(const std::vector<uint8_t>& cache,
+                                         const std::vector<uint8_t>& aux,
+                                         const std::vector<uint16_t>& sink,
+                                         const std::vector<uint16_t>& win, kv::Format fmt,
+                                         bool is_val, int n_total, int g, int pos) {
+    return read_3region_row_cut(cache, aux, sink, win, fmt, is_val, kv::seal_boundary(n_total), g,
+                                pos);
 }
 
 void pack_sealed_chunk(const GpuContext& ctx, kv::Format fmt, const void* k_in, const void* v_in,
@@ -372,7 +380,8 @@ bool test_compact_seal(const GpuContext& ctx) {
     return true;
 }
 
-bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, int m, bool tree) {
+bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, int m, bool tree,
+                     bool poison_straddle_win = false) {
     const int cap = p0 + m + 32;
     const kv::Spec sp = kv::spec(fmt);
     const std::size_t nblks = kv::blocks(fmt, cap);
@@ -392,6 +401,23 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
         pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), p0, 0, dk.get(), dv.get(), da.get(),
                           dks.get(), dvs.get(), dkw.get(), dvw.get());
         ctx.sync();
+        if (poison_straddle_win && p0 >= k_p + k_blk) {
+            const int cut0 = kv::seal_boundary(p0);
+            auto hkw_p = dkw.download();
+            auto hvw_p = dvw.download();
+            for (int g = 0; g < k_hkv; ++g) {
+                for (int t = cut0; t < std::min(p0, cut0 + k_blk); ++t) {
+                    const int rslot = (t - k_p) & (k_w_ring - 1);
+                    const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
+                    for (int d = 0; d < k_d; ++d) {
+                        hkw_p[off + d] ^= 0x8000u;
+                        hvw_p[off + d] ^= 0x8000u;
+                    }
+                }
+            }
+            dkw.upload(hkw_p);
+            dvw.upload(hvw_p);
+        }
     }
 
     const auto hk_before = dk.download();
@@ -474,32 +500,38 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
         return 1.0 + 0.1 * std::log(std::max(static_cast<double>(pos + 1) / 8192.0, 1.0));
     };
     for (int g = 0; g < k_hkv; ++g) {
-        std::vector<std::array<double, k_d>> k_all(p0 + m), v_all(p0 + m);
-        for (int t = 0; t < p0; ++t) {
-            k_all[t] = read_3region_row(hk_before, ha_before, hks_before, hkw_before, fmt, false,
-                                        p0, g, t);
-            v_all[t] = read_3region_row(hv_before, ha_before, hvs_before, hvw_before, fmt, true,
-                                        p0, g, t);
-        }
+        std::vector<std::array<double, k_d>> k_own(m), v_own(m);
         for (int i = 0; i < m; ++i) {
             const int pos = p0 + i;
             if (pos < k_p) {
                 const std::size_t off = (static_cast<std::size_t>(g) * k_p + pos) * k_d;
                 for (int d = 0; d < k_d; ++d) {
-                    k_all[pos][d] = bf16_to_f32(hks_after[off + d]);
-                    v_all[pos][d] = bf16_to_f32(hvs_after[off + d]);
+                    k_own[i][d] = bf16_to_f32(hks_after[off + d]);
+                    v_own[i][d] = bf16_to_f32(hvs_after[off + d]);
                 }
             } else {
                 const int rslot = (pos - k_p) & (k_w_ring - 1);
                 const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
                 for (int d = 0; d < k_d; ++d) {
-                    k_all[pos][d] = bf16_to_f32(hkw_after[off + d]);
-                    v_all[pos][d] = bf16_to_f32(hvw_after[off + d]);
+                    k_own[i][d] = bf16_to_f32(hkw_after[off + d]);
+                    v_own[i][d] = bf16_to_f32(hvw_after[off + d]);
                 }
             }
         }
         for (int ti = 0; ti < m; ++ti) {
             const int qpos = p0 + (tree ? static_cast<int>(pdelta[ti]) : ti);
+            const int m_cut_row = kv::seal_decode_boundary(p0, qpos);
+            std::vector<std::array<double, k_d>> k_all(p0 + m), v_all(p0 + m);
+            for (int t = 0; t < p0; ++t) {
+                k_all[t] = read_3region_row_cut(hk_before, ha_before, hks_before, hkw_before, fmt,
+                                                false, m_cut_row, g, t);
+                v_all[t] = read_3region_row_cut(hv_before, ha_before, hvs_before, hvw_before, fmt,
+                                                true, m_cut_row, g, t);
+            }
+            for (int i = 0; i < m; ++i) {
+                k_all[p0 + i] = k_own[i];
+                v_all[p0 + i] = v_own[i];
+            }
             const double tau = tau_of(qpos);
             for (int hq_l = 0; hq_l < k_gqa; ++hq_l) {
                 const int hq = g * k_gqa + hq_l;
@@ -2324,10 +2356,16 @@ int main(int argc, char** argv) {
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
+            if (!fast || fmt == kv::Format::seal42 || fmt == kv::Format::seal2) {
+                ok &= run_decode_case(ctx, rng, fmt, 368, 8, false, true);
+                ok &= run_decode_case(ctx, rng, fmt, 368, 8, true, true);
+            }
             ok &= run_decode_case(ctx, rng, fmt, 500, 4, true);
             ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
             if (!fast) {
+                ok &= run_decode_case(ctx, rng, fmt, 368, 2, false, true);
+                ok &= run_decode_case(ctx, rng, fmt, 384, 8, false, true);
                 ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
                 ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
                 ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);
