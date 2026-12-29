@@ -816,7 +816,7 @@ decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
 
     for (int d = 0; d < n_rows; ++d) {
         const int pos = pos0 + d;
-        const int boundary = kv::seal_boundary(pos);
+        const int boundary = kv::seal_decode_boundary(pos0, pos);
         const int row = row0 + d;
         const float* const proj_row = p.proj + static_cast<int64_t>(row) * k_proj_cols_full;
 

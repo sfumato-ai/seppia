@@ -532,7 +532,7 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     seppia::kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+    static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
     spec::commit_gqa_batch(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
                            slots_dev, accepted_dev, slot_commits_dev, capture_slots,
                            slot_commits_dev != nullptr, st.slots.dev_block_tables,

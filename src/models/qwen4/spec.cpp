@@ -680,8 +680,7 @@ class Qwen4Verify final : public models::ModelVerify {
             rt.commit_solo_non_gdn_deferred(sc.keep_rows, sc.round_pos, is_tree,
                                             sc.record_taps && rt.num_taps_ > 0, stream);
             if (last_solo_seal_wide_) {
-                static_assert(k_max_step_rows <=
-                              kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+                static_assert(k_max_step_rows <= kv::k_seal_max_commit_rows);
                 upload_flush_staged(st, st.host_flush_gdn_accepted_pinned,
                                     st.dev_flush_gdn_accepted, sc.keep_rows, stream);
                 spec::commit_gqa_batch(
@@ -803,7 +802,10 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         (slot0_block_table() != nullptr && state_->has_solo_stash(state_->gdn_stash_max_rows));
     int max_wide_rows = k_max_decode_m;
     if (seal_wide_ready) {
-        const int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+        int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+        if (kv::is_sealed(state_->kv.format) && state_->kv.num_layers > 0) {
+            raw_wide_cap = std::min(raw_wide_cap, kv::k_seal_max_exact_verify_rows);
+        }
         for (uint8_t br : k_step_row_buckets) {
             if (static_cast<int>(br) <= raw_wide_cap) max_wide_rows = static_cast<int>(br);
         }

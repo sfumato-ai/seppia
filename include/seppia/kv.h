@@ -60,6 +60,8 @@ inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
 inline constexpr int k_seal_distance_tokens = 192;
 inline constexpr int k_seal_block_tokens = 16;
+inline constexpr int k_seal_max_exact_verify_rows = k_seal_eff_tail_tokens - k_seal_distance_tokens;
+inline constexpr int k_seal_max_commit_rows = k_seal_distance_tokens - k_seal_block_tokens + 1;
 
 struct Spec {
     Format format = Format::int8;
@@ -214,13 +216,30 @@ constexpr int seal_pack_block_end(int tokens) noexcept {
     return seal_hi > k_seal_sink_tokens ? (seal_hi / k_seal_block_tokens) : k_sink_blocks;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int seal_decode_boundary(int pos0, int row_pos) noexcept {
+    const int want = seal_boundary(row_pos);
+    const int packed = seal_pack_block_end(pos0) * k_seal_block_tokens;
+    return want < packed ? want : packed;
+}
+
 static_assert([]() constexpr noexcept {
-    for (int pos0 = 0; pos0 <= 1024; ++pos0) {
+    constexpr int k_dts[] = {0, 1, 15, 16, 32, k_seal_max_exact_verify_rows,
+                             k_seal_max_exact_verify_rows + 1, 64, 127, 128};
+    constexpr int k_accs[] = {1, 15, 16, 48, 64, 128, k_seal_max_commit_rows};
+    for (int pos0 = 0; pos0 <= 512; ++pos0) {
         const int packed_end = seal_pack_block_end(pos0) * k_seal_block_tokens;
         const int max_safe = pos0 < k_seal_sink_tokens ? k_seal_sink_tokens : pos0;
         if (packed_end > max_safe) return false;
-        for (int dt = 0; dt <= 48; ++dt) {
-            if (packed_end < seal_boundary(pos0 + dt)) return false;
+        for (int dt : k_dts) {
+            const int b = seal_decode_boundary(pos0, pos0 + dt);
+            if (dt <= k_seal_max_exact_verify_rows && b != seal_boundary(pos0 + dt)) return false;
+            if (b > packed_end || pos0 - b > k_seal_eff_tail_tokens) return false;
+        }
+        for (int acc : k_accs) {
+            if (seal_pack_block_end(pos0 + acc) * k_seal_block_tokens > max_safe) return false;
         }
     }
     return true;

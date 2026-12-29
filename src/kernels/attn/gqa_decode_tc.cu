@@ -95,7 +95,8 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
         return;
     }
 
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(ctx_len - 1) : 0;
+    const int boundary =
+        Tag::k_is_seal ? kv::seal_decode_boundary(static_cast<int>(p0), ctx_len - 1) : 0;
 
     for (int step = 0; step < 2; ++step) {
         const int r = step * k_tc_nw + warp;

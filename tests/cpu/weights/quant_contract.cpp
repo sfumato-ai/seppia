@@ -445,9 +445,19 @@ void verify_kv_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& pr
     SEPPIA_TEST_CHECK(kv::seal_pack_block_end(321) > kv::seal_pack_block_begin(320));
     for (int pos0 = 0; pos0 <= 1024; ++pos0) {
         const int packed_end = kv::seal_pack_block_end(pos0) * kv::k_seal_block_tokens;
-        SEPPIA_TEST_CHECK(packed_end <= std::max(kv::k_seal_sink_tokens, pos0));
-        for (int dt = 0; dt <= 48; ++dt) {
-            SEPPIA_TEST_CHECK(packed_end >= kv::seal_boundary(pos0 + dt));
+        const int max_safe = std::max(kv::k_seal_sink_tokens, pos0);
+        SEPPIA_TEST_CHECK(packed_end <= max_safe);
+        for (int dt = 0; dt <= 128; ++dt) {
+            const int b = kv::seal_decode_boundary(pos0, pos0 + dt);
+            if (dt <= kv::k_seal_max_exact_verify_rows) {
+                SEPPIA_TEST_EQ(b, kv::seal_boundary(pos0 + dt));
+            }
+            SEPPIA_TEST_CHECK(b <= packed_end);
+            SEPPIA_TEST_CHECK(pos0 - b <= kv::k_seal_eff_tail_tokens);
+        }
+        for (int acc = 1; acc <= kv::k_seal_max_commit_rows; ++acc) {
+            SEPPIA_TEST_CHECK(kv::seal_pack_block_end(pos0 + acc) * kv::k_seal_block_tokens <=
+                              max_safe);
         }
     }
     ledger.record_positive("M2", "kv_format", "alias_and_seal_boundary", "state_conservation", 10);

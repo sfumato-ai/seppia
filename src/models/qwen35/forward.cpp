@@ -452,8 +452,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
     if (!c.is_measuring() && is_batch_verify && bs != nullptr && num_full_ > 0) {
         const kernels::SlotTreeCommit* const commits_dev =
             (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
-        static_assert(nn::k_max_spec_verify_rows <=
-                      kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+        static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
         spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
                                sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
                                commits_dev != nullptr, dev_block_tables_,

@@ -1214,7 +1214,10 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .max_ctx_tokens = state_->kv.mapped_ctx,
         .logits_stride_elems = arch_.logits_stride,
         .max_decode_m = max_verify_w,
-        .max_wide_rows = std::min(spec::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk),
+        .max_wide_rows = std::min(
+            std::min(spec::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk),
+            kv::is_sealed(state_->kv.format) ? kv::k_seal_max_exact_verify_rows
+                                             : spec::k_suffix_wide_max_tokens + 1),
         .max_tree_nodes = k_inkling2_max_tree_nodes,
         .has_taps = drafter.has_taps(),
         .use_decode_logits_for_m1 = true,

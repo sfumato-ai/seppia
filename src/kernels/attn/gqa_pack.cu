@@ -244,6 +244,62 @@ pack_gqa_i8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restric
                                     v_dst + dst_off, aux_dst + aux_off);
 }
 
+template <int B>
+__device__ __forceinline__ void encode_gqa_seal_block_from_smem(
+    char* smc, uint16_t* s_rows, float* s_mu, uint2 r0, uint2 r1, uint2 r2, uint2 r3,
+    char* aux_blk, char* blk, int kv, int warp, int lane) {
+    using S = GqaPackBlockSmem<B>;
+    constexpr int k_b2_smem_rows = 80;
+    constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
+    if (warp == 0) {
+        float mu[4], mu_hat[4];
+        pairwise_mean_16_strided(s_rows, 128, lane, mu);
+        uint16_t m_bf16 = 0u;
+        uint16_t u_pack = 0u;
+        quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
+        write_bms_aux(aux_blk, kv, u_pack, m_bf16, lane);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) s_mu[4 * lane + e] = mu_hat[e];
+    }
+    __syncthreads();
+
+    float mu_hat[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
+
+    if constexpr (B == 2) {
+        __syncthreads();
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        char* const vit_smem = smc + warp * k_b2_warp_bytes;
+#pragma unroll 1
+        for (int si = 0; si < 4; ++si) {
+            const uint2 ru = (si == 0) ? r0 : ((si == 1) ? r1 : ((si == 2) ? r2 : r3));
+            const int slot = warp + si * 4;
+            const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
+            const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
+            float x[4] = {fa.x, fa.y, fb.x, fb.y};
+            float z[4];
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * 32);
+            seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + 512)[slot] = a_bf16;
+        }
+    } else {
+        char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+            seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+        }
+    }
+}
+
 template <int B, int HeadDim>
 __global__ void __launch_bounds__(k_pack_nt, B == 2 ? 4 : 2)
 pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ k_win,
@@ -312,54 +368,9 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
 
     const int phys_bi = gqa_map_block(block_table, max_pages, static_cast<int>(bi));
     const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves + h;
-    if (warp == 0) {
-        float mu[4], mu_hat[4];
-        pairwise_mean_16_strided(s_rows, 128, lane, mu);
-        uint16_t m_bf16 = 0u;
-        uint16_t u_pack = 0u;
-        quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
-        write_bms_aux(aux_cache + hb * k_seal_aux_bytes, kv, u_pack, m_bf16, lane);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) s_mu[4 * lane + e] = mu_hat[e];
-    }
-    __syncthreads();
-
-    float mu_hat[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
-
-    char* const blk = cache + hb * k_blk_bytes;
-    if constexpr (B == 2) {
-        __syncthreads();
-        float cb_f[32];
-        seal_precompute_cb_f32_b2(cb_f, lane);
-        char* const vit_smem = smc + warp * k_b2_warp_bytes;
-#pragma unroll 1
-        for (int si = 0; si < 4; ++si) {
-            const uint2 ru = (si == 0) ? r0 : ((si == 1) ? r1 : ((si == 2) ? r2 : r3));
-            const int slot = warp + si * 4;
-            const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.x));
-            const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ru.y));
-            float x[4] = {fa.x, fa.y, fb.x, fb.y};
-            float z[4];
-            uint16_t a_bf16 = 0u;
-            prepare_residual(x, mu_hat, z, a_bf16);
-            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * 32);
-            seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
-            if (lane == 0) reinterpret_cast<uint16_t*>(blk + 512)[slot] = a_bf16;
-        }
-    } else {
-        char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
-        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-            float x[4], z[4];
-            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
-            uint16_t a_bf16 = 0u;
-            prepare_residual(x, mu_hat, z, a_bf16);
-            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-            seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
-            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
-        }
-    }
+    encode_gqa_seal_block_from_smem<B>(smc, s_rows, s_mu, r0, r1, r2, r3,
+                                       aux_cache + hb * k_seal_aux_bytes, cache + hb * k_blk_bytes,
+                                       kv, warp, lane);
 }
 
 template <int HeadDim>
@@ -433,65 +444,66 @@ struct GqaSealStepParams {
 };
 
 template <int B, int HeadDim>
-__global__ void __launch_bounds__(k_pack_nt, B == 2 ? 2 : 1)
+__global__ void __launch_bounds__(k_pack_nt, B == 2 ? 4 : 2)
 gqa_seal_step_kernel(const GqaSealStepParams p) {
+    using S = GqaPackBlockSmem<B>;
     constexpr int k_halves = HeadDim / 128;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
     extern __shared__ __align__(16) char smc[];
 
     const int64_t p0 = *p.pos;
-    if (p0 - k_seal_delta + p.m - 1 < k_seal_sink) return;
+    const int old_b = kv::seal_pack_block_end(static_cast<int>(p0));
+    const int new_b = kv::seal_pack_block_end(static_cast<int>(p0 + p.m));
+    if (new_b <= old_b) return;
+
+    const int gh_count = p.kv_heads * k_halves;
+    const int idx = static_cast<int>(blockIdx.x);
+    if (idx >= p.count * gh_count) return;
 
     const int kv_idx = static_cast<int>(blockIdx.y);
     const int kv = p.kv_base + kv_idx;
+    const int h = idx % k_halves;
+    const int tmp = idx / k_halves;
+    const int g = tmp % p.kv_heads;
+    const int li = tmp / p.kv_heads;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int item = static_cast<int>(blockIdx.x) * k_pack_nw + warp;
-    const int gh_count = p.kv_heads * k_halves;
-    const int total = p.m * p.count * gh_count;
-    if (item >= total) return;
 
-    const int gh = item % gh_count;
-    const int h = gh % k_halves;
-    const int g = gh / k_halves;
-    const int tmp = item / gh_count;
-    const int li = tmp % p.count;
-    const int k = tmp / p.count;
+    auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
+    auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
+    const auto* const win = static_cast<const uint16_t*>(p.win[kv_idx][li]);
+    char* const cache = static_cast<char*>(p.cache[kv_idx][li]);
+    char* const aux = static_cast<char*>(p.aux[li]);
 
-    const int64_t t = p0 - k_seal_delta + k;
-    if (t < k_seal_sink) return;
+    for (int bi = old_b; bi < new_b; ++bi) {
+        auto load_slot = [&](int slot) -> uint2 {
+            const int64_t t = static_cast<int64_t>(bi) * k_seal_blk + slot;
+            const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
+            const uint2 u = *reinterpret_cast<const uint2*>(
+                win + (static_cast<std::size_t>(g) * k_seal_ring + rslot) * HeadDim + h * 128 +
+                4 * lane);
+            *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;
+            return u;
+        };
 
-    const int64_t bi = t >> 4;
-    const int slot = static_cast<int>(t & 15);
-    const int rbase = static_cast<int>((bi * k_seal_blk - k_seal_sink) & (k_seal_ring - 1));
-    const auto* const win_blk =
-        static_cast<const uint16_t*>(p.win[kv_idx][li]) +
-        (static_cast<std::size_t>(g) * k_seal_ring + rbase) * HeadDim + h * 128;
+        uint2 r0{}, r1{}, r2{}, r3{};
+        if constexpr (B == 2) {
+            r0 = load_slot(warp + 0);
+            r1 = load_slot(warp + 4);
+            r2 = load_slot(warp + 8);
+            r3 = load_slot(warp + 12);
+        } else {
+            for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) (void)load_slot(slot);
+        }
+        __syncthreads();
 
-    const int phys_bi = gqa_map_block(p.block_table, p.max_pages, static_cast<int>(bi));
-    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * p.kv_heads + g) * k_halves + h;
-    char* const aux_blk = static_cast<char*>(p.aux[li]) + hb * k_seal_aux_bytes;
-    float mu_hat[4];
-    if (k < slot) {
-        decode_seal_half_aux(aux_blk, kv, lane, mu_hat);
-    } else {
-        float mu[4];
-        pairwise_mean_16_strided(win_blk, HeadDim, lane, mu);
-        uint16_t m_bf16 = 0u;
-        uint16_t u_pack = 0u;
-        quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
-        if (slot == 0) write_bms_aux(aux_blk, kv, u_pack, m_bf16, lane);
+        const int phys_bi = gqa_map_block(p.block_table, p.max_pages, bi);
+        const std::size_t hb = (static_cast<std::size_t>(phys_bi) * p.kv_heads + g) * k_halves + h;
+        encode_gqa_seal_block_from_smem<B>(smc, s_rows, s_mu, r0, r1, r2, r3,
+                                           aux + hb * k_seal_aux_bytes, cache + hb * k_blk_bytes,
+                                           kv, warp, lane);
+        __syncthreads();
     }
-
-    float x[4], z[4];
-    load_bf16x4(win_blk + slot * HeadDim + 4 * lane, x);
-    uint16_t a_bf16 = 0u;
-    prepare_residual(x, mu_hat, z, a_bf16);
-
-    char* const blk = static_cast<char*>(p.cache[kv_idx][li]) + hb * k_blk_bytes;
-    auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    seal_step_viterbi_encode<B>(z, dst_words, smc, warp, lane);
-    if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
 template <int B, int HeadDim>
@@ -570,10 +582,10 @@ template <int B, int HeadDim>
 void launch_gqa_seal_step(const GqaSealStepParams& p, int kv_count, cudaStream_t stream) {
     constexpr int k_halves = HeadDim / 128;
     constexpr std::size_t k_smem =
-        static_cast<std::size_t>(k_pack_nw * seal_step_viterbi_warp_bytes<B>());
+        (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
+                 : static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
     set_dynamic_smem_once(gqa_seal_step_kernel<B, HeadDim>, k_smem, true);
-    const int total_warps = p.m * p.count * p.kv_heads * k_halves;
-    const dim3 grid(static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw),
+    const dim3 grid(static_cast<unsigned>(p.count * p.kv_heads * k_halves),
                     static_cast<unsigned>(kv_count));
     gqa_seal_step_kernel<B, HeadDim><<<grid, k_pack_nt, k_smem, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());

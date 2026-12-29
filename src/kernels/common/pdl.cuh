@@ -193,6 +193,16 @@ __device__ __forceinline__ uint4 pdl_load_gpu_relaxed_u4(const void* ptr) {
 }
 
 // Volatile inline-PTX loads stay ordered around griddepcontrol.wait (CacheGlobal uses .cg for read-only weights).
+__device__ __forceinline__ uint2 pdl_load_dep_u2(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return *static_cast<const uint2*>(ptr);
+#endif
+}
+
 template <bool CacheGlobal = false>
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
     uint4 v;
