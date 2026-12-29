@@ -32,7 +32,7 @@ constexpr bool is_block_gemm_120a_format(weights::QuantFormat fmt) noexcept {
            fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4;
 }
 
-constexpr bool is_aligned_16(const void* p) noexcept {
+inline bool is_aligned_16(const void* p) noexcept {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 
