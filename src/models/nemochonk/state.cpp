@@ -92,10 +92,10 @@ void Model::flush_pending_gdp_if_needed(Stream s) {
     if (auto up = st.pending_gdp.take_solo(s)) {
         kernels::gdp_commit_all_layers(st.dev_gdp_commit_descs, st.num_gdp, up->commit_dev,
                                        gshape, s);
-    } else if (auto up = st.pending_gdp.take_batch(s)) {
+    } else if (auto batch = st.pending_gdp.take_batch(s)) {
         kernels::gdp_commit_slots_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
-                                             up->slots_dev, up->accepted_dev, up->commits_dev,
-                                             up->bucket_slots, gshape, s);
+                                             batch->slots_dev, batch->accepted_dev,
+                                             batch->commits_dev, batch->bucket_slots, gshape, s);
     }
 }
 

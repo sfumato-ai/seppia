@@ -305,19 +305,20 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
                 }
             }
         }
-    } else if (const auto up = state_->pending_gdn.take_batch(s)) {
-        const int bank = up->bank & 1;
+    } else if (const auto batch = state_->pending_gdn.take_batch(s)) {
+        const int bank = batch->bank & 1;
         const auto bu = static_cast<std::size_t>(bank);
-        if (state_->num_gdn > 0 && up->bucket_slots > 0 &&
+        if (state_->num_gdn > 0 && batch->bucket_slots > 0 &&
             state_->dev_gdn_commit_descs[bu] != nullptr) {
             const seppia::kernels::gdn::Shape shape =
                 make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map,
-                               std::max(1, up->active_count), l2_persist_on);
+                               std::max(1, batch->active_count), l2_persist_on);
             seppia::kernels::gdn::commit_all_layers_slots(
-                shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, up->slots_dev,
-                up->accepted_dev, up->bucket_slots, s, up->has_trees ? up->commits_dev : nullptr);
+                shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, batch->slots_dev,
+                batch->accepted_dev, batch->bucket_slots, s,
+                batch->has_trees ? batch->commits_dev : nullptr);
             if (bank == 1) {
-                for (const seppia::kernels::SlotInput& sl : up->host_slots) {
+                for (const seppia::kernels::SlotInput& sl : batch->host_slots) {
                     if (sl.slot_id < 0) continue;
                     const std::size_t off =
                         static_cast<std::size_t>(sl.slot_id) *

@@ -88,11 +88,11 @@ void Model::flush_pending_swa_if_needed(Stream s) {
             dev_swa_descs_, num_swa_, up->pos0, nullptr, up->count,
             use_tree_path ? up->commit_dev : nullptr, arch_.sliding_window_tokens,
             arch_.kv_heads, arch_.head_dim, s);
-    } else if (const auto up = pending_swa_.take_batch(s)) {
-        if (num_swa_ <= 0 || up->bucket_slots <= 0) return;
+    } else if (const auto batch = pending_swa_.take_batch(s)) {
+        if (num_swa_ <= 0 || batch->bucket_slots <= 0) return;
         kernels::swa_ring_commit_slots_layers(
-            dev_swa_descs_, num_swa_, swa_ring_slot_stride_bytes_, up->slots_dev,
-            up->accepted_dev, up->commits_dev, up->bucket_slots, up->max_rows,
+            dev_swa_descs_, num_swa_, swa_ring_slot_stride_bytes_, batch->slots_dev,
+            batch->accepted_dev, batch->commits_dev, batch->bucket_slots, batch->max_rows,
             arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim, s);
     }
 }

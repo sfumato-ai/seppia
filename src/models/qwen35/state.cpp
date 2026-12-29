@@ -317,18 +317,18 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
                 }
             }
         }
-    } else if (const auto up = pending_gdn_.take_batch(stream)) {
-        const auto bu = static_cast<std::size_t>(up->bank & 1);
+    } else if (const auto batch = pending_gdn_.take_batch(stream)) {
+        const auto bu = static_cast<std::size_t>(batch->bank & 1);
         if (dev_gdn_commit_descs_[bu] != nullptr) {
             const auto shape = make_gdn_shape(model_, static_cast<std::size_t>(num_gdn_),
                                               cfg_.facts.l2_bytes, gdn_head_map_,
-                                              std::max(1, up->active_count), l2_persist_on);
+                                              std::max(1, batch->active_count), l2_persist_on);
             kernels::gdn::commit_all_layers_slots(shape, dev_gdn_commit_descs_[bu], num_gdn_,
-                                                  up->slots_dev, up->accepted_dev, up->bucket_slots,
-                                                  stream, up->commits_dev);
-            if ((up->bank & 1) == 1) {
-                for (int b = 0; b < up->bucket_slots; ++b) {
-                    const int32_t slot_id = up->host_slots[static_cast<std::size_t>(b)].slot_id;
+                                                  batch->slots_dev, batch->accepted_dev, batch->bucket_slots,
+                                                  stream, batch->commits_dev);
+            if ((batch->bank & 1) == 1) {
+                for (int b = 0; b < batch->bucket_slots; ++b) {
+                    const int32_t slot_id = batch->host_slots[static_cast<std::size_t>(b)].slot_id;
                     if (slot_id < 0) continue;
                     const std::size_t off =
                         static_cast<std::size_t>(slot_id) *
