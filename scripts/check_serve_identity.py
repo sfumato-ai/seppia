@@ -143,16 +143,220 @@ def make_long_prompt(target_tokens: int = 1500, *, tag: str = "") -> str:
     return header + body + footer
 
 
+DEFAULT_TRAIN_SPEED_PROMPT = (
+    "Two trains start 360 kilometers apart and travel toward each other on parallel tracks. "
+    "Train A leaves Station X at 75 km/h, and Train B leaves Station Y 30 minutes later at 105 km/h. "
+    "How many minutes after Train A departs do they meet, and how far from Station X is the meeting point? "
+    "Show your reasoning step by step and clearly state the final answers."
+)
+
+DEFAULT_TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file from the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative repository file path"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep_files",
+            "description": "Search repository files for a regex pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex pattern to search for"},
+                    "path": {"type": "string", "description": "Directory or file to search"},
+                },
+                "required": ["pattern", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace an exact target snippet in a file with new text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative repository file path"},
+                    "old_string": {"type": "string", "description": "Exact text to replace"},
+                    "new_string": {"type": "string", "description": "Replacement text"},
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+]
+
+
+def _make_tools_warmup_messages() -> list[dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You are a precise coding assistant. Use tools directly without extra chatter."},
+        {"role": "user", "content": "Inspect src/config.h and src/main.cpp to check the default batch limit."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_read_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "src/config.h"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_read_1",
+            "name": "read_file",
+            "content": "struct RuntimeConfig {\n    struct Limits {\n        int max_batch = 4;\n        int max_tokens = 2048;\n    } limits;\n};\n",
+        },
+        {"role": "user", "content": "Now read src/main.cpp using read_file."},
+    ]
+
+
+def _make_tools_grep_messages() -> list[dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You are a precise coding assistant. Use tools directly without extra chatter."},
+        {"role": "user", "content": "Search src/ for `max_batch` using grep_files."},
+    ]
+
+
+def _make_tools_ag_nested_messages() -> list[dict[str, Any]]:
+    return [
+        {"role": "system", "content": "You are a precise coding assistant. Emit exactly ONE edit_file tool call and stop."},
+        {
+            "role": "user",
+            "content": (
+                "Update src/config.h so that inside `RuntimeConfig::Limits`, `int max_batch = 4;` becomes "
+                "`int max_batch = 8;`. Make exactly one `edit_file` tool call."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_read_nested",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "src/config.h"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_read_nested",
+            "name": "read_file",
+            "content": "struct RuntimeConfig {\n    struct Limits {\n        int max_batch = 4;\n        int max_tokens = 2048;\n    } limits;\n};\n",
+        },
+        {
+            "role": "user",
+            "content": "Apply the edit to src/config.h now with a single edit_file call changing `int max_batch = 4;` to `int max_batch = 8;`.",
+        },
+    ]
+
+
+def make_long_ctx_math_prompt(target_tokens: int = 4000) -> str:
+    header = (
+        "Annual Laboratory Procurement & Facility Audit Ledger (FY2026).\n"
+        "Read the entire ledger carefully; all pricing entries are authoritative.\n\n"
+    )
+    filler_unit = (
+        "Audit Section {i:03d}: Wing B-{w} calibration verified on bench {b}; "
+        "ambient_temp_c=21.{d} humidity_pct={h} airflow_cfm=420 power_rail_v=12.0 "
+        "safety_interlock=armed filter_grade=HEPA14 status=compliant notes=routine_check.\n"
+    )
+    # ~34 tokens per filler line -> split evenly before and after the embedded equipment facts (~50% mark).
+    total_lines = max(20, int(target_tokens) // 34)
+    half = total_lines // 2
+    first_half = "".join(
+        filler_unit.format(i=i, w=(i % 6) + 1, b=(i % 12) + 1, d=i % 9, h=40 + (i % 15))
+        for i in range(1, half + 1)
+    )
+    facts_block = (
+        "\n--- Capital Equipment Pricing Schedule ---\n"
+        "Equipment Item M-104 (Confocal Microscope): approved unit purchase price is $45,000.\n"
+        "Equipment Item S-208 (Mass Spectrometer): approved unit purchase price is exactly 2x the price of the Confocal Microscope.\n"
+        "Equipment Item C-312 (Ultracentrifuge): approved unit purchase price is $15,000 less than the Mass Spectrometer.\n"
+        "--- End Capital Equipment Pricing Schedule ---\n\n"
+    )
+    second_half = "".join(
+        filler_unit.format(i=i, w=(i % 6) + 1, b=(i % 12) + 1, d=i % 9, h=40 + (i % 15))
+        for i in range(half + 1, total_lines + 1)
+    )
+    question = (
+        "\nQuestion: Based strictly on the Capital Equipment Pricing Schedule above, what is the combined "
+        "total cost in dollars of the Confocal Microscope, the Mass Spectrometer, and the Ultracentrifuge? "
+        "State each of the three prices and give the final total clearly."
+    )
+    return header + first_half + facts_block + second_half + question
+
+
+def check_long_ctx_math_answer(text: str) -> tuple[bool, str | None]:
+    has_expected = ("210,000" in text) or ("210000" in text)
+    has_forbidden = ("225,000" in text) or ("225000" in text)
+    if has_forbidden:
+        return False, "answer contains wrong total 225,000/225000 (#572/#569 long-ctx math regression)"
+    if not has_expected:
+        return False, f"answer missing expected total 210,000/210000 (got: {text[:160]!r})"
+    return True, None
+
+
+def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for tc in raw_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "")
+        args_raw = fn.get("arguments")
+        args_str = args_raw if isinstance(args_raw, str) else json.dumps(args_raw, sort_keys=True)
+        out.append({"function": {"name": name, "arguments": args_str}})
+    return out
+
+
+def _canonical_tool_args(args_str: str) -> tuple[bool, str]:
+    try:
+        parsed = json.loads(args_str)
+    except (ValueError, TypeError):
+        return False, args_str
+    if not isinstance(parsed, dict):
+        return False, args_str
+    return True, json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+
+
 def _first_diff(a: str, b: str) -> str:
     n = min(len(a), len(b))
     idx = next((i for i in range(n) if a[i] != b[i]), n)
     return f"first diff at char {idx}: ref={a[max(0, idx - 12):idx + 28]!r} vs got={b[max(0, idx - 12):idx + 28]!r}"
 
 
-def _http_json(url: str, payload: dict[str, Any] | None, api_key: str, timeout_s: float) -> tuple[dict[str, Any], float]:
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None,
+    api_key: str,
+    timeout_s: float,
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], float]:
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="GET" if payload is None else "POST")
     t0 = time.perf_counter()
@@ -267,6 +471,9 @@ def _complete_messages(
     timeout_s: float,
     want_logprobs: bool = False,
     top_logprobs: int = 5,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -276,16 +483,32 @@ def _complete_messages(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if tools is not None:
+        payload["tools"] = tools
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
     if want_logprobs:
         payload["logprobs"] = True
         payload["top_logprobs"] = top_logprobs
     try:
-        obj, elapsed = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, api_key, timeout_s)
+        obj, elapsed = _http_json(
+            f"{base_url.rstrip('/')}/v1/chat/completions",
+            payload,
+            api_key,
+            timeout_s,
+            extra_headers=extra_headers,
+        )
     except RuntimeError as exc:
         if want_logprobs and "HTTP 400" in str(exc) and "logprobs" in str(exc).lower():
             payload.pop("logprobs", None)
             payload.pop("top_logprobs", None)
-            obj, elapsed = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, api_key, timeout_s)
+            obj, elapsed = _http_json(
+                f"{base_url.rstrip('/')}/v1/chat/completions",
+                payload,
+                api_key,
+                timeout_s,
+                extra_headers=extra_headers,
+            )
         else:
             raise
     choices = obj.get("choices") or []
@@ -294,6 +517,7 @@ def _complete_messages(
     msg = choices[0].get("message") or {}
     reply_content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or "")
+    tool_calls = _normalize_tool_calls(msg.get("tool_calls"))
     text = f"<think>{reasoning}</think>{reply_content}" if reasoning else reply_content
     finish_reason = str(choices[0].get("finish_reason") or "")
     lp_obj = choices[0].get("logprobs")
@@ -303,17 +527,20 @@ def _complete_messages(
     comp_toks = int(usage.get("completion_tokens") or 0)
     prompt_details = usage.get("prompt_tokens_details")
     cached_toks = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
-    if not text.strip():
+    if not text.strip() and not tool_calls:
         raise RuntimeError(f"empty completion (finish_reason={finish_reason!r}, usage={usage})")
     res: dict[str, Any] = {
         "text": text,
         "content": reply_content,
+        "reasoning_content": reasoning,
         "finish_reason": finish_reason,
         "prompt_tokens": prompt_toks,
         "cached_tokens": cached_toks,
         "completion_tokens": comp_toks,
         "elapsed_s": round(elapsed, 4),
     }
+    if tool_calls:
+        res["tool_calls"] = tool_calls
     if lp_content is not None:
         res["logprobs"] = lp_content
     return res
@@ -750,7 +977,7 @@ def _run_concurrent_wave(
     all_tags: set[str],
     failures: list[str],
     *,
-    strict_batch_exact: bool = False,
+    strict_batch_exact: bool = True,
     max_logprob_gap: float = 0.15,
     fetch_solo_logprobs_for: Any = None,
     call_with_logprobs: Any = None,
@@ -1095,6 +1322,222 @@ def _run_kv_reuse_checks(
     }
 
 
+def _check_tool_calls_equal(
+    label: str,
+    ref: dict[str, Any],
+    got: dict[str, Any],
+    failures: list[str],
+) -> bool:
+    ref_calls = _normalize_tool_calls(ref.get("tool_calls"))
+    got_calls = _normalize_tool_calls(got.get("tool_calls"))
+    if len(ref_calls) != len(got_calls):
+        failures.append(f"{label}: tool_calls count mismatch ({len(ref_calls)} vs {len(got_calls)})")
+        return False
+    for idx, (rc, gc) in enumerate(zip(ref_calls, got_calls)):
+        r_name = rc["function"]["name"]
+        g_name = gc["function"]["name"]
+        if r_name != g_name:
+            failures.append(f"{label}: tool_calls[{idx}].function.name mismatch ({r_name!r} vs {g_name!r})")
+            return False
+        r_ok, r_args = _canonical_tool_args(rc["function"]["arguments"])
+        g_ok, g_args = _canonical_tool_args(gc["function"]["arguments"])
+        if not r_ok or not g_ok or r_args != g_args:
+            if rc["function"]["arguments"] != gc["function"]["arguments"]:
+                failures.append(
+                    f"{label}: tool_calls[{idx}].function.arguments mismatch "
+                    f"({rc['function']['arguments']!r} vs {gc['function']['arguments']!r})"
+                )
+                return False
+    return True
+
+
+def _run_tools_checks(
+    base_url: str,
+    model: str,
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    checks: dict[str, str],
+    failures: list[str],
+) -> dict[str, Any]:
+    tool_max_tokens = max(256, int(max_tokens))
+
+    def send_tools(messages: list[dict[str, Any]], *, ns: str | None = None) -> dict[str, Any]:
+        hdrs = {"X-Seppia-Cache-Namespace": ns} if ns else None
+        return _complete_messages(
+            base_url,
+            model,
+            messages,
+            max_tokens=tool_max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            tools=DEFAULT_TOOLS_SPEC,
+            tool_choice="auto",
+            extra_headers=hdrs,
+        )
+
+    # 1. Warm-up 2-hop read_file tool session
+    warmup_out = send_tools(_make_tools_warmup_messages())
+    warmup_calls = _normalize_tool_calls(warmup_out.get("tool_calls"))
+    warmup_ok = len(warmup_calls) >= 1 and warmup_calls[0]["function"]["name"] == "read_file"
+    if not warmup_ok:
+        failures.append(f"tools_warmup: expected read_file tool call, got {warmup_calls!r}")
+    checks["tools_warmup"] = "PASS" if warmup_ok else "FAIL"
+
+    # 2. Multi-tool grep_files request
+    grep_out = send_tools(_make_tools_grep_messages())
+    grep_calls = _normalize_tool_calls(grep_out.get("tool_calls"))
+    grep_ok = len(grep_calls) >= 1 and grep_calls[0]["function"]["name"] == "grep_files"
+    if not grep_ok:
+        failures.append(f"tools_grep: expected grep_files tool call, got {grep_calls!r}")
+    checks["tools_grep"] = "PASS" if grep_ok else "FAIL"
+
+    # 3. ag-nested single-call invariant (#591 class) + repeat determinism
+    ag_msgs = _make_tools_ag_nested_messages()
+    ag_1 = send_tools(ag_msgs)
+    ag_2 = send_tools(ag_msgs)
+    ag_calls = _normalize_tool_calls(ag_1.get("tool_calls"))
+    ag_ok = True
+    if len(ag_calls) != 1:
+        failures.append(f"tools_ag_nested: expected len(tool_calls) == 1 (#591), got {len(ag_calls)}: {ag_calls!r}")
+        ag_ok = False
+    else:
+        fn_name = ag_calls[0]["function"]["name"]
+        if fn_name != "edit_file":
+            failures.append(f"tools_ag_nested: expected function.name == 'edit_file', got {fn_name!r}")
+            ag_ok = False
+        args_ok, _ = _canonical_tool_args(ag_calls[0]["function"]["arguments"])
+        if not args_ok:
+            failures.append(
+                f"tools_ag_nested: invalid JSON object arguments: {ag_calls[0]['function']['arguments']!r}"
+            )
+            ag_ok = False
+    if ag_ok:
+        ag_ok = _check_tool_calls_equal("tools_ag_nested[repeat]", ag_1, ag_2, failures)
+    checks["tools_ag_nested"] = "PASS" if ag_ok else "FAIL"
+
+    all_ok = warmup_ok and grep_ok and ag_ok
+    checks["tools"] = "PASS" if all_ok else "FAIL"
+    return {
+        "warmup": warmup_out,
+        "grep": grep_out,
+        "ag_nested": ag_1,
+        "ag_nested_repeat": ag_2,
+        "passed": all_ok,
+    }
+
+
+def _run_long_determinism_checks(
+    base_url: str,
+    model: str,
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    checks: dict[str, str],
+    failures: list[str],
+) -> dict[str, Any]:
+    nonce = f"{int(time.time() * 1000)}"
+    det_max_tokens = max(64, int(max_tokens))
+
+    def send_ns(ns: str) -> dict[str, Any]:
+        return _complete_messages(
+            base_url,
+            model,
+            [{"role": "user", "content": DEFAULT_TRAIN_SPEED_PROMPT}],
+            max_tokens=det_max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            extra_headers={"X-Seppia-Cache-Namespace": ns},
+        )
+
+    cold_runs: list[dict[str, Any]] = []
+    for i in range(3):
+        cold_runs.append(send_ns(f"long_det_cold_{nonce}_{i}"))
+
+    cached_ns = f"long_det_cached_{nonce}"
+    cached_runs: list[dict[str, Any]] = [send_ns(cached_ns), send_ns(cached_ns)]
+
+    ref = cold_runs[0]
+    ref_reason = str(ref.get("reasoning_content") or "")
+    ref_content = str(ref.get("content") or "")
+    ref_fr = str(ref.get("finish_reason") or "")
+    ok = True
+    all_labeled = [
+        ("cold[1]", cold_runs[1]),
+        ("cold[2]", cold_runs[2]),
+        ("cached[0]", cached_runs[0]),
+        ("cached[1]", cached_runs[1]),
+    ]
+    for label, got in all_labeled:
+        got_reason = str(got.get("reasoning_content") or "")
+        got_content = str(got.get("content") or "")
+        got_fr = str(got.get("finish_reason") or "")
+        if got_reason != ref_reason:
+            failures.append(
+                f"long_determinism[{label}]: reasoning_content drift ({_first_diff(ref_reason, got_reason)})"
+            )
+            ok = False
+        if got_content != ref_content:
+            failures.append(
+                f"long_determinism[{label}]: content drift ({_first_diff(ref_content, got_content)})"
+            )
+            ok = False
+        if got_fr != ref_fr:
+            failures.append(
+                f"long_determinism[{label}]: finish_reason mismatch ({ref_fr!r} vs {got_fr!r})"
+            )
+            ok = False
+
+    checks["long_determinism"] = "PASS" if ok else "FAIL"
+    return {
+        "max_tokens": det_max_tokens,
+        "cold_runs": cold_runs,
+        "cached_runs": cached_runs,
+        "passed": ok,
+    }
+
+
+def _run_long_ctx_math_checks(
+    base_url: str,
+    model: str,
+    *,
+    target_tokens: int,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    checks: dict[str, str],
+    failures: list[str],
+) -> dict[str, Any]:
+    prompt = make_long_ctx_math_prompt(target_tokens)
+    math_max_tokens = max(512, int(max_tokens))
+    out = _complete_messages(
+        base_url,
+        model,
+        [{"role": "user", "content": prompt}],
+        max_tokens=math_max_tokens,
+        seed=seed,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
+    answer_body = str(out.get("content") or "").strip() or str(out.get("text") or "")
+    ok, err = check_long_ctx_math_answer(answer_body)
+    if not ok and err is not None:
+        failures.append(f"long_ctx_math: {err}")
+    checks["long_ctx_math"] = "PASS" if ok else "FAIL"
+    return {
+        "target_tokens": target_tokens,
+        "output": out,
+        "passed": ok,
+    }
+
+
 def run_identity_suite(
     base_url: str,
     *,
@@ -1112,6 +1555,11 @@ def run_identity_suite(
     run_vision: bool = False,
     run_kv_reuse: bool = False,
     kv_reuse_tokens: int = 4096,
+    run_tools: bool = False,
+    run_long_determinism: bool = False,
+    long_determinism_max_tokens: int = 512,
+    run_long_ctx_math: bool = False,
+    long_ctx_math_tokens: int = 4000,
     compare_ref: dict[str, Any] | None = None,
     require_concurrency: bool = True,
     max_overlap_ratio: float = 0.85,
@@ -1120,7 +1568,7 @@ def run_identity_suite(
     expect_mega_graph: bool = False,
     expect_l2_persist: bool = False,
     allowed_fallback_notes: set[str] | frozenset[str] | None = None,
-    strict_batch_exact: bool = False,
+    strict_batch_exact: bool = True,
     max_logprob_gap: float = 0.15,
 ) -> dict[str, Any]:
     if _finite_float(max_logprob_gap) is None or max_logprob_gap < 0.0:
@@ -1344,6 +1792,64 @@ def run_identity_suite(
             failures.append(f"kv_reuse: {exc}")
             checks["kv_reuse"] = "FAIL"
 
+    # 5c. Optional multi-turn tool-call warm-up + ag-nested single-call invariant (--tools, #591)
+    tools_rep: dict[str, Any] | None = None
+    if run_tools:
+        try:
+            tools_rep = _run_tools_checks(
+                base_url,
+                resolved_model,
+                max_tokens=max_tokens,
+                seed=seed,
+                api_key=api_key,
+                timeout_s=timeout_s,
+                checks=checks,
+                failures=failures,
+            )
+        except Exception as exc:
+            tools_rep = {"error": str(exc), "passed": False}
+            failures.append(f"tools: {exc}")
+            checks["tools"] = "FAIL"
+
+    # 5d. Optional long-output 5-run cold+cached determinism check (--long-determinism, #549)
+    long_det_rep: dict[str, Any] | None = None
+    if run_long_determinism:
+        try:
+            long_det_rep = _run_long_determinism_checks(
+                base_url,
+                resolved_model,
+                max_tokens=long_determinism_max_tokens,
+                seed=seed,
+                api_key=api_key,
+                timeout_s=timeout_s,
+                checks=checks,
+                failures=failures,
+            )
+        except Exception as exc:
+            long_det_rep = {"error": str(exc), "passed": False}
+            failures.append(f"long_determinism: {exc}")
+            checks["long_determinism"] = "FAIL"
+
+    # 5e. Optional ~4,000-token mid-document math check (--long-ctx-math, #572/#569)
+    long_ctx_math_rep: dict[str, Any] | None = None
+    if run_long_ctx_math:
+        try:
+            long_ctx_math_rep = _run_long_ctx_math_checks(
+                base_url,
+                resolved_model,
+                target_tokens=long_ctx_math_tokens,
+                max_tokens=max_tokens,
+                seed=seed,
+                api_key=api_key,
+                timeout_s=timeout_s,
+                checks=checks,
+                failures=failures,
+            )
+        except Exception as exc:
+            long_ctx_math_rep = {"error": str(exc), "passed": False}
+            failures.append(f"long_ctx_math: {exc}")
+            checks["long_ctx_math"] = "FAIL"
+
     # 6. Cross-mode / cross-build reference compare
     if compare_ref is not None:
         ref_ok = True
@@ -1357,6 +1863,20 @@ def run_identity_suite(
         if long_out and "text" in long_out and isinstance(ref_long, dict) and "text" in ref_long:
             compared += 1
             ref_ok = _check_equal("compare_ref[long_prompt]", ref_long, long_out, failures) and ref_ok
+        ref_tools = compare_ref.get("tools")
+        if isinstance(tools_rep, dict) and isinstance(ref_tools, dict):
+            for tkey in ("warmup", "grep", "ag_nested"):
+                if isinstance(tools_rep.get(tkey), dict) and isinstance(ref_tools.get(tkey), dict):
+                    compared += 1
+                    ref_ok = (
+                        _check_tool_calls_equal(
+                            f"compare_ref[tools:{tkey}]",
+                            ref_tools[tkey],
+                            tools_rep[tkey],
+                            failures,
+                        )
+                        and ref_ok
+                    )
         if compared == 0:
             ref_ok = False
             failures.append("compare_ref: no overlapping prompt keys found in reference JSON")
@@ -1406,6 +1926,9 @@ def run_identity_suite(
         "long_prompts": long_runs,
         "vision": vision_rep,
         "kv_reuse": kv_reuse_rep,
+        "tools": tools_rep,
+        "long_determinism": long_det_rep,
+        "long_ctx_math": long_ctx_math_rep,
         "failures": failures,
         "passed": len(failures) == 0,
     }
@@ -1507,6 +2030,33 @@ def main(argv: list[str] | None = None) -> int:
         default=4096,
         help="Approximate prompt token length (>2048) for --kv-reuse conversations (default: 4096)",
     )
+    ap.add_argument(
+        "--tools",
+        action="store_true",
+        help="Run multi-turn tool-call warm-up (read_file + grep_files) and ag-nested single-call edit_file invariant (#591)",
+    )
+    ap.add_argument(
+        "--long-determinism",
+        action="store_true",
+        help="Run 512-tok train-speed prompt across 3 fresh cold namespaces + 2 shared cached namespace runs (#549)",
+    )
+    ap.add_argument(
+        "--long-determinism-max-tokens",
+        type=int,
+        default=512,
+        help="max_tokens for --long-determinism runs (default: 512)",
+    )
+    ap.add_argument(
+        "--long-ctx-math",
+        action="store_true",
+        help="Run ~4,000-token mid-document lab equipment math check expecting 210,000 and rejecting 225,000 (#572/#569)",
+    )
+    ap.add_argument(
+        "--long-ctx-math-tokens",
+        type=int,
+        default=4000,
+        help="Approximate prompt token length for --long-ctx-math (default: 4000)",
+    )
     ap.add_argument("--prompts-json", default=None, help="Optional JSON list of {name, prompt} overrides")
     ap.add_argument("--save-ref", default=None, help="Save greedy outputs JSON for cross-mode/cross-build compare")
     ap.add_argument("--compare-ref", default=None, help="Compare greedy outputs against a saved reference JSON")
@@ -1524,7 +2074,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--strict-batch-exact",
         action="store_true",
-        help="Require exact text/finish_reason match on C=N batch waves (disable top-2 logprob-margin near-tie equivalence)",
+        default=True,
+        help="Require exact text/finish_reason match on C=N batch waves (ON by default; kept for CLI compatibility)",
+    )
+    ap.add_argument(
+        "--allow-top2-tie",
+        action="store_true",
+        help="Explicit opt-out from default strict exact batch matching: allow top-2 logprob-margin near-tie equivalence for debugging",
     )
     ap.add_argument(
         "--max-logprob-gap",
@@ -1561,6 +2117,11 @@ def main(argv: list[str] | None = None) -> int:
             run_vision=a.vision,
             run_kv_reuse=a.kv_reuse,
             kv_reuse_tokens=a.kv_reuse_tokens,
+            run_tools=a.tools,
+            run_long_determinism=a.long_determinism,
+            long_determinism_max_tokens=a.long_determinism_max_tokens,
+            run_long_ctx_math=a.long_ctx_math,
+            long_ctx_math_tokens=a.long_ctx_math_tokens,
             compare_ref=compare_ref,
             require_concurrency=a.require_concurrency,
             max_overlap_ratio=a.max_overlap_ratio,
@@ -1568,7 +2129,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_mega_graph=a.expect_mega_graph,
             expect_l2_persist=a.expect_l2_persist,
             allowed_fallback_notes=set(a.allow_fallback_note or ()),
-            strict_batch_exact=a.strict_batch_exact,
+            strict_batch_exact=not a.allow_top2_tie,
             max_logprob_gap=a.max_logprob_gap,
         )
     except (ConnectionError, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:

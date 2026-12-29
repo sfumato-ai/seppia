@@ -606,8 +606,20 @@ def test_batch_logprob_margin_equivalence() -> None:
     srv_bool, url_bool, _ = _start_mock("near_tie_bool_lp")
     srv_nolp, url_nolp, _ = _start_mock("logprobs_unsupported")
     try:
-        # 1. Top-2 near-tie with gap 0.08 <= 0.15 PASSES lazily (0 concurrent logprobs requests)
-        rep_ok = csi.run_identity_suite(url_ok, concurrency=4, run_long_prompt=False)
+        # 0. Default strict exact batch matching MUST reject 0.08-nat near-tie without probing logprobs
+        rep_default = csi.run_identity_suite(url_ok, concurrency=4, run_long_prompt=False)
+        assert not rep_default["passed"] and rep_default["checks"]["batch"] == "FAIL"
+        assert st_ok.logprobs_requests == 0, "default strict exact must never probe logprobs"
+        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt"]) == 1
+        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt", "--strict-batch-exact"]) == 1
+        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt", "--allow-top2-tie"]) == 0
+        st_ok.logprobs_requests = 0
+        st_ok.concurrent_logprobs_requests = 0
+
+        # 1. Explicit opt-out (--allow-top2-tie / strict_batch_exact=False): 0.08 <= 0.15 PASSES lazily
+        rep_ok = csi.run_identity_suite(
+            url_ok, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert rep_ok["passed"], rep_ok["failures"]
         assert rep_ok["checks"]["batch"] == "PASS"
         assert rep_ok["near_tie_flips"] == 4, rep_ok["near_tie_flips"]
@@ -622,29 +634,40 @@ def test_batch_logprob_margin_equivalence() -> None:
         )
         assert not rep_strict["passed"] and rep_strict["checks"]["batch"] == "FAIL"
         assert st_ok.logprobs_requests == prev_lp
-        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt", "--strict-batch-exact"]) == 1
 
-        # 3. Top-2 divergence with gap 0.25 > 0.15 MUST HARD FAIL
-        rep_gap = csi.run_identity_suite(url_gap, concurrency=4, run_long_prompt=False)
+        # 3. Top-2 divergence with gap 0.25 > 0.15 MUST HARD FAIL even under --allow-top2-tie
+        rep_gap = csi.run_identity_suite(
+            url_gap, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_gap["passed"] and rep_gap["checks"]["batch"] == "FAIL"
         assert any("logprob gap 0.2500 nats > 0.1500" in f for f in rep_gap["failures"]), rep_gap["failures"]
 
         # 4. Divergence outside Solo top-2 (rank 3, even with 0.08 gap) MUST HARD FAIL
-        rep_out = csi.run_identity_suite(url_out, concurrency=4, run_long_prompt=False)
+        rep_out = csi.run_identity_suite(
+            url_out, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_out["passed"] and rep_out["checks"]["batch"] == "FAIL"
         assert any("outside solo top-2" in f for f in rep_out["failures"]), rep_out["failures"]
 
         # 5. Valid near-tie flip whose continuation stutters or emits invalid JSON MUST HARD FAIL
-        rep_st = csi.run_identity_suite(url_st, concurrency=4, run_long_prompt=False)
+        rep_st = csi.run_identity_suite(
+            url_st, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_st["passed"] and any("duplicate-token stutter" in f for f in rep_st["failures"]), rep_st["failures"]
 
-        rep_js = csi.run_identity_suite(url_js, concurrency=2, run_long_prompt=False)
+        rep_js = csi.run_identity_suite(
+            url_js, concurrency=2, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_js["passed"] and any("invalid JSON" in f for f in rep_js["failures"]), rep_js["failures"]
 
         # 6. NaN / bool logprobs MUST fail closed (never bypass gap check)
-        rep_nan = csi.run_identity_suite(url_nan, concurrency=4, run_long_prompt=False)
+        rep_nan = csi.run_identity_suite(
+            url_nan, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_nan["passed"] and rep_nan["checks"]["batch"] == "FAIL"
-        rep_bool = csi.run_identity_suite(url_bool, concurrency=4, run_long_prompt=False)
+        rep_bool = csi.run_identity_suite(
+            url_bool, concurrency=4, run_long_prompt=False, strict_batch_exact=False
+        )
         assert not rep_bool["passed"] and rep_bool["checks"]["batch"] == "FAIL"
 
         # 7. Negative or NaN max_logprob_gap MUST be rejected
@@ -842,7 +865,13 @@ def test_adversarial_logprob_margin_edge_cases() -> None:
         assert st_mic.logprobs_requests == 0, "--strict-batch-exact must never probe logprobs"
 
         st_mic.saw_concurrent = False
-        rep_m = csi.run_identity_suite(url_mic, concurrency=4, run_long_prompt=False, max_logprob_gap=0.001)
+        rep_m = csi.run_identity_suite(
+            url_mic,
+            concurrency=4,
+            run_long_prompt=False,
+            strict_batch_exact=False,
+            max_logprob_gap=0.001,
+        )
         assert rep_m["passed"] and rep_m["near_tie_flips"] == 4
         assert st_mic.concurrent_logprobs_requests == 0
 
@@ -1157,7 +1186,9 @@ def test_think_end_stripped_whitespace_logprob_alignment() -> None:
 def test_repeat_cache_shift_tie_and_drift() -> None:
     srv, url, _ = _start_mock("repeat_cache_shift_tie")
     try:
-        rep = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False)
+        rep_strict = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False)
+        assert not rep_strict["passed"] and rep_strict["checks"]["repeat"] == "FAIL", rep_strict
+        rep = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False, strict_batch_exact=False)
         assert rep["passed"] and rep["checks"]["repeat"] == "PASS", rep
     finally:
         srv.shutdown()
@@ -1165,7 +1196,7 @@ def test_repeat_cache_shift_tie_and_drift() -> None:
 
     srv2, url2, _ = _start_mock("repeat_cache_shift_drift")
     try:
-        rep2 = csi.run_identity_suite(url2, concurrency=2, run_long_prompt=False)
+        rep2 = csi.run_identity_suite(url2, concurrency=2, run_long_prompt=False, strict_batch_exact=False)
         assert not rep2["passed"] and rep2["checks"]["repeat"] == "FAIL", rep2
     finally:
         srv2.shutdown()
@@ -1335,6 +1366,240 @@ def test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs() -> None:
     assert not wide_res and fails_wide, (wide_res, fails_wide)
 
 
+def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, Any]]:
+    state: dict[str, Any] = {
+        "namespaces": [],
+        "tool_calls_seen": 0,
+        "det_calls": 0,
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                self._send_json(200, {"data": [{"id": "mock-w5"}]})
+                return
+            if self.path == "/v1/stats":
+                self._send_json(200, {"batch": {"current": 0, "max": 8}, "perf_gates": {"decode_graph": "ON(replays=8)", "fallback_notes": []}})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            ns = self.headers.get("X-Seppia-Cache-Namespace")
+            if ns:
+                state["namespaces"].append(ns)
+            messages = req.get("messages") or []
+            last_text = str(messages[-1].get("content") or "") if messages else ""
+
+            # Tool-calling checks
+            if req.get("tools"):
+                state["tool_calls_seen"] += 1
+                if "src/main.cpp" in last_text:
+                    calls = [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "src/main.cpp"}'}}]
+                elif "grep_files" in last_text:
+                    calls = [{"id": "c2", "type": "function", "function": {"name": "grep_files", "arguments": '{"path": "src/", "pattern": "max_batch"}'}}]
+                else:
+                    edit_call = {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "src/config.h",
+                                    "old_string": "int max_batch = 4;",
+                                    "new_string": "int max_batch = 8;" if mode != "tools_drift_ref" else "int max_batch = 16;",
+                                }
+                            ),
+                        },
+                    }
+                    if mode == "tools_dup_591":
+                        calls = [edit_call, dict(edit_call, id="c3_dup")]
+                    elif mode == "tools_bad_json":
+                        calls = [{"id": "c3", "type": "function", "function": {"name": "edit_file", "arguments": "{not-json"}}]
+                    else:
+                        calls = [edit_call]
+                self._send_json(
+                    200,
+                    {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": calls}, "finish_reason": "tool_calls"}],
+                        "usage": {"prompt_tokens": 64, "completion_tokens": 24},
+                    },
+                )
+                return
+
+            # Long-determinism train-speed check
+            if "Two trains start 360 kilometers apart" in last_text:
+                state["det_calls"] += 1
+                idx = state["det_calls"]
+                reason = "Train A travels 37.5 km in 30 min; remaining 322.5 km at 180 km/h -> 107.5 min; total 137.5 min."
+                content = "They meet 137.5 minutes after Train A departs, at 171.875 km from Station X."
+                if mode == "det_reason_drift" and idx == 2:
+                    reason += " DRIFT"
+                elif mode == "det_cached_drift" and idx == 5:
+                    content += " CACHED_DRIFT"
+                self._send_json(
+                    200,
+                    {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "reasoning_content": reason, "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 64},
+                    },
+                )
+                return
+
+            # Long-ctx-math check
+            if "Capital Equipment Pricing Schedule" in last_text:
+                if mode == "math_225k_bug":
+                    content = "Microscope $45,000 + Spectrometer $90,000 + Ultracentrifuge $90,000 = $225,000."
+                elif mode == "math_missing":
+                    content = "The ledger lists three laboratory instruments."
+                else:
+                    content = "Microscope $45,000 + Spectrometer $90,000 + Ultracentrifuge $75,000 = $210,000."
+                self._send_json(
+                    200,
+                    {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 4050, "completion_tokens": 32},
+                    },
+                )
+                return
+
+            # Default echo for solo/batch checks
+            self._send_json(
+                200,
+                {
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": f"ok:{hashlib.sha1(last_text.encode()).hexdigest()[:8]}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 16, "completion_tokens": 8},
+                },
+            )
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}", state
+
+
+def test_wave5f2_tools_determinism_and_long_ctx_math() -> None:
+    # 1. Long-ctx-math prompt helper embeds facts mid-document and scales to ~4000 tokens
+    math_prompt = csi.make_long_ctx_math_prompt(4000)
+    idx_facts = math_prompt.index("Confocal Microscope")
+    assert 0.30 < idx_facts / len(math_prompt) < 0.70, "facts must be embedded mid-document"
+    assert len(math_prompt.split()) >= 1400, f"expected ~4000-tok doc, got {len(math_prompt.split())} words"
+    assert csi.check_long_ctx_math_answer("Total is $210,000.")[0]
+    assert csi.check_long_ctx_math_answer("Total is 210000 dollars.")[0]
+    assert not csi.check_long_ctx_math_answer("Total is $225,000.")[0]
+    assert not csi.check_long_ctx_math_answer("Total is 210,000 or maybe 225,000.")[0]
+    assert not csi.check_long_ctx_math_answer("No numbers here.")[0]
+
+    # 2. Clean pass across --tools + --long-determinism + --long-ctx-math + --save-ref/--compare-ref
+    srv_ok, url_ok, st_ok = _start_wave5_mock("clean")
+    srv_dup, url_dup, _ = _start_wave5_mock("tools_dup_591")
+    srv_badj, url_badj, _ = _start_wave5_mock("tools_bad_json")
+    srv_drift, url_drift, _ = _start_wave5_mock("tools_drift_ref")
+    srv_rdrift, url_rdrift, _ = _start_wave5_mock("det_reason_drift")
+    srv_cdrift, url_cdrift, _ = _start_wave5_mock("det_cached_drift")
+    srv_225, url_225, _ = _start_wave5_mock("math_225k_bug")
+    srv_miss, url_miss, _ = _start_wave5_mock("math_missing")
+    try:
+        with tempfile.TemporaryDirectory(prefix="csi_w5_") as td:
+            ref_path = Path(td) / "ref.json"
+            rc = csi.main([
+                "--url", url_ok,
+                "--concurrency", "2",
+                "--no-long-prompt",
+                "--no-require-concurrency",
+                "--tools",
+                "--long-determinism",
+                "--long-ctx-math",
+                "--save-ref", str(ref_path),
+            ])
+            assert rc == 0, "clean wave5 checks must pass"
+            rep = json.loads(ref_path.read_text(encoding="utf-8"))
+            assert rep["checks"]["tools"] == "PASS"
+            assert rep["checks"]["tools_ag_nested"] == "PASS"
+            assert rep["checks"]["long_determinism"] == "PASS"
+            assert rep["checks"]["long_ctx_math"] == "PASS"
+            # Verify 3 distinct cold namespaces + 2 identical cached namespaces = 5 runs
+            nss = st_ok["namespaces"]
+            assert len(nss) == 5, nss
+            assert len(set(nss[:3])) == 3 and nss[3] == nss[4] and nss[3] not in set(nss[:3]), nss
+
+            # --compare-ref passes on identical server and fails on drifted tool args
+            rc_cmp_ok = csi.main([
+                "--url", url_ok,
+                "--concurrency", "2",
+                "--no-long-prompt",
+                "--no-require-concurrency",
+                "--tools",
+                "--compare-ref", str(ref_path),
+            ])
+            assert rc_cmp_ok == 0
+            rc_cmp_bad = csi.main([
+                "--url", url_drift,
+                "--concurrency", "2",
+                "--no-long-prompt",
+                "--no-require-concurrency",
+                "--tools",
+                "--compare-ref", str(ref_path),
+            ])
+            assert rc_cmp_bad == 1
+
+        # #591 duplicate tool call MUST fail
+        rep_dup = csi.run_identity_suite(
+            url_dup, concurrency=2, run_long_prompt=False, require_concurrency=False, run_tools=True
+        )
+        assert not rep_dup["passed"] and rep_dup["checks"]["tools_ag_nested"] == "FAIL", rep_dup
+        assert any("len(tool_calls) == 1" in f for f in rep_dup["failures"]), rep_dup["failures"]
+
+        # Invalid tool JSON MUST fail
+        rep_badj = csi.run_identity_suite(
+            url_badj, concurrency=2, run_long_prompt=False, require_concurrency=False, run_tools=True
+        )
+        assert not rep_badj["passed"] and rep_badj["checks"]["tools_ag_nested"] == "FAIL", rep_badj
+
+        # #549 reasoning_content cold drift & cached drift MUST fail
+        rep_rd = csi.run_identity_suite(
+            url_rdrift, concurrency=2, run_long_prompt=False, require_concurrency=False, run_long_determinism=True
+        )
+        assert not rep_rd["passed"] and rep_rd["checks"]["long_determinism"] == "FAIL", rep_rd
+        assert any("reasoning_content drift" in f for f in rep_rd["failures"]), rep_rd["failures"]
+
+        rep_cd = csi.run_identity_suite(
+            url_cdrift, concurrency=2, run_long_prompt=False, require_concurrency=False, run_long_determinism=True
+        )
+        assert not rep_cd["passed"] and rep_cd["checks"]["long_determinism"] == "FAIL", rep_cd
+        assert any("cached[1]" in f for f in rep_cd["failures"]), rep_cd["failures"]
+
+        # #572/#569 225,000 bug and missing answer MUST fail
+        rep_225 = csi.run_identity_suite(
+            url_225, concurrency=2, run_long_prompt=False, require_concurrency=False, run_long_ctx_math=True
+        )
+        assert not rep_225["passed"] and rep_225["checks"]["long_ctx_math"] == "FAIL", rep_225
+        assert any("225,000" in f for f in rep_225["failures"]), rep_225["failures"]
+
+        rep_miss = csi.run_identity_suite(
+            url_miss, concurrency=2, run_long_prompt=False, require_concurrency=False, run_long_ctx_math=True
+        )
+        assert not rep_miss["passed"] and rep_miss["checks"]["long_ctx_math"] == "FAIL", rep_miss
+    finally:
+        for s in (srv_ok, srv_dup, srv_badj, srv_drift, srv_rdrift, srv_cdrift, srv_225, srv_miss):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1355,7 +1620,8 @@ def main() -> int:
     test_repeat_cache_shift_tie_and_drift()
     test_recipient_header_think_logprob_alignment()
     test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs()
-    print("PASS test_check_serve_identity (19/19)")
+    test_wave5f2_tools_determinism_and_long_ctx_math()
+    print("PASS test_check_serve_identity (20/20)")
     return 0
 
 

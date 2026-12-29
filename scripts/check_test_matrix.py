@@ -382,8 +382,8 @@ def check_m2_static(repo_root: Path) -> list[str]:
 
     if not (repo_root / "tests" / "cpu" / "weights" / "quant_contract.cpp").is_file():
         errors.append("M2: tests/cpu/weights/quant_contract.cpp missing")
-    if not (repo_root / "tests" / "l0" / "quant_kernel_contract.cpp").is_file():
-        errors.append("M2: tests/l0/quant_kernel_contract.cpp missing")
+    if not (repo_root / "tests" / "l0" / "kernels" / "quant_kernel_contract.cpp").is_file():
+        errors.append("M2: tests/l0/kernels/quant_kernel_contract.cpp missing")
 
     return errors
 
@@ -620,8 +620,8 @@ def check_m3_static(repo_root: Path) -> list[str]:
     if cmake_path.is_file():
         cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
         cmake_clean = re.sub(r"#[^\n]*", "", cmake_raw)
-        if "seppia_static_library(seppia_cli_cpu" not in cmake_clean:
-            errors.append("M3: CMakeLists.txt missing pure-CPU seppia_cli_cpu library")
+        if "seppia_static_library(seppia_cli" not in cmake_clean:
+            errors.append("M3: CMakeLists.txt missing pure-CPU seppia_cli library")
         tests = extract_cmake_tests(cmake_raw)
         for req_test in ("serve_route_contract", "cli_flag_contract"):
             info = tests.get(req_test)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda/check.h"
+#include "cuda/stream.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -340,30 +341,28 @@ inline int pdl_cluster_max_size_for(const void* kernel, dim3 block, std::size_t 
         if (cur == 0u) break;
     }
 
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
     int max_cl = 1;
     int cc_major = 0;
     int cluster_attr = 0;
-    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cc_major >= 9 &&
-        cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
-        cluster_attr != 0) {
-        cudaLaunchConfig_t qcfg{};
-        qcfg.gridDim = dim3(4u);
-        qcfg.blockDim = block;
-        qcfg.dynamicSmemBytes = smem_bytes;
-        if (cudaOccupancyMaxPotentialClusterSize(&max_cl, kernel, &qcfg) != cudaSuccess ||
-            max_cl < 1) {
+    {
+        seppia::cuda::CaptureModeScope capture_scope(cudaStreamCaptureModeRelaxed);
+        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) ==
+                cudaSuccess &&
+            cc_major >= 9 &&
+            cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
+            cluster_attr != 0) {
+            cudaLaunchConfig_t qcfg{};
+            qcfg.gridDim = dim3(4u);
+            qcfg.blockDim = block;
+            qcfg.dynamicSmemBytes = smem_bytes;
+            if (cudaOccupancyMaxPotentialClusterSize(&max_cl, kernel, &qcfg) != cudaSuccess ||
+                max_cl < 1) {
+                (void)cudaGetLastError();
+                max_cl = 1;
+            }
+        } else {
             (void)cudaGetLastError();
-            max_cl = 1;
         }
-    } else {
-        (void)cudaGetLastError();
-    }
-    if (swapped) {
-        cudaStreamCaptureMode cur_mode = prev_mode;
-        (void)cudaThreadExchangeStreamCaptureMode(&cur_mode);
     }
 
     for (std::size_t probe = 0; probe < k_cache_cap; ++probe) {

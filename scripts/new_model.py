@@ -960,14 +960,14 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         cuda_srcs.append(f"     src/models/{f}/vision.cpp")
 
     cuda_libs = [
-        f"     seppia_model_{f}_host",
+        "     seppia_models_probe",
         "     seppia_models_common",
-        "     seppia_models_registry_host",
-        "     seppia_lora",
+        "     seppia_spec",
+        "     seppia_lora_fold",
         "     seppia_nn",
     ]
     if spec.vision:
-        cuda_libs.append("     seppia_image")
+        cuda_libs.append("     seppia_vision_prep")
 
     return "\n".join([
         "=== External Registration Snippets ===",
@@ -981,12 +981,9 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f'   // k_arch_family_names: {{"{f}", ArchFamily::{f}}},',
         "",
         "3) CMakeLists.txt:",
-        f"   # Add {f} to SEPPIA_RUNTIME_FAMILIES to auto-wire probes, factories, and tests/common/synthetic/{f}.cpp.",
-        f"   seppia_static_library(seppia_model_{f}_host",
+        f"   # Add {f} to SEPPIA_RUNTIME_FAMILIES and append its probe/names/prompt TUs to seppia_models_probe.",
+        "   # seppia_models_probe sources:",
         *host_srcs,
-        "   )",
-        f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core seppia_mem seppia_weights seppia_text)",
-        f"   target_link_libraries(seppia_model_{f}_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)",
         "",
         f"   seppia_static_library(seppia_model_{f}",
         *cuda_srcs,
@@ -995,7 +992,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         *cuda_libs,
         "   )",
         "",
-        f"   # tests/common/synthetic/{f}.cpp is auto-discovered by family_host_contract & family_contract.",
+        f"   # tests/common/synthetic/{f}.cpp is auto-discovered by family_cpu_contract & family_contract.",
         "",
         f"4) Golden logit fingerprints (tests/golden/logits/{f}/ & scripts/release_gate_gpu.py):",
         f"   # Generate independent oracle goldens into tests/golden/logits/{f}/<checkpoint_slug>.json",

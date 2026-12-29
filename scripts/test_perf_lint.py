@@ -1266,7 +1266,7 @@ def test_s2_raw_ram_available_bytes() -> None:
         write_case(
             root,
             "CMakeLists.txt",
-            "seppia_static_library(seppia_models_common_host\n  src/models/common/custom_host_only.cpp\n)\n",
+            "seppia_static_library(seppia_models_plan\n  src/models/common/custom_host_only.cpp\n)\n",
         )
         bad_cuda = write_case(
             root,
@@ -2410,6 +2410,116 @@ def test_c1b_spec_drafter_rules() -> None:
         assert not any(f.rule == "sparse-scratch-probe-list" for f in perf_lint.scan_file(p3_ok, root=root))
 
 
+def test_wave5f2_pillar5_ratchets() -> None:
+    # 1. spec-upward-include (positive + negative)
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_spec_") as td:
+        root = Path(td)
+        bad = write_case(root, "src/spec/verify.cpp", '#include "models/common/model.h"\n')
+        good = write_case(root, "src/spec/gate.cpp", '#include "nn/tensor.h"\n')
+        assert [f.rule for f in perf_lint.scan_file(bad, root=root) if f.rule == "spec-upward-include"] == [
+            "spec-upward-include"
+        ]
+        assert not [f for f in perf_lint.scan_file(good, root=root) if f.rule == "spec-upward-include"]
+
+    # 2. cuda-ml-leak (positive + negative)
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_cuda_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/cuda/vmm.cpp",
+            '#include "nn/tensor.h"\n'
+            '#include "models/common/model.h"\n'
+            "void f(StepKey k, weights::Dense d) { (void)k; (void)d; }\n",
+        )
+        good = write_case(
+            root,
+            "src/cuda/heap.cpp",
+            '#include "core/check.h"\n'
+            '#include "mem/admission.h"\n'
+            "void ok(int dev) { (void)dev; }\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "cuda-ml-leak"]
+        assert len(hits) == 3, f"expected 3 cuda-ml-leak findings, got {hits}"
+        assert not [f for f in perf_lint.scan_file(good, root=root) if f.rule == "cuda-ml-leak"]
+
+    # 3. std-function-budget (positive + negative: zero-dirs, include/, repo-wide src/ cap)
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_stdfn_") as td:
+        root = Path(td)
+        bad_model = write_case(root, "src/models/common/step.cpp", "std::function<void()> cb;\n")
+        bad_cuda = write_case(root, "src/cuda/dma.cpp", "std::function<void()> cb;\n")
+        bad_inc = write_case(root, "include/seppia/engine.h", "std::function<void()> cb;\n")
+        ok_model = write_case(root, "src/models/common/ok.cpp", "FunctionRef<void()> cb;\n")
+        ok_inc = write_case(root, "include/seppia/ok.h", "FunctionRef<void()> cb;\n")
+        assert any(f.rule == "std-function-budget" for f in perf_lint.scan_file(bad_model, root=root))
+        assert any(f.rule == "std-function-budget" for f in perf_lint.scan_file(bad_cuda, root=root))
+        assert any(f.rule == "std-function-budget" for f in perf_lint.scan_file(bad_inc, root=root))
+        assert not any(f.rule == "std-function-budget" for f in perf_lint.scan_file(ok_model, root=root))
+        assert not any(f.rule == "std-function-budget" for f in perf_lint.scan_file(ok_inc, root=root))
+
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_stdfn_cap_") as td:
+        root = Path(td)
+        # 10 occurrences in src/core/ exceeds STD_FUNCTION_SRC_BUDGET (9)
+        write_case(
+            root,
+            "src/core/many.h",
+            "".join(f"using F{i} = std::function<void()>;\n" for i in range(perf_lint.STD_FUNCTION_SRC_BUDGET + 1)),
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        assert any(f.rule == "std-function-budget" for f in findings), findings
+
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_stdfn_okcap_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/core/few.h",
+            "".join(f"using F{i} = std::function<void()>;\n" for i in range(perf_lint.STD_FUNCTION_SRC_BUDGET)),
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        assert not any(f.rule == "std-function-budget" for f in findings), findings
+
+    # 4. no-public-header-throw-validator (positive + negative)
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_throw_") as td:
+        root = Path(td)
+        bad_hdr = write_case(
+            root,
+            "include/seppia/engine.h",
+            "inline void validate(int x) { if (x < 0) throw std::invalid_argument(\"bad\"); }\n",
+        )
+        bad_kv = write_case(
+            root,
+            "include/seppia/kv.h",
+            "inline void a() { throw 1; }\ninline void b() { throw 2; }\n",
+        )
+        assert len([f for f in perf_lint.scan_file(bad_hdr, root=root) if f.rule == "no-public-header-throw-validator"]) == 1
+        assert len([f for f in perf_lint.scan_file(bad_kv, root=root) if f.rule == "no-public-header-throw-validator"]) == 1
+        ok_hdr = write_case(root, "include/seppia/types.h", "inline int add(int a, int b) noexcept { return a + b; }\n")
+        ok_kv = write_case(root, "include/seppia/kv.h", "inline void a() { throw std::invalid_argument(\"bad\"); }\n")
+        assert not any(f.rule == "no-public-header-throw-validator" for f in perf_lint.scan_file(ok_hdr, root=root))
+        assert not any(f.rule == "no-public-header-throw-validator" for f in perf_lint.scan_file(ok_kv, root=root))
+
+    # 5. no-duplicate-capture-mode-guard (positive + negative)
+    with tempfile.TemporaryDirectory(prefix="perf_lint_w5_capmode_") as td:
+        root = Path(td)
+        bad_pdl = write_case(
+            root,
+            "src/kernels/common/pdl.cuh",
+            "void q() { cudaStreamCaptureMode m = cudaStreamCaptureModeRelaxed; cudaThreadExchangeStreamCaptureMode(&m); }\n",
+        )
+        ok_stream = write_case(
+            root,
+            "src/cuda/stream.h",
+            "void q() { cudaStreamCaptureMode m = cudaStreamCaptureModeRelaxed; cudaThreadExchangeStreamCaptureMode(&m); }\n",
+        )
+        assert len([f for f in perf_lint.scan_file(bad_pdl, root=root) if f.rule == "no-duplicate-capture-mode-guard"]) == 1
+        assert not any(f.rule == "no-duplicate-capture-mode-guard" for f in perf_lint.scan_file(ok_stream, root=root))
+        ok_pdl = write_case(
+            root,
+            "src/kernels/common/pdl.cuh",
+            "void q() { seppia::cuda::CaptureModeScope guard(cudaStreamCaptureModeRelaxed); }\n",
+        )
+        assert not any(f.rule == "no-duplicate-capture-mode-guard" for f in perf_lint.scan_file(ok_pdl, root=root))
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2462,8 +2572,9 @@ def main() -> int:
     test_c3_kv_tier_rules()
     test_c1a_family_collapse_rules()
     test_c1b_spec_drafter_rules()
+    test_wave5f2_pillar5_ratchets()
     test_live_repo_clean()
-    print("PASS test_perf_lint (44/44)")
+    print("PASS test_perf_lint (45/45)")
     return 0
 
 

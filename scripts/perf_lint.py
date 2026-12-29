@@ -377,6 +377,38 @@ LAYER_INCLUDE_LEAK_RE = {
     "text": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|models/|engine/|serve/|cli/)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
+SPEC_UPWARD_INCLUDE_RE = re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/)')
+CUDA_ML_INCLUDE_RE = re.compile(
+    r'#\s*include\s*["<](?:nn/|weights/|models/|spec/|lora/|moe/|text/|vision/)'
+)
+CUDA_ML_SYMBOL_RE = re.compile(r"\b(?:StepKey|ModelConfig|QuantFormat|nn::|weights::|models::)\b")
+STD_FUNCTION_RE = re.compile(r"\bstd::function\b")
+STD_FUNCTION_ZERO_DIRS: tuple[str, ...] = (
+    "src/cuda/",
+    "src/kernels/",
+    "src/nn/",
+    "src/mem/",
+    "src/models/",
+    "src/spec/",
+    "src/text/",
+    "src/engine/",
+    "src/lora/",
+    "src/moe/",
+    "src/vision/",
+    "src/weights/",
+)
+STD_FUNCTION_INCLUDE_ALLOWLIST: dict[str, int] = {
+    "include/seppia/function_ref.h": 1,
+    "include/seppia/tier.h": 2,
+}
+STD_FUNCTION_SRC_BUDGET = 9
+PUBLIC_HEADER_THROW_RE = re.compile(r"\bthrow\b")
+PUBLIC_HEADER_THROW_ALLOWLIST: dict[str, int] = {
+    "include/seppia/kv.h": 1,
+    "include/seppia/tier.h": 1,
+}
+CAPTURE_MODE_EXCHANGE_RE = re.compile(r"\bcudaThreadExchangeStreamCaptureMode\s*\(")
+CAPTURE_MODE_ALLOWED_FILES: frozenset[str] = frozenset({"src/cuda/stream.h"})
 _BASE_MODEL_LEAK_FAMILIES: tuple[str, ...] = (
     "inkling", "qwen", "dspark", "llama", "deepseek", "minimax", "nemochonk", "mistral",
 )
@@ -2303,7 +2335,7 @@ def _load_host_target_files(root: Path) -> frozenset[str]:
     txt = re.sub(r"#[^\n]*", "", cmake.read_text(encoding="utf-8", errors="replace"))
     out: set[str] = set()
     for m in re.finditer(
-        r"\b(?:seppia_static_library|add_library)\s*\(\s*([A-Za-z0-9_]+_host)\b([^)]*)\)",
+        r"\b(?:seppia_static_library|add_library)\s*\(\s*(seppia_models_(?:plan|probe|tables)|[A-Za-z0-9_]+_host)\b([^)]*)\)",
         txt,
         re.S,
     ):
@@ -3113,6 +3145,52 @@ def scan_file(
                             f"{ident}->data()/.value().data() read in memcpy/cudaMemcpy without nearby empty/null/has_value guard",
                         )
                     )
+        if rel.startswith("src/spec/") and SPEC_UPWARD_INCLUDE_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "spec-upward-include",
+                    f"forbidden upward include in src/spec/: {raw.strip()}",
+                )
+            )
+        if rel.startswith("src/cuda/"):
+            if CUDA_ML_INCLUDE_RE.search(no_comment):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cuda-ml-leak",
+                        f"ML/model header leaked into Layer-1 src/cuda/: {raw.strip()}",
+                    )
+                )
+            elif m := CUDA_ML_SYMBOL_RE.search(code):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "cuda-ml-leak",
+                        f"ML/model symbol '{m.group(0)}' leaked into Layer-1 src/cuda/",
+                    )
+                )
+        if rel not in CAPTURE_MODE_ALLOWED_FILES and CAPTURE_MODE_EXCHANGE_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "no-duplicate-capture-mode-guard",
+                    "manual cudaThreadExchangeStreamCaptureMode() outside src/cuda/stream.h; use cuda::CaptureModeScope",
+                )
+            )
+        if rel.startswith(STD_FUNCTION_ZERO_DIRS) and STD_FUNCTION_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "std-function-budget",
+                    f"std::function is banned in {rel} (use FunctionRef or a small virtual interface)",
+                )
+            )
         if m := NOTE_SHADOW_RE.search(no_comment):
             out.append(
                 Finding(
@@ -3184,6 +3262,39 @@ def scan_file(
                         ln,
                         "unchunked-s8tc-repack",
                         "unchunked split_q8_0() on temp buffer; use model::upload_split_q8_0_chunked()",
+                    )
+                )
+    if rel.startswith("include/seppia/") and path.suffix == ".h":
+        inc_sf_hits: list[int] = []
+        inc_throw_hits: list[int] = []
+        for idx in range(len(lines)):
+            code_l = mk_lines[idx] if idx < len(mk_lines) else ""
+            if not code_l.strip() or is_allowed(lines, idx):
+                continue
+            if STD_FUNCTION_RE.search(code_l):
+                inc_sf_hits.append(idx + 1)
+            if PUBLIC_HEADER_THROW_RE.search(code_l):
+                inc_throw_hits.append(idx + 1)
+        sf_cap = STD_FUNCTION_INCLUDE_ALLOWLIST.get(rel, 0)
+        if len(inc_sf_hits) > sf_cap:
+            for ln_hit in inc_sf_hits[sf_cap:]:
+                out.append(
+                    Finding(
+                        rel,
+                        ln_hit,
+                        "std-function-budget",
+                        f"std::function in public header '{rel}' exceeds allowlist ({sf_cap}); use FunctionRef",
+                    )
+                )
+        throw_cap = PUBLIC_HEADER_THROW_ALLOWLIST.get(rel, 0)
+        if len(inc_throw_hits) > throw_cap:
+            for ln_hit in inc_throw_hits[throw_cap:]:
+                out.append(
+                    Finding(
+                        rel,
+                        ln_hit,
+                        "no-public-header-throw-validator",
+                        f"throw in public header '{rel}' exceeds allowlist ({throw_cap}); move validation out-of-line",
                     )
                 )
     if model_leak_hits:
@@ -4004,6 +4115,26 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
     findings.extend(find_drafter_clear_caches_hazards(masked_by_file, raw_lines_by_file))
     findings.extend(find_graph_clear_hazards(masked_by_file, raw_lines_by_file))
     findings.extend(find_fatal_cuda_error_completeness(masked_by_file, raw_lines_by_file))
+    src_std_fn_hits: list[tuple[str, int]] = []
+    for _, rel in files:
+        if not rel.startswith("src/"):
+            continue
+        raw_l = raw_lines_by_file[rel]
+        for idx, code_l in enumerate(masked_by_file[rel].split("\n")):
+            if not code_l.strip() or is_allowed(raw_l, idx):
+                continue
+            for _ in STD_FUNCTION_RE.finditer(code_l):
+                src_std_fn_hits.append((rel, idx + 1))
+    if len(src_std_fn_hits) > STD_FUNCTION_SRC_BUDGET:
+        overflow_rel, overflow_ln = src_std_fn_hits[STD_FUNCTION_SRC_BUDGET]
+        findings.append(
+            Finding(
+                overflow_rel,
+                overflow_ln,
+                "std-function-budget",
+                f"repo-wide src/ std::function count ({len(src_std_fn_hits)}) exceeds budget ({STD_FUNCTION_SRC_BUDGET})",
+            )
+        )
     tests_root = root / "tests"
     if tests_root.is_dir():
         for path in sorted(tests_root.rglob("*")):

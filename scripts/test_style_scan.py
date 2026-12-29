@@ -262,15 +262,15 @@ def make_repo(root: Path, layout: str) -> Path:
         return root
     if layout == "ctest_labels_ok":
         (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
-        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "cuda").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "cpu" / "t_thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_jthr.cpp").write_text("std::jthread t([]{});\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_async.cpp").write_text("auto f = std::async([]{ return 1; });\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_loop.cpp").write_text("engine::Loop loop;\n", encoding="utf-8")
-        (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
-        (root / "tests" / "l0" / "t_gpu_comment.cpp").write_text('// mentions "--fast" only in comment\n', encoding="utf-8")
+        (root / "tests" / "l0" / "cuda" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
+        (root / "tests" / "l0" / "cuda" / "t_gpu_comment.cpp").write_text('// mentions "--fast" only in comment\n', encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
             "# leading comment line\n"
             "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
@@ -279,8 +279,8 @@ def make_repo(root: Path, layout: str) -> Path:
             "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
             "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n"
             "seppia_add_test(cpu t_loop tests/cpu/t_loop.cpp)\n"
-            "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n"
-            "seppia_add_test(l0 t_gpu_comment tests/l0/t_gpu_comment.cpp)\n"
+            "seppia_add_test(l0 t_gpu tests/l0/cuda/t_gpu.cpp)\n"
+            "seppia_add_test(l0 t_gpu_comment tests/l0/cuda/t_gpu_comment.cpp)\n"
             'set_tests_properties(t_thr t_jthr t_async t_pt t_srv t_loop PROPERTIES LABELS "cpu;mt")\n'
             'set_tests_properties(t_gpu PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
@@ -305,17 +305,17 @@ def make_repo(root: Path, layout: str) -> Path:
         )
         return root
     if layout == "ctest_missing_sfast_bad":
-        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
-        (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
+        (root / "tests" / "l0" / "cuda").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "cuda" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
             "# a long leading comment to verify line numbers survive comment stripping\n"
-            "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n",
+            "seppia_add_test(l0 t_gpu tests/l0/cuda/t_gpu.cpp)\n",
             encoding="utf-8",
         )
         return root
     if layout == "l0_fast_skips_budget_bad":
-        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
-        (root / "tests" / "l0" / "t_bad.cpp").write_text(
+        (root / "tests" / "l0" / "cuda").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "cuda" / "t_bad.cpp").write_text(
             "void test_oom_helper(bool skip_oom) {\n"
             "    if (skip_oom) return;\n"
             "    admission::Ledger::Budget cap(ledger, {});\n"
@@ -335,14 +335,14 @@ def make_repo(root: Path, layout: str) -> Path:
             encoding="utf-8",
         )
         (root / "CMakeLists.txt").write_text(
-            "seppia_add_test(l0 t_bad tests/l0/t_bad.cpp)\n"
+            "seppia_add_test(l0 t_bad tests/l0/cuda/t_bad.cpp)\n"
             'set_tests_properties(t_bad PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
         )
         return root
     if layout == "l0_fast_budget_ok":
-        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
-        (root / "tests" / "l0" / "t_ok.cpp").write_text(
+        (root / "tests" / "l0" / "cuda").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "cuda" / "t_ok.cpp").write_text(
             "void test_budget_always(bool skip_oom_inject) {\n"
             "    const int iters = skip_oom_inject ? 2 : 8;\n"
             "    admission::Ledger::Budget cap(ledger, {});\n"
@@ -358,7 +358,7 @@ def make_repo(root: Path, layout: str) -> Path:
             encoding="utf-8",
         )
         (root / "CMakeLists.txt").write_text(
-            "seppia_add_test(l0 t_ok tests/l0/t_ok.cpp)\n"
+            "seppia_add_test(l0 t_ok tests/l0/cuda/t_ok.cpp)\n"
             'set_tests_properties(t_ok PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
         )
@@ -1527,6 +1527,215 @@ def main() -> int:
         )
         print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
         if not w4_ok:
+            failures += 1
+
+        # Wave 5F-2 permanent Pillar-5 ratchets (positive + negative self-tests)
+        # 1. folder_namespace_law (positive + negative)
+        checks += 2
+        w5_ns_bad = base / "w5-ns-bad"
+        for rel, body in (
+            ("src/spec/a.cpp", "namespace seppia::draft { int x = 0; }\n"),
+            ("src/cuda/b.cpp", "namespace seppia::dma { int x = 0; }\n"),
+            ("src/moe/c.cpp", "namespace seppia::spill { int x = 0; }\n"),
+            ("src/mem/d.cpp", "namespace seppia::gpu { int x = 0; }\n"),
+            ("src/models/common/e.cpp", "namespace seppia::kv { int x = 0; }\n"),
+            ("src/core/f.cpp", "namespace seppia::stray_ns { int x = 0; }\n"),
+        ):
+            p = w5_ns_bad / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        r_ns_bad = ss.scan_repo(w5_ns_bad).get("rule_counts", {})
+        ok_ns_bad = r_ns_bad.get("folder_namespace_law", 0) == 6
+        print(f"{'PASS' if ok_ns_bad else 'FAIL'} w5-folder-namespace-law-pos: rules={r_ns_bad}")
+        if not ok_ns_bad:
+            failures += 1
+
+        w5_ns_ok = base / "w5-ns-ok"
+        for rel, body in (
+            ("include/seppia/gpu.h", "#pragma once\nnamespace seppia::gpu { struct Facts {}; }\n"),
+            ("include/seppia/kv.h", "#pragma once\nnamespace seppia::kv { enum class Format { bf16 }; }\n"),
+            ("src/cuda/device.cpp", "namespace seppia::gpu { int probe() { return 0; } }\n"),
+            ("src/moe/cache.cpp", "namespace seppia::moe { struct Cache {}; }\n"),
+        ):
+            p = w5_ns_ok / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        r_ns_ok = ss.scan_repo(w5_ns_ok).get("rule_counts", {})
+        ok_ns_ok = r_ns_ok.get("folder_namespace_law", 0) == 0
+        print(f"{'PASS' if ok_ns_ok else 'FAIL'} w5-folder-namespace-law-neg: rules={r_ns_ok}")
+        if not ok_ns_ok:
+            failures += 1
+
+        # 2. no_host_or_cpu_twin_cmake_target (positive + negative)
+        checks += 2
+        w5_cm_bad = base / "w5-cmake-bad"
+        (w5_cm_bad / "src" / "tier").mkdir(parents=True, exist_ok=True)
+        (w5_cm_bad / "src" / "tier" / "slab.cpp").write_text("namespace seppia::tier {}\n", encoding="utf-8")
+        (w5_cm_bad / "CMakeLists.txt").write_text(
+            "seppia_static_library(seppia_tier_host src/tier/slab.cpp)\n"
+            "add_library(seppia_vision_cpu STATIC src/tier/slab.cpp)\n",
+            encoding="utf-8",
+        )
+        r_cm_bad = ss.scan_repo(w5_cm_bad).get("rule_counts", {})
+        ok_cm_bad = r_cm_bad.get("no_host_or_cpu_twin_cmake_target", 0) == 2
+        print(f"{'PASS' if ok_cm_bad else 'FAIL'} w5-cmake-twin-pos: rules={r_cm_bad}")
+        if not ok_cm_bad:
+            failures += 1
+
+        w5_cm_ok = base / "w5-cmake-ok"
+        (w5_cm_ok / "src" / "tier").mkdir(parents=True, exist_ok=True)
+        (w5_cm_ok / "src" / "tier" / "slab.cpp").write_text("namespace seppia::tier {}\n", encoding="utf-8")
+        (w5_cm_ok / "CMakeLists.txt").write_text(
+            "seppia_static_library(seppia_tier_slab src/tier/slab.cpp)\n"
+            "seppia_static_library(seppia_kernels_cpu_moe src/tier/slab.cpp)\n"
+            "seppia_static_library(seppia_models_probe src/tier/slab.cpp)\n",
+            encoding="utf-8",
+        )
+        r_cm_ok = ss.scan_repo(w5_cm_ok).get("rule_counts", {})
+        ok_cm_ok = r_cm_ok.get("no_host_or_cpu_twin_cmake_target", 0) == 0
+        print(f"{'PASS' if ok_cm_ok else 'FAIL'} w5-cmake-twin-neg: rules={r_cm_ok}")
+        if not ok_cm_ok:
+            failures += 1
+
+        # 3. tests_l0_mirrored_layout (positive + negative)
+        checks += 2
+        w5_l0_bad = base / "w5-l0-bad"
+        for rel in (
+            "tests/l0/root_stray.cpp",
+            "tests/l0/kernels/kernels_foo.cpp",
+            "tests/l0/cuda/core_bar.cpp",
+            "tests/l0/models/models_baz.cpp",
+            "tests/l0/tier/tier_qux.cpp",
+            "tests/l0/nn/nn_layers.cpp",
+        ):
+            p = w5_l0_bad / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("int main() { return 0; }\n", encoding="utf-8")
+        r_l0_bad = ss.scan_repo(w5_l0_bad, include_tests=True).get("rule_counts", {})
+        ok_l0_bad = r_l0_bad.get("tests_l0_mirrored_layout", 0) == 6
+        print(f"{'PASS' if ok_l0_bad else 'FAIL'} w5-tests-l0-layout-pos: rules={r_l0_bad}")
+        if not ok_l0_bad:
+            failures += 1
+
+        w5_l0_ok = base / "w5-l0-ok"
+        for rel in (
+            "tests/l0/kernels/attn_decode.cpp",
+            "tests/l0/cuda/cuda_memory.cpp",
+            "tests/l0/models/family_contract.cpp",
+            "tests/l0/tier/disk_pinned.cpp",
+            "tests/l0/nn/layers.cpp",
+        ):
+            p = w5_l0_ok / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("int main() { return 0; }\n", encoding="utf-8")
+        r_l0_ok = ss.scan_repo(w5_l0_ok, include_tests=True).get("rule_counts", {})
+        ok_l0_ok = r_l0_ok.get("tests_l0_mirrored_layout", 0) == 0
+        print(f"{'PASS' if ok_l0_ok else 'FAIL'} w5-tests-l0-layout-neg: rules={r_l0_ok}")
+        if not ok_l0_ok:
+            failures += 1
+
+        # 4. cuda_ifdef_in_shared_header extended dirs (positive + negative)
+        checks += 2
+        w5_ci_bad = base / "w5-ci-bad"
+        for rel, body in (
+            ("include/seppia/a.h", "#pragma once\n#if SEPPIA_HAS_CUDA\nint a();\n#endif\n"),
+            ("src/moe/b.h", "#pragma once\n#ifdef SEPPIA_HAS_CUDA\nint b();\n#endif\n"),
+            ("src/lora/c.h", "#pragma once\n#ifndef SEPPIA_HAS_CUDA\nint c();\n#endif\n"),
+        ):
+            p = w5_ci_bad / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        r_ci_bad = ss.scan_repo(w5_ci_bad).get("rule_counts", {})
+        ok_ci_bad = r_ci_bad.get("cuda_ifdef_in_shared_header", 0) == 3
+        print(f"{'PASS' if ok_ci_bad else 'FAIL'} w5-shared-cuda-ifdef-pos: rules={r_ci_bad}")
+        if not ok_ci_bad:
+            failures += 1
+
+        w5_ci_ok = base / "w5-ci-ok"
+        for rel in ("include/seppia/a.h", "src/moe/b.h", "src/lora/c.h"):
+            p = w5_ci_ok / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#pragma once\nnamespace seppia { int ok(); }\n", encoding="utf-8")
+        r_ci_ok = ss.scan_repo(w5_ci_ok).get("rule_counts", {})
+        ok_ci_ok = r_ci_ok.get("cuda_ifdef_in_shared_header", 0) == 0
+        print(f"{'PASS' if ok_ci_ok else 'FAIL'} w5-shared-cuda-ifdef-neg: rules={r_ci_ok}")
+        if not ok_ci_ok:
+            failures += 1
+
+        # 5. single_public_quant_enum (positive + negative)
+        checks += 2
+        w5_qe_bad = base / "w5-qe-bad"
+        (w5_qe_bad / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+        (w5_qe_bad / "src" / "nn").mkdir(parents=True, exist_ok=True)
+        (w5_qe_bad / "include" / "seppia" / "bad_q.h").write_text(
+            "#pragma once\nnamespace seppia::weights { enum class Storage { bf16 }; }\n",
+            encoding="utf-8",
+        )
+        (w5_qe_bad / "src" / "nn" / "dup_q.cpp").write_text(
+            "namespace seppia::nn {\n"
+            "int my_block_bytes(weights::QuantFormat f) {\n"
+            "    switch (f) { case weights::QuantFormat::q4_k: return 144; default: return 0; }\n"
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_qe_bad = ss.scan_repo(w5_qe_bad).get("rule_counts", {})
+        ok_qe_bad = r_qe_bad.get("single_public_quant_enum", 0) == 2
+        print(f"{'PASS' if ok_qe_bad else 'FAIL'} w5-single-quant-enum-pos: rules={r_qe_bad}")
+        if not ok_qe_bad:
+            failures += 1
+
+        w5_qe_ok = base / "w5-qe-ok"
+        (w5_qe_ok / "src" / "weights").mkdir(parents=True, exist_ok=True)
+        (w5_qe_ok / "src" / "kernels" / "attn").mkdir(parents=True, exist_ok=True)
+        (w5_qe_ok / "src" / "weights" / "wire.h").write_text(
+            "#pragma once\nnamespace seppia::weights { enum class Storage { bf16 }; }\n",
+            encoding="utf-8",
+        )
+        (w5_qe_ok / "src" / "kernels" / "attn" / "kv_sz.h").write_text(
+            "#pragma once\nnamespace seppia::kernels { inline int kv_block_bytes(kv::Format f) {\n"
+            "    switch (f) { case kv::Format::bf16: return 32; default: return 0; }\n"
+            "} }\n",
+            encoding="utf-8",
+        )
+        r_qe_ok = ss.scan_repo(w5_qe_ok).get("rule_counts", {})
+        ok_qe_ok = r_qe_ok.get("single_public_quant_enum", 0) == 0
+        print(f"{'PASS' if ok_qe_ok else 'FAIL'} w5-single-quant-enum-neg: rules={r_qe_ok}")
+        if not ok_qe_ok:
+            failures += 1
+
+        # 6. namespace_stutter (positive + negative)
+        checks += 2
+        w5_st_bad = base / "w5-stutter-bad"
+        for rel, body in (
+            ("src/moe/a.h", "#pragma once\nnamespace seppia::moe { struct MoeCache {}; class SpillMoe {}; void report_moe_stats(); }\n"),
+            ("src/mem/b.h", "#pragma once\nnamespace seppia::mem { struct MemPlan {}; }\n"),
+            ("src/cuda/c.h", "#pragma once\nnamespace seppia::cuda { struct CudaGraph {}; }\n"),
+            ("src/spec/d.h", "#pragma once\nnamespace seppia::spec { class SpecVerifyRun {}; }\n"),
+        ):
+            p = w5_st_bad / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        r_st_bad = ss.scan_repo(w5_st_bad).get("rule_counts", {})
+        ok_st_bad = r_st_bad.get("namespace_stutter", 0) == 6
+        print(f"{'PASS' if ok_st_bad else 'FAIL'} w5-namespace-stutter-pos: rules={r_st_bad}")
+        if not ok_st_bad:
+            failures += 1
+
+        w5_st_ok = base / "w5-stutter-ok"
+        for rel, body in (
+            ("src/moe/a.h", "#pragma once\nnamespace seppia::moe { struct Cache {}; class Spill {}; void report_cache_stats(); }\n"),
+            ("src/mem/b.h", "#pragma once\nnamespace seppia::mem { struct Plan {}; }\n"),
+            ("src/cuda/c.h", "#pragma once\nnamespace seppia::cuda { struct Graph {}; }\n"),
+            ("src/spec/d.h", "#pragma once\nnamespace seppia::spec { class VerifyRun {}; }\n"),
+        ):
+            p = w5_st_ok / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        r_st_ok = ss.scan_repo(w5_st_ok).get("rule_counts", {})
+        ok_st_ok = r_st_ok.get("namespace_stutter", 0) == 0
+        print(f"{'PASS' if ok_st_ok else 'FAIL'} w5-namespace-stutter-neg: rules={r_st_ok}")
+        if not ok_st_ok:
             failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")

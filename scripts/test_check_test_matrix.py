@@ -44,24 +44,24 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "set(_msvc_flags /W4 /we4062)\n"
         "set(_cxx_flags -Wall -Werror=switch)\n"
         "\"-Xcompiler=/utf-8,/we4062\"\n"
-        "seppia_static_library(seppia_cli_cpu src/cli/args.cpp)\n"
+        "seppia_static_library(seppia_cli src/cli/args.cpp)\n"
         "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
         "target_compile_definitions(seppia_core PUBLIC SEPPIA_ENABLE_FAULT_INJECTION=1)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core MT)\n"
         "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
-        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_cpu MT)\n"
+        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli MT)\n"
         "seppia_add_test(cpu seppia_vopr tests/cpu/engine/seppia_vopr.cpp seppia_core)\n"
         "seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp seppia_core MT)\n"
         "seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp seppia_core MT)\n"
         "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core MT)\n"
         "seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem MT)\n"
-        "seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
-        "seppia_add_test(cpu family_cpu_contract tests/cpu/models/family_contract.cpp seppia_test_family_laws_cpu)\n"
-        "seppia_add_test(l0 family_contract tests/l0/family_contract.cpp seppia_test_family_laws SANITIZER_LIFECYCLE)\n"
+        "seppia_add_test(l0 quant_kernel_contract tests/l0/kernels/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
+        "seppia_add_test(cpu family_cpu_contract tests/cpu/models/family_contract.cpp seppia_test_family_laws_contract)\n"
+        "seppia_add_test(l0 family_contract tests/l0/models/family_contract.cpp seppia_test_family_laws SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l1 real_weight_contract tests/l1/real_weight_contract.cpp seppia_test_family_laws)\n"
-        "seppia_add_test(l0 core_cuda_memory tests/l0/core_cuda_memory.cpp seppia_cuda SANITIZER_LIFECYCLE)\n"
-        "seppia_add_test(l0 tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda SANITIZER_LIFECYCLE)\n",
+        "seppia_add_test(l0 core_cuda_memory tests/l0/cuda/cuda_memory.cpp seppia_cuda SANITIZER_LIFECYCLE)\n"
+        "seppia_add_test(l0 tier_auto_pin_note tests/l0/tier/auto_pin_note.cpp seppia_tier SANITIZER_LIFECYCLE)\n",
         encoding="utf-8",
     )
     (root / "CMakePresets.json").write_text(
@@ -248,7 +248,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "// uses draft::k_kind_count\n", encoding="utf-8"
     )
     (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
-    (root / "tests" / "l0" / "quant_kernel_contract.cpp").write_text("// l0\n", encoding="utf-8")
+    (root / "tests" / "l0" / "kernels").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "l0" / "kernels" / "quant_kernel_contract.cpp").write_text("// l0\n", encoding="utf-8")
     (root / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
     (root / "src" / "models" / "common" / "model.h").write_text(
         "enum class ArchFamily : uint8_t { unknown = 0, alpha };\n"

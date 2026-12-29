@@ -6,7 +6,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "l0_harness.h"
-#include "l0_q8.h"
+#include "../kernels/l0_q8.h"
 #include "cuda/graph_cache.h"
 #include "nn/batch.h"
 #include "nn/ctx.h"

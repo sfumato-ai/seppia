@@ -1,4 +1,4 @@
-#include "l0_q8.h"
+#include "../kernels/l0_q8.h"
 #include "l0_harness.h"
 
 #include "core/convert.h"

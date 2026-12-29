@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "cuda/check.h"
+#include "cuda/stream.h"
 #include "kernels/common/pdl.cuh"
 
 #include <cuda_runtime.h>
@@ -59,12 +60,10 @@ inline int cached_device_query(const void* kernel, int block_threads, std::size_
         if (cur == 0u) break;
     }
 
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-    const int val = compute(dev);
-    if (swapped) {
-        cudaStreamCaptureMode cur_mode = prev_mode;
-        (void)cudaThreadExchangeStreamCaptureMode(&cur_mode);
+    int val = 0;
+    {
+        seppia::cuda::CaptureModeScope capture_scope(cudaStreamCaptureModeRelaxed);
+        val = compute(dev);
     }
 
     for (std::size_t probe = 0; probe < k_occ_cache_cap; ++probe) {

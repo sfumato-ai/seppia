@@ -1166,4 +1166,4 @@ std::optional<cuda::PinnedHost> default_try_pin_silent(std::size_t bytes,
     return cuda::try_pin(bytes, headroom_bytes, error_out, nullptr);
 }
 
-}  // namespace seppia::modelss::detail
+}  // namespace seppia::models::detail

@@ -8,7 +8,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "l0_harness.h"
-#include "l0_q8.h"
+#include "../kernels/l0_q8.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>

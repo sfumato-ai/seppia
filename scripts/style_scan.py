@@ -178,11 +178,51 @@ BANNED_LEGACY_NS_RE = re.compile(
     r"\bnamespace\s+seppia::(?:model|image)\b|\b(?:admission|gpu)::v084\b"
 )
 CUDA_IFDEF_HEADER_RE = re.compile(
-    r"^\s*#\s*(?:ifdef|if\b[^\n]*defined\s*\()\s*SEPPIA_HAS_CUDA\b"
+    r"^\s*#\s*(?:ifdef\s+|ifndef\s+|if\b[^\n]*\b)SEPPIA_HAS_CUDA\b"
 )
-CUDA_IFDEF_BANNED_HEADER_PREFIXES = ("src/spec/", "src/models/common/", "src/vision/")
+CUDA_IFDEF_BANNED_HEADER_PREFIXES = (
+    "include/seppia/",
+    "src/spec/",
+    "src/models/common/",
+    "src/vision/",
+    "src/moe/",
+    "src/lora/",
+)
 CALLBACK_BAG_TYPE_RE = re.compile(r"\b(?:struct|class)\s+([A-Za-z_]\w*)\b[^{;]*\{")
 CALLBACK_BAG_FIELD_RE = re.compile(r"^\s*std::function\s*<")
+
+TOP_NAMESPACE_RE = re.compile(r"\bnamespace\s+seppia::([A-Za-z_]\w*)")
+BANNED_TOP_NAMESPACES: frozenset[str] = frozenset({"draft", "dma", "spill"})
+CANONICAL_TOP_NAMESPACES: frozenset[str] = frozenset({
+    "core", "cuda", "mem", "weights", "kernels", "lora", "nn", "moe", "spec",
+    "models", "tier", "text", "vision", "engine", "serve", "cli",
+    "checked", "detail", "env", "fault", "layout", "load", "log", "math", "os",
+    "parse", "perf", "url",
+})
+BLESSED_GPU_NS_FILES: frozenset[str] = frozenset({
+    "include/seppia/gpu.h",
+    "include/seppia/gpu_facts.h",
+    "src/cuda/device.cpp",
+})
+BLESSED_KV_NS_FILES: frozenset[str] = frozenset({
+    "include/seppia/kv.h",
+})
+CMAKE_HOST_CPU_TWIN_RE = re.compile(
+    r"\b(?:seppia_static_library|seppia_library|add_library)\s*\(\s*(seppia_[A-Za-z0-9_]*_(?:host|cpu))\b"
+)
+TESTS_L0_REDUNDANT_PREFIX_RE = re.compile(r"^(?:core|kernels|models|tier|nn)_", re.IGNORECASE)
+PUBLIC_STORAGE_ENUM_RE = re.compile(r"\benum\s+class\s+Storage\b")
+DUP_QUANT_SPEC_FN_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:block_bytes|qk)\w*\s*\([^)]*\bQuantFormat\b[^)]*\)[^{;]*\{",
+    re.S,
+)
+QUANT_FORMAT_CASE_RE = re.compile(r"\bcase\s+(?:weights::)?QuantFormat::")
+NAMESPACE_STUTTER_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("src/moe/", re.compile(r"\b(?:(?:struct|class)\s+(?:Moe[A-Z]\w*|[A-Z]\w*Moe)\b|report_moe_\w+\b)")),
+    ("src/mem/", re.compile(r"\b(?:struct|class)\s+Mem[A-Z]\w*\b")),
+    ("src/cuda/", re.compile(r"\b(?:struct|class)\s+Cuda[A-Z]\w*\b")),
+    ("src/spec/", re.compile(r"\b(?:struct|class)\s+SpecVerify\w*\b")),
+)
 
 
 def parse_runtime_families_set(root: Path | None) -> frozenset[str]:
@@ -318,7 +358,86 @@ def check_wave4b_anti_slop(
                     "rule": "callback_bag_struct",
                     "detail": f"type '{m.group(1)}' has {owned_fn_fields} owned std::function fields; use a small virtual interface instead",
                 })
+    if trimmed.startswith(("src/", "include/")):
+        stripped_ns = _strip_comments_and_strings(text)
+        starts_ns = _line_starts(text)
+        for m in TOP_NAMESPACE_RE.finditer(stripped_ns):
+            ns = m.group(1)
+            if ns in BANNED_TOP_NAMESPACES:
+                hits.append({
+                    "line": _offset_to_line(starts_ns, m.start()),
+                    "rule": "folder_namespace_law",
+                    "detail": f"banned retired namespace 'seppia::{ns}' (use owning folder namespace)",
+                })
+            elif ns == "gpu":
+                if trimmed not in BLESSED_GPU_NS_FILES:
+                    hits.append({
+                        "line": _offset_to_line(starts_ns, m.start()),
+                        "rule": "folder_namespace_law",
+                        "detail": f"namespace 'seppia::gpu' only allowed in include/seppia/gpu*.h & src/cuda/device.cpp (got '{trimmed}')",
+                    })
+            elif ns == "kv":
+                if trimmed not in BLESSED_KV_NS_FILES:
+                    hits.append({
+                        "line": _offset_to_line(starts_ns, m.start()),
+                        "rule": "folder_namespace_law",
+                        "detail": f"namespace 'seppia::kv' only allowed in include/seppia/kv.h (got '{trimmed}')",
+                    })
+            elif ns not in CANONICAL_TOP_NAMESPACES and ns not in ("model", "image"):
+                hits.append({
+                    "line": _offset_to_line(starts_ns, m.start()),
+                    "rule": "folder_namespace_law",
+                    "detail": f"stray top-level namespace 'seppia::{ns}' outside canonical folder namespaces",
+                })
+        if trimmed.startswith("include/seppia/") and trimmed.endswith(".h"):
+            for m in PUBLIC_STORAGE_ENUM_RE.finditer(stripped_ns):
+                hits.append({
+                    "line": _offset_to_line(starts_ns, m.start()),
+                    "rule": "single_public_quant_enum",
+                    "detail": "reintroducing public 'enum class Storage' in include/seppia/ is banned (use weights::QuantFormat)",
+                })
+        if not trimmed.startswith("src/weights/") and trimmed != "include/seppia/weights.h":
+            for m in DUP_QUANT_SPEC_FN_RE.finditer(stripped_ns):
+                brace = m.end() - 1
+                end_brace = _l0_skip_balanced(stripped_ns, brace, "{", "}")
+                body = stripped_ns[brace + 1 : end_brace - 1]
+                if "switch" in body and QUANT_FORMAT_CASE_RE.search(body):
+                    hits.append({
+                        "line": _offset_to_line(starts_ns, m.start()),
+                        "rule": "single_public_quant_enum",
+                        "detail": "duplicate QuantFormat qk/block_bytes switch outside src/weights/ (use weights::format_spec())",
+                    })
+        for dir_pfx, stutter_re in NAMESPACE_STUTTER_RULES:
+            if trimmed.startswith(dir_pfx):
+                for m in stutter_re.finditer(stripped_ns):
+                    hits.append({
+                        "line": _offset_to_line(starts_ns, m.start()),
+                        "rule": "namespace_stutter",
+                        "detail": f"redundant module-stutter identifier '{m.group(0).strip()}' inside {dir_pfx}",
+                    })
     return hits
+
+
+def check_cmake_twin_targets(root: Path, pfx: str = "") -> list[tuple[str, dict]]:
+    cmake_rel = f"{pfx}CMakeLists.txt"
+    cmake_path = root / cmake_rel
+    if not cmake_path.is_file():
+        return []
+    text = cmake_path.read_text(encoding="utf-8", errors="replace")
+    stripped_lines = [line.partition("#")[0] for line in text.splitlines()]
+    clean = "\n".join(stripped_lines)
+    starts = _line_starts(clean)
+    out: list[tuple[str, dict]] = []
+    for m in CMAKE_HOST_CPU_TWIN_RE.finditer(clean):
+        out.append((
+            cmake_rel,
+            {
+                "line": _offset_to_line(starts, m.start()),
+                "rule": "no_host_or_cpu_twin_cmake_target",
+                "detail": f"banned *_host/*_cpu twin CMake library target '{m.group(1)}' (use honest domain-role name)",
+            },
+        ))
+    return out
 
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
@@ -395,6 +514,20 @@ def check_src_guardrails(
                 "rule": "host_split_filename",
                 "detail": f"banned fake split filename '{p_check.name}' (*_host/*_core/*_cuda prohibited)",
             })
+        if trimmed.startswith("tests/l0/"):
+            l0_parts = p_check.parts
+            if len(l0_parts) == 3:
+                hits.append({
+                    "line": 1,
+                    "rule": "tests_l0_mirrored_layout",
+                    "detail": f"root file '{p_check.name}' directly under tests/l0/; move into tests/l0/<domain>/ mirroring src/",
+                })
+            elif len(l0_parts) >= 4 and TESTS_L0_REDUNDANT_PREFIX_RE.search(p_check.name):
+                hits.append({
+                    "line": 1,
+                    "rule": "tests_l0_mirrored_layout",
+                    "detail": f"redundant domain prefix in '{trimmed}'; drop '{p_check.name.split('_', 1)[0]}_' prefix",
+                })
 
     if not trimmed.startswith("src/"):
         return hits
@@ -2560,7 +2693,7 @@ def scan_repo(
             sl_stale = classify_slice(full_rel, slices) or "2_models_nn_text"
             slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
-    for rel_file, hit in check_ctest_labels(root, pfx, changed):
+    for rel_file, hit in check_ctest_labels(root, pfx, changed) + check_cmake_twin_targets(root, pfx):
         sl_lbl = classify_slice(rel_file, slices) or "4_tests_build_docs"
         existing = next((e for e in slice_files[sl_lbl] if e["file"] == rel_file), None)
         if existing is not None:

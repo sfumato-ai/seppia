@@ -10,7 +10,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "l0_harness.h"
-#include "l0_q8.h"
+#include "../kernels/l0_q8.h"
 #include "spec/dflash2/dflash2.h"
 
 #include <cuda_bf16.h>

@@ -87,8 +87,8 @@ def test_validation_and_dry_run() -> None:
             "src/models/common/model.h",
             "SEPPIA_RUNTIME_FAMILIES",
             "CMakeLists.txt",
-            "seppia_models_common_host",
-            "seppia_models_registry_host",
+            "seppia_models_probe",
+            "seppia_models_common",
             "tests/common/synthetic/solaris.cpp",
             "tests/golden/logits/solaris/",
         ):
