@@ -150,7 +150,7 @@ class Model final : public models::Model {
     bool wake_from_ram() override;
     void clear_caches() override;
     void invalidate_graphs() override { step_graphs_.clear(stream_.get()); }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
         return step_graphs_.entries.size();

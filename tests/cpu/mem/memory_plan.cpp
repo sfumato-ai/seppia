@@ -10,6 +10,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/expert_tier_plan.h"
 #include "models/common/footprint.h"
+#include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
 #include "models/common/reclaim.h"
@@ -4389,7 +4390,7 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
         }
 
         bool saw_ckpt = false;
-        for (std::size_t extra_mib = 96; extra_mib <= 320; extra_mib += 16) {
+        for (std::size_t extra_mib = 144; extra_mib <= 320; extra_mib += 16) {
             const std::array devs{make_wddm_4090(min_feasible_free + extra_mib * k_mib)};
             const mem::MemoryPlan plan = mem::plan(devs, host, mg_fp, req);
             SEPPIA_TEST_CHECK(plan.is_feasible);
@@ -5755,8 +5756,10 @@ void test_issue_690_sealkv_checkpoint_tail_pages() {
     const mem::MemoryPlan tight_plan = mem::plan(tight_devs, host, fp, tight_req);
     SEPPIA_TEST_CHECK(tight_plan.is_feasible);
     SEPPIA_TEST_CHECK(tight_plan.fitted_ctx_tokens < 1048576);
+    const int expected_tight_tail = tight_plan.pool.checkpoint_slots > 0 ? tail_pages : 0;
+    SEPPIA_TEST_EQ(tight_plan.pool.checkpoint_tail_pages, expected_tight_tail);
     SEPPIA_TEST_EQ(tight_plan.kv_reserved_pages,
-                   (tight_plan.fitted_ctx_tokens + 15) / 16 + tail_pages);
+                   (tight_plan.fitted_ctx_tokens + 15) / 16 + expected_tight_tail);
 }
 
 void test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec() {
@@ -5848,6 +5851,202 @@ void test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec() {
                    mem::mul_div_floor(plan.cards[0].expert_vram_bytes, 112u, 256u));
 }
 
+void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
+    struct SealKvStub final : models::Model {
+        ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+        gpu::Facts dev_facts{};
+        gpu::Paths dev_paths{};
+        weights::edit::Plan edit{};
+        weights::Policy policy{};
+        std::array<int, 1> widths{1};
+        models::BatchSpec spec{};
+        int max_ctx = 65536;
+
+        explicit SealKvStub(int max_slots, int ckpts, int page_tokens) {
+            spec.max_slots = max_slots;
+            spec.recommended_max_slots = max_slots;
+            spec.page_tokens = page_tokens;
+            spec.kv_page_bytes = 64 * k_kib;
+            spec.checkpoint_slots = ckpts;
+        }
+
+        const ModelConfig& config() const noexcept override { return cfg; }
+        const gpu::Facts& facts() const noexcept override { return dev_facts; }
+        const gpu::Paths& paths() const noexcept override { return dev_paths; }
+        Stream stream() const noexcept override { return nullptr; }
+        const weights::edit::Plan& edit_plan() const noexcept override { return edit; }
+        const weights::Policy& resolved_policy() const noexcept override { return policy; }
+        uint64_t model_hash() const noexcept override { return 0x690B07C4ULL; }
+        std::string_view family_name() const noexcept override { return "sealkv_stub"; }
+        std::string_view default_model_id() const noexcept override { return "sealkv-stub"; }
+        int vocab_size() const noexcept override { return cfg.vocab_size; }
+        int max_ctx_tokens() const noexcept override { return max_ctx; }
+        void clamp_max_ctx_tokens(int new_max_ctx_tokens, int tail_pages = 0) override {
+            if (new_max_ctx_tokens <= 0) return;
+            const int pt = std::max(1, spec.page_tokens);
+            const int new_max_pages =
+                (new_max_ctx_tokens + pt - 1) / pt + std::max(0, tail_pages);
+            max_ctx = std::min(max_ctx, new_max_ctx_tokens);
+            spec.max_kv_pages = std::min(spec.max_kv_pages, new_max_pages);
+            spec.mapped_kv_pages = std::min(spec.mapped_kv_pages, spec.max_kv_pages);
+        }
+        kv::Format kv_format() const noexcept override { return kv::Format::seal4; }
+        bool has_vision() const noexcept override { return false; }
+        bool has_drafter() const noexcept override { return false; }
+        bool has_width(int m) const noexcept override { return m == 1; }
+        std::span<const int> verify_widths() const noexcept override { return widths; }
+        draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+        void bind_drafter(draft::Drafter*) override {}
+        models::BatchSpec batch_spec() const noexcept override { return spec; }
+        void init_batch_pool(const models::PoolConfig& pool) override {
+            const auto b = models::resolve_elastic_ctx_bounds(pool, spec.page_tokens);
+            max_ctx = b.reserved_ctx_tokens;
+            spec.max_slots = pool.max_slots;
+            spec.max_kv_pages = b.reserved_kv_pages;
+            spec.mapped_kv_pages = b.initial_kv_pages;
+            spec.checkpoint_slots = pool.checkpoint_slots;
+        }
+        void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+        void reset_slot(int32_t) override {}
+        void copy_slot(models::SlotRef, models::SlotRef) override {}
+        models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling&,
+                                                    const uint32_t*, int) override {
+            return {};
+        }
+        models::BatchResult step_batch(const models::BatchRequest&) override { return {}; }
+        void reset_state() override {}
+        void set_inputs(std::span<const int32_t>, int) override {}
+        const float* run_step(int) override { return nullptr; }
+        const float* run_step_eager(int) override { return nullptr; }
+        void run_greedy_step1() override {}
+        const float* decode_logits(int32_t, int) override { return nullptr; }
+        models::PrefillResult prefill(const models::PrefillRequest&, draft::Drafter*) override {
+            return {};
+        }
+        models::SpecStats run_spec_decode(const float*, int, int, const Sampling&,
+                                          std::span<const int32_t>, draft::Drafter&,
+                                          const std::function<bool(std::span<const int32_t>)>&,
+                                          CancelToken, std::span<const int32_t>,
+                                          models::SpecRoundSink*) override {
+            return {};
+        }
+        void copy_logits_to_host(const float*, std::span<float>) const override {}
+        void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
+        void clear_caches() override {}
+        models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+    };
+
+    // Finding 1: Tight-VRAM SealKV model where fit_pool_config drops checkpoint_slots to 0 must
+    // drop checkpoint_tail_pages to 0 and bind cleanly into engine::bind_pool without throwing.
+    {
+        mem::ModelFootprint fp =
+            make_moe_footprint(4, 32, 4, 2 * k_mib, 1200 * k_mib, 256 * k_mib);
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 16 * k_mib;
+        fp.bytes_per_checkpoint = 600 * k_mib;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)] = {16, 128 * k_kib, 0};
+        fp.default_kv_format = kv::Format::seal4;
+
+        const std::array<mem::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
+        const mem::HostSnapshot host = make_host(64, 48, false);
+
+        mem::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.kv_format = kv::Format::seal4;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.is_embed_host = true;
+        req.kv_host_mode = tier::HostMode::disabled;
+        req.vram_budget_bytes = 2300 * k_mib;
+        req.pool_limits = mem::PoolLimits{
+            .max_slots = 4,
+            .recommended_max_slots = 4,
+            .target_active_slots = 1,
+            .checkpoint_slots = 1,
+            .target_checkpoint_slots = 1,
+            .auto_expand_slots = true,
+        };
+
+        const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        SEPPIA_TEST_EQ(plan.pool.checkpoint_slots, 0);
+        SEPPIA_TEST_EQ(plan.pool.checkpoint_tail_pages, 0);
+        const int base_pages = (plan.fitted_ctx_tokens + 15) / 16;
+        SEPPIA_TEST_EQ(plan.kv_reserved_pages, base_pages);
+        SEPPIA_TEST_EQ(plan.pool.reserved_kv_pages, base_pages);
+
+        SealKvStub stub(4, 1, 16);
+        engine::bind_pool(stub, nullptr, plan.pool);
+        engine::validate_bound_pool(stub, nullptr, plan.pool);
+    }
+
+    // Finding 2: Post-capture clamp on SealKV with active checkpoint preserves tail pages and
+    // satisfies validate_bound_pool.
+    {
+        SealKvStub stub(4, 1, 16);
+        models::PoolConfig pool{};
+        pool.max_slots = 1;
+        pool.checkpoint_slots = 1;
+        pool.ctx_tokens = 16384;
+        pool.prefill_chunk_tokens = 2048;
+        pool.checkpoint_tail_pages = 15;
+        pool.reserved_kv_pages = (16384 / 16) + 15;
+        pool.initial_kv_pages = 256;
+        engine::bind_pool(stub, nullptr, pool);
+
+        const bool clamped = engine::clamp_pool_to_pages(pool, kv::Format::seal4, 16, 515);
+        SEPPIA_TEST_CHECK(clamped);
+        SEPPIA_TEST_EQ(pool.reserved_kv_pages, 515);
+        SEPPIA_TEST_EQ(pool.checkpoint_tail_pages, 15);
+        SEPPIA_TEST_EQ(pool.ctx_tokens, 500 * 16);
+        stub.clamp_max_ctx_tokens(pool.ctx_tokens, pool.checkpoint_tail_pages);
+        SEPPIA_TEST_EQ(stub.batch_spec().max_kv_pages, 515);
+        engine::validate_bound_pool(stub, nullptr, pool);
+    }
+
+    // Finding 4a: resolve_elastic_ctx_bounds with ctx_tokens == 0 never inflates reserved_kv_pages
+    // and rejects checkpoint_tail_pages >= reserved_kv_pages.
+    {
+        models::PoolConfig cfg{};
+        cfg.ctx_tokens = 0;
+        cfg.reserved_kv_pages = 100;
+        cfg.initial_kv_pages = 32;
+        cfg.checkpoint_tail_pages = 15;
+        const auto b = models::resolve_elastic_ctx_bounds(cfg, 16);
+        SEPPIA_TEST_EQ(b.reserved_kv_pages, 100);
+        SEPPIA_TEST_EQ(b.reserved_ctx_tokens, 85 * 16);
+        SEPPIA_TEST_EQ(b.initial_kv_pages, 32);
+
+        cfg.reserved_kv_pages = 15;
+        cfg.initial_kv_pages = 15;
+        SEPPIA_TEST_THROWS((void)models::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
+    }
+
+    // Finding 4b: Tight post-capture clamp when provable_max_pages <= tail_pages stays >= 1 + tail
+    // so max_prompt_tokens > 0 and agrees with usable_max_ctx_tokens.
+    {
+        models::PoolConfig pool{};
+        pool.max_slots = 1;
+        pool.checkpoint_slots = 1;
+        pool.ctx_tokens = 2048;
+        pool.prefill_chunk_tokens = 128;
+        pool.checkpoint_tail_pages = 15;
+        pool.reserved_kv_pages = 128 + 15;
+        pool.initial_kv_pages = 8;
+
+        const bool clamped = engine::clamp_pool_to_pages(pool, kv::Format::seal4, 16, 10);
+        SEPPIA_TEST_CHECK(clamped);
+        SEPPIA_TEST_EQ(pool.reserved_kv_pages, 16);
+        SEPPIA_TEST_EQ(pool.checkpoint_tail_pages, 15);
+        SEPPIA_TEST_EQ(pool.ctx_tokens, 16);
+        const int max_prompt =
+            engine::max_prompt_tokens(pool.ctx_tokens, pool.reserved_kv_pages, 16,
+                                      kv::Format::seal4, true);
+        SEPPIA_TEST_EQ(max_prompt, 15);
+        SEPPIA_TEST_EQ(max_prompt + 1, pool.ctx_tokens);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5905,5 +6104,6 @@ int main() {
         test_issue648a_dflash2_compact_tier_after_protected_work_and_residency();
         test_issue_690_sealkv_checkpoint_tail_pages();
         test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec();
+        test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds();
     });
 }

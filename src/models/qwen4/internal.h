@@ -561,7 +561,7 @@ class Model final : public models::Model {
     FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->kv.max_ctx; }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
     kv::Format kv_format() const noexcept override { return state_->kv.format; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
         return kv_cache_bytes(state_->kv.format, ctx_tokens, model_);

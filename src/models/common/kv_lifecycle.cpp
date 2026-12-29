@@ -154,10 +154,13 @@ ElasticVmmOutcome PagedKv::shrink_pages(int target_pages, bool release_to_driver
     return run_paged_kv_elastic(*this, clamped, 0, false, release_to_driver, args);
 }
 
-void PagedKv::clamp_max_ctx(int new_max_ctx_tokens) noexcept {
-    if (new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= max_ctx) return;
-    max_ctx = new_max_ctx_tokens;
-    max_pages = std::min(max_pages, math::ceil_div(max_ctx, page_tokens));
+void PagedKv::clamp_max_ctx(int new_max_ctx_tokens, int checkpoint_tail_pages) noexcept {
+    if (new_max_ctx_tokens <= 0) return;
+    const int tail_pages = std::max(0, checkpoint_tail_pages);
+    const int new_max_pages = math::ceil_div(new_max_ctx_tokens, page_tokens) + tail_pages;
+    if (new_max_ctx_tokens >= max_ctx && new_max_pages >= max_pages) return;
+    max_ctx = std::min(max_ctx, new_max_ctx_tokens);
+    max_pages = std::min(max_pages, new_max_pages);
     mapped_pages = std::min(mapped_pages, max_pages);
     mapped_ctx = std::min(max_ctx, mapped_pages * page_tokens);
     init_mapped_pages = std::min(init_mapped_pages, max_pages);

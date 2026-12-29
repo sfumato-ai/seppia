@@ -1582,7 +1582,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             std::string_view default_model_id() const noexcept override { return "stub"; }
             int vocab_size() const noexcept override { return 1; }
             int max_ctx_tokens() const noexcept override { return 16; }
-            void clamp_max_ctx_tokens(int) override {}
+            void clamp_max_ctx_tokens(int, int = 0) override {}
             kv::Format kv_format() const noexcept override { return kv::Format::bf16; }
             bool has_vision() const noexcept override { return false; }
             bool has_drafter() const noexcept override { return false; }

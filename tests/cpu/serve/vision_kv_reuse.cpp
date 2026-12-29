@@ -191,7 +191,7 @@ class SnapFakeRuntime final : public models::Model {
     std::string_view default_model_id() const noexcept override { return "snap-fake"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
-    void clamp_max_ctx_tokens(int) override {}
+    void clamp_max_ctx_tokens(int, int = 0) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return true; }
     vision::GridSpec vision_grid() const noexcept override { return grid_; }

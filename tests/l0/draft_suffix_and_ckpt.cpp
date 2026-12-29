@@ -473,7 +473,7 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     SEPPIA_TEST_EQ(model.captured_pages.size(), std::size_t{65});
     SEPPIA_TEST_CHECK(model.captured_pages == slot0_pages);
 
-    DeviceArray<int32_t> dev_tables(16);
+    auto dev_tables = DeviceArray<int32_t>::zeroed(16);
     models::KvSlots kv_slots;
     kv_slots.init(1, 0, 16, dev_tables.get());
     const std::array<int32_t, 5> init_pages{10, 20, 30, 40, 50};
@@ -497,6 +497,20 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     SEPPIA_TEST_EQ(dev_out[1], 30);
     SEPPIA_TEST_EQ(dev_out[2], 40);
     kv_slots.drain_uploads();
+
+    models::PagedKv kv;
+    kv.format = kv::Format::seal4;
+    kv.page_tokens = 16;
+    kv.max_ctx = 16384;
+    kv.max_pages = 1024 + 15;
+    kv.mapped_pages = 256;
+    kv.mapped_ctx = 256 * 16;
+    kv.init_mapped_pages = 256;
+    kv.init_mapped_ctx = 256 * 16;
+    kv.clamp_max_ctx(500 * 16, 15);
+    SEPPIA_TEST_EQ(kv.max_ctx, 500 * 16);
+    SEPPIA_TEST_EQ(kv.max_pages, 515);
+    SEPPIA_TEST_EQ(kv.mapped_pages, 256);
 }
 
 }  // namespace

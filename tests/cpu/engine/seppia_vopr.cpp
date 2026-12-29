@@ -1202,7 +1202,9 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         std::string_view default_model_id() const noexcept override { return inner_.default_model_id(); }
         int vocab_size() const noexcept override { return inner_.vocab_size(); }
         int max_ctx_tokens() const noexcept override { return inner_.max_ctx_tokens(); }
-        void clamp_max_ctx_tokens(int n) override { inner_.clamp_max_ctx_tokens(n); }
+        void clamp_max_ctx_tokens(int n, int tail = 0) override {
+            inner_.clamp_max_ctx_tokens(n, tail);
+        }
         kv::Format kv_format() const noexcept override { return inner_.kv_format(); }
         bool has_vision() const noexcept override { return inner_.has_vision(); }
         vision::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }

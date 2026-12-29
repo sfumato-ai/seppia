@@ -86,7 +86,7 @@ struct PagedKv {
     ElasticVmmOutcome grow_pages(int target_pages, int min_target_pages, const ElasticKvArgs& args);
     ElasticVmmOutcome shrink_pages(int target_pages, bool release_to_driver,
                                    const ElasticKvArgs& args);
-    void clamp_max_ctx(int new_max_ctx_tokens) noexcept;
+    void clamp_max_ctx(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) noexcept;
 
     void copy_kv_pages(std::span<const std::int32_t> dst_pages,
                        std::span<const std::int32_t> src_pages, Stream stream);

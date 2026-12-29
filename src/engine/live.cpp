@@ -738,19 +738,13 @@ class LiveEngine final : public Engine {
                     .host_page_bytes = os::page_size_bytes(),
                     .is_auto_ctx = true,
                 });
-                if (provable_max_pages < committed_plan_.pool.reserved_kv_pages) {
-                    const int pt = std::max(1, runtime_->batch_spec().page_tokens);
-                    const int tail_pages = kv::checkpoint_tail_pages(
-                        runtime_->kv_format(), committed_plan_.pool.checkpoint_slots > 0, pt);
-                    const int usable_pages = std::max(1, provable_max_pages - tail_pages);
-                    const int new_ctx = usable_pages * pt;
-                    runtime_->clamp_max_ctx_tokens(new_ctx);
-                    committed_plan_.pool.reserved_kv_pages = provable_max_pages;
-                    committed_plan_.pool.checkpoint_tail_pages =
-                        std::min(tail_pages, provable_max_pages - usable_pages);
-                    committed_plan_.pool.ctx_tokens = new_ctx;
-                    committed_plan_.kv_reserved_pages = provable_max_pages;
-                    committed_plan_.fitted_ctx_tokens = new_ctx;
+                const int pt = std::max(1, runtime_->batch_spec().page_tokens);
+                if (clamp_pool_to_pages(committed_plan_.pool, runtime_->kv_format(), pt,
+                                        provable_max_pages)) {
+                    runtime_->clamp_max_ctx_tokens(committed_plan_.pool.ctx_tokens,
+                                                   committed_plan_.pool.checkpoint_tail_pages);
+                    committed_plan_.kv_reserved_pages = committed_plan_.pool.reserved_kv_pages;
+                    committed_plan_.fitted_ctx_tokens = committed_plan_.pool.ctx_tokens;
                     perf::state().note_engine(
                         "ctx_reconciled_post_capture",
                         "clamped auto max_ctx to post-capture provable VRAM headroom",

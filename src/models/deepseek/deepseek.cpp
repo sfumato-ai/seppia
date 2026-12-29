@@ -1312,11 +1312,14 @@ void Model::clear_caches() {
     if (drafter_) drafter_->clear_caches();
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    if (new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= max_ctx_) return;
-    max_ctx_ = new_max_ctx_tokens;
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    if (new_max_ctx_tokens <= 0) return;
     const int pt = std::max(1, schedule_.page_tokens());
-    const int new_max_pages = std::max(1, math::ceil_div(max_ctx_, pt));
+    const int clamped_ctx = std::min(max_ctx_, new_max_ctx_tokens);
+    const int new_max_pages =
+        std::max(1, math::ceil_div(clamped_ctx, pt) + std::max(0, checkpoint_tail_pages));
+    if (clamped_ctx >= max_ctx_ && new_max_pages >= reserved_kv_pages_) return;
+    max_ctx_ = clamped_ctx;
     if (reserved_kv_pages_ > new_max_pages) reserved_kv_pages_ = new_max_pages;
     if (init_kv_pages_ > new_max_pages) init_kv_pages_ = new_max_pages;
     if (state_) {

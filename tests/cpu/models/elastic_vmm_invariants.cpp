@@ -281,7 +281,7 @@ class StrictVmmMockRuntime final : public models::Model {
     std::string_view default_model_id() const noexcept override { return "strict-vmm-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
-    void clamp_max_ctx_tokens(int) override {}
+    void clamp_max_ctx_tokens(int, int = 0) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return has_vision_; }
     vision::GridSpec vision_grid() const noexcept override {

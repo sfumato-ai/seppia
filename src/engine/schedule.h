@@ -43,6 +43,26 @@ constexpr int max_prompt_tokens(int admissible_ctx_tokens, int reserved_kv_pages
     return usable_ctx > 1 ? static_cast<int>(usable_ctx - 1) : 0;
 }
 
+constexpr bool clamp_pool_to_pages(models::PoolConfig& pool, kv::Format kv_fmt, int page_tokens,
+                                   int provable_max_pages) noexcept {
+    if (page_tokens <= 0 || pool.reserved_kv_pages <= 0) return false;
+    const int tail_pages = kv::checkpoint_tail_pages(kv_fmt, pool.checkpoint_slots > 0, page_tokens);
+    const int min_pages = std::max(std::max(1, pool.initial_kv_pages), tail_pages + 1);
+    const int clamped_pages = std::min(pool.reserved_kv_pages, std::max(provable_max_pages, min_pages));
+    if (clamped_pages >= pool.reserved_kv_pages) return false;
+    const int usable_pages = std::max(1, clamped_pages - tail_pages);
+    const int64_t usable_ctx =
+        static_cast<int64_t>(usable_pages) * static_cast<int64_t>(page_tokens);
+    const int new_ctx =
+        pool.ctx_tokens > 0 && static_cast<int64_t>(pool.ctx_tokens) < usable_ctx
+            ? pool.ctx_tokens
+            : static_cast<int>(usable_ctx);
+    pool.reserved_kv_pages = clamped_pages;
+    pool.checkpoint_tail_pages = tail_pages;
+    pool.ctx_tokens = new_ctx;
+    return true;
+}
+
 void validate_prompt(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
                      int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,
                      const vision::GridSpec& vision_grid, bool supports_logprobs,

@@ -581,8 +581,8 @@ int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
         .mapped_pages;
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    kv_.clamp_max_ctx(new_max_ctx_tokens);
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    kv_.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
 }
 
 void Model::reset_state() {

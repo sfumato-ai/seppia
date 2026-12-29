@@ -890,12 +890,13 @@ void Model::ensure_kv_capacity(int needed_tokens) {
     (void)grow_kv_pages(target_pages);
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= state_->kv.max_ctx) return;
-    state_->kv.clamp_max_ctx(new_max_ctx_tokens);
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    if (!state_ || new_max_ctx_tokens <= 0) return;
+    state_->kv.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    state_->max_qsa_blocks = math::ceil_div(state_->kv.max_ctx, ratio);
+    state_->max_qsa_blocks =
+        math::ceil_div(state_->kv.max_pages * state_->kv.page_tokens, ratio);
 }
 
 void Model::clear_caches() {

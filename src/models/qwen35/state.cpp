@@ -672,7 +672,9 @@ int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
     return kv_.shrink_pages(target_pages, release_to_driver, elastic_kv_args(true)).mapped_pages;
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) { kv_.clamp_max_ctx(new_max_ctx_tokens); }
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    kv_.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
+}
 
 void Model::reset_state() {
     Stream stream = stream_.get();

@@ -91,8 +91,9 @@ void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::Po
     const int base_pages = math::ceil_div(pool.ctx_tokens, limits.page_tokens);
     const int tail_pages =
         kv::checkpoint_tail_pages(runtime.kv_format(), pool.checkpoint_slots > 0, limits.page_tokens);
-    const bool valid_reserved = pool.reserved_kv_pages == base_pages + tail_pages ||
-                                (tail_pages > 0 && pool.reserved_kv_pages == base_pages);
+    const bool valid_reserved =
+        (pool.checkpoint_tail_pages == tail_pages && pool.reserved_kv_pages == base_pages + tail_pages) ||
+        (pool.checkpoint_tail_pages == 0 && pool.reserved_kv_pages == base_pages);
     if (pool.max_slots < 1 || pool.max_slots > limits.max_slots ||
         pool.checkpoint_slots < 0 || pool.checkpoint_slots > limits.checkpoint_slots ||
         pool.max_spec_verify_rows < 0 || pool.max_spec_verify_rows > limits.max_spec_verify_rows ||

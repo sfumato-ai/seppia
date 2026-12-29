@@ -350,7 +350,7 @@ class Model {
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
-    virtual void clamp_max_ctx_tokens(int new_max_ctx_tokens) = 0;
+    virtual void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
         return kv::total_bytes(kv_format(), ctx_tokens, config());

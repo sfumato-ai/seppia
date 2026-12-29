@@ -738,16 +738,22 @@ int recommended_batch_slots(const ModelFootprint& footprint,
     return std::max(1, best_slots);
 }
 
+struct PoolKvShape {
+    int base_pages = 0;
+    int base_initial_pages = 0;
+    int seal_tail_if_ckpt = 0;
+    bool grow_initial_with_tail = false;
+};
+
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
-                           int prefill_chunk_tokens, int checkpoint_tail_pages, AcceptsFn&& accepts,
-                           bool prepare_only) {
+                           const PoolKvShape& kv_shape, int prefill_chunk_tokens,
+                           AcceptsFn&& accepts, bool prepare_only) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
-        plan.kv_initial_mapped_pages < 1 ||
-        plan.kv_initial_mapped_pages > plan.kv_reserved_pages || plan.fitted_ctx_tokens < 1 ||
-        prefill_chunk_tokens < 1) {
+        kv_shape.base_initial_pages < 1 || kv_shape.base_initial_pages > kv_shape.base_pages ||
+        kv_shape.seal_tail_if_ckpt < 0 || plan.fitted_ctx_tokens < 1 || prefill_chunk_tokens < 1) {
         throw std::invalid_argument("invalid target pool dimensions");
     }
     int max_slots = limits.max_slots;
@@ -766,9 +772,9 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     PoolConfig pool{};
     pool.ctx_tokens = plan.fitted_ctx_tokens;
     pool.prefill_chunk_tokens = std::min(prefill_chunk_tokens, pool.ctx_tokens);
-    pool.reserved_kv_pages = plan.kv_reserved_pages;
-    pool.initial_kv_pages = plan.kv_initial_mapped_pages;
-    pool.checkpoint_tail_pages = checkpoint_tail_pages;
+    pool.reserved_kv_pages = kv_shape.base_pages;
+    pool.initial_kv_pages = kv_shape.base_initial_pages;
+    pool.checkpoint_tail_pages = 0;
     if (!accepts(pool)) return {.max_slots = 0};
 
     const int active_cap = std::min(max_slots, limits.target_active_slots);
@@ -779,7 +785,16 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         const auto build_candidate = [&](int count) {
             PoolConfig next = pool;
             next.*field = count;
-            if (field == &PoolConfig::max_spec_verify_rows) {
+            if (field == &PoolConfig::checkpoint_slots && count > 0 &&
+                kv_shape.seal_tail_if_ckpt > 0) {
+                next.checkpoint_tail_pages = kv_shape.seal_tail_if_ckpt;
+                next.reserved_kv_pages = checked::narrow<int>(
+                    checked::add(kv_shape.base_pages, kv_shape.seal_tail_if_ckpt));
+                if (kv_shape.grow_initial_with_tail) {
+                    next.initial_kv_pages = checked::narrow<int>(
+                        checked::add(kv_shape.base_initial_pages, kv_shape.seal_tail_if_ckpt));
+                }
+            } else if (field == &PoolConfig::max_spec_verify_rows) {
                 next.*field = floor_verify_bucket_rows(count);
                 if (next.*field > 0) {
                     if (max_neural_slots > 0) next.neural_slots = std::max(next.neural_slots, 1);
@@ -983,15 +998,17 @@ struct PlannerState {
             return checked::narrow<int>(checked::ceil_div(tokens, plan.kv_layout.page_tokens));
         };
         const bool fmt_has_checkpoints = footprint.format_has_slot_checkpoints(format);
-        const bool has_seal_checkpoints =
+        const bool allow_seal_checkpoints =
             kv::is_sealed(format) && fmt_has_checkpoints &&
             (!request.pool_limits ||
              (request.pool_limits->checkpoint_slots > 0 &&
               request.pool_limits->target_checkpoint_slots > 0));
-        const int seal_tail_pages =
-            kv::checkpoint_tail_pages(format, has_seal_checkpoints, plan.kv_layout.page_tokens);
-        plan.kv_reserved_pages =
-            checked::narrow<int>(checked::add(to_pages(ctx_tokens), seal_tail_pages));
+        const int seal_tail_if_ckpt =
+            kv::checkpoint_tail_pages(format, allow_seal_checkpoints, plan.kv_layout.page_tokens);
+        const int base_kv_pages = to_pages(ctx_tokens);
+        const int default_reserved_pages =
+            checked::narrow<int>(checked::add(base_kv_pages, seal_tail_if_ckpt));
+        plan.kv_reserved_pages = default_reserved_pages;
         const bool use_min_prefill =
             placement.mode == SpillMode::hybrid && !placement.cache_layers.empty() &&
             footprint.min_prefill_chunk_tokens > 0;
@@ -1006,46 +1023,54 @@ struct PlannerState {
         }
         const int prefill_chunk = std::min(ctx_tokens, effective_max_prefill_chunk);
         const int floor_tokens = std::max(prefill_chunk, request.kv_pool_floor_tokens);
-        plan.kv_floor_pages =
-            is_growing ? to_pages(std::min(ctx_tokens, floor_tokens)) : plan.kv_reserved_pages;
-        plan.kv_initial_mapped_pages =
+        const int base_floor_pages = to_pages(std::min(ctx_tokens, floor_tokens));
+        const int base_initial_pages =
             is_growing
                 ? to_pages(std::min(ctx_tokens, std::max(floor_tokens, k_kv_grow_steady_tokens)))
-                : plan.kv_reserved_pages;
+                : base_kv_pages;
+        plan.kv_floor_pages = is_growing ? base_floor_pages : default_reserved_pages;
+        plan.kv_initial_mapped_pages = is_growing ? base_initial_pages : default_reserved_pages;
         const bool uses_kv_resident = resident_pages > 0;
         plan.resident_pages = resident_pages;
-        std::size_t initial_kv_base_bytes = 0;
-        std::size_t kv_vram_grow_bytes = 0;
-        std::size_t init_host_kv_bytes = 0;
-        std::size_t grow_host_kv_bytes = 0;
-        if (uses_kv_resident) {
-            const std::size_t vram_kv_pool_bytes =
-                kv_planes_extent_bytes(plan.kv_layout, resident_pages,
-                                       plan.kv_layout.granularity_bytes);
-            const std::size_t init_index_bytes = index_plane_extent_bytes(
-                plan.kv_layout, plan.kv_initial_mapped_pages, plan.kv_layout.granularity_bytes);
-            const std::size_t res_index_bytes = index_plane_extent_bytes(
-                plan.kv_layout, plan.kv_reserved_pages, plan.kv_layout.granularity_bytes);
-            initial_kv_base_bytes = add(vram_kv_pool_bytes, init_index_bytes);
-            kv_vram_grow_bytes = res_index_bytes - init_index_bytes;
-            const std::size_t slab_pin = kv_resident_slab_pin_bytes(plan.kv_layout, host.page_bytes);
-            const int total_slabs = std::max(
-                1, checked::narrow<int>(checked::ceil_div(std::max(1, plan.kv_reserved_pages),
-                                                          k_kv_resident_slab_pages)));
-            const int init_slabs = std::min(
-                total_slabs,
-                std::max(1, checked::narrow<int>(
-                                checked::ceil_div(std::max(1, plan.kv_initial_mapped_pages),
-                                                  k_kv_resident_slab_pages))));
-            init_host_kv_bytes = mul(init_slabs, slab_pin);
-            grow_host_kv_bytes = mul(total_slabs - init_slabs, slab_pin);
-        } else {
-            initial_kv_base_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_initial_mapped_pages);
-            const std::size_t full_reserved =
-                kv_extent_bytes(plan.kv_layout, plan.kv_reserved_pages);
-            kv_vram_grow_bytes = full_reserved - initial_kv_base_bytes;
-        }
-        const std::size_t reserved_kv_base_bytes = add(initial_kv_base_bytes, kv_vram_grow_bytes);
+        struct KvCharge {
+            std::size_t initial_vram = 0;
+            std::size_t grow_vram = 0;
+            std::size_t init_host = 0;
+            std::size_t grow_host = 0;
+        };
+        const auto charge_kv_pages = [&](int res_pages, int init_pages) -> KvCharge {
+            KvCharge out{};
+            if (uses_kv_resident) {
+                const std::size_t vram_kv_pool_bytes = kv_planes_extent_bytes(
+                    plan.kv_layout, resident_pages, plan.kv_layout.granularity_bytes);
+                const std::size_t init_index_bytes = index_plane_extent_bytes(
+                    plan.kv_layout, init_pages, plan.kv_layout.granularity_bytes);
+                const std::size_t res_index_bytes = index_plane_extent_bytes(
+                    plan.kv_layout, res_pages, plan.kv_layout.granularity_bytes);
+                out.initial_vram = add(vram_kv_pool_bytes, init_index_bytes);
+                out.grow_vram = res_index_bytes - init_index_bytes;
+                const std::size_t slab_pin =
+                    kv_resident_slab_pin_bytes(plan.kv_layout, host.page_bytes);
+                const int total_slabs = std::max(
+                    1, checked::narrow<int>(checked::ceil_div(std::max(1, res_pages),
+                                                              k_kv_resident_slab_pages)));
+                const int init_slabs = std::min(
+                    total_slabs,
+                    std::max(1, checked::narrow<int>(checked::ceil_div(std::max(1, init_pages),
+                                                                       k_kv_resident_slab_pages))));
+                out.init_host = mul(init_slabs, slab_pin);
+                out.grow_host = mul(total_slabs - init_slabs, slab_pin);
+            } else {
+                out.initial_vram = kv_extent_bytes(plan.kv_layout, init_pages);
+                const std::size_t full_reserved = kv_extent_bytes(plan.kv_layout, res_pages);
+                out.grow_vram = full_reserved - out.initial_vram;
+            }
+            return out;
+        };
+        const KvCharge default_kv_charge =
+            charge_kv_pages(plan.kv_reserved_pages, plan.kv_initial_mapped_pages);
+        const std::size_t reserved_kv_base_bytes =
+            add(default_kv_charge.initial_vram, default_kv_charge.grow_vram);
 
         plan.resolved_kv_format = format;
         plan.is_embed_host = policy.is_embed_host;
@@ -1277,10 +1302,12 @@ struct PlannerState {
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
                 footprint.expected_warm_graph_count, dual_dispatch_graphs);
+            const KvCharge kv_charge =
+                charge_kv_pages(pool_candidate.reserved_kv_pages, pool_candidate.initial_kv_pages);
             const std::size_t kv_res_meta_bytes =
                 uses_kv_resident
                     ? kv_resident_metadata_vram_bytes(
-                          plan.kv_layout, footprint.kv_resident, plan.kv_reserved_pages,
+                          plan.kv_layout, footprint.kv_resident, pool_candidate.reserved_kv_pages,
                           resident_pages,
                           kv_resident_max_step_rows(verify_rows, request.max_decode_m,
                                                     pool_candidate.max_slots),
@@ -1288,8 +1315,8 @@ struct PlannerState {
                               ? pool_candidate.prefill_chunk_tokens
                               : prefill_chunk)
                     : std::size_t{0};
-            const std::size_t initial_kv_bytes = add(initial_kv_base_bytes, kv_res_meta_bytes);
-            const std::size_t reserved_kv_bytes = add(initial_kv_bytes, kv_vram_grow_bytes);
+            const std::size_t initial_kv_bytes = add(kv_charge.initial_vram, kv_res_meta_bytes);
+            const std::size_t reserved_kv_bytes = add(initial_kv_bytes, kv_charge.grow_vram);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  inventory.stage_bytes,
@@ -1300,14 +1327,14 @@ struct PlannerState {
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
             if (uses_kv_resident) {
-                charge_host(prepare_costs, Phase::prepare, init_host_kv_bytes, true);
+                charge_host(prepare_costs, Phase::prepare, kv_charge.init_host, true);
             }
 
             const std::size_t host_kv_grow_bytes =
-                uses_kv_resident ? grow_host_kv_bytes : plan.host_kv_budget_bytes;
+                uses_kv_resident ? kv_charge.grow_host : plan.host_kv_budget_bytes;
             auto& continuation = choice.protected_path;
             continuation.clear();
-            charge_resource(continuation, Phase::grow, primary_resource, kv_vram_grow_bytes);
+            charge_resource(continuation, Phase::grow, primary_resource, kv_charge.grow_vram);
             charge_host(continuation, Phase::grow, host_kv_grow_bytes, true);
             if (policy.vision == VisionMode::dynamic) {
                 const std::size_t vision_peak_bytes =
@@ -1317,7 +1344,7 @@ struct PlannerState {
                 charge_resource(continuation, Phase::release, primary_resource, 0,
                                 vision_peak_bytes);
             }
-            charge_resource(continuation, Phase::shrink, primary_resource, 0, kv_vram_grow_bytes);
+            charge_resource(continuation, Phase::shrink, primary_resource, 0, kv_charge.grow_vram);
             release_host(continuation, Phase::shrink, host_kv_grow_bytes, true);
 
             choice.fill.clear();
@@ -1351,6 +1378,10 @@ struct PlannerState {
 
             plan.is_feasible = true;
             plan.pool = pool_candidate;
+            plan.kv_reserved_pages = pool_candidate.reserved_kv_pages;
+            plan.kv_initial_mapped_pages = pool_candidate.initial_kv_pages;
+            plan.kv_floor_pages = is_growing ? std::min(pool_candidate.initial_kv_pages, base_floor_pages)
+                                             : pool_candidate.reserved_kv_pages;
             plan.has_spilled_experts = !inventory.capacity.is_fully_resident;
             plan.expert_layers = inventory.layers;
             plan.selected = choice;
@@ -1393,7 +1424,7 @@ struct PlannerState {
                         .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
                         .ctx_tokens = ctx_tokens,
                         .prefill_chunk_tokens = prefill_chunk,
-                        .checkpoint_tail_pages = seal_tail_pages};
+                        .checkpoint_tail_pages = fmt_has_checkpoints ? seal_tail_if_ckpt : 0};
         if (fixed_pool) {
             pool = *fixed_pool;
         } else if (request.pool_limits) {
@@ -1404,8 +1435,14 @@ struct PlannerState {
             }
             const bool suppress_auto_expand =
                 eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
+            const PoolKvShape kv_shape{
+                .base_pages = base_kv_pages,
+                .base_initial_pages = base_initial_pages,
+                .seal_tail_if_ckpt = seal_tail_if_ckpt,
+                .grow_initial_with_tail = !is_growing,
+            };
             pool = fit_pool_config(
-                eff_limits, plan, prefill_chunk, seal_tail_pages,
+                eff_limits, plan, kv_shape, prefill_chunk,
                 [&](const PoolConfig& candidate) {
                     if (minimum_only &&
                         (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
@@ -2298,8 +2335,31 @@ std::size_t elastic_fill_headroom_bytes(
 
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
                      const std::function<bool(const PoolConfig&)>& accepts, bool prepare_only) {
+    const int page_tokens = plan.kv_layout.page_tokens > 0 ? plan.kv_layout.page_tokens : 16;
+    const int existing_tail = std::max(0, plan.pool.checkpoint_tail_pages);
+    const int base_pages =
+        existing_tail > 0 && plan.kv_reserved_pages > existing_tail
+            ? (plan.kv_reserved_pages - existing_tail)
+            : plan.kv_reserved_pages;
+    const bool is_growing = plan.kv_initial_mapped_pages < plan.kv_reserved_pages;
+    const int base_initial =
+        is_growing ? std::min(plan.kv_initial_mapped_pages, base_pages) : base_pages;
+    const int seal_tail_if_ckpt =
+        existing_tail > 0
+            ? existing_tail
+            : kv::checkpoint_tail_pages(
+                  plan.resolved_kv_format,
+                  kv::is_sealed(plan.resolved_kv_format) && limits.checkpoint_slots > 0 &&
+                      limits.target_checkpoint_slots > 0,
+                  page_tokens);
+    const PoolKvShape kv_shape{
+        .base_pages = base_pages,
+        .base_initial_pages = base_initial,
+        .seal_tail_if_ckpt = seal_tail_if_ckpt,
+        .grow_initial_with_tail = !is_growing,
+    };
     return fit_pool_config(
-        limits, plan, prefill_chunk_tokens, plan.pool.checkpoint_tail_pages,
+        limits, plan, kv_shape, prefill_chunk_tokens,
         [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); }, prepare_only);
 }
 

@@ -269,10 +269,10 @@ void Model::clear_caches() {
     wide_.initialized = false;
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= cfg_.max_ctx_tokens) return;
-    cfg_.max_ctx_tokens = new_max_ctx_tokens;
-    state_->kv.clamp_max_ctx(new_max_ctx_tokens);
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    if (!state_ || new_max_ctx_tokens <= 0) return;
+    state_->kv.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
+    cfg_.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, state_->kv.max_ctx);
 }
 
 void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens) {

@@ -77,8 +77,13 @@ class ContractRuntime : public models::Model {
     std::string_view default_model_id() const noexcept override { return opt_.model_id; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return opt_.max_ctx_tokens; }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override {
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override {
         opt_.max_ctx_tokens = std::max(1, std::min(opt_.max_ctx_tokens, new_max_ctx_tokens));
+        const int pt = std::max(1, spec_.page_tokens);
+        const int new_max_pages =
+            std::max(1, (opt_.max_ctx_tokens + pt - 1) / pt + std::max(0, checkpoint_tail_pages));
+        if (spec_.max_kv_pages > new_max_pages) spec_.max_kv_pages = new_max_pages;
+        if (spec_.mapped_kv_pages > spec_.max_kv_pages) spec_.mapped_kv_pages = spec_.max_kv_pages;
     }
     kv::Format kv_format() const noexcept override { return kv::Format::k8v4; }
     bool has_vision() const noexcept override { return opt_.has_vision; }

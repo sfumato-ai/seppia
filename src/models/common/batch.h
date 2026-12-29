@@ -144,11 +144,15 @@ constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int
                                                       int cap_ctx_tokens = 0) {
     if (page_tokens <= 0 || !math::is_pow2(page_tokens) || cfg.reserved_kv_pages <= 0 ||
         cfg.initial_kv_pages < 0 || cfg.initial_kv_pages > cfg.reserved_kv_pages ||
-        cfg.checkpoint_tail_pages < 0 || cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
+        cfg.checkpoint_tail_pages < 0 || cfg.checkpoint_tail_pages >= cfg.reserved_kv_pages ||
+        cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
         throw std::invalid_argument("invalid KV page geometry");
     }
-    const int physical = checked::narrow<int>(checked::mul(cfg.reserved_kv_pages, page_tokens));
-    const int limit = cap_ctx_tokens ? std::min(cap_ctx_tokens, physical) : physical;
+    const int total_physical = checked::narrow<int>(checked::mul(cfg.reserved_kv_pages, page_tokens));
+    const int usable_pages = cfg.reserved_kv_pages - cfg.checkpoint_tail_pages;
+    const int usable_physical = checked::narrow<int>(checked::mul(usable_pages, page_tokens));
+    const int limit = cap_ctx_tokens ? std::min({cap_ctx_tokens, total_physical, usable_physical})
+                                     : usable_physical;
     const int ctx = cfg.ctx_tokens ? cfg.ctx_tokens : limit;
     const int pages = checked::narrow<int>(
         checked::add(math::ceil_div(ctx, page_tokens), cfg.checkpoint_tail_pages));
