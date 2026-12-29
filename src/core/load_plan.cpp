@@ -165,12 +165,18 @@ ReadOutcome read_window_into_buffer(const os::MappedFile* file, uint64_t start_o
     if (cached) {
         read_buffered_parallel(file, start_off, aligned_buf, span_bytes,
                                file->prefers_cached_read(), threads);
+        if (release_pages) {
+            file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
+        }
         out.base_offset = start_off;
         return out;
     }
 
     if (prefer_cached_cold) {
         read_buffered_parallel(file, start_off, aligned_buf, span_bytes, true, threads);
+        if (release_pages) {
+            file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
+        }
         out.base_offset = start_off;
         return out;
     }
@@ -203,6 +209,86 @@ ReadOutcome read_window_into_buffer(const os::MappedFile* file, uint64_t start_o
         file->advise_dontneed(static_cast<std::size_t>(start_off), span_bytes);
     }
     return out;
+}
+
+void read_large_host_item_parallel(const os::MappedFile* file, uint64_t file_offset,
+                                   std::byte* dst, std::size_t bytes, int threads,
+                                   bool release_pages, HostReadSummary& result) {
+    if (bytes == 0) return;
+    constexpr std::size_t k_worker_chunk_bytes = std::size_t{4} << 20;
+    constexpr std::size_t k_stripe_align_bytes = 4096;
+    const std::size_t units = (bytes + k_stripe_align_bytes - 1) / k_stripe_align_bytes;
+    const bool prefer_cached_cold = file->prefers_cached_read_cold();
+    const bool prefer_cached = file->prefers_cached_read();
+    std::atomic<bool> used_direct{false};
+    std::atomic<bool> fell_back_buffered{false};
+    std::atomic<bool> touched_buffered{false};
+
+    auto copy_buffered = [&](uint64_t offset, std::byte* out, std::size_t chunk_bytes,
+                             bool force_cached) {
+        if (force_cached || prefer_cached) {
+            file->read_cached(static_cast<std::size_t>(offset), out, chunk_bytes);
+        } else {
+            os::copy_stream(out, file->data() + offset, chunk_bytes);
+        }
+        touched_buffered.store(true, std::memory_order_relaxed);
+    };
+
+    run_parallel_slices(threads, units, [&](int worker_index, int worker_count) {
+        const auto index = static_cast<std::size_t>(worker_index);
+        const auto count = static_cast<std::size_t>(worker_count);
+        const std::size_t begin = std::min(bytes, ((units * index) / count) * k_stripe_align_bytes);
+        const std::size_t end =
+            (worker_index + 1 == worker_count)
+                ? bytes
+                : std::min(bytes, ((units * (index + 1)) / count) * k_stripe_align_bytes);
+        if (end <= begin) return;
+
+        std::unique_ptr<AlignedScratch> scratch;
+        for (std::size_t off = begin; off < end;) {
+            const std::size_t chunk_bytes = std::min(k_worker_chunk_bytes, end - off);
+            const uint64_t cur_offset = file_offset + off;
+            const bool is_cached = file->is_cached(static_cast<std::size_t>(cur_offset), chunk_bytes);
+            if (is_cached || prefer_cached_cold) {
+                copy_buffered(cur_offset, dst + off, chunk_bytes, !is_cached);
+            } else if (const std::size_t align = file->direct_align_bytes();
+                       align > 0 && align <= k_direct_align_cap_bytes && math::is_pow2(align)) {
+                if (is_direct_dst_aligned(dst + off, cur_offset, chunk_bytes, align)) {
+                    file->read_direct(static_cast<std::size_t>(cur_offset), dst + off, chunk_bytes);
+                } else {
+                    const DirectWindow window =
+                        align_direct_window(cur_offset, chunk_bytes, file->size(), align);
+                    const std::size_t need = static_cast<std::size_t>(window.aligned_bytes);
+                    if (!scratch || scratch->bytes < need) {
+                        scratch = std::make_unique<AlignedScratch>(
+                            std::max(need, k_worker_chunk_bytes + 2 * align), align);
+                    }
+                    file->read_direct(static_cast<std::size_t>(window.aligned_offset), scratch->ptr,
+                                      need);
+                    os::copy_stream(dst + off, scratch->ptr + window.head_pad, chunk_bytes);
+                }
+                if (file->direct_align_bytes() == 0) {
+                    fell_back_buffered.store(true, std::memory_order_relaxed);
+                    touched_buffered.store(true, std::memory_order_relaxed);
+                } else {
+                    used_direct.store(true, std::memory_order_relaxed);
+                }
+            } else {
+                copy_buffered(cur_offset, dst + off, chunk_bytes, false);
+                fell_back_buffered.store(true, std::memory_order_relaxed);
+            }
+            off += chunk_bytes;
+        }
+    });
+
+    if (release_pages && touched_buffered.load(std::memory_order_relaxed)) {
+        file->advise_dontneed(static_cast<std::size_t>(file_offset), bytes);
+    }
+    if (used_direct.load(std::memory_order_relaxed)) result.used_direct_io = true;
+    if (fell_back_buffered.load(std::memory_order_relaxed)) {
+        result.fell_back_to_buffered = true;
+        perf::state().note_engine("loader_buffered_io", "direct_io_unavailable");
+    }
 }
 
 }  // namespace
@@ -521,18 +607,9 @@ HostReadSummary read_host(const Compiled& compiled, int threads, bool release_pa
         if (sp.direct.aligned_bytes > k_host_chunk_bytes && sp.item_indices.size() == 1) {
             const Item& item = compiled.primary_items[sp.item_indices[0]];
             if (!item.conv_fn) {
-                std::byte* bounce = get_bounce(k_host_chunk_bytes + 2 * k_direct_align_cap_bytes);
-                auto* dst = static_cast<std::byte*>(item.dst);
-                for (std::size_t off = 0; off < item.bytes;) {
-                    const std::size_t chunk = std::min(k_host_chunk_bytes, item.bytes - off);
-                    const uint64_t cur_off = item.file_offset + off;
-                    const ReadOutcome ro =
-                        read_window_into_buffer(file, cur_off, chunk, bounce, threads, release_pages);
-                    if (ro.used_direct) res.used_direct_io = true;
-                    if (ro.fell_back_buffered) res.fell_back_to_buffered = true;
-                    os::copy_stream(dst + off, bounce + (cur_off - ro.base_offset), chunk);
-                    off += chunk;
-                }
+                read_large_host_item_parallel(file, item.file_offset,
+                                              static_cast<std::byte*>(item.dst), item.bytes,
+                                              threads, release_pages, res);
                 res.bytes += static_cast<uint64_t>(item.bytes);
                 continue;
             }
