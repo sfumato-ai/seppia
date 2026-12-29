@@ -135,11 +135,17 @@ class DeviceArray {
     }
 
     void zero(Stream stream = nullptr) {
-        if (count_ > 0 && buf_.data()) CUDA_CHECK(cudaMemsetAsync(get(), 0, count_ * sizeof(T), stream));
+        if (count_ > 0 && buf_.data()) {
+            CUDA_CHECK(cudaMemsetAsync(get(), 0, count_ * sizeof(T), stream));
+            if (stream == nullptr) cuda::sync_setup(nullptr);
+        }
     }
 
     void poison(uint8_t byte = 0xFF, Stream stream = nullptr) {
-        if (count_ > 0 && buf_.data()) CUDA_CHECK(cudaMemsetAsync(get(), byte, count_ * sizeof(T), stream));
+        if (count_ > 0 && buf_.data()) {
+            CUDA_CHECK(cudaMemsetAsync(get(), byte, count_ * sizeof(T), stream));
+            if (stream == nullptr) cuda::sync_setup(nullptr);
+        }
     }
 
     void poison_nan(Stream stream = nullptr) { poison(0xFF, stream); }

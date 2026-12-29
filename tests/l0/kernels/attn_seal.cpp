@@ -221,6 +221,13 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint16_t> dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d);
         DeviceArray<uint16_t> dkw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
         DeviceArray<uint16_t> dvw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+        dk.zero(ctx.stream.get());
+        dv.zero(ctx.stream.get());
+        da.zero(ctx.stream.get());
+        dks.zero(ctx.stream.get());
+        dvs.zero(ctx.stream.get());
+        dkw.zero(ctx.stream.get());
+        dvw.zero(ctx.stream.get());
 
         const std::size_t c0_elems = static_cast<std::size_t>(chunk0) * k_hkv * k_d;
         DeviceArray<uint16_t> dk0(std::span<const uint16_t>(k_bf16.data(), c0_elems));
@@ -281,6 +288,9 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint8_t> dk_step(nblks * k_hkv * sp.k_block_bytes);
         DeviceArray<uint8_t> dv_step(nblks * k_hkv * sp.v_block_bytes);
         DeviceArray<uint8_t> da_step(nblks * k_hkv * sp.aux_block_bytes);
+        dk_step.zero(ctx.stream.get());
+        dv_step.zero(ctx.stream.get());
+        da_step.zero(ctx.stream.get());
         DeviceArray<int64_t> dpos(1);
         for (int s = 0; s < 16; s += 4) {
             const int64_t p0_step = 384 + kv::k_seal_distance_tokens + s;
@@ -392,6 +402,13 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     DeviceArray<uint16_t> dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d);
     DeviceArray<uint16_t> dkw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
     DeviceArray<uint16_t> dvw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+    dk.zero(ctx.stream.get());
+    dv.zero(ctx.stream.get());
+    da.zero(ctx.stream.get());
+    dks.zero(ctx.stream.get());
+    dvs.zero(ctx.stream.get());
+    dkw.zero(ctx.stream.get());
+    dvw.zero(ctx.stream.get());
 
     if (p0 > 0) {
         std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
@@ -632,6 +649,13 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
     DeviceArray<uint16_t> dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d);
     DeviceArray<uint16_t> dkw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
     DeviceArray<uint16_t> dvw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+    dk.zero(ctx.stream.get());
+    dv.zero(ctx.stream.get());
+    da.zero(ctx.stream.get());
+    dks.zero(ctx.stream.get());
+    dvs.zero(ctx.stream.get());
+    dkw.zero(ctx.stream.get());
+    dvw.zero(ctx.stream.get());
 
     const std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);
     const std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);

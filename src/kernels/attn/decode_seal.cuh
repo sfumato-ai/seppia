@@ -291,10 +291,12 @@ seal_decode_kernel(const SealDecodeParams p) {
 #pragma unroll 1
     for (; bi < nb_seal_hi; bi += stride) {
         const int kbase = bi * k_seal_blk;
-        const int dt_lo = (M > 1 && bi >= nb_seal_end) ? (1 + ((-p0) & (k_seal_blk - 1))) : 0;
         attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
             blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
             [&](int key, int row, float sc) {
+                const int dt_lo = (M > 1 && kbase >= kv::seal_boundary(p0))
+                                      ? (1 + ((-p0) & (k_seal_blk - 1)))
+                                      : 0;
                 return fix_score(key, row, sc, kbase, false, true, dt_lo, M);
             },
             st, lane);

@@ -140,31 +140,31 @@ class Reservation {
 
     template <class AcquireFn, class UndoFn>
     void commit(AcquireFn&& acquire, UndoFn&& undo) {
-        auto lock = lock_for_commit();
-        bool started = false;
+        [[maybe_unused]] auto lock = lock_for_commit();
         try {
             validate_commit();
-            started = true;
+        } catch (...) {
+            cancel_and_detach();
+            throw;
+        }
+        try {
             acquire();
         } catch (...) {
-            if (started) {
-                try {
-                    undo();
-                } catch (...) {
-                    poison_and_detach();
-                    throw;
-                }
+            try {
+                undo();
+            } catch (...) {
+                poison_and_detach();
+                throw;
             }
             cancel_and_detach();
             throw;
         }
         finish_commit();
-        (void)lock;
     }
 
     template <class ReleaseFn>
     void release(ReleaseFn&& release_fn) {
-        auto lock = lock_for_release();
+        [[maybe_unused]] auto lock = lock_for_release();
         try {
             validate_release();
             release_fn();
@@ -173,7 +173,6 @@ class Reservation {
             throw;
         }
         finish_release();
-        (void)lock;
     }
 
     template <class ReleaseFn>
