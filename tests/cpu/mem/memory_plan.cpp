@@ -5710,8 +5710,6 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         }
     }
 
-    // Device-resident drafter codebooks outrank host_codebooks=true at equal context even when
-    // offloading codebooks would recover marginal MoE residency (prevents the B1/M5 23G -15% cliff).
     {
         mem::ModelFootprint fp =
             make_moe_footprint(8, 64, 4, 2 * k_mib, 1200 * k_mib, 128 * k_mib);
@@ -5744,7 +5742,6 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         SEPPIA_TEST_CHECK(p.drafter_placement.has_value());
         SEPPIA_TEST_CHECK(!p.drafter_placement->host_codebooks);
 
-        // When only host_codebooks=true fits the requested context, planner still falls back to it.
         mem::PlanRequest tight_req = req;
         tight_req.ctx = {gpu::CtxMode::fixed, 16384};
         fp.drafter.choices[0].device_bytes = 1500 * k_mib;
@@ -5759,8 +5756,6 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         SEPPIA_TEST_CHECK(p_host.drafter_placement->host_codebooks);
     }
 
-    // Spilled MoE preserves DFlash2 compact_tier=1 over dropping to compact_tier=-1 for a few
-    // marginal spilled slots (while full residency still outranks compact_tier in subtest 3 above).
     {
         mem::ModelFootprint fp =
             make_moe_footprint(8, 64, 4, 2 * k_mib, 1200 * k_mib, 128 * k_mib);

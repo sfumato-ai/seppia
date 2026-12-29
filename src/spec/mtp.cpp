@@ -72,6 +72,8 @@ MtpDrafter::MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, 
     dev_tok_in_ = reinterpret_cast<int32_t*>(dbase + off_tok);
     dev_step_out_ = reinterpret_cast<MtpStepOut*>(dbase + off_step_out);
     dev_ckpt_h_ = reinterpret_cast<uint16_t*>(dbase + off_ckpt);
+    CUDA_CHECK(cudaMemsetAsync(dev_step_out_, 0, sizeof(MtpStepOut),
+                               static_cast<cudaStream_t>(stream)));
 
     Bump hb = Bump::measure();
     const std::size_t hoff_stage = weights::bump_offset(hb, sizeof(MtpSoloStage), k_solo_align_bytes);
@@ -821,10 +823,13 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
 
 bool MtpDrafter::should_run_calibrated_chain(bool stochastic, int steps) const noexcept {
     const MtpConfig& c = cfg();
-    if (stochastic || c.embed_on_host || !c.enable_calibrated_chain || steps <= 1) return false;
+    if (stochastic || c.embed_on_host || !c.enable_calibrated_chain || steps <= 1 ||
+        !buf().has_pruned_head) {
+        return false;
+    }
     const bool explicit_min_conf = c.min_confidence_explicit && c.min_confidence > 0.0f;
     const bool calibrated =
-        !explicit_min_conf && chain_cost_model_ != nullptr && buf().has_pruned_head;
+        !explicit_min_conf && !c.max_tokens_explicit && chain_cost_model_ != nullptr;
     return explicit_min_conf || calibrated;
 }
 

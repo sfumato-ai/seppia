@@ -120,8 +120,6 @@ void test_plan_batch_step_and_forced_match() {
     SEPPIA_TEST_EQ(host_toks[3], 20);
     SEPPIA_TEST_EQ(host_toks[4], 21);
 
-    // Mixed device + host/suffix batch: when use_device_drafts is true, slots with
-    // slot_src_idx[b] < 0 still receive host draft_token_ids (regression guard for C1 batch-3).
     int32_t dummy_dev_tok = 0;
     BatchRequest mixed_req = req;
     mixed_req.dev_drafts.tokens_dev = &dummy_dev_tok;

@@ -482,8 +482,6 @@ while True:
         self.assertEqual(gate.compare_against_baseline({cid: cur_ok}, baseline), [])
         self.assertEqual(gate.format_baseline_comparison_table({cid: cur_ok}, baseline).count("FAIL"), 0)
 
-        # Must STILL fail if decode_tok_s did not improve, accept_rate did not improve,
-        # cur still had as many plain replays, or baseline was clean.
         slow_s = 63 / 520.0
         for label, b_mod, c_mod in (
             ("slower_decode", {}, {"decode_s": slow_s, "decode_tok_s": 520.0, "verify_rounds_s": 16 / slow_s}),

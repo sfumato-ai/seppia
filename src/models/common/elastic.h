@@ -144,13 +144,13 @@ void MoeCache::fill(int device, Stream stream, BindDispatchFn&& bind_dispatch, b
     std::vector<int> counts;
     bool remap_only = !allow_direct;
     direct_dispatch_ready_ = false;
-    bool partial = false;
+    bool is_partial = false;
     int kept_min = 0;
     int req_min = 0;
     for (;;) {
         FillPass pass = fill_pass(device, stream, remap_only);
         counts = std::move(pass.counts);
-        partial = pass.partial;
+        is_partial = pass.partial;
         kept_min = pass.kept_min;
         req_min = pass.req_min;
         if (pass.ready_for_direct && !remap_only) {
@@ -169,7 +169,7 @@ void MoeCache::fill(int device, Stream stream, BindDispatchFn&& bind_dispatch, b
         }
         break;
     }
-    fill_finalize_counts(counts, partial, kept_min, req_min);
+    fill_finalize_counts(counts, is_partial, kept_min, req_min);
 }
 
 struct KvVmmPlane {

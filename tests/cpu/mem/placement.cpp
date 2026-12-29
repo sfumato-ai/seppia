@@ -179,10 +179,11 @@ void test_pressure() {
 }
 
 void test_rank() {
-    std::array<Choice, 15> choices{};
+    std::array<Choice, 16> choices{};
     choices.fill(prepare(2, 2, 10, 10));
     for (auto& choice : choices) {
         choice.preference = {4096, 1, 1, 1, 1};
+        choice.preference.vision_order = 1;
         choice.base = choice.capacity = {true, 20, 2, 2, 1};
         choice.id.extension = 1;
     }
@@ -194,12 +195,13 @@ void test_rank() {
     choices[5].preference.working_set_order = 2;
     choices[6].capacity.resident_experts = 19;
     choices[7].capacity.min_cached_slots = 1;
-    choices[8].capacity.active_slots = 1;
-    choices[9].preference.upgrade_order = 2;
-    choices[10].capacity.checkpoint_slots = 0;
-    choices[11].id.path.policy_index = 3;
-    choices[12].id.preparation.ctx_tokens = 3;
-    choices[13].id.extension = 2;
+    choices[8].preference.vision_order = 2;
+    choices[9].capacity.active_slots = 1;
+    choices[10].preference.upgrade_order = 2;
+    choices[11].capacity.checkpoint_slots = 0;
+    choices[12].id.path.policy_index = 3;
+    choices[13].id.preparation.ctx_tokens = 3;
+    choices[14].id.extension = 2;
     for (auto& choice : choices) choice.base = choice.capacity;
     for (std::size_t i = 0; i < choices.size(); ++i) {
         for (std::size_t j = 0; j < choices.size(); ++j) {
