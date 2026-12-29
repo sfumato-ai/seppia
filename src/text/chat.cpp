@@ -1036,7 +1036,7 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
 
     switch (dialect.framing) {
         case ChatFraming::inline_tags: {
-            const bool inherit_probe_turn = dialect.effort_policy != EffortMode::three_tier_lhm;
+            const bool inherit_probe_turn = dialect.effort_mode != EffortMode::three_tier_lhm;
             const std::string_view turn_open =
                 (dialect.turn_open.empty() && inherit_probe_turn) ? dialect.probe_token
                                                                   : dialect.turn_open;
@@ -1376,7 +1376,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
 
     RenderedPrompt prompt;
     std::string_view tier_level;
-    switch (d.effort_policy) {
+    switch (d.effort_mode) {
         case EffortMode::passthrough:
             context["reasoning_effort"] =
                 (!py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none") : effort;
@@ -1427,7 +1427,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     switch (data_->framing()) {
         case ChatFraming::inline_tags:
             if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-                if (d.effort_policy == EffortMode::three_tier_lhm) {
+                if (d.effort_mode == EffortMode::three_tier_lhm) {
                     if (!passthrough_thinking_on) {
                         bool has_assistant_prefix = false;
                         if (const auto& rendered_msgs = context["messages"];
@@ -1450,7 +1450,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
                     }
                 } else {
                     const bool thinking_off =
-                        d.effort_policy == EffortMode::quantized_four_tier
+                        d.effort_mode == EffortMode::quantized_four_tier
                             ? (tier_level == "off")
                             : !passthrough_thinking_on;
                     prompt.prefill_ids = thinking_off ? no_thinking_prefill()
@@ -1565,17 +1565,17 @@ StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOpti
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids,
                                 std::vector<std::string> stop,
-                                std::function<std::string()> id_factory) const {
+                                std::function<std::string()> next_call_id) const {
     StreamOptions options;
     options.stop = std::move(stop);
-    options.id_factory = std::move(id_factory);
+    options.next_call_id = std::move(next_call_id);
     return parser(prefill_ids, std::move(options));
 }
 
 Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids,
                              std::vector<std::string> stop,
-                             std::function<std::string()> id_factory) const {
-    StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory));
+                             std::function<std::string()> next_call_id) const {
+    StreamParser p = parser(prefill_ids, std::move(stop), std::move(next_call_id));
     std::vector<Delta> discard;
     for (const int32_t t : ids) {
         if (p.finished()) break;

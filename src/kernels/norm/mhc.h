@@ -16,7 +16,6 @@ struct Params {
 };
 
 static_assert(std::is_trivially_copyable_v<Params>);
-static_assert(!std::is_polymorphic_v<Params>);
 
 void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn_bf16,
                    const float* hc_alpha_f32, const float* hc_bias_f32, float* pre_out_f32,

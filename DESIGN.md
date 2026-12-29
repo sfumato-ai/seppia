@@ -2,7 +2,7 @@
 
 **Seppia** is a standalone, zero-Python C++20/CUDA inference engine for **Qwen4-35B-A3B** and **Inkling-2-Mini** (and drop-in fine-tunes such as **Caveling-2-Mini**), single-stream, engineered to hit hardware ceilings on 12–32 GB NVIDIA GPUs (**RTX 3090 `sm_86`**, **RTX 4090 `sm_89`**, **RTX 5090 `sm_120a`**).
 
-It loads both **Hugging Face Safetensors** directories and **community GGUF v3** files (`seppia serve MODEL`), serves an OpenAI-compatible HTTP/SSE API with a built-in sepia chat UI and live stats (`GET /`, `GET /v1/stats`), and enforces [docs/CODING_STYLE.md](docs/CODING_STYLE.md). Public symbols live under `seppia` with 1:1 noun sub-namespaces (`seppia::kv`, `seppia::weights`, `seppia::gpu`, `seppia::tier`, `seppia::draft`, `seppia::edit`, `seppia::lora`, `seppia::nn`, `seppia::models`) matching [docs/MODULES.md](docs/MODULES.md).
+It loads both **Hugging Face Safetensors** directories and **community GGUF v3** files (`seppia serve MODEL`), serves an OpenAI-compatible HTTP/SSE API with a built-in sepia chat UI and live stats (`GET /`, `GET /v1/stats`), and enforces [docs/CODING_STYLE.md](docs/CODING_STYLE.md). Public symbols live under `seppia` with 1:1 folder-matching sub-namespaces (`seppia::kv`, `seppia::mem`, `seppia::weights`, `seppia::gpu`, `seppia::tier`, `seppia::draft`, `seppia::spec`, `seppia::vision`, `seppia::lora`, `seppia::nn`, `seppia::models`, `seppia::engine`) matching [docs/MODULES.md](docs/MODULES.md).
 
 ---
 
@@ -12,20 +12,20 @@ It loads both **Hugging Face Safetensors** directories and **community GGUF v3**
   - **`qwen4` (`Qwen4-35B-A3B`):** 40-layer hybrid architecture combining Gated DeltaNet (`src/kernels/gdn/`) and GQA+QSA sparse full-attention layers (`src/kernels/attn/gqa_*.cu`, `qsa_indexer.cu`), 256 MoE experts top-8 (`src/kernels/moe/cache.cu` per-expert GPU LRU slot cache for 12–16 GiB VRAM), 0-GiB host-RAM `mmap` PLE n-gram table (`src/models/qwen4/ple.{h,cpp}`), native `blk.40` MTP (`src/models/qwen4/mtp.{h,cpp}`), `DFlash2` drafter (`src/models/common/dflash2.{h,cpp}`), and CUDA W4A8 vision.
   - **`inkling2_loop` (`Inkling-2-Mini`):** 24 physical layers (`arch::k_layers`) executed as 48 logical visits (`0..5`, `[6, 18)` × 3 passes with cross-pass message gates, `18..23`), `arch::k_hidden = 2304`, 24 Q heads / 8 KV heads × `D = 128` (GQA 3:1), no RoPE (relative bias `d_rel = 16`, `rel_extent = 1024`, log scaling on full layers), 8 full-attention visits (`l ∈ {5, 11, 17, 23}`) + 40 sliding-window visits (`window = 1024`), 128 MoE experts top-8 (`arch::k_inter = 1152`), unpadded vocab `200,058` (`201,024` padded rows), optional DSpark 3-layer drafter (`max_tokens = 7`), optional 23-layer ViT vision tower (`40×40` px/token).
 - **Workload:** single active stream + bounded FIFO queue; up to **1,048,576+ tokens** on one 24 GiB card with `seal2` SealKV (`bf16`/`fp8`/`int8`/`seal*` on Qwen4; all 12 formats including `k8v4` on Inkling-2-Mini), speculative decoding (`DFlash2` / Native MTP / `DSpark`), and host-RAM / NVMe conversation parking.
-- **Design philosophy:** concrete everywhere except **six clean, NVCC-free seams** (`include/seppia/{gpu,kv,tier,draft,weights,edit}.h`, with kernel-safe POD splits `gpu_facts.h`, `edit_visit.h`, and host-only `weights_policy.h`) and one public runtime boundary (`include/seppia/engine.h`).
+- **Design philosophy:** concrete everywhere except **clean, NVCC-free seams** (`include/seppia/{gpu,mem,kv,tier,draft,weights,edit,vision}.h`, with kernel-safe POD splits `gpu_facts.h`, `edit_visit.h`, and host-only `weights_policy.h`) and one public runtime boundary (`include/seppia/engine.h`).
 
 ---
 
 ## 2. Module Map & Dependency DAG
 
-Calls go strictly downward with explicit static library targets in `CMakeLists.txt` (pure-host CUDA API wrappers compile as `.cpp` inside `*_cuda` targets, keeping CPU-only `*_host` targets CUDA-free). See [docs/MODULES.md](docs/MODULES.md) for the exact per-file table.
+Calls go strictly downward with explicit static library targets in `CMakeLists.txt` (zero `*_host`/`*_core`/`*_cuda` twin source files; CPU-only library targets stay CUDA-free). See [docs/MODULES.md](docs/MODULES.md) for the exact per-file table.
 
-- `src/cli` (`serve | warmup | suffix-build | bench | ppl | validate | doctor`) -> `src/serve` + `src/text` + `src/image` + `seppia_engine_cuda` (`seppia_serve` links `seppia_engine_host`, `seppia_text`, and `seppia_image`, never CUDA)
-- `src/engine/{live.cpp,validate.{h,cpp}}` (`seppia_engine_cuda`) -> `seppia_engine_host` (`fake`, `options`, `scheduler`, `session`) + `seppia_edit` + `seppia_tier_cuda` + `seppia_cuda` + `src/models/common` + `src/models/{inkling2,qwen4,...}`
-- `src/models/{inkling2,qwen4,...}` -> `src/models/common` + `src/lora` + `src/nn` + `src/kernels/*`
-- `src/edit` (`parse.cpp`, `upload.cpp`) -> `seppia_core` / `seppia_cuda`
+- `src/cli` (`serve | warmup | suffix-build | bench | ppl | validate | doctor | plan`) -> `src/serve` + `src/text` + `src/vision` + `seppia_cli_cpu` + `seppia_engine_cuda` (`seppia_serve` links `seppia_engine_host`, `seppia_text`, and `seppia_vision_cpu`, never CUDA)
+- `src/engine/{live.cpp,validate.{h,cpp}}` (`seppia_engine_cuda`) -> `seppia_engine_host` (`fake`, `loop`, `kv_pool`, `kv_state`, `memory_map`, `options`, `schedule`, `scheduler`, `sources`) + `seppia_weights_gpu` + `seppia_tier_cuda` + `seppia_cuda` + `src/spec` + `src/vision` + `src/models/common` + `src/models/{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}`
+- `src/models/{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}` -> `src/models/common` + `src/spec` + `src/vision` + `src/lora` + `src/nn` + `src/kernels/*`
+- `src/weights` (checkpoint I/O, weight policies, EXL3/NVFP4/MXFP4/s8tc repacking, activation edits) -> `seppia_core` / `seppia_cuda`
 - `src/lora` (`keys.cpp`, `stack.cpp`, `fold.cu`) -> `seppia_kernels_blas` + `seppia_kernels_common` + `seppia_cuda`
-- `src/nn` (`ctx`, `tensor`, `norm`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) -> `src/kernels/*` + `seppia_cuda`
+- `src/nn` (`dispatch`, `ctx`, `tensor`, `norm`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) -> `src/kernels/*` + `seppia_cuda`
 - `src/kernels/{attn,dense,gdn,moe,control,head,norm,rope}` -> `src/kernels/common` (`.cuh` headers + optional `sm_120a`) -> `seppia_cuda` -> `seppia_mem_core` -> `seppia_core` (leaf; zero `include/seppia/` deps in `perf.h`)
 - `src/kernels/blas` (`STATIC`, cached cuBLASLt `blas.{h,cpp}`) is linked by `seppia_lora` and `seppia_nn` (and transitively by model runtimes).
 
@@ -33,9 +33,9 @@ Calls go strictly downward with explicit static library targets in `CMakeLists.t
 
 ## 3. Life of a Request
 
-1. **HTTP / CLI (`src/serve/`):** `POST /v1/chat/completions` validates OpenAI JSON, decodes any base64 `data:` images (`src/image/`), renders Jinja template via `ChatFormat` (4-entry incremental render cache; loads tokenizer from `tokenizer.json` or embedded GGUF `tokenizer.ggml.*` metadata), replaces `<|unused_200054|>` with negative content-hash image token IDs, and **moves** `prompt_ids` into a `Job`.
+1. **HTTP / CLI (`src/serve/`):** `POST /v1/chat/completions` validates OpenAI JSON, decodes any base64 `data:` images (`src/vision/`), renders Jinja template via `ChatFormat` (4-entry incremental render cache; loads tokenizer from `tokenizer.json` or embedded GGUF `tokenizer.ggml.*` metadata), replaces `<|unused_200054|>` with negative content-hash image token IDs, and **moves** `prompt_ids` into a `Job`.
 2. **Scheduler (`src/engine/scheduler.{h,cpp}`):** Enqueues `Job` into bounded FIFO (`active + waiting <= 1 + max_queue`, else HTTP `503 Retry-After: 1`). Single worker thread passes a `CancelToken` into `Engine::generate()` so client disconnect or shutdown cancels mid-prefill as well as mid-decode.
-3. **Prefix Reuse & KV Tiering (`src/engine/session.cpp` + `src/tier/`):**
+3. **Prefix Reuse & KV Tiering (`src/engine/{loop,kv_pool}.cpp` + `src/tier/`):**
    - Priority order: (a) `ReuseMode::parked` (strictly longer match `>= min_park_tokens` in `tier::Store` -> park live, restore best; if `restore()` returns `false` due to tight-budget LRU eviction, fall back cleanly to reset + prefill), (b) `ReuseMode::extend` (live state is strict prefix), (c) `ReuseMode::checkpoint` (last post-prefill device checkpoint is prefix), (d) `ReuseMode::none` (park live, reset).
 4. **Chunked Prefill (`src/models/inkling2/prefill.cpp`, `src/models/qwen4/forward.cpp`):** Processes remaining suffix in `prefill_chunk_tokens` slices (shrinking/aligning chunk boundaries so no `PromptImage` straddles two chunks), checking `cancel.is_requested()` between chunks. Encodes images entering the chunk (`VisionEncoder::encode`, transient VRAM released after chunk), overwrites `B0` rows, runs 48 visits (`kernels::dense::dequant_rows()` for non-BF16 dense weights, `kernels::moe::wgemm()` for routed experts, `kernels::attn::prefill_lb()` for low-bit KV or `kernels::attn::prefill()` for BF16/FP8 KV), writes KV caches + optional drafter taps (sanitizing negative image token IDs before `Drafter::note_prompt()`), saves device checkpoint and last logits.
 5. **Decode / Speculative Loop (`src/models/common/graph.h`, `src/models/inkling2/{decode,spec}.cpp`, `src/models/qwen4/{forward,spec}.cpp`):**

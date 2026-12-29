@@ -73,7 +73,7 @@ static_assert(std::is_trivially_copyable_v<TagToolSpec>);
 struct ChatDialect {
     std::string_view name;
     ChatFraming framing = ChatFraming::structured_header;
-    EffortMode effort_policy = EffortMode::passthrough;
+    EffortMode effort_mode = EffortMode::passthrough;
 
     bool strip_generation_tags = false;
     bool require_template = false;
@@ -144,7 +144,7 @@ struct ChatOptions {
 
 struct StreamOptions {
     std::vector<std::string> stop;
-    std::function<std::string()> id_factory;
+    std::function<std::string()> next_call_id;
     bool accumulate = true;
     bool parse_think_tags = false;
     bool parallel_tool_calls = true;
@@ -250,9 +250,10 @@ class ChatFormat {
                           const ChatOptions& options) const;
     StreamParser parser(std::span<const int32_t> prefill_ids, StreamOptions options) const;
     StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
-                        std::function<std::string()> id_factory = {}) const;
+                        std::function<std::string()> next_call_id = {}) const;
     Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
-                     std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+                     std::vector<std::string> stop = {},
+                     std::function<std::string()> next_call_id = {}) const;
     struct GrammarSpec {
         ChatFraming framing = ChatFraming::structured_header;
         std::optional<int32_t> trigger_token;

@@ -27,7 +27,7 @@ bool fetch_remote_image_bytes(std::string_view uri, std::chrono::steady_clock::t
         static_cast<int>(std::clamp<int64_t>(remaining_ms, 1, std::numeric_limits<int>::max()));
     fetch_options.cancel = cancel;
     try {
-        url::FetchResult fetched = url::fetch(uri, fetch_options);
+        url::Response fetched = url::fetch(uri, fetch_options);
         if (cancel.is_requested()) return false;
         out = std::move(fetched.body);
         return true;
@@ -76,7 +76,7 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
     return Key{
         .tenant_ns = tenant_ns,
         .kind = kind,
-        .payload_sha256 = sha256_bytes(payload),
+        .payload_sha256 = engine::sha256_bytes(payload),
         .payload_bytes = payload.size(),
         .max_tokens = limits.max_tokens,
         .max_side_px = limits.max_side_px,
@@ -103,7 +103,7 @@ CachedImage ImageCache::wrap_decoded(vision::Image img) {
     if (img.grid.tile_px > 0 && out.width_px > 0 && out.height_px > 0) {
         out.digest = PromptImageDigest{
             .grid = img.grid,
-            .sha256 = compute_image_rgb_digest(out.width_px, out.height_px, *out.rgb, img.grid),
+            .sha256 = engine::compute_image_rgb_digest(out.width_px, out.height_px, *out.rgb, img.grid),
             .valid = true,
         };
     }

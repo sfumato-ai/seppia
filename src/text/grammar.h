@@ -58,15 +58,11 @@ struct GrammarError : std::runtime_error {
     explicit GrammarError(const std::string& message) : std::runtime_error(message) {}
 };
 
-inline constexpr int k_min_thinking_loop_ngram_tokens = limits::k_min_thinking_loop_ngram_tokens;
-inline constexpr int k_max_thinking_loop_ngram_tokens = limits::k_max_thinking_loop_ngram_tokens;
-inline constexpr int k_default_thinking_loop_ngram_tokens =
-    limits::k_default_thinking_loop_ngram_tokens;
 inline constexpr std::string_view k_default_thinking_close_note = "";
 inline constexpr std::string_view k_default_thinking_loop_note =
     "I am repeating myself; let me stop thinking and give a direct answer now.";
 
-struct ThinkingGuardOptions {
+struct ThinkingBudget {
     int budget_tokens = 0;
     int loop_ngram_tokens = 0;
     int max_new_tokens = 0;
@@ -93,9 +89,9 @@ class GrammarCache {
                                                             bool enable_thinking,
                                                             std::span<const int32_t> prefill_ids);
 
-    std::shared_ptr<TokenConstraint> wrap_thinking_guard(const ThinkingGuardOptions& options,
-                                                         std::span<const int32_t> prefill_ids,
-                                                         std::shared_ptr<TokenConstraint> inner);
+    std::shared_ptr<TokenConstraint> wrap_thinking_budget(const ThinkingBudget& options,
+                                                          std::span<const int32_t> prefill_ids,
+                                                          std::shared_ptr<TokenConstraint> inner);
 
     void clear_cache() noexcept;
 

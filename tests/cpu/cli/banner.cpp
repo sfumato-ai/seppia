@@ -1,7 +1,7 @@
 #include "cli/args.h"
 #include "cli/banner.h"
 #include "cli/doctor.h"
-#include "cli/plan_core.h"
+#include "cli/plan_run.h"
 #include "cli/sfumato_ui.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
@@ -9,8 +9,8 @@
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
-#include "seppia/vram.h"
+#include "mem/plan.h"
+#include "seppia/mem.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>
@@ -291,39 +291,39 @@ void test_no_color_env() {
 }
 
 void test_summarize_residency() {
-    gpu::MemoryPlan res_plan{};
+    mem::MemoryPlan res_plan{};
     res_plan.has_spilled_experts = false;
-    const gpu::ResidencySummary r_full = gpu::summarize_residency(res_plan, 40, 512);
+    const mem::ResidencySummary r_full = mem::summarize_residency(res_plan, 40, 512);
     SEPPIA_TEST_EQ(r_full.resident_layers, 40);
     SEPPIA_TEST_EQ(r_full.total_layers, 40);
     SEPPIA_TEST_CHECK(!r_full.is_spilled);
     SEPPIA_TEST_CHECK(r_full.resident_ratio > 0.999);
 
-    gpu::MemoryPlan spill_plan{};
+    mem::MemoryPlan spill_plan{};
     spill_plan.has_spilled_experts = true;
     for (int l = 0; l < 40; ++l) {
-        spill_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+        spill_plan.expert_layers.push_back(mem::LayerExpertPlan{
             .layer = l,
             .primary_vram_slots = 179,
             .ram_slots = 333,
         });
     }
-    const gpu::ResidencySummary r_spill = gpu::summarize_residency(spill_plan, 40, 512);
+    const mem::ResidencySummary r_spill = mem::summarize_residency(spill_plan, 40, 512);
     SEPPIA_TEST_EQ(r_spill.resident_layers, 14);
     SEPPIA_TEST_EQ(r_spill.total_layers, 40);
     SEPPIA_TEST_CHECK(r_spill.is_spilled);
     SEPPIA_TEST_CHECK(r_spill.resident_ratio > 0.34 && r_spill.resident_ratio < 0.36);
 
-    gpu::MemoryPlan near_full{};
+    mem::MemoryPlan near_full{};
     near_full.has_spilled_experts = true;
     for (int l = 0; l < 40; ++l) {
-        near_full.expert_layers.push_back(gpu::LayerExpertPlan{
+        near_full.expert_layers.push_back(mem::LayerExpertPlan{
             .layer = l,
             .primary_vram_slots = 511,
             .ram_slots = 1,
         });
     }
-    const gpu::ResidencySummary r_near = gpu::summarize_residency(near_full, 40, 512);
+    const mem::ResidencySummary r_near = mem::summarize_residency(near_full, 40, 512);
     SEPPIA_TEST_EQ(r_near.resident_layers, 39);
     SEPPIA_TEST_EQ(r_near.total_layers, 40);
 }
@@ -351,7 +351,7 @@ void test_plan_cli_json_and_text_fields() {
     weights::safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
 
     auto make_hw = [](const Options&) {
-        gpu::DeviceSnapshot dev{};
+        mem::DeviceSnapshot dev{};
         dev.device_id = 0;
         dev.total_vram_bytes = 96 * k_gib;
         dev.cuda_free_bytes = 92 * k_gib;
@@ -367,7 +367,7 @@ void test_plan_cli_json_and_text_fields() {
         dev.facts.has_l2_evict_first = true;
         dev.facts.has_coop_launch = true;
 
-        gpu::HostSnapshot host{};
+        mem::HostSnapshot host{};
         host.mem.total_bytes = 128 * k_gib;
         host.mem.available_bytes = 96 * k_gib;
         host.mem.commit_available_bytes = 96 * k_gib;
@@ -417,7 +417,7 @@ void test_plan_cli_json_and_text_fields() {
     SEPPIA_TEST_CHECK(text_off.find("spec: off (user)") != std::string::npos);
 
     auto make_tiny_hw = [](const Options&) {
-        gpu::DeviceSnapshot tiny{};
+        mem::DeviceSnapshot tiny{};
         tiny.device_id = 0;
         tiny.total_vram_bytes = std::size_t{128} << 20;
         tiny.cuda_free_bytes = std::size_t{64} << 20;
@@ -427,7 +427,7 @@ void test_plan_cli_json_and_text_fields() {
         tiny.facts.vram_bytes = tiny.total_vram_bytes;
         tiny.facts.mem_bw_gbps = 1008;
         tiny.facts.has_fp8 = true;
-        gpu::HostSnapshot host{};
+        mem::HostSnapshot host{};
         host.mem.total_bytes = 4 * k_gib;
         host.mem.available_bytes = 2 * k_gib;
         host.mem.commit_available_bytes = 2 * k_gib;
@@ -510,9 +510,9 @@ void test_plan_cli_json_and_text_fields() {
 }
 
 void test_doctor_bandwidth_and_sm120a() {
-    cli::DoctorReport r{};
+    cli::doctor::Report r{};
     r.version = std::string(cli::k_version);
-    r.build = cli::BuildInfo::from(13040, true);
+    r.build = cli::doctor::BuildInfo::from(13040, true);
     r.cuda_ok = true;
     r.gpu_name = "RTX PRO 6000";
     r.cc = 120;
@@ -524,12 +524,12 @@ void test_doctor_bandwidth_and_sm120a() {
     r.ram_total_bytes = 128 * k_gib;
     r.ram_avail_bytes = 96 * k_gib;
 
-    const std::string plain = cli::format_doctor_text(r, false);
+    const std::string plain = cli::doctor::format_text(r, false);
     SEPPIA_TEST_CHECK(is_pure_ascii(plain));
     SEPPIA_TEST_CHECK(plain.find("RTX PRO 6000 (sm_120a) | 92.0 GB / 96.0 GB free | supported | 1.8 TB/s") !=
                       std::string::npos);
 
-    const std::string col = strip_ansi(cli::format_doctor_text(r, true));
+    const std::string col = strip_ansi(cli::doctor::format_text(r, true));
     SEPPIA_TEST_CHECK(col.find("RTX PRO 6000 (sm_120a) \xc2\xb7 92.0 GB / 96.0 GB free \xc2\xb7 supported \xc2\xb7 1.8 TB/s") !=
                       std::string::npos);
 }
@@ -559,7 +559,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
     auto make_hw = [](std::size_t vram_bytes) {
         return [vram_bytes](const Options&) {
-            gpu::DeviceSnapshot dev{};
+            mem::DeviceSnapshot dev{};
             dev.device_id = 0;
             dev.total_vram_bytes = vram_bytes;
             dev.cuda_free_bytes = vram_bytes;
@@ -573,7 +573,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             dev.facts.has_l2_evict_first = true;
             dev.facts.has_coop_launch = true;
 
-            gpu::HostSnapshot host{};
+            mem::HostSnapshot host{};
             host.mem.total_bytes = 64 * k_gib;
             host.mem.available_bytes = 48 * k_gib;
             host.mem.commit_available_bytes = 48 * k_gib;

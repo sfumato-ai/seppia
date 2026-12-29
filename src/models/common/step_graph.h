@@ -223,7 +223,7 @@ template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey,
 GraphCaptureResult dispatch_step_graph(
     GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache, const Key& key,
     const StepRunConfig& cfg, EmitFn&& emit_body) {
-    auto& metric = cfg.is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
+    auto& metric = cfg.is_spec_metric ? perf::state().spec_graph() : perf::state().decode_graph();
     GraphCaptureResult replay{};
     if (cfg.allow_graph && cfg.graphs_enabled) {
         replay = capture_or_replay(cache, key, cfg.stream, emit_body);

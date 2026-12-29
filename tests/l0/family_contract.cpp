@@ -30,7 +30,7 @@ std::string parse_family_filter(int argc, char** argv) {
 }
 
 void run_all_synthetic_family_contracts(std::string_view family_filter) {
-    register_builtin_models();
+    engine::register_builtin_models();
     test::MatrixLedger ledger("family_contract");
 
     const auto families = test::synthetic::registered_families();
@@ -78,14 +78,14 @@ void run_all_synthetic_family_contracts(std::string_view family_filter) {
         lcfg.vram_budget_bytes = geom.max_vram_bytes;
 
         test::laws::run_all_laws(lcfg, ledger);
-        const auto lim = cuda::memory_ledger().inspect(
-            admission::Resource{admission::ResourceKind::device, 0});
+        const auto lim = cuda::memory_ledger().probe(
+            mem::Resource{mem::ResourceKind::device, 0});
         const std::size_t owned = lim ? lim->account.owned_bytes : std::size_t{0};
         const std::size_t pending = lim ? lim->account.pending_owned_bytes : std::size_t{0};
         SEPPIA_TEST_EQ(owned, std::size_t{0});
         SEPPIA_TEST_EQ(pending, std::size_t{0});
 
-        std::printf("family_contract: %s PASS U1..U8 (%.2f s, owned=0 B)\n",
+        std::printf("family_contract: %s PASS U1..U9 (%.2f s, owned=0 B)\n",
                     std::string(sf.name).c_str(), fam_timer.elapsed_s());
     }
 

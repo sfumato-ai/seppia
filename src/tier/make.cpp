@@ -7,7 +7,7 @@
 #include "core/perf.h"
 #include "cuda/pinned_ring.h"
 #include "cuda/stream.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "tier/budget.h"
 #include "tier/internal.h"
 #include "tier/disk.h"
@@ -34,7 +34,7 @@ constexpr std::size_t k_disk_stage_min_bytes = std::size_t{4} << 20;
 cuda::PinnedRing<std::byte> try_pin_stage_ring(
     std::size_t total_bytes, std::optional<std::size_t> platform_pin_budget_bytes) {
     if (total_bytes == 0) return {};
-    const std::size_t avail_pin_bytes = vram::probe_host_budget(
+    const std::size_t avail_pin_bytes = mem::probe_host_budget(
         os::host_mem_info(), cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
         os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
         os::is_wddm_host(), false, platform_pin_budget_bytes);
@@ -94,11 +94,13 @@ void copy_spans_staged(HostPtr host, std::span<const SpanT> spans,
                 std::memcpy(pending[idx].dst, slot.data(), pending[idx].bytes);
                 pending[idx].armed = false;
             }
-            slot.copy_d2h_bytes_and_commit(dev_ptr, bytes, stream);
+            slot.copy_d2h_bytes(dev_ptr, bytes, stream);
+            slot.commit(stream);
             pending[idx] = PendingCopy{host_ptr, bytes, true};
         } else {
             std::memcpy(slot.data(), host_ptr, bytes);
-            slot.copy_h2d_bytes_and_commit(dev_ptr, bytes, stream);
+            slot.copy_h2d_bytes(dev_ptr, bytes, stream);
+            slot.commit(stream);
         }
     };
     auto xfer_2d = [&](DevPtr dev_ptr, std::size_t stride, HostPtr host_ptr, std::size_t row_bytes,
@@ -111,11 +113,13 @@ void copy_spans_staged(HostPtr host, std::span<const SpanT> spans,
                 std::memcpy(pending[idx].dst, slot.data(), pending[idx].bytes);
                 pending[idx].armed = false;
             }
-            slot.copy_2d_d2h_bytes_and_commit(dev_ptr, stride, row_bytes, n_rows, stream);
+            slot.copy_2d_d2h_bytes(dev_ptr, stride, row_bytes, n_rows, stream);
+            slot.commit(stream);
             pending[idx] = PendingCopy{host_ptr, bytes, true};
         } else {
             std::memcpy(slot.data(), host_ptr, bytes);
-            slot.copy_2d_h2d_bytes_and_commit(dev_ptr, stride, row_bytes, n_rows, stream);
+            slot.copy_2d_h2d_bytes(dev_ptr, stride, row_bytes, n_rows, stream);
+            slot.commit(stream);
         }
     };
     for (const SpanT& s : spans) {

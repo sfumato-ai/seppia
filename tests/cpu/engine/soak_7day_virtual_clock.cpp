@@ -90,20 +90,27 @@ void test_soak_7day_virtual_clock() {
     cfg.default_tokens = {41, 42, 43};
     test::ContractRuntime rt(cfg);
 
-    engine::LoopHostOps ops{};
-    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
-                         std::optional<models::SlotRef>, uint64_t protected_id,
-                         uint64_t& out_id) -> bool {
-        const std::vector<std::byte> blob(256, std::byte{0x44});
-        auto id = disk_store->park_bytes(entry, blob, protected_id);
-        if (!id.has_value()) return false;
-        out_id = *id;
-        return true;
-    };
-    ops.restore_pages = [&](uint64_t id, std::span<const int32_t>,
-                            std::optional<models::SlotRef>, CancelToken) -> bool {
-        std::vector<std::byte> out(256);
-        return disk_store->restore_bytes(id, out);
+    struct SoakDevice final : engine::LoopDevice {
+        tier::Store* store = nullptr;
+        explicit SoakDevice(tier::Store* s) : store(s) {}
+        bool transfer_pages(engine::PageTransfer& req) override {
+            if (req.probe_only) {
+                return req.kind == engine::PageTransfer::Kind::park ||
+                       req.kind == engine::PageTransfer::Kind::restore;
+            }
+            if (req.kind == engine::PageTransfer::Kind::park) {
+                const std::vector<std::byte> blob(256, std::byte{0x44});
+                auto id = store->park_bytes(*req.entry, blob, req.id);
+                if (!id.has_value()) return false;
+                req.id = *id;
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::restore) {
+                std::vector<std::byte> out(256);
+                return store->restore_bytes(req.id, out);
+            }
+            return false;
+        }
     };
 
     engine::LoopConfig lcfg{};
@@ -111,7 +118,8 @@ void test_soak_7day_virtual_clock() {
     lcfg.min_park_tokens = 16;
     lcfg.idle_vmm_reclaim_ms = 60000;
     lcfg.sync_bg_park = true;
-    engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(ops), steady_clock_fn);
+    engine::Loop loop(rt, nullptr, disk_store.get(), lcfg,
+                      std::make_unique<SoakDevice>(disk_store.get()), steady_clock_fn);
 
     uint64_t baseline_fds = 0;
     const test::Timer wall_timer;
@@ -136,8 +144,10 @@ void test_soak_7day_virtual_clock() {
             Prompt p{};
             p.ids = pids;
             p.tenant_ns = static_cast<uint64_t>(step % 4);
-            const GenerateStats st = loop.generate(
-                p, 3, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            struct SinkStream final : engine::TokenStream {
+                bool on_tokens(std::span<const int32_t>) override { return true; }
+            } sink{};
+            const GenerateStats st = loop.generate(p, 3, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(st.generated_tokens, 3);
         }
 
@@ -179,7 +189,7 @@ void test_soak_7day_virtual_clock() {
             }
         }
 
-        const KvPoolStats ks = loop.kv_pool().stats();
+        const engine::KvPoolStats ks = loop.kv_pool().stats();
         SEPPIA_TEST_CHECK(ks.radix_nodes <= ks.reserved_max_pages * 4 + 64);
         SEPPIA_TEST_CHECK(loop.kv_pool().evict_heap_size() <=
                           static_cast<std::size_t>(ks.radix_nodes) * 2 + 64);

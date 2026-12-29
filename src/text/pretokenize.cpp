@@ -660,7 +660,7 @@ void scan_pieces(std::string_view text, Tokenizer::SplitRule rule, PieceCallback
     if (text.empty()) return;
     PieceBatch batch(emit, ctx);
     switch (rule) {
-        case Tokenizer::SplitRule::qwen2:
+        case Tokenizer::SplitRule::cl100k_digit1:
             scan_contraction_rule(text, batch);
             break;
         case Tokenizer::SplitRule::gpt4_o200k:
@@ -726,7 +726,7 @@ void split_ordinary_chunks(std::string_view seg, std::size_t base_offset, std::s
     if (seg.empty()) return;
     switch (rule) {
         case Tokenizer::SplitRule::gpt4_o200k:
-        case Tokenizer::SplitRule::qwen2:
+        case Tokenizer::SplitRule::cl100k_digit1:
         case Tokenizer::SplitRule::cjk_numeric_v1:
         case Tokenizer::SplitRule::tekken_v15:
             break;

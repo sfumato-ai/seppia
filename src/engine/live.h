@@ -1,18 +1,16 @@
 #pragma once
 
 #include "engine/options.h"
+#include "mem/plan.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "mem/layout.h"
 
-namespace seppia {
+namespace seppia::engine {
 
 void register_builtin_models();
 
-models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
-                                          bool allow_pruned_unembed, bool enable_multi_shape = false);
 PlanHardware probe_live_hardware(const Options& options);
-MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
-                                    std::span<const gpu::Pressure> pressures = {});
+PlannedMemory plan_engine_memory(const Options& options, bool enable_spec,
+                                    std::span<const mem::Pressure> pressures = {});
 
-}  // namespace seppia
+}  // namespace seppia::engine

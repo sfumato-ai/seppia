@@ -24,6 +24,5 @@ struct SlotInput {
 };
 
 static_assert(std::is_trivially_copyable_v<SlotInput>);
-static_assert(!std::is_polymorphic_v<SlotInput>);
 
 }  // namespace seppia::kernels

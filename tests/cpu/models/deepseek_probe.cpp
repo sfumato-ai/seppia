@@ -60,7 +60,7 @@ void write_file(const fs::path& p, const std::string& content) {
 }
 
 void test_expert_tier_geometry() {
-    gpu::LayerExpertFootprint layer{.experts = 384,
+    mem::LayerExpertFootprint layer{.experts = 384,
                                     .expert_slab_bytes = 6912000,
                                     .plane_strides = {4608000, 0, 0, 2304000},
                                     .fetch_slots = 48,
@@ -84,8 +84,8 @@ void test_expert_tier_geometry() {
 }
 
 void test_expert_binding() {
-    gpu::LayerExpertFootprint layer{.layer = 0, .experts = 384, .fetch_slots = 48};
-    gpu::MemoryPlan plan{};
+    mem::LayerExpertFootprint layer{.layer = 0, .experts = 384, .fetch_slots = 48};
+    mem::MemoryPlan plan{};
     SEPPIA_TEST_EQ(expert_binding(plan, layer, 1).primary_vram_slots, 384);
     plan.is_feasible = true;
     SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
@@ -255,7 +255,7 @@ void test_arch_detection_and_kv_math() {
     models::FootprintProbeInput fpin{};
     fpin.model_path = td.path;
     fpin.config = det.config;
-    const gpu::ModelFootprint fp = models::probe_footprint(det, fpin);
+    const mem::ModelFootprint fp = models::probe_footprint(det, fpin);
     const auto& fp8_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     const auto& bf16_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)];
     SEPPIA_TEST_EQ(fp8_kv.kv_planes_extent(1, 1), std::size_t{3} * 2304u + 4608u);
@@ -270,7 +270,7 @@ void test_arch_detection_and_kv_math() {
     {
         models::FootprintProbeInput fpin_512k = fpin;
         fpin_512k.config.max_position_embeddings = 512000;
-        const gpu::ModelFootprint fp_512k = models::probe_footprint(det, fpin_512k);
+        const mem::ModelFootprint fp_512k = models::probe_footprint(det, fpin_512k);
         const std::size_t unbounded_score_scratch =
             static_cast<std::size_t>(k_prefill_chunk_tokens) * std::size_t{512000} * sizeof(float);
         SEPPIA_TEST_CHECK(fp_512k.prefill.minimum_bytes < unbounded_score_scratch);
@@ -744,7 +744,7 @@ void test_working_set_conservation_and_chunk_cap() {
     in_1m.facts.cc_minor = 9;
     in_1m.facts.has_fp8 = true;
     in_1m.profile.prefill_chunk_tokens = 8192;
-    const gpu::ModelFootprint fp_1m = models::probe_footprint(det, in_1m);
+    const mem::ModelFootprint fp_1m = models::probe_footprint(det, in_1m);
 
     SEPPIA_TEST_EQ(fp_1m.max_prefill_chunk_tokens, k_max_prefill_chunk_tokens);
     const WorkingSetEstimate ws_1m = estimate_working_set_bytes(
@@ -757,7 +757,7 @@ void test_working_set_conservation_and_chunk_cap() {
 
     models::FootprintProbeInput in_32k = in_1m;
     in_32k.config.max_position_embeddings = 32768;
-    const gpu::ModelFootprint fp_32k = models::probe_footprint(det, in_32k);
+    const mem::ModelFootprint fp_32k = models::probe_footprint(det, in_32k);
     const WorkingSetEstimate ws_32k = estimate_working_set_bytes(
         in_32k.config, sched, k_max_prefill_chunk_tokens, 32768, true, 0);
     SEPPIA_TEST_EQ(fp_32k.prefill.minimum_bytes, ws_32k.total_vram_bytes);

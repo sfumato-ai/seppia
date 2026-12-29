@@ -13,7 +13,7 @@
 #include "mem/admission.h"
 #include "models/common/sampler.h"
 #include "models/common/spill_moe.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "spec/dflash2/dflash2.h"
 #include "spec/suffix.h"
 
@@ -342,6 +342,8 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                     const int n_f = static_cast<int>(pf.emitted.size());
                     SEPPIA_CHECK(cfg.model != nullptr,
                                  "spec::run_verify: model required for forced tokens");
+                    const std::vector<int32_t> slot0_pages_copy =
+                        cfg.slot0_pages != nullptr ? *cfg.slot0_pages : std::vector<int32_t>{};
                     const models::PrefillResult pr = cfg.model->prefill(
                         models::PrefillRequest{
                             .tokens = pf.feed,
@@ -349,7 +351,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                             .record_taps = cfg.has_taps,
                             .cancel = cancel,
                             .slot_id = 0,
-                            .page_ids = cfg.slot0_pages,
+                            .page_ids = slot0_pages_copy,
                             .total_seq_tokens = round_pos + n_f,
                             .wants_logits = false,
                         },
@@ -1011,7 +1013,7 @@ int init_wide_verify(const WideVerifyPlan& plan, Stream stream, cuda::DeviceBuff
             measure_fn(measure_ctx, cand);
         }
         const std::size_t need = math::align_up(measure_ctx.total_bytes(), align_bytes);
-        if (need == 0 || avail_bytes < vram::sat_add(need, plan.headroom_bytes)) continue;
+        if (need == 0 || avail_bytes < mem::sat_add(need, plan.headroom_bytes)) continue;
 
         cuda::DeviceBuffer next_buf;
         try {
@@ -1022,7 +1024,7 @@ int init_wide_verify(const WideVerifyPlan& plan, Stream stream, cuda::DeviceBuff
                 auto scope = bind_ctx.scope();
                 bind_fn(cand, bind_ctx);
             }
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             next_buf.reset();
             continue;
         }
@@ -1271,8 +1273,8 @@ class SuffixDrafter final : public draft::Drafter {
         int32_t* stage = slot.data();
         for (int i = 0; i < max_tokens_; ++i) stage[i] = i < n ? m.tokens[i] : 0;
         stage[max_tokens_] = n;
-        slot.copy_h2d_and_commit(buf_dev_.data(), static_cast<std::size_t>(max_tokens_ + 1),
-                                 stream);
+        slot.copy_h2d(buf_dev_.data(), static_cast<std::size_t>(max_tokens_ + 1), stream);
+        slot.commit(stream);
         return make_proposal(-1);
     }
 

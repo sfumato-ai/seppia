@@ -8,7 +8,6 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +21,35 @@
 
 namespace seppia::perf {
 
+enum class GraphKind : uint8_t {
+    decode = 0,
+    spec = 1,
+    mega = 2,
+    wide_suffix = 3,
+    batch_tree = 4,
+    count = 5,
+};
+
+enum class GateKind : uint8_t {
+    l2_hints = 0,
+    l2_persist = 1,
+    prefill_gemm_pin = 2,
+    sliding_l2_split = 3,
+    moe_mma = 4,
+    count = 5,
+};
+
+inline constexpr std::size_t k_graph_count = static_cast<std::size_t>(GraphKind::count);
+inline constexpr std::size_t k_gate_count = static_cast<std::size_t>(GateKind::count);
+
+inline constexpr std::array<std::string_view, k_graph_count> k_graph_names = {
+    "decode_graph", "spec_graph", "mega_graph", "wide_suffix", "batch_tree",
+};
+
+inline constexpr std::array<std::string_view, k_gate_count> k_gate_names = {
+    "l2_hints", "l2_persist", "prefill_gemm_pin", "sliding_l2_split", "moe_mma",
+};
+
 struct Gate {
     std::atomic<bool> seen{false};
     std::atomic<bool> off{false};
@@ -29,6 +57,8 @@ struct Gate {
     mutable std::mutex reason_mu;
     std::string reason;
     std::string mode;
+    uint8_t slot_index = 0xFF;
+    bool is_graph_slot = false;
 
     Gate() noexcept = default;
     Gate(const Gate&) = delete;
@@ -130,41 +160,6 @@ struct NoteEntry {
     bool already_counted = false;
 };
 
-class RequestScope;
-
-struct EnginePerf {
-    std::atomic<bool> strict_fastpath{false};
-    GraphStats decode_graph;
-    GraphStats spec_graph;
-    GraphStats mega_graph;
-    GraphStats wide_suffix;
-    GraphStats batch_tree;
-    Gate l2_hints;
-    Gate l2_persist;
-    Gate prefill_gemm_pin;
-    Gate sliding_l2_split;
-    Gate moe_mma;
-    std::atomic<uint64_t> live_graph_instantiations{0};
-    mutable std::mutex fallback_mu;
-    std::unordered_map<std::string, uint64_t> fallback_counts;
-    std::unordered_map<std::string, NoteEntry> engine_notes;
-    std::vector<NoteEntry> pending_worker_notes;
-    int dropped_worker_notes = 0;
-
-    void record_live_graph_inst(uint64_t delta = 1) noexcept {
-        live_graph_instantiations.fetch_add(delta, std::memory_order_relaxed);
-    }
-    void record_fallback(std::string_view tag, uint64_t delta = 1);
-    void note_engine(const char* tag, const char* reason,
-                     NoteSeverity severity = NoteSeverity::warn);
-    std::size_t engine_note_count(std::string_view tag) const;
-    std::vector<NoteEntry> snapshot_engine_notes() const;
-    void record_worker_note(const char* tag, const char* reason,
-                            NoteSeverity severity = NoteSeverity::warn);
-    void drain_worker_notes(RequestScope& dst);
-    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
-};
-
 struct ScopedGraph {
     int captures = 0;
     int replays = 0;
@@ -174,16 +169,13 @@ struct ScopedGraph {
     std::string off_reason;
 };
 
-static_assert(!std::is_polymorphic_v<Gate>);
-static_assert(!std::is_polymorphic_v<GraphStats>);
-static_assert(!std::is_polymorphic_v<EnginePerf>);
-static_assert(!std::is_polymorphic_v<ScopedGraph>);
+struct Metrics;
 
 class RequestScope {
   public:
     static constexpr int k_max_notes = 16;
 
-    explicit RequestScope(EnginePerf* engine_perf_in = nullptr,
+    explicit RequestScope(Metrics* metrics_in = nullptr,
                           bool forward_notes_to_engine_in = false) noexcept;
     ~RequestScope() noexcept;
 
@@ -197,27 +189,20 @@ class RequestScope {
     void record_note(const char* tag, const char* reason, std::size_t delta = 1,
                      bool already_counted = false, NoteSeverity severity = NoteSeverity::warn);
 
-    EnginePerf* engine_perf = nullptr;
+    ScopedGraph& graph(GraphKind kind) noexcept {
+        return graphs[static_cast<std::size_t>(kind)];
+    }
+    const ScopedGraph& graph(GraphKind kind) const noexcept {
+        return graphs[static_cast<std::size_t>(kind)];
+    }
+
+    Metrics* metrics = nullptr;
     bool forward_notes_to_engine = false;
     std::array<NoteEntry, k_max_notes> notes{};
     int note_count = 0;
     int dropped_notes = 0;
     int dropped_counted_notes = 0;
-    int decode_captures = 0;
-    int decode_replays = 0;
-    bool decode_seen = false;
-    bool decode_off = false;
-    bool decode_warn_off = false;
-    std::string decode_off_reason;
-    int spec_captures = 0;
-    int spec_replays = 0;
-    bool spec_seen = false;
-    bool spec_off = false;
-    bool spec_warn_off = false;
-    std::string spec_off_reason;
-    ScopedGraph mega_graph;
-    ScopedGraph wide_suffix;
-    ScopedGraph batch_tree;
+    std::array<ScopedGraph, k_graph_count> graphs{};
 
   private:
     RequestScope* prev_ = nullptr;
@@ -252,50 +237,109 @@ struct Summary {
     double kv_resident_hit_pct = 0.0;
 };
 
-struct State {
-    GraphStats decode_graph;
-    GraphStats spec_graph;
-    GraphStats mega_graph;
-    GraphStats wide_suffix;
-    GraphStats batch_tree;
-    Gate l2_hints;
-    Gate l2_persist;
-    Gate prefill_gemm_pin;
-    Gate sliding_l2_split;
-    Gate moe_mma;
+struct Metrics {
+    Metrics() noexcept {
+        for (std::size_t i = 0; i < k_graph_count; ++i) {
+            graphs[i].slot_index = static_cast<uint8_t>(i);
+            graphs[i].is_graph_slot = true;
+        }
+        for (std::size_t i = 0; i < k_gate_count; ++i) {
+            gates[i].slot_index = static_cast<uint8_t>(i);
+            gates[i].is_graph_slot = false;
+        }
+    }
+
+    Metrics(const Metrics&) = delete;
+    Metrics& operator=(const Metrics&) = delete;
+
+    std::atomic<bool> strict_fastpath{false};
+    std::array<GraphStats, k_graph_count> graphs{};
+    std::array<Gate, k_gate_count> gates{};
     std::atomic<uint64_t> live_graph_instantiations{0};
     mutable std::mutex notes_mu;
     std::unordered_map<std::string, NoteEntry> notes;
+    std::unordered_map<std::string, uint64_t> fallback_counts;
+    std::vector<NoteEntry> pending_worker_notes;
+    int dropped_worker_notes = 0;
+
+    GraphStats& graph(GraphKind kind) noexcept { return graphs[static_cast<std::size_t>(kind)]; }
+    const GraphStats& graph(GraphKind kind) const noexcept {
+        return graphs[static_cast<std::size_t>(kind)];
+    }
+    Gate& gate(GateKind kind) noexcept { return gates[static_cast<std::size_t>(kind)]; }
+    const Gate& gate(GateKind kind) const noexcept {
+        return gates[static_cast<std::size_t>(kind)];
+    }
+
+    GraphStats& decode_graph() noexcept { return graph(GraphKind::decode); }
+    const GraphStats& decode_graph() const noexcept { return graph(GraphKind::decode); }
+    GraphStats& spec_graph() noexcept { return graph(GraphKind::spec); }
+    const GraphStats& spec_graph() const noexcept { return graph(GraphKind::spec); }
+    GraphStats& mega_graph() noexcept { return graph(GraphKind::mega); }
+    const GraphStats& mega_graph() const noexcept { return graph(GraphKind::mega); }
+    GraphStats& wide_suffix() noexcept { return graph(GraphKind::wide_suffix); }
+    const GraphStats& wide_suffix() const noexcept { return graph(GraphKind::wide_suffix); }
+    GraphStats& batch_tree() noexcept { return graph(GraphKind::batch_tree); }
+    const GraphStats& batch_tree() const noexcept { return graph(GraphKind::batch_tree); }
+
+    Gate& l2_hints() noexcept { return gate(GateKind::l2_hints); }
+    const Gate& l2_hints() const noexcept { return gate(GateKind::l2_hints); }
+    Gate& l2_persist() noexcept { return gate(GateKind::l2_persist); }
+    const Gate& l2_persist() const noexcept { return gate(GateKind::l2_persist); }
+    Gate& prefill_gemm_pin() noexcept { return gate(GateKind::prefill_gemm_pin); }
+    const Gate& prefill_gemm_pin() const noexcept { return gate(GateKind::prefill_gemm_pin); }
+    Gate& sliding_l2_split() noexcept { return gate(GateKind::sliding_l2_split); }
+    const Gate& sliding_l2_split() const noexcept { return gate(GateKind::sliding_l2_split); }
+    Gate& moe_mma() noexcept { return gate(GateKind::moe_mma); }
+    const Gate& moe_mma() const noexcept { return gate(GateKind::moe_mma); }
 
     void reset();
     void reset_request();
     void record_live_graph_inst(uint64_t delta = 1) noexcept;
-    void record_mega_graph(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_graph(GraphKind kind, bool active, std::string_view off_reason = {},
+                      bool is_warn = false);
+    void record_mega_graph(bool active, std::string_view off_reason = {}, bool is_warn = false) {
+        record_graph(GraphKind::mega, active, off_reason, is_warn);
+    }
     void record_mega_graph(bool active, const char* off_reason, bool is_warn = false) {
         record_mega_graph(active, off_reason ? std::string_view(off_reason) : std::string_view{},
                           is_warn);
     }
-    void record_wide_suffix(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_wide_suffix(bool active, std::string_view off_reason = {}, bool is_warn = false) {
+        record_graph(GraphKind::wide_suffix, active, off_reason, is_warn);
+    }
     void record_wide_suffix(bool active, const char* off_reason, bool is_warn = false) {
         record_wide_suffix(active, off_reason ? std::string_view(off_reason) : std::string_view{},
                            is_warn);
     }
-    void record_batch_tree(bool active, std::string_view off_reason = {}, bool is_warn = false);
+    void record_batch_tree(bool active, std::string_view off_reason = {}, bool is_warn = false) {
+        record_graph(GraphKind::batch_tree, active, off_reason, is_warn);
+    }
     void record_batch_tree(bool active, const char* off_reason, bool is_warn = false) {
         record_batch_tree(active, off_reason ? std::string_view(off_reason) : std::string_view{},
                           is_warn);
     }
+
+    void record_fallback(std::string_view tag, uint64_t delta = 1);
     void note(const char* tag, const char* reason, NoteSeverity severity = NoteSeverity::warn);
     void note_engine(const char* tag, const char* reason,
                      NoteSeverity severity = NoteSeverity::warn);
+    void record_worker_note(const char* tag, const char* reason,
+                            NoteSeverity severity = NoteSeverity::warn);
+    void drain_worker_notes(RequestScope& dst);
+    std::array<int, k_graph_count> snapshot_replays() const noexcept;
+    void sync_request_scope(RequestScope& dst,
+                            const std::array<int, k_graph_count>& replays_before) const;
     std::size_t engine_note_count(std::string_view tag) const;
+    std::vector<NoteEntry> snapshot_engine_notes() const;
     std::vector<std::pair<std::string, uint64_t>> snapshot_notes() const;
+    std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
-    void emit(const Summary& summary, bool strict_fastpath = false) const;
+    void emit(const Summary& summary, bool strict = false) const;
 };
 
-State& state();
+Metrics& state();
 
 std::string format_summary(const RequestScope& scope, const Summary& summary);
 std::string format_warnings(const RequestScope& scope);

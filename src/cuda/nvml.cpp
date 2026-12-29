@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::cuda {
+namespace seppia::cuda::nvml {
 namespace {
 
 template <class Fn, class... Args>
-NvmlReturn invoke_nvml_seh(Fn fn, bool* faulted_out, Args... args) noexcept {
+Status invoke_seh(Fn fn, bool* faulted_out, Args... args) noexcept {
     struct CallBox {
         Fn fn;
         std::tuple<Args...> args;
@@ -26,7 +26,7 @@ NvmlReturn invoke_nvml_seh(Fn fn, bool* faulted_out, Args... args) noexcept {
         auto* b = static_cast<CallBox*>(p);
         return std::apply(b->fn, b->args);
     };
-    return os::invoke_seh_guarded(thunk, &box, faulted_out, k_nvml_err_gpu_is_lost);
+    return os::invoke_seh_guarded(thunk, &box, faulted_out, k_err_gpu_is_lost);
 }
 
 template <class Fn>
@@ -37,57 +37,58 @@ bool load_sym(void* lib, Fn& fn, const char* symbol) noexcept {
 
 }  // namespace
 
-NvmlOps NvmlClient::load_system_ops() noexcept {
-    NvmlOps ops{};
+Api Client::load_system_api() noexcept {
+    Api api{};
     void* lib = os::load_nvml_library();
-    if (!lib) return ops;
-    if (!load_sym(lib, ops.init, "nvmlInit_v2")) {
-        (void)load_sym(lib, ops.init, "nvmlInit");
+    if (!lib) return api;
+    if (!load_sym(lib, api.init, "nvmlInit_v2")) {
+        (void)load_sym(lib, api.init, "nvmlInit");
     }
-    if (!ops.init) return NvmlOps{};
-    if (!load_sym(lib, ops.device_count, "nvmlDeviceGetCount_v2")) {
-        (void)load_sym(lib, ops.device_count, "nvmlDeviceGetCount");
+    if (!api.init) return Api{};
+    if (!load_sym(lib, api.device_count, "nvmlDeviceGetCount_v2")) {
+        (void)load_sym(lib, api.device_count, "nvmlDeviceGetCount");
     }
-    if (!load_sym(lib, ops.device_by_index, "nvmlDeviceGetHandleByIndex_v2")) {
-        (void)load_sym(lib, ops.device_by_index, "nvmlDeviceGetHandleByIndex");
+    if (!load_sym(lib, api.device_by_index, "nvmlDeviceGetHandleByIndex_v2")) {
+        (void)load_sym(lib, api.device_by_index, "nvmlDeviceGetHandleByIndex");
     }
-    (void)load_sym(lib, ops.device_by_uuid, "nvmlDeviceGetHandleByUUID");
-    if (!load_sym(lib, ops.device_by_pci, "nvmlDeviceGetHandleByPciBusId_v2")) {
-        (void)load_sym(lib, ops.device_by_pci, "nvmlDeviceGetHandleByPciBusId");
+    (void)load_sym(lib, api.device_by_uuid, "nvmlDeviceGetHandleByUUID");
+    if (!load_sym(lib, api.device_by_pci, "nvmlDeviceGetHandleByPciBusId_v2")) {
+        (void)load_sym(lib, api.device_by_pci, "nvmlDeviceGetHandleByPciBusId");
     }
-    (void)load_sym(lib, ops.memory_info, "nvmlDeviceGetMemoryInfo");
-    if (!load_sym(lib, ops.compute_running_processes, "nvmlDeviceGetComputeRunningProcesses_v3")) {
-        (void)load_sym(lib, ops.compute_running_processes,
+    (void)load_sym(lib, api.memory_info, "nvmlDeviceGetMemoryInfo");
+    if (!load_sym(lib, api.compute_running_processes, "nvmlDeviceGetComputeRunningProcesses_v3")) {
+        (void)load_sym(lib, api.compute_running_processes,
                        "nvmlDeviceGetComputeRunningProcesses_v2");
     }
-    if (!load_sym(lib, ops.graphics_running_processes, "nvmlDeviceGetGraphicsRunningProcesses_v3")) {
-        (void)load_sym(lib, ops.graphics_running_processes,
+    if (!load_sym(lib, api.graphics_running_processes,
+                  "nvmlDeviceGetGraphicsRunningProcesses_v3")) {
+        (void)load_sym(lib, api.graphics_running_processes,
                        "nvmlDeviceGetGraphicsRunningProcesses_v2");
     }
-    (void)load_sym(lib, ops.utilization_rates, "nvmlDeviceGetUtilizationRates");
-    (void)load_sym(lib, ops.power_usage, "nvmlDeviceGetPowerUsage");
-    if (!load_sym(lib, ops.power_limit, "nvmlDeviceGetEnforcedPowerLimit")) {
-        (void)load_sym(lib, ops.power_limit, "nvmlDeviceGetPowerManagementLimit");
+    (void)load_sym(lib, api.utilization_rates, "nvmlDeviceGetUtilizationRates");
+    (void)load_sym(lib, api.power_usage, "nvmlDeviceGetPowerUsage");
+    if (!load_sym(lib, api.power_limit, "nvmlDeviceGetEnforcedPowerLimit")) {
+        (void)load_sym(lib, api.power_limit, "nvmlDeviceGetPowerManagementLimit");
     }
-    (void)load_sym(lib, ops.temperature, "nvmlDeviceGetTemperature");
-    (void)load_sym(lib, ops.total_ecc_errors, "nvmlDeviceGetTotalEccErrors");
-    (void)load_sym(lib, ops.clocks_throttle_reasons, "nvmlDeviceGetCurrentClocksThrottleReasons");
-    return ops;
+    (void)load_sym(lib, api.temperature, "nvmlDeviceGetTemperature");
+    (void)load_sym(lib, api.total_ecc_errors, "nvmlDeviceGetTotalEccErrors");
+    (void)load_sym(lib, api.clocks_throttle_reasons, "nvmlDeviceGetCurrentClocksThrottleReasons");
+    return api;
 }
 
-NvmlClient::NvmlClient(NvmlOps ops, bool notify_telemetry) noexcept
-    : ops_(ops), notify_telemetry_(notify_telemetry) {
-    if (!ops_.init) return;
+Client::Client(Api api, bool notify_telemetry) noexcept
+    : api_(api), notify_telemetry_(notify_telemetry) {
+    if (!api_.init) return;
     bool seh_fault = false;
-    const NvmlReturn rc = invoke_nvml_seh(ops_.init, &seh_fault);
-    if (seh_fault || is_nvml_tdr_fault(rc)) {
+    const Status rc = invoke_seh(api_.init, &seh_fault);
+    if (seh_fault || is_tdr_fault(rc)) {
         trip_fault_latch(rc, seh_fault);
         return;
     }
-    init_ok_ = (rc == k_nvml_success);
+    init_ok_ = (rc == k_success);
 }
 
-void NvmlClient::trip_fault_latch(NvmlReturn status, bool seh_fault) const noexcept {
+void Client::trip_fault_latch(Status status, bool seh_fault) const noexcept {
     fault_status_.store(status, std::memory_order_release);
     if (faulted_.exchange(true, std::memory_order_acq_rel)) return;
     if (!notify_telemetry_) return;
@@ -103,32 +104,32 @@ void NvmlClient::trip_fault_latch(NvmlReturn status, bool seh_fault) const noexc
 }
 
 template <class Fn, class... Args>
-NvmlReturn NvmlClient::guard_call(Fn fn, Args... args) const noexcept {
-    if (faulted_.load(std::memory_order_acquire)) return k_nvml_err_gpu_is_lost;
-    if (!init_ok_ || fn == nullptr) return k_nvml_err_not_supported;
+Status Client::call_guarded(Fn fn, Args... args) const noexcept {
+    if (faulted_.load(std::memory_order_acquire)) return k_err_gpu_is_lost;
+    if (!init_ok_ || fn == nullptr) return k_err_not_supported;
     bool seh_fault = false;
-    const NvmlReturn rc = invoke_nvml_seh(fn, &seh_fault, args...);
-    if (seh_fault || is_nvml_tdr_fault(rc)) {
+    const Status rc = invoke_seh(fn, &seh_fault, args...);
+    if (seh_fault || is_tdr_fault(rc)) {
         trip_fault_latch(rc, seh_fault);
-        return k_nvml_err_gpu_is_lost;
+        return k_err_gpu_is_lost;
     }
     return rc;
 }
 
-NvmlReturn NvmlClient::device_count(unsigned int* out) const noexcept {
-    return guard_call(ops_.device_count, out);
+Status Client::device_count(unsigned int* out) const noexcept {
+    return call_guarded(api_.device_count, out);
 }
 
-NvmlReturn NvmlClient::device_by_index(unsigned int index, NvmlDevice* out) const noexcept {
-    return guard_call(ops_.device_by_index, index, out);
+Status Client::device_by_index(unsigned int index, Handle* out) const noexcept {
+    return call_guarded(api_.device_by_index, index, out);
 }
 
-NvmlReturn NvmlClient::device_by_uuid(const char* uuid, NvmlDevice* out) const noexcept {
-    return guard_call(ops_.device_by_uuid, uuid, out);
+Status Client::device_by_uuid(const char* uuid, Handle* out) const noexcept {
+    return call_guarded(api_.device_by_uuid, uuid, out);
 }
 
-void NvmlClient::note_unavailable(NvmlReturn status) const noexcept {
-    if (!notify_telemetry_ || is_nvml_tdr_fault(status)) return;
+void Client::note_unavailable(Status status) const noexcept {
+    if (!notify_telemetry_ || is_tdr_fault(status)) return;
     if (unavailable_noted_.exchange(true, std::memory_order_acq_rel)) return;
     try {
         const std::string detail =
@@ -138,28 +139,28 @@ void NvmlClient::note_unavailable(NvmlReturn status) const noexcept {
     }
 }
 
-NvmlReturn NvmlClient::device_by_pci(const char* pci_bus_id, NvmlDevice* out) const noexcept {
-    return guard_call(ops_.device_by_pci, pci_bus_id, out);
+Status Client::device_by_pci(const char* pci_bus_id, Handle* out) const noexcept {
+    return call_guarded(api_.device_by_pci, pci_bus_id, out);
 }
 
-NvmlDevice NvmlClient::lookup_device(const char* pci_bus_id, const char* uuid, unsigned int index,
-                                     bool allow_index_fallback) const noexcept {
+Handle Client::lookup_device(const char* pci_bus_id, const char* uuid, unsigned int index,
+                             bool allow_index_fallback) const noexcept {
     if (!is_ready()) return nullptr;
-    NvmlReturn last_rc = k_nvml_err_not_supported;
+    Status last_rc = k_err_not_supported;
     if (pci_bus_id != nullptr && *pci_bus_id != '\0' && has_device_by_pci()) {
-        NvmlDevice dev = nullptr;
+        Handle dev = nullptr;
         last_rc = device_by_pci(pci_bus_id, &dev);
         if (nvml_available_status(last_rc) && dev != nullptr) return dev;
         if (is_faulted()) return nullptr;
     }
     if (uuid != nullptr && *uuid != '\0' && has_device_by_uuid()) {
-        NvmlDevice dev = nullptr;
+        Handle dev = nullptr;
         last_rc = device_by_uuid(uuid, &dev);
         if (nvml_available_status(last_rc) && dev != nullptr) return dev;
         if (is_faulted()) return nullptr;
     }
     if (allow_index_fallback && has_device_by_index()) {
-        NvmlDevice dev = nullptr;
+        Handle dev = nullptr;
         last_rc = device_by_index(index, &dev);
         if (nvml_available_status(last_rc) && dev != nullptr) return dev;
         if (is_faulted()) return nullptr;
@@ -168,22 +169,22 @@ NvmlDevice NvmlClient::lookup_device(const char* pci_bus_id, const char* uuid, u
     return nullptr;
 }
 
-NvmlReturn NvmlClient::memory_info(NvmlDevice dev, NvmlMemory* out) const noexcept {
-    return guard_call(ops_.memory_info, dev, out);
+Status Client::memory_info(Handle dev, Memory* out) const noexcept {
+    return call_guarded(api_.memory_info, dev, out);
 }
 
-NvmlReturn NvmlClient::compute_running_processes(NvmlDevice dev, unsigned int* count,
-                                                 NvmlProcessInfo* out) const noexcept {
-    return guard_call(ops_.compute_running_processes, dev, count, out);
+Status Client::compute_running_processes(Handle dev, unsigned int* count,
+                                         ProcessInfo* out) const noexcept {
+    return call_guarded(api_.compute_running_processes, dev, count, out);
 }
 
-NvmlReturn NvmlClient::graphics_running_processes(NvmlDevice dev, unsigned int* count,
-                                                  NvmlProcessInfo* out) const noexcept {
-    return guard_call(ops_.graphics_running_processes, dev, count, out);
+Status Client::graphics_running_processes(Handle dev, unsigned int* count,
+                                          ProcessInfo* out) const noexcept {
+    return call_guarded(api_.graphics_running_processes, dev, count, out);
 }
 
-std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint64_t pid,
-                                                           std::size_t min_owned_bytes) const {
+std::optional<std::size_t> Client::process_usage_bytes(Handle dev, uint64_t pid,
+                                                       std::size_t min_owned_bytes) const {
     if (!has_compute_running_processes() && !has_graphics_running_processes()) return std::nullopt;
     constexpr unsigned long long k_used_memory_na =
         std::numeric_limits<unsigned long long>::max();
@@ -193,12 +194,11 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
     auto scan_list = [&](auto query_fn, bool is_compute) {
         constexpr int k_max_attempts = 8;
         constexpr unsigned int k_max_process_entries = 65536u;
-        std::vector<NvmlProcessInfo> entries;
+        std::vector<ProcessInfo> entries;
         for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
             unsigned int count = checked::narrow<unsigned int>(entries.size());
-            const NvmlReturn status =
-                query_fn(&count, entries.empty() ? nullptr : entries.data());
-            if (status == k_nvml_err_insufficient_size) {
+            const Status status = query_fn(&count, entries.empty() ? nullptr : entries.data());
+            if (status == k_err_insufficient_size) {
                 if (count <= entries.size() || count > k_max_process_entries ||
                     attempt + 1 == k_max_attempts) {
                     note_unavailable(status);
@@ -212,13 +212,13 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
                 return;
             }
             if (count > entries.size()) {
-                note_unavailable(k_nvml_err_unknown);
+                note_unavailable(k_err_unknown);
                 return;
             }
             entries.resize(count);
             break;
         }
-        for (const NvmlProcessInfo& entry : entries) {
+        for (const ProcessInfo& entry : entries) {
             if (entry.used_gpu_memory == k_used_memory_na) continue;
             const auto bytes = checked::narrow<std::size_t>(entry.used_gpu_memory);
             if (is_compute) {
@@ -231,14 +231,14 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
     };
     if (has_compute_running_processes()) {
         scan_list(
-            [&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+            [&](unsigned int* count, ProcessInfo* out) noexcept {
                 return compute_running_processes(dev, count, out);
             },
             true);
     }
     if (has_graphics_running_processes()) {
         scan_list(
-            [&](unsigned int* count, NvmlProcessInfo* out) noexcept {
+            [&](unsigned int* count, ProcessInfo* out) noexcept {
                 return graphics_running_processes(dev, count, out);
             },
             false);
@@ -251,37 +251,35 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, uint6
     return max_usage;
 }
 
-NvmlReturn NvmlClient::utilization_rates(NvmlDevice dev, NvmlUtilization* out) const noexcept {
-    return guard_call(ops_.utilization_rates, dev, out);
+Status Client::utilization_rates(Handle dev, Utilization* out) const noexcept {
+    return call_guarded(api_.utilization_rates, dev, out);
 }
 
-NvmlReturn NvmlClient::power_usage(NvmlDevice dev, unsigned int* mw_out) const noexcept {
-    return guard_call(ops_.power_usage, dev, mw_out);
+Status Client::power_usage(Handle dev, unsigned int* mw_out) const noexcept {
+    return call_guarded(api_.power_usage, dev, mw_out);
 }
 
-NvmlReturn NvmlClient::power_limit(NvmlDevice dev, unsigned int* mw_out) const noexcept {
-    return guard_call(ops_.power_limit, dev, mw_out);
+Status Client::power_limit(Handle dev, unsigned int* mw_out) const noexcept {
+    return call_guarded(api_.power_limit, dev, mw_out);
 }
 
-NvmlReturn NvmlClient::temperature(NvmlDevice dev, unsigned int sensor,
-                                   unsigned int* temp_c_out) const noexcept {
-    return guard_call(ops_.temperature, dev, sensor, temp_c_out);
+Status Client::temperature(Handle dev, unsigned int sensor,
+                           unsigned int* temp_c_out) const noexcept {
+    return call_guarded(api_.temperature, dev, sensor, temp_c_out);
 }
 
-NvmlReturn NvmlClient::total_ecc_errors(NvmlDevice dev, unsigned int error_type,
-                                        unsigned int counter_type,
-                                        unsigned long long* count_out) const noexcept {
-    return guard_call(ops_.total_ecc_errors, dev, error_type, counter_type, count_out);
+Status Client::total_ecc_errors(Handle dev, unsigned int error_type, unsigned int counter_type,
+                                unsigned long long* count_out) const noexcept {
+    return call_guarded(api_.total_ecc_errors, dev, error_type, counter_type, count_out);
 }
 
-NvmlReturn NvmlClient::clocks_throttle_reasons(NvmlDevice dev,
-                                               unsigned long long* mask_out) const noexcept {
-    return guard_call(ops_.clocks_throttle_reasons, dev, mask_out);
+Status Client::clocks_throttle_reasons(Handle dev, unsigned long long* mask_out) const noexcept {
+    return call_guarded(api_.clocks_throttle_reasons, dev, mask_out);
 }
 
-const NvmlClient& nvml_client() noexcept {
-    static const NvmlClient client(NvmlClient::load_system_ops(), true);
-    return client;
+const Client& client() noexcept {
+    static const Client instance(Client::load_system_api(), true);
+    return instance;
 }
 
-}  // namespace seppia::cuda
+}  // namespace seppia::cuda::nvml

@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <type_traits>
 
-namespace seppia::gpu {
+namespace seppia::mem {
 
 inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
 
@@ -64,6 +64,7 @@ struct PoolConfig {
     int neural_slots = 0;
     int suffix_slots = 0;
     int prefill_chunk_tokens = 0;
+    int checkpoint_tail_pages = 0;
 
     constexpr bool operator==(const PoolConfig&) const noexcept = default;
 };
@@ -86,19 +87,5 @@ struct PoolLimits {
     constexpr bool operator==(const PoolLimits&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<PoolLimits>);
-
-}  // namespace seppia::gpu
-
-namespace seppia::mem {
-
-using gpu::floor_verify_bucket_rows;
-using gpu::k_slot_buckets;
-using gpu::k_verify_bucket_rows;
-using gpu::pick_slot_bucket;
-using gpu::pick_verify_bucket_rows;
-using gpu::PoolConfig;
-using gpu::PoolLimits;
-using gpu::slot_bucket_index;
-using gpu::warm_slot_bucket_count;
 
 }  // namespace seppia::mem

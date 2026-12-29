@@ -11,7 +11,7 @@ namespace seppia::models {
 class Model;
 }
 
-namespace seppia::validate {
+namespace seppia::engine {
 
 struct BatchVerifyRow {
     int slot = 0;
@@ -55,4 +55,4 @@ class LogitsSession {
     std::vector<int32_t> slot0_pages_;
 };
 
-}  // namespace seppia::validate
+}  // namespace seppia::engine

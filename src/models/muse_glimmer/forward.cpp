@@ -884,7 +884,7 @@ void Model::ensure_prefill_scratch(int chunk_tokens) {
         invalidate_step_graphs();
         try {
             decode_scratch_.resize(need, stream_.get());
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             if (decode_scratch_min_bytes_ > 0) {
                 try {
                     decode_scratch_.resize(decode_scratch_min_bytes_, stream_.get());

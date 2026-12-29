@@ -112,7 +112,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         });
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, has_s8tc_moe,
                     true);
-    perf::state().sliding_l2_split.hit(false, "whole chunk", false);
+    perf::state().sliding_l2_split().hit(false, "whole chunk", false);
 
     cuda::sync_setup(stream_.get());
 }
@@ -153,7 +153,7 @@ models::ElasticKvArgs Model::elastic_kv_args() {
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{
-                  vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+                  mem::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
     return models::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
@@ -279,7 +279,7 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
     SEPPIA_CHECK(reserved_ctx_tokens >= 16 && reserved_ctx_tokens <= cfg_.cap_ctx_tokens,
                  "inkling2::Model::bind_single_stream: reserved_ctx_tokens out of range");
     SEPPIA_CHECK(
-        initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= reserved_ctx_tokens,
+        initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= cfg_.cap_ctx_tokens,
         "inkling2::Model::bind_single_stream: initial_mapped_ctx_tokens out of range");
     cfg_.max_ctx_tokens = reserved_ctx_tokens;
     if (pruned_head_.ready && initial_mapped_ctx_tokens > state_->kv.mapped_ctx) {
@@ -296,8 +296,8 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
     invalidate_kv_graphs();
 
     if (!cfg_.use_cuda_graphs) {
-        perf::state().decode_graph.hit(false, "disabled by config", false);
-        if (cfg_.enable_spec) perf::state().spec_graph.hit(false, "disabled by config", false);
+        perf::state().decode_graph().hit(false, "disabled by config", false);
+        if (cfg_.enable_spec) perf::state().spec_graph().hit(false, "disabled by config", false);
     }
     cuda::sync_setup(stream_.get());
 }
@@ -368,7 +368,7 @@ void Model::prepare_single_stream_graphs() {
         scratch_->reset_counters(stream_.get());
         cuda::sync_setup(stream_.get());
     }
-    perf::state().decode_graph.hit(true);
+    perf::state().decode_graph().hit(true);
 
     if (cfg_.enable_spec) {
 #if CUDART_VERSION >= 12080
@@ -412,7 +412,7 @@ void Model::prepare_single_stream_graphs() {
                     });
                 verify_switch_graph_.launch(stream_.get());
                 has_verify_switch_ = true;
-                perf::state().spec_graph.hit(true);
+                perf::state().spec_graph().hit(true);
 
                 if (drafter_->supports_device_overlap() && has_width(2) && has_width(4) &&
                     has_width(8) && tree_spec_.record_host.data() != nullptr) {
@@ -457,16 +457,16 @@ void Model::prepare_single_stream_graphs() {
                 }
                 drafter_->reset(stream_.get());
             } else {
-                perf::state().spec_graph.hit(false, "drafter has no fixed proposal buffer", false);
+                perf::state().spec_graph().hit(false, "drafter has no fixed proposal buffer", false);
             }
         } else {
             const char* reason = !has_cond    ? "requires CUDA 12.8 graph conditionals"
                                  : coop_blocks ? "coop_grid incompatible with SWITCH"
                                                : "drafter not bound";
-            perf::state().spec_graph.hit(false, reason, false);
+            perf::state().spec_graph().hit(false, reason, false);
         }
 #else
-        perf::state().spec_graph.hit(false, "built without CUDA 12.8 headers", false);
+        perf::state().spec_graph().hit(false, "built without CUDA 12.8 headers", false);
 #endif
         if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
             has_width(k_inkling2_max_tree_nodes)) {
@@ -502,7 +502,7 @@ void Model::prepare_single_stream_graphs() {
                 });
                 dflash_tree_.warmed = true;
                 dflash_tree_.warmed_kv = state_->kv.format;
-                perf::state().spec_graph.hit(true);
+                perf::state().spec_graph().hit(true);
             }
         }
     }

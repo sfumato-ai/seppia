@@ -102,9 +102,11 @@ inline std::size_t partial_tag_suffix(std::string_view input, std::string_view t
     return 0;
 }
 
-inline std::string_view lstrip_unicode(std::string_view input) noexcept {
-    return unicode::py_lstrip(input);
-}
+enum class HeaderMatch : uint8_t {
+    incomplete = 0,
+    matched,
+    rejected,
+};
 
 inline std::string_view lstrip_ascii_spaces(std::string_view input) noexcept {
     while (!input.empty() &&

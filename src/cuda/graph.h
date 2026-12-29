@@ -1,7 +1,7 @@
 #pragma once
 
-#include "mem/admission.h"
 #include "cuda/stream.h"
+#include "mem/admission.h"
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
@@ -26,7 +26,7 @@ class Graph {
     void launch(Stream stream) const;
     void release();
     void reset() noexcept;
-    void destroy_handles();
+    void close();
 
     bool is_ready() const noexcept { return exec_ != nullptr; }
     bool has_replayed() const noexcept { return exec_ && has_replayed_; }
@@ -50,10 +50,10 @@ class Graph {
     mutable unsigned long long last_stream_id_ = 0;
     mutable bool event_armed_ = false;
     mutable bool has_replayed_ = false;
-    std::shared_ptr<admission::Ledger::State> ledger_;
+    std::shared_ptr<mem::Ledger::State> ledger_;
 };
 
 void trim_device_mem_pools(Stream stream) noexcept;
-void release_graphs_and_trim(Stream stream, const std::function<void()>& destroy_handles) noexcept;
+void release_graphs_and_trim(Stream stream, const std::function<void()>& close_graphs) noexcept;
 
 }  // namespace seppia::cuda

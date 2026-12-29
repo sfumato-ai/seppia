@@ -119,11 +119,11 @@ void test_arch_validation_and_helpers() {
     SEPPIA_TEST_EQ(nc::adaptive_mtp_depth(3, 262144, false), 0);
     SEPPIA_TEST_EQ(nc::adaptive_mtp_depth(3, 262144, true), 3);
 
-    const image::GridSpec gs = nc::vision_grid_spec();
+    const vision::GridSpec gs = nc::vision_grid_spec();
     SEPPIA_TEST_EQ(gs.tile_px, 28);
     SEPPIA_TEST_EQ(gs.row_extra_tokens, 1);
     SEPPIA_TEST_EQ(gs.max_side_px, 1540);
-    SEPPIA_TEST_EQ(gs.resize_policy, image::ResizePolicy::max_side_deferred_f32);
+    SEPPIA_TEST_EQ(gs.resize_policy, vision::ResizePolicy::max_side_deferred_f32);
 
     const nc::PrefillChunkDecision unstaged_short =
         nc::resolve_prefill_chunk_decision(4096, 4096, 0, true, 32);
@@ -490,7 +490,7 @@ void test_names_and_probe() {
 
     const text::ChatDialect& dial = nc::chat_dialect();
     SEPPIA_TEST_EQ(dial.tool_framing, text::ToolFraming::control_token_json);
-    SEPPIA_TEST_EQ(dial.effort_policy, text::EffortMode::three_tier_lhm);
+    SEPPIA_TEST_EQ(dial.effort_mode, text::EffortMode::three_tier_lhm);
     SEPPIA_TEST_EQ(dial.think_open, std::string_view("[THINK]"));
     SEPPIA_TEST_EQ(dial.think_close, std::string_view("[/THINK]"));
     SEPPIA_TEST_EQ(dial.tool_open, std::string_view("[TOOL_CALLS]"));
@@ -766,19 +766,19 @@ void test_moe_spill_slots_match_memory_plan() {
     constexpr std::size_t k_kib = std::size_t{1} << 10;
 
     auto make_fp = [&]() {
-        gpu::ModelFootprint fp{};
+        mem::ModelFootprint fp{};
         fp.static_dense_bytes = std::size_t{5500} * k_mib;
         fp.embed_bytes = std::size_t{1536} * k_mib;
         fp.decode_scratch_bytes = 256 * k_mib;
-        fp.prefill = gpu::WorkingSet{512 * k_mib};
-        fp.drafter.storage = gpu::WorkingSet{std::size_t{1800} * k_mib};
+        fp.prefill = mem::WorkingSet{512 * k_mib};
+        fp.drafter.storage = mem::WorkingSet{std::size_t{1800} * k_mib};
         fp.supports_nvme_experts = false;
         fp.default_kv_format = kv::Format::int8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
-            gpu::KvFormatFootprint{16, 64 * k_kib, 0};
+            mem::KvFormatFootprint{16, 64 * k_kib, 0};
         for (int b = 0; b < sched.num_blocks(); ++b) {
             if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
                 .layer = b,
                 .experts = k_experts,
                 .top_k = k_top_k,
@@ -789,30 +789,30 @@ void test_moe_spill_slots_match_memory_plan() {
         return fp;
     };
 
-    gpu::DeviceSnapshot dev3090{};
+    mem::DeviceSnapshot dev3090{};
     dev3090.device_id = 0;
     dev3090.total_vram_bytes = 24 * k_gib;
     dev3090.cuda_free_bytes = 23 * k_gib;
     dev3090.is_blas_prewarmed = true;
 
-    gpu::HostSnapshot host64{};
+    mem::HostSnapshot host64{};
     host64.mem = HostMemInfo{std::size_t{65704808} * 1024u, std::size_t{60824104} * 1024u,
                              std::size_t{60824104} * 1024u, 0};
     host64.pin_limit_bytes = default_host_pin_limit_bytes(host64.mem.total_bytes, false);
     host64.pin_headroom_bytes = 2 * k_gib;
 
-    const gpu::ModelFootprint fp = make_fp();
-    const std::array<gpu::DeviceSnapshot, 1> devs{dev3090};
+    const mem::ModelFootprint fp = make_fp();
+    const std::array<mem::DeviceSnapshot, 1> devs{dev3090};
 
     for (bool has_drafter : {false, true}) {
-        gpu::PlanRequest req{};
+        mem::PlanRequest req{};
         req.kv_format = kv::Format::int8;
         req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
         req.kv_grow = true;
         req.has_drafter = has_drafter;
         req.max_decode_m = has_drafter ? 8 : 1;
 
-        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host64, fp, req);
+        const mem::MemoryPlan plan = mem::plan(devs, host64, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.expert_layers.size(), static_cast<std::size_t>(sched.num_moe));
 
@@ -836,10 +836,10 @@ void test_moe_spill_slots_match_memory_plan() {
         SEPPIA_TEST_EQ(resolved_total, planned_total);
     }
 
-    gpu::MemoryPlan zero_lru_plan{};
+    mem::MemoryPlan zero_lru_plan{};
     for (int b = 0; b < sched.num_blocks(); ++b) {
         if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
-        zero_lru_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+        zero_lru_plan.expert_layers.push_back(mem::LayerExpertPlan{
             .layer = b,
             .fetch_scratch_slots = 80,
             .primary_vram_slots = 0,
@@ -871,16 +871,16 @@ void test_moe_spill_slots_match_memory_plan() {
     SEPPIA_TEST_THROWS(nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k),
                       std::invalid_argument);
 
-    gpu::ModelFootprint hybrid_fp = make_fp();
+    mem::ModelFootprint hybrid_fp = make_fp();
     hybrid_fp.supports_cpu_miss_compute = true;
     for (std::size_t mi = 0; mi < hybrid_fp.moe_layers.size(); ++mi) {
         hybrid_fp.moe_layers[mi].slot_weight = nc::k_moe_miss_weights[mi];
     }
-    gpu::HostSnapshot hybrid_host = host64;
+    mem::HostSnapshot hybrid_host = host64;
     hybrid_host.supports_avx2 = true;
     hybrid_host.usable_physical_cores = 16;
     for (bool has_drafter : {false, true}) {
-        gpu::PlanRequest req{};
+        mem::PlanRequest req{};
         req.kv_format = kv::Format::int8;
         req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
         req.kv_grow = true;
@@ -888,7 +888,7 @@ void test_moe_spill_slots_match_memory_plan() {
         req.max_decode_m = has_drafter ? 8 : 1;
         req.spill_mode = SpillMode::auto_pick;
 
-        const gpu::MemoryPlan plan = gpu::plan_memory(devs, hybrid_host, hybrid_fp, req);
+        const mem::MemoryPlan plan = mem::plan(devs, hybrid_host, hybrid_fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.resolved_spill_mode, SpillMode::hybrid);
         const nc::MoeSpillSlotPlan resolved =
@@ -1204,7 +1204,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     in_none.profile.precision.dense = weights::QuantFormat::fp8;
     in_none.profile.drafter = draft::Kind::none;
     in_none.has_drafter = false;
-    const gpu::ModelFootprint fp_sm89_none = models::probe_footprint(det, in_none);
+    const mem::ModelFootprint fp_sm89_none = models::probe_footprint(det, in_none);
     SEPPIA_TEST_EQ(fp_sm89_none.static_dense_bytes, expected_dense_bf16);
     SEPPIA_TEST_EQ(fp_sm89_none.drafter.storage.minimum_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(fp_sm89_none.moe_layers.size(), std::size_t{28});
@@ -1219,7 +1219,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     models::FootprintProbeInput in_mtp = in_none;
     in_mtp.profile.drafter = draft::Kind::mtp;
     in_mtp.has_drafter = true;
-    const gpu::ModelFootprint fp_sm89_mtp = models::probe_footprint(det, in_mtp);
+    const mem::ModelFootprint fp_sm89_mtp = models::probe_footprint(det, in_mtp);
     SEPPIA_TEST_EQ(fp_sm89_mtp.static_dense_bytes, expected_dense_bf16);
     SEPPIA_TEST_EQ(fp_sm89_mtp.drafter.storage.minimum_bytes, expected_mtp_dense_bytes);
     SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.size(), std::size_t{29});
@@ -1239,13 +1239,13 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     models::FootprintProbeInput in_120_fp8 = in_mtp;
     in_120_fp8.facts = sm120;
     in_120_fp8.profile.precision.dense = weights::QuantFormat::fp8;
-    const gpu::ModelFootprint fp_120_fp8 = models::probe_footprint(det, in_120_fp8);
+    const mem::ModelFootprint fp_120_fp8 = models::probe_footprint(det, in_120_fp8);
     SEPPIA_TEST_EQ(fp_120_fp8.static_dense_bytes, 2u * gdp + expected_dsa_mx + shared);
     SEPPIA_TEST_EQ(fp_120_fp8.drafter.storage.minimum_bytes, expected_mtp_dense_bytes);
 
     models::FootprintProbeInput in_120_mx = in_120_fp8;
     in_120_mx.profile.precision.dense = weights::QuantFormat::mxfp8;
-    const gpu::ModelFootprint fp_120_mx = models::probe_footprint(det, in_120_mx);
+    const mem::ModelFootprint fp_120_mx = models::probe_footprint(det, in_120_mx);
     SEPPIA_TEST_EQ(fp_120_mx.static_dense_bytes, expected_dense_mxfp8);
     SEPPIA_TEST_EQ(fp_120_mx.drafter.storage.minimum_bytes, expected_mtp_dense_bytes);
 
@@ -1535,7 +1535,7 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     in_mxfp4.profile.precision.dense = weights::QuantFormat::bf16;
     in_mxfp4.profile.drafter = draft::Kind::mtp;
     in_mxfp4.has_drafter = true;
-    const gpu::ModelFootprint fp_mxfp4 = models::probe_footprint(det, in_mxfp4);
+    const mem::ModelFootprint fp_mxfp4 = models::probe_footprint(det, in_mxfp4);
     SEPPIA_TEST_CHECK(fp_mxfp4.supports_cpu_miss_compute);
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.size(), static_cast<std::size_t>(sched.num_moe + 1));
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.back().layer, sched.num_blocks());
@@ -1547,12 +1547,12 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     SEPPIA_TEST_NEAR(fp_mxfp4.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     SEPPIA_TEST_EQ(fp_mxfp4.drafter.storage.minimum_bytes, math::align_up(eh_bytes, std::size_t{256}));
 
-    auto make_plan_from_fp = [&](const gpu::ModelFootprint& fp, int trunk_slots, int mtp_slots) {
-        gpu::MemoryPlan plan{};
+    auto make_plan_from_fp = [&](const mem::ModelFootprint& fp, int trunk_slots, int mtp_slots) {
+        mem::MemoryPlan plan{};
         plan.resolved_spill_mode = SpillMode::hybrid;
-        for (const gpu::LayerExpertFootprint& lf : fp.moe_layers) {
+        for (const mem::LayerExpertFootprint& lf : fp.moe_layers) {
             const int vram_s = (lf.layer == sched.num_blocks()) ? mtp_slots : trunk_slots;
-            plan.expert_layers.push_back(gpu::LayerExpertPlan{
+            plan.expert_layers.push_back(mem::LayerExpertPlan{
                 .layer = lf.layer,
                 .primary_vram_slots = vram_s,
                 .ram_slots = lf.experts - vram_s,
@@ -1568,7 +1568,7 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
 
     models::FootprintProbeInput in_q8 = in_mxfp4;
     in_q8.drafter_path = sidecar_q8;
-    const gpu::ModelFootprint fp_q8 = models::probe_footprint(det, in_q8);
+    const mem::ModelFootprint fp_q8 = models::probe_footprint(det, in_q8);
     SEPPIA_TEST_EQ(fp_q8.moe_layers.size(), static_cast<std::size_t>(sched.num_moe));
     SEPPIA_TEST_EQ(fp_q8.drafter.storage.minimum_bytes,
                    math::align_up(eh_bytes, std::size_t{256}) +
@@ -1711,7 +1711,7 @@ void test_prefill_arena_reclaim_and_q8_footprint() {
 
     models::FootprintProbeInput in{};
     in.config = nc::default_nano_model_config();
-    const gpu::ModelFootprint fp = nc::family().probe_footprint(in);
+    const mem::ModelFootprint fp = nc::family().probe_footprint(in);
     SEPPIA_TEST_CHECK(fp.decode_scratch_bytes >=
                       (std::size_t{64} << 20) + kernels::dense::q8_workspace_bytes());
 }

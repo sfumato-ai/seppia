@@ -49,7 +49,7 @@ class [[nodiscard]] DoorbellScope {
         Doorbell<Bell>* const owner = std::exchange(owner_, nullptr);
         if (owner == nullptr) return;
         try {
-            DeviceGuard guard(owner->device());
+            DeviceScope guard(owner->device());
             sync_download(completion_ev);
         } catch (...) {
             owner->abort_and_wait_idle();
@@ -62,7 +62,7 @@ class [[nodiscard]] DoorbellScope {
         Doorbell<Bell>* const owner = std::exchange(owner_, nullptr);
         if (owner == nullptr) return;
         try {
-            DeviceGuard guard(owner->device());
+            DeviceScope guard(owner->device());
             sync_setup(stream);
         } catch (...) {
             owner->abort_and_wait_idle();
@@ -94,11 +94,10 @@ class Doorbell {
     Doorbell(int device_id, std::function<void(const Bell&)> on_ring)
         : device_id_(device_id), on_ring_(std::move(on_ring)) {
         SEPPIA_CHECK(static_cast<bool>(on_ring_), "cuda::Doorbell: on_ring callback required");
-        DeviceGuard guard(device_id_);
+        DeviceScope guard(device_id_);
         auto mapped = try_map(sizeof(Bell), os::host_pin_headroom_bytes());
         if (!mapped.has_value()) {
-            throw admission::Exhausted(admission::Resource{admission::ResourceKind::pin},
-                                       "cuda::Doorbell");
+            throw mem::Exhausted(mem::Resource{mem::ResourceKind::pin}, "cuda::Doorbell");
         }
         bell_mapped_ = std::move(*mapped);
         std::memset(bell_mapped_.data(), 0, sizeof(Bell));
@@ -149,7 +148,7 @@ class Doorbell {
 
     void recover(Stream compute_stream) {
         abort();
-        NothrowDeviceGuard dev_guard(device_id_);
+        NothrowDeviceScope dev_guard(device_id_);
         if (device_id_ < 0 || dev_guard.ok()) {
             drain_teardown(compute_stream);
         }
@@ -200,7 +199,7 @@ class Doorbell {
         }
         server_cv_.notify_all();
         if (server_thread_.joinable()) server_thread_.join();
-        NothrowDeviceGuard guard(device_id_);
+        NothrowDeviceScope guard(device_id_);
         bell_mapped_.reset();
     }
 

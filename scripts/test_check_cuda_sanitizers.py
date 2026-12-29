@@ -27,8 +27,8 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         payload = {
             "tests": [
                 {
-                    "name": "nn_primitives",
-                    "command": ["/tmp/build/test_nn_primitives"],
+                    "name": "nn_layers",
+                    "command": ["/tmp/build/test_nn_layers"],
                     "properties": [
                         {"name": "LABELS", "value": ["l0", "sanitizer_kernel"]},
                         {"name": "SKIP_RETURN_CODE", "value": 77},

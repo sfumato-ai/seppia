@@ -18,7 +18,7 @@
 #include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -255,7 +255,7 @@ models::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_str
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{
-                  vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+                  mem::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
     return models::ElasticKvArgs{
         .moe_cache = weights_ ? &weights_->moe_cache : nullptr,
         .spill_moe = weights_ ? weights_->spill_moe.get() : nullptr,
@@ -270,7 +270,8 @@ models::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_str
     };
 }
 
-void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
+void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_pages_override,
+                           int initial_pages_override) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4: ctx_tokens must be >= 16");
     models::PagedKv& kv = state_->kv;
     const int pt = seppia::kernels::attn::k_kv_page_tokens;
@@ -278,13 +279,16 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     kv.max_ctx = ctx_tokens;
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    state_->max_qsa_blocks = math::ceil_div(ctx_tokens, ratio);
 
     const kv::Format fmt = kv.format;
     const bool sealed = kv::is_sealed(fmt);
     const int padded_ctx = checked::narrow<int>(checked::round_up(ctx_tokens, pt));
-    const int max_pages = padded_ctx / pt;
-    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, padded_ctx, model_);
+    const int max_pages =
+        reserved_pages_override > 0 ? std::max(reserved_pages_override, padded_ctx / pt)
+                                    : (padded_ctx / pt);
+    const int phys_ctx = checked::narrow<int>(checked::mul(max_pages, pt));
+    state_->max_qsa_blocks = math::ceil_div(phys_ctx, ratio);
+    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, phys_ctx, model_);
     const KvLayerBytes page_b = single_layer_kv_bytes(fmt, pt, model_);
     const bool use_kv_res = cfg_.memory_plan.uses_kv_resident() && !sealed && kv.num_layers > 0;
     const int res_pages = use_kv_res ? cfg_.memory_plan.resident_pages : 0;
@@ -401,9 +405,12 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
     const int want_init = initial_ctx_tokens > 0 ? std::clamp(initial_ctx_tokens, 16, ctx_tokens)
                                                  : k_kv_grow_init_tokens;
-    state_->kv_grow_active = cfg_.kv_grow && has_vmm && ctx_tokens > want_init;
-    kv.init_mapped_ctx = state_->kv_grow_active ? want_init : ctx_tokens;
-    kv.init_mapped_pages = std::max(1, math::ceil_div(kv.init_mapped_ctx, pt));
+    const int want_init_pages =
+        initial_pages_override > 0 ? std::clamp(initial_pages_override, 1, max_pages)
+                                   : std::clamp(math::ceil_div(want_init, pt), 1, max_pages);
+    state_->kv_grow_active = cfg_.kv_grow && has_vmm && max_pages > want_init_pages;
+    kv.init_mapped_pages = state_->kv_grow_active ? want_init_pages : max_pages;
+    kv.init_mapped_ctx = std::min(ctx_tokens, kv.init_mapped_pages * pt);
     if (use_kv_res) {
         const int budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
         const int top_blocks = std::max(1, budget / std::max(1, ratio));
@@ -422,11 +429,11 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 .max_active_slots = std::max(1, state_->slots.max_slots),
                 .sparse_block_tokens = ratio,
                 .max_selected_blocks_per_row = top_blocks,
-                .max_step_rows = gpu::kv_resident_max_step_rows(
+                .max_step_rows = mem::kv_resident_max_step_rows(
                     state_->fitted_spec_verify_rows, k_max_decode_m, state_->slots.max_slots),
                 .prefill_stage_pages = stage_pages,
                 .planes = planes,
-                .headroom_bytes = vram::k_min_host_headroom_bytes,
+                .headroom_bytes = mem::k_min_host_headroom_bytes,
             },
             stream_.get());
     }
@@ -481,7 +488,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                                      static_cast<std::size_t>(state_->gdn_conv_slot_stride) *
                                      sizeof(float);
         state_->l2_persist.configure(
-            l2::PersistBudget{
+            cuda::L2PersistBudget{
                 .enabled =
                     cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
@@ -699,7 +706,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 .vram_bytes = effective_vram_bytes(),
                 .ram_avail_bytes = cuda::available_ram_above_floor(0),
                 .ram_headroom_bytes = os::host_pin_headroom_bytes(),
-                .host_pin_limit_bytes = vram::sat_sub(
+                .host_pin_limit_bytes = mem::sat_sub(
                     os::host_pin_limit_bytes(), cuda::PinnedHost::total_pinned_bytes()),
             });
             state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);

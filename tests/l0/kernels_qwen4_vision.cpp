@@ -974,9 +974,9 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             std::min<std::size_t>(ctx.facts.persisting_l2_max_bytes, std::size_t{1} << 20);
         if (part_b > 0) {
             {
-                cuda::L2PersistPartition p1(part_b, dev);
-                cuda::L2PersistPartition p2(part_b, dev);
-                ok &= (cuda::L2PersistPartition::refcount(dev) == 2);
+                cuda::L2Persist p1(part_b, dev);
+                cuda::L2Persist p2(part_b, dev);
+                ok &= (cuda::L2Persist::refcount(dev) == 2);
                 DeviceArray<float> d_win(256 * 1024);
                 const cuda::L2WindowSpec spec{
                     .base_ptr = d_win.get(),
@@ -988,7 +988,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
                 (void)cuda::apply_l2_access_window(ctx.stream.get(), spec);
                 bool caught = false;
                 try {
-                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    cuda::L2SuspendScope guard(ctx.stream.get());
                     throw std::runtime_error("simulated prefill exception");
                 } catch (const std::runtime_error&) {
                     caught = true;
@@ -1002,7 +1002,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
                 }
                 cuda::clear_l2_access_window(ctx.stream.get());
             }
-            ok &= (cuda::L2PersistPartition::refcount(dev) == 0);
+            ok &= (cuda::L2Persist::refcount(dev) == 0);
             std::size_t limit_after = 1;
             CUDA_CHECK(cudaDeviceGetLimit(&limit_after, cudaLimitPersistingL2CacheSize));
             ok &= (limit_after == 0u);

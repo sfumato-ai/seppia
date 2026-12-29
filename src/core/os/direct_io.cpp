@@ -876,11 +876,11 @@ void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::si
     constexpr std::size_t k_bounce = std::size_t{4} << 20;
     const std::size_t buf_bytes = std::min(math::align_up(bytes, k_align_bytes), k_bounce);
     auto* bounce = static_cast<std::byte*>(alloc_host(buf_bytes));
-    struct FreeGuard {
+    struct AlignedHostBuf {
         std::byte* ptr;
         std::size_t n;
-        ~FreeGuard() noexcept { free_host(ptr, n); }
-    } guard{bounce, buf_bytes};
+        ~AlignedHostBuf() noexcept { free_host(ptr, n); }
+    } bounce_buf{bounce, buf_bytes};
     for (std::size_t off = 0; off < bytes; off += buf_bytes) {
         const std::size_t chunk = std::min(buf_bytes, bytes - off);
         const std::size_t aligned_chunk = math::align_up(chunk, k_align_bytes);

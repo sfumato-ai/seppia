@@ -7,12 +7,7 @@
 #include <span>
 #include <vector>
 
-namespace seppia::gpu {
-inline namespace v084 {
-
-using admission::Limit;
-using admission::Resource;
-using admission::ResourceKind;
+namespace seppia::mem {
 
 enum class Phase : uint8_t {
     load, prepare, fill, prefill, decode, grow, shrink, restore, release,
@@ -45,7 +40,6 @@ struct Fit {
     explicit operator bool() const noexcept { return status == FitStatus::fits; }
 };
 
-[[nodiscard]] Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs);
+[[nodiscard]] Fit simulate(const Snapshot& snapshot, std::span<const PhaseCost> costs);
 
-}  // namespace v084
-}  // namespace seppia::gpu
+}  // namespace seppia::mem

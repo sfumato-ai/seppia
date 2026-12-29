@@ -40,6 +40,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
 
 gpu::Facts make_gpu(const char* name, int maj, int min, int sms, std::size_t vram_gb,
                     bool fp8, bool pdl = false, bool graph_cond = false, bool blk_mma = false) {
@@ -282,11 +283,11 @@ void test_cli_quant_flags() {
                           opt_auto.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);
 
         const gpu::Facts f5090 = make_5090_facts();
-        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_native, f5090), false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_native, f5090), false).dense_repack ==
                           gpu::DenseRepackMode::native);
-        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_fp8, f5090), false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_fp8, f5090), false).dense_repack ==
                           gpu::DenseRepackMode::fp8);
-        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(opt_auto, f5090), false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_auto, f5090), false).dense_repack ==
                           gpu::DenseRepackMode::auto_pick);
     }
     {
@@ -693,12 +694,12 @@ void test_vram_budget_and_moe_host() {
 }
 
 void test_doctor_build_info() {
-    const cli::BuildInfo on = cli::BuildInfo::from(13040, true);
+    const cli::doctor::BuildInfo on = cli::doctor::BuildInfo::from(13040, true);
     SEPPIA_TEST_CHECK(on.cuda_toolkit == "13.4" && on.l2_hints && on.l2_hints_reason.empty() && on.l2_status() == "on");
     const auto j_on = on.to_json();
     SEPPIA_TEST_CHECK(j_on["cuda_toolkit"] == "13.4" && j_on["l2_hints"] == true && !j_on.contains("l2_hints_reason"));
 
-    const cli::BuildInfo off = cli::BuildInfo::from(12080, false);
+    const cli::doctor::BuildInfo off = cli::doctor::BuildInfo::from(12080, false);
     SEPPIA_TEST_CHECK(off.cuda_toolkit == "12.8" && !off.l2_hints &&
                       off.l2_hints_reason == "built with CUDA 12.8, needs 13.4+" &&
                       off.l2_status() == "off (built with CUDA 12.8, needs 13.4+)");
@@ -706,15 +707,15 @@ void test_doctor_build_info() {
     SEPPIA_TEST_CHECK(j_off["cuda_toolkit"] == "12.8" && j_off["l2_hints"] == false &&
                       j_off["l2_hints_reason"] == "built with CUDA 12.8, needs 13.4+");
 
-    const cli::BuildInfo dis = cli::BuildInfo::from(13040, false);
+    const cli::doctor::BuildInfo dis = cli::doctor::BuildInfo::from(13040, false);
     SEPPIA_TEST_CHECK(dis.l2_hints_reason == "disabled at build time (SEPPIA_L2_HINTS=0)" &&
                       dis.to_json()["l2_hints_reason"] == "disabled at build time (SEPPIA_L2_HINTS=0)");
 }
 
 void test_doctor_report_and_format() {
-    cli::DoctorReport r{};
+    cli::doctor::Report r{};
     r.version = "0.1.0";
-    r.build = cli::BuildInfo::from(13040, true);
+    r.build = cli::doctor::BuildInfo::from(13040, true);
     r.cuda_ok = true;
     r.device = 0;
     r.gpu_name = "RTX 4090";
@@ -745,25 +746,25 @@ void test_doctor_report_and_format() {
     SEPPIA_TEST_CHECK(r.is_healthy());
 
     {
-        cli::DoctorReport no_gpu = r;
+        cli::doctor::Report no_gpu = r;
         no_gpu.cuda_ok = false;
         no_gpu.gpu_error = "no CUDA device";
         SEPPIA_TEST_CHECK(!no_gpu.is_healthy());
-        const auto j = cli::to_json(no_gpu);
+        const auto j = cli::doctor::to_json(no_gpu);
         SEPPIA_TEST_CHECK(j["ok"] == false && j["gpu"]["ok"] == false && j["gpu"]["error"] == "no CUDA device");
-        SEPPIA_TEST_CHECK(cli::format_doctor_text(no_gpu, false).find("not detected (no CUDA device)") != std::string::npos);
+        SEPPIA_TEST_CHECK(cli::doctor::format_text(no_gpu, false).find("not detected (no CUDA device)") != std::string::npos);
     }
     {
-        cli::DoctorReport bad = r;
+        cli::doctor::Report bad = r;
         bad.model.requested = true;
         bad.model.exists = false;
         bad.model.ok = false;
         bad.model.requested_path = std::filesystem::path("/no/such/model");
         bad.model.error = "not found";
         SEPPIA_TEST_CHECK(!bad.is_healthy());
-        const auto j = cli::to_json(bad);
+        const auto j = cli::doctor::to_json(bad);
         SEPPIA_TEST_CHECK(j["ok"] == false && j["model"]["ok"] == false && j["model"]["exists"] == false);
-        SEPPIA_TEST_CHECK(cli::format_doctor_text(bad, false).find("/no/such/model (not found)") != std::string::npos);
+        SEPPIA_TEST_CHECK(cli::doctor::format_text(bad, false).find("/no/such/model (not found)") != std::string::npos);
     }
     r.model.requested = true;
     r.model.exists = true;
@@ -780,7 +781,7 @@ void test_doctor_report_and_format() {
     r.model.dflash2_path = std::filesystem::path("/models/Inkling-2-Mini-DFlash2");
     SEPPIA_TEST_CHECK(r.is_healthy());
 
-    const auto reparsed = nlohmann::json::parse(cli::to_json(r).dump());
+    const auto reparsed = nlohmann::json::parse(cli::doctor::to_json(r).dump());
     SEPPIA_TEST_CHECK(reparsed["ok"] == true && reparsed["version"] == "0.1.0" &&
                       reparsed["build"]["cuda_toolkit"] == "13.4" && reparsed["build"]["l2_hints"] == true &&
                       reparsed["gpu"]["ok"] == true && reparsed["gpu"]["name"] == "RTX 4090" &&
@@ -801,7 +802,7 @@ void test_doctor_report_and_format() {
                       reparsed["history"]["opencode"]["db"] == true &&
                       reparsed["history"]["claude"]["exists"] == false);
 
-    const std::string plain = cli::format_doctor_text(r, false);
+    const std::string plain = cli::doctor::format_text(r, false);
     for (const char* s : {
              "  .:=#  sfumato - seppia doctor  v0.1.0\n",
              "RTX 4090 (sm_89) | 20.0 GB / 24.0 GB free | supported",
@@ -814,7 +815,7 @@ void test_doctor_report_and_format() {
     }
     SEPPIA_TEST_CHECK(plain.find('\x1b') == std::string::npos);
 
-    const std::string colour = cli::format_doctor_text(r, true);
+    const std::string colour = cli::doctor::format_text(r, true);
     for (std::string_view s : {std::string_view(cli::palette::sfumato_mark),
                                std::string_view("sfumato \xc2\xb7 seppia doctor"),
                                std::string_view(" \xc2\xb7 "),
@@ -824,13 +825,13 @@ void test_doctor_report_and_format() {
 }
 
 void test_perf_state_and_graph_stats() {
-    perf::State ps{};
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("N/A"));
-    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("N/A"));
-    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("N/A"));
-    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("N/A"));
-    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("N/A"));
-    SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("N/A"));
+    perf::Metrics ps{};
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.spec_graph().format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.mega_graph().format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.wide_suffix().format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.batch_tree().format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.l2_hints().format(), std::string("N/A"));
 
     {
         const std::string na_line = ps.format_summary(perf::Summary{});
@@ -838,26 +839,26 @@ void test_perf_state_and_graph_stats() {
                           std::string::npos);
     }
 
-    ps.l2_hints.hit(true);
-    ps.prefill_gemm_pin.hit(true);
-    ps.sliding_l2_split.hit(false, "whole chunk", false);
-    ps.moe_mma.hit(false, "bf16 dequant MMA", false);
-    ps.decode_graph.hit(true);
-    ps.spec_graph.hit(false, "disabled by config", false);
+    ps.l2_hints().hit(true);
+    ps.prefill_gemm_pin().hit(true);
+    ps.sliding_l2_split().hit(false, "whole chunk", false);
+    ps.moe_mma().hit(false, "bf16 dequant MMA", false);
+    ps.decode_graph().hit(true);
+    ps.spec_graph().hit(false, "disabled by config", false);
     for (int i = 0; i < 3; ++i) ps.record_mega_graph(true);
     ps.record_wide_suffix(false, "short_context", false);
     ps.record_batch_tree(false, "capture_failed", true);
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
-    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("ON(replays=3)"));
-    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("OFF(short_context)"));
-    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("OFF(capture_failed)"));
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.spec_graph().format(), std::string("OFF(disabled by config)"));
+    SEPPIA_TEST_EQ(ps.mega_graph().format(), std::string("ON(replays=3)"));
+    SEPPIA_TEST_EQ(ps.wide_suffix().format(), std::string("OFF(short_context)"));
+    SEPPIA_TEST_EQ(ps.batch_tree().format(), std::string("OFF(capture_failed)"));
 
-    ps.decode_graph.record_capture();
-    for (int i = 0; i < 12; ++i) ps.decode_graph.record_replay();
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=12)"));
-    ps.decode_graph.record_off("capture_error", true);
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=12,partial=capture_error)"));
+    ps.decode_graph().record_capture();
+    for (int i = 0; i < 12; ++i) ps.decode_graph().record_replay();
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("ON(replays=12)"));
+    ps.decode_graph().record_off("capture_error", true);
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("ON(replays=12,partial=capture_error)"));
     ps.note("logprobs_no_spec", "bypassing spec");
     const std::string warns = ps.format_warnings();
     SEPPIA_TEST_CHECK(warns.find("decode_graph=OFF(capture_error)") != std::string::npos &&
@@ -871,23 +872,23 @@ void test_perf_state_and_graph_stats() {
                          "batch_tree=OFF(capture_failed)") != std::string::npos);
 
     ps.reset_request();
-    SEPPIA_TEST_EQ(ps.decode_graph.replays.load(), 0);
-    SEPPIA_TEST_EQ(ps.decode_graph.captures.load(), 0);
-    SEPPIA_TEST_EQ(ps.mega_graph.replays.load(), 0);
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
-    SEPPIA_TEST_EQ(ps.mega_graph.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.wide_suffix.format(), std::string("OFF(short_context)"));
-    SEPPIA_TEST_EQ(ps.batch_tree.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.prefill_gemm_pin.format(), std::string("ON"));
-    SEPPIA_TEST_EQ(ps.sliding_l2_split.format(), std::string("OFF(whole chunk)"));
-    SEPPIA_TEST_EQ(ps.moe_mma.format(), std::string("OFF(bf16 dequant MMA)"));
+    SEPPIA_TEST_EQ(ps.decode_graph().replays.load(), 0);
+    SEPPIA_TEST_EQ(ps.decode_graph().captures.load(), 0);
+    SEPPIA_TEST_EQ(ps.mega_graph().replays.load(), 0);
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.spec_graph().format(), std::string("OFF(disabled by config)"));
+    SEPPIA_TEST_EQ(ps.mega_graph().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.wide_suffix().format(), std::string("OFF(short_context)"));
+    SEPPIA_TEST_EQ(ps.batch_tree().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.l2_hints().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.prefill_gemm_pin().format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.sliding_l2_split().format(), std::string("OFF(whole chunk)"));
+    SEPPIA_TEST_EQ(ps.moe_mma().format(), std::string("OFF(bf16 dequant MMA)"));
     SEPPIA_TEST_CHECK(ps.format_warnings().empty());
 
     {
         perf::state().reset();
-        perf::EnginePerf ep;
+        perf::Metrics ep;
         perf::RequestScope sc(&ep);
         perf::state().record_mega_graph(true);
         perf::state().record_mega_graph(true);
@@ -903,8 +904,8 @@ void test_perf_state_and_graph_stats() {
     }
 
     const std::string long_reason(640, 'x');
-    ps.sliding_l2_split.reset();
-    ps.sliding_l2_split.hit(false, long_reason, false);
+    ps.sliding_l2_split().reset();
+    ps.sliding_l2_split().hit(false, long_reason, false);
     perf::Summary sum{};
     sum.kv_format = "k8v4"; sum.reuse_mode = "extend"; sum.prompt_tokens = 128; sum.reused_tokens = 64;
     sum.generated_tokens = 32; sum.prefill_s = 0.05; sum.decode_s = 0.25; sum.ttft_s = 0.05;
@@ -934,10 +935,10 @@ void test_perf_state_and_graph_stats() {
         workers.emplace_back([&, t] {
             try {
                 for (int i = 0; i < 200; ++i) {
-                    ps.decode_graph.record_replay();
-                    ps.l2_hints.hit(true);
+                    ps.decode_graph().record_replay();
+                    ps.l2_hints().hit(true);
                     if ((i & 31) == 0) ps.note(t % 2 == 0 ? "tag_a" : "tag_b", "reason");
-                    (void)ps.decode_graph.format();
+                    (void)ps.decode_graph().format();
                     (void)ps.format_warnings();
                 }
             } catch (...) {
@@ -948,8 +949,8 @@ void test_perf_state_and_graph_stats() {
     }
     for (std::thread& w : workers) w.join();
     if (thread_err) std::rethrow_exception(thread_err);
-    SEPPIA_TEST_EQ(ps.decode_graph.replays.load(), 800);
-    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=800)"));
+    SEPPIA_TEST_EQ(ps.decode_graph().replays.load(), 800);
+    SEPPIA_TEST_EQ(ps.decode_graph().format(), std::string("ON(replays=800)"));
 }
 
 void test_cli_flag_fixes_and_subcommands() {
@@ -1007,26 +1008,26 @@ void test_cli_flag_fixes_and_subcommands() {
         test::ScopedEnv e_q6("SEPPIA_LM_HEAD_Q6", "");
         const Options def = parse_engine_args({"seppia", "model"});
         SEPPIA_TEST_CHECK(!def.lm_head_q6);
-        SEPPIA_TEST_CHECK(!build_plan_request(resolve_options(def, f4090), false).lm_head_q6);
+        SEPPIA_TEST_CHECK(!make_plan_request(resolve_options(def, f4090), false).lm_head_q6);
 
         const Options on = parse_engine_args({"seppia", "model", "--lm-head-q6"});
         SEPPIA_TEST_CHECK(on.lm_head_q6);
         const ResolvedOptions on_res = resolve_options(on, f4090);
         SEPPIA_TEST_CHECK(on_res.weight_policy.head == weights::QuantFormat::q6_k);
-        SEPPIA_TEST_CHECK(build_plan_request(on_res, false).lm_head_q6);
+        SEPPIA_TEST_CHECK(make_plan_request(on_res, false).lm_head_q6);
 
         const Options off = parse_engine_args({"seppia", "model", "--lm-head-q6", "--no-lm-head-q6"});
         SEPPIA_TEST_CHECK(!off.lm_head_q6);
-        SEPPIA_TEST_CHECK(!build_plan_request(resolve_options(off, f4090), false).lm_head_q6);
+        SEPPIA_TEST_CHECK(!make_plan_request(resolve_options(off, f4090), false).lm_head_q6);
 
         const Options override_bf16 =
             parse_engine_args({"seppia", "model", "--lm-head-q6", "--layer-policy", "head:bf16"});
         const ResolvedOptions ov_res = resolve_options(override_bf16, f4090);
         SEPPIA_TEST_CHECK(ov_res.weight_policy.head == weights::QuantFormat::bf16);
-        SEPPIA_TEST_CHECK(!build_plan_request(ov_res, false).lm_head_q6);
+        SEPPIA_TEST_CHECK(!make_plan_request(ov_res, false).lm_head_q6);
         Options policy{};
         policy.weight_overrides.head = weights::QuantFormat::q6_k;
-        SEPPIA_TEST_CHECK(build_plan_request(resolve_options(policy, f4090), false).lm_head_q6);
+        SEPPIA_TEST_CHECK(make_plan_request(resolve_options(policy, f4090), false).lm_head_q6);
     }
     {
         test::ScopedEnv e_kvd("SEPPIA_KV_DISK_DIR", "");
@@ -1902,17 +1903,17 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     constexpr std::size_t k_mib = std::size_t{1} << 20;
     constexpr std::size_t k_gib = std::size_t{1} << 30;
 
-    gpu::ModelFootprint fp{};
+    mem::ModelFootprint fp{};
     fp.static_dense_bytes = 2131 * k_mib;
     fp.embed_bytes = 500 * k_mib;
     fp.lm_head_bytes = 200 * k_mib;
-    fp.drafter.storage = gpu::WorkingSet{336 * k_mib};
+    fp.drafter.storage = mem::WorkingSet{336 * k_mib};
     fp.decode_scratch_bytes = 128 * k_mib;
-    fp.prefill = gpu::WorkingSet{256 * k_mib};
+    fp.prefill = mem::WorkingSet{256 * k_mib};
     fp.bytes_per_slot_state = 64 * k_mib;
     fp.bytes_per_checkpoint = 64 * k_mib;
     fp.has_slot_checkpoints = true;
-    fp.kv_backing = gpu::KvBacking::vmm;
+    fp.kv_backing = mem::KvBacking::vmm;
     fp.supports_nvme_experts = false;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
@@ -1922,7 +1923,7 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
     fp.moe_layers.reserve(40);
     for (int l = 0; l < 40; ++l) {
-        fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 256,
             .top_k = 8,
@@ -1931,7 +1932,7 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
         });
     }
 
-    gpu::DeviceSnapshot dev{};
+    mem::DeviceSnapshot dev{};
     dev.device_id = 0;
     dev.total_vram_bytes = 24 * k_gib;
     dev.cuda_free_bytes = 23 * k_gib;
@@ -1940,7 +1941,7 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     dev.facts.mem_bw_gbps = 1008;
     dev.vmm_granularity_bytes = 2 * k_mib;
 
-    gpu::HostSnapshot host{};
+    mem::HostSnapshot host{};
     host.mem.total_bytes = 64 * k_gib;
     host.mem.available_bytes = 48 * k_gib;
     host.mem.commit_available_bytes = 48 * k_gib;
@@ -1955,14 +1956,14 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     opts.overrides.drafter = draft::Kind::hybrid;
     const ResolvedOptions resolved = resolve_options(opts, dev.facts);
 
-    const std::array<gpu::DeviceSnapshot, 1> devs{dev};
-    const gpu::PlanRequest auto_req = build_plan_request(resolved, true);
-    const gpu::MemoryPlan auto_plan = gpu::plan_memory(devs, host, fp, auto_req);
+    const std::array<mem::DeviceSnapshot, 1> devs{dev};
+    const mem::PlanRequest auto_req = make_plan_request(resolved, true);
+    const mem::MemoryPlan auto_plan = mem::plan(devs, host, fp, auto_req);
     SEPPIA_TEST_CHECK(auto_plan.is_feasible);
     SEPPIA_TEST_CHECK(!auto_plan.has_spilled_experts);
     SEPPIA_TEST_EQ(auto_plan.expert_ram_bytes, std::size_t{0});
-    SEPPIA_TEST_EQ(auto_plan.expert_backing, gpu::ExpertBacking::none);
-    for (const gpu::LayerExpertPlan& lp : auto_plan.expert_layers) {
+    SEPPIA_TEST_EQ(auto_plan.expert_backing, mem::ExpertBacking::none);
+    for (const mem::LayerExpertPlan& lp : auto_plan.expert_layers) {
         SEPPIA_TEST_EQ(lp.primary_vram_slots, 256);
         SEPPIA_TEST_EQ(lp.ram_slots, 0);
     }
@@ -1970,8 +1971,8 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     Options exp_opts = opts;
     exp_opts.max_batch_slots = 64;
     const ResolvedOptions exp_resolved = resolve_options(exp_opts, dev.facts);
-    const gpu::PlanRequest exp_req = build_plan_request(exp_resolved, true);
-    const gpu::MemoryPlan exp_plan = gpu::plan_memory(devs, host, fp, exp_req);
+    const mem::PlanRequest exp_req = make_plan_request(exp_resolved, true);
+    const mem::MemoryPlan exp_plan = mem::plan(devs, host, fp, exp_req);
     SEPPIA_TEST_CHECK(exp_plan.is_feasible);
     SEPPIA_TEST_EQ(exp_plan.pool.max_slots, 64);
     SEPPIA_TEST_CHECK(exp_plan.has_spilled_experts);
@@ -1982,8 +1983,8 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     mcfg.num_layers = 40;
     mcfg.experts = 256;
     mcfg.top_k = 8;
-    const gpu::ResidencySummary exp_res =
-        gpu::summarize_residency(exp_plan, mcfg.num_layers, mcfg.experts);
+    const mem::ResidencySummary exp_res =
+        mem::summarize_residency(exp_plan, mcfg.num_layers, mcfg.experts);
     SEPPIA_TEST_CHECK(exp_res.is_spilled);
     SEPPIA_TEST_CHECK(exp_res.resident_layers < 40);
 
@@ -2167,7 +2168,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
             const auto automatic = plan_model_memory(options, det, hw);
             SEPPIA_TEST_CHECK(automatic.plan.is_feasible && !automatic.has_drafter());
             SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 0u);
-            SEPPIA_TEST_CHECK(!build_runtime_config(automatic, false).drafter_path);
+            SEPPIA_TEST_CHECK(!plan_runtime_config(automatic, false).drafter_path);
             for (const auto kind : {draft::Kind::mtp, draft::Kind::hybrid}) {
                 auto requested = options;
                 requested.drafter.weights_path = mtp;
@@ -2200,7 +2201,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         write_nemochonk_mtp_gguf(replacement);
         SEPPIA_TEST_EQ(discover_drafter_path(resolve_options(options, f4090, det.config), det,
                                             true, false).value(), replacement);
-        const auto cfg = build_runtime_config(selected, false);
+        const auto cfg = plan_runtime_config(selected, false);
         SEPPIA_TEST_EQ(cfg.drafter_path.value(), mtp);
         SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, draft::Kind::hybrid);
         SEPPIA_TEST_EQ(validate_runtime_drafter(selected, true, true).kind, draft::Kind::hybrid);
@@ -2215,8 +2216,8 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         SEPPIA_TEST_CHECK(validation.plan.is_feasible && !validation.has_drafter());
         SEPPIA_TEST_CHECK(!validation.plan.spec_plan);
         SEPPIA_TEST_CHECK(!validation.resolved.options.drafter.weights_path);
-        SEPPIA_TEST_CHECK(!build_runtime_config(validation, false).enable_spec);
-        SEPPIA_TEST_CHECK(build_runtime_config(validation, false, true).enable_spec);
+        SEPPIA_TEST_CHECK(!plan_runtime_config(validation, false).enable_spec);
+        SEPPIA_TEST_CHECK(plan_runtime_config(validation, false, true).enable_spec);
         SEPPIA_TEST_THROWS((void)plan_model_memory(options, det, {}),
                            std::invalid_argument);
     }
@@ -2259,7 +2260,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         opt_auto.model_path = model_gguf;
         const ResolvedOptions res_auto = resolve_options(opt_auto, f4090, det.config);
         const models::FootprintProbeInput pin =
-            build_footprint_probe_input(res_auto, det, true);
+            make_footprint_probe_input(res_auto, det, true);
         SEPPIA_TEST_CHECK(pin.drafter_path.has_value());
         SEPPIA_TEST_CHECK(pin.weight_policy == res_auto.weight_policy);
         SEPPIA_TEST_EQ(pin.dense_repack, opt_auto.overrides.dense_repack);
@@ -2276,7 +2277,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         opt_none.overrides.drafter = draft::Kind::none;
         const ResolvedOptions res_none = resolve_options(opt_none, f4090, det.config);
         const models::FootprintProbeInput pin_none =
-            build_footprint_probe_input(res_none, det, true);
+            make_footprint_probe_input(res_none, det, true);
         SEPPIA_TEST_CHECK(!pin_none.drafter_path.has_value());
         const DrafterResolution dres_none =
             resolve_drafter(res_none, det, res_none.options.drafter, false, false, true);
@@ -2535,7 +2536,7 @@ void test_dense_native_policy_resolution() {
 
         const ResolvedOptions r_native = resolve_options(opt_native, facts);
         SEPPIA_TEST_CHECK(r_native.profile.precision.dense == weights::QuantFormat::bf16);
-        SEPPIA_TEST_CHECK(build_plan_request(r_native, false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(r_native, false).dense_repack ==
                           gpu::DenseRepackMode::native);
 
         const weights::Policy wp = weights::resolve(r_native.profile.precision.dense, false, {},
@@ -2549,12 +2550,12 @@ void test_dense_native_policy_resolution() {
 
         const ResolvedOptions r_override_back = resolve_options(opt_int8_then_native, facts);
         SEPPIA_TEST_CHECK(r_override_back.profile.precision.dense == weights::QuantFormat::bf16);
-        SEPPIA_TEST_CHECK(build_plan_request(r_override_back, false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(r_override_back, false).dense_repack ==
                           gpu::DenseRepackMode::native);
 
         const ResolvedOptions r_override_int8 = resolve_options(opt_native_then_int8, facts);
         SEPPIA_TEST_CHECK(r_override_int8.profile.precision.dense == weights::QuantFormat::int8);
-        SEPPIA_TEST_CHECK(build_plan_request(r_override_int8, false).dense_repack ==
+        SEPPIA_TEST_CHECK(make_plan_request(r_override_int8, false).dense_repack ==
                           gpu::DenseRepackMode::native);
     }
 
@@ -2758,7 +2759,7 @@ void test_planned_drafter_runtime_contract() {
                     const auto selected = plan_model_memory(opts, detected, hw);
                     SEPPIA_TEST_CHECK(selected.plan.is_feasible && selected.has_dflash2_path);
                     SEPPIA_TEST_CHECK(!selected.drafter_measurement_deferred);
-                    const auto cfg = build_runtime_config(selected, false);
+                    const auto cfg = plan_runtime_config(selected, false);
                     const auto& spec = cfg.memory_plan.spec_plan.value();
                     const auto& settings = selected.resolved.options.drafter;
                     const auto expected = opts.drafter.has_dflash2_suffix ? draft::Kind::hybrid
@@ -2994,7 +2995,7 @@ void test_drafter_candidate_boundaries() {
         test::ScopedEnv changed("SEPPIA_DFLASH2_VOCAB", "4096");
         const auto selected = plan(frozen);
         SEPPIA_TEST_EQ(selected.plan.drafter_placement.value().source_id, uint64_t{127 * 32});
-        const auto probe = build_footprint_probe_input(selected.resolved, detected, true);
+        const auto probe = make_footprint_probe_input(selected.resolved, detected, true);
         SEPPIA_TEST_EQ(probe.drafter_vocab_override, 127);
     }
     {
@@ -3043,7 +3044,7 @@ void test_drafter_candidate_boundaries() {
     const auto deferred = plan_model_memory(opts, detected, no_provider);
     SEPPIA_TEST_CHECK(deferred.drafter_measurement_deferred);
     SEPPIA_TEST_CHECK(!deferred.plan.drafter_placement);
-    SEPPIA_TEST_THROWS((void)build_runtime_config(deferred, false), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)plan_runtime_config(deferred, false), std::runtime_error);
     PlanHardware unavailable = hw;
     unavailable.measure_drafter = [](const spec::dflash2::PlacementInput&) {
         return std::vector<draft::Placement>{};
@@ -3097,15 +3098,15 @@ void test_drafter_candidate_boundaries() {
 void test_runtime_vram_floor() {
     for (std::size_t budget : {0u, 1024u}) {
         for (const auto& reserve : std::array<std::optional<std::size_t>, 3>{std::nullopt, 0, 256}) {
-            MemoryPlanResult selected{};
+            PlannedMemory selected{};
             selected.resolved.options.vram_budget_bytes = budget;
             selected.resolved.options.vram_reserve_bytes = reserve;
             if (budget || reserve) {
-                SEPPIA_TEST_THROWS((void)build_runtime_config(selected, false), std::invalid_argument);
+                SEPPIA_TEST_THROWS((void)plan_runtime_config(selected, false), std::invalid_argument);
             }
             for (std::size_t floor : {0u, 1u, 256u, 2048u}) {
                 selected.plan.cards = {{.vram_floor_bytes = floor}};
-                const auto cfg = build_runtime_config(selected, false);
+                const auto cfg = plan_runtime_config(selected, false);
                 SEPPIA_TEST_EQ(cfg.vram_floor_bytes, floor);
                 SEPPIA_TEST_EQ(cfg.required_vram_floor().has_value(), budget > 0 || reserve.has_value());
                 if (budget || reserve) SEPPIA_TEST_EQ(cfg.required_vram_floor().value(), floor);
@@ -3122,9 +3123,9 @@ void test_build_runtime_config_ple_io_propagation() {
 
     for (PleIoPreference resolved_io :
          {PleIoPreference::ram, PleIoPreference::mmap, PleIoPreference::direct}) {
-        gpu::MemoryPlan plan{};
+        mem::MemoryPlan plan{};
         plan.resolved_ple_io = resolved_io;
-        const models::RuntimeConfig cfg = build_runtime_config(
+        const models::RuntimeConfig cfg = plan_runtime_config(
             {.plan = plan, .resolved = res, .facts = f4090, .vmm_supported = true}, true);
         SEPPIA_TEST_EQ(cfg.ple_io, resolved_io);
     }
@@ -3134,9 +3135,9 @@ void test_build_runtime_config_ple_io_propagation() {
         Options o{};
         o.ple_io = opt_io;
         const ResolvedOptions r = resolve_options(o, f4090);
-        gpu::MemoryPlan plan{};
+        mem::MemoryPlan plan{};
         plan.resolved_ple_io = PleIoPreference::auto_pick;
-        const models::RuntimeConfig cfg = build_runtime_config(
+        const models::RuntimeConfig cfg = plan_runtime_config(
             {.plan = plan, .resolved = r, .facts = f4090, .vmm_supported = true}, true);
         SEPPIA_TEST_EQ(cfg.ple_io, opt_io);
     }
@@ -3174,7 +3175,7 @@ void test_kv_resident_cli_and_options() {
     {
         Options o = parse_engine_args({"seppia", "--kv-resident", "32768"});
         const ResolvedOptions r = resolve_options(o, make_4090_facts());
-        const gpu::PlanRequest req = build_plan_request(r, false);
+        const mem::PlanRequest req = make_plan_request(r, false);
         SEPPIA_TEST_CHECK(req.kv_resident_mode == gpu::KvResidentMode::fixed);
         SEPPIA_TEST_EQ(req.kv_resident_tokens, 32768);
     }

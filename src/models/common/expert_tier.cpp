@@ -132,7 +132,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
     non_p2p_noted_ = false;
     nvme_stage_in_flight_ = false;
 
-    cuda::DeviceGuard primary_guard(primary_device_id_);
+    cuda::DeviceScope primary_guard(primary_device_id_);
     copy_stream_ = cuda::OwnedStream::create();
     compute_done_ev_ = cuda::Event::create();
     copy_done_ev_ = cuda::Event::create();
@@ -207,7 +207,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
 
             if (desc.peer_vram_slots > 0 && desc.peer_device_id >= 0 && pd.stride_bytes > 0) {
                 if (pr.supports_p2p) {
-                    cuda::DeviceGuard primary_p2p(primary_device_id_);
+                    cuda::DeviceScope primary_p2p(primary_device_id_);
                     const cudaError_t p2p_err =
                         cudaDeviceEnablePeerAccess(desc.peer_device_id, 0);
                     if (p2p_err == cudaErrorPeerAccessAlreadyEnabled) {
@@ -218,7 +218,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
                         supports_in_graph_fill_ = false;
                     }
                 }
-                cuda::DeviceGuard peer_guard(desc.peer_device_id);
+                cuda::DeviceScope peer_guard(desc.peer_device_id);
                 const std::size_t peer_bytes =
                     static_cast<std::size_t>(desc.peer_vram_slots) * pd.stride_bytes;
                 pr.peer_buf = cuda::DeviceBuffer(peer_bytes);
@@ -234,13 +234,13 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
                 const auto charge = checked::align_up(payload, host_page);
                 ram_used_bytes = checked::add(ram_used_bytes, charge);
                 if (ram_used_bytes > ram_budget_bytes) {
-                    throw admission::Exhausted({admission::ResourceKind::pin},
+                    throw mem::Exhausted({mem::ResourceKind::pin},
                                                "ExpertTier: pin budget exceeded",
                                                ram_used_bytes - ram_budget_bytes, charge);
                 }
                 auto pinned = cuda::try_pin(payload);
                 if (!pinned) {
-                    throw admission::Exhausted({admission::ResourceKind::pin},
+                    throw mem::Exhausted({mem::ResourceKind::pin},
                                                "ExpertTier: pin failed", {}, charge);
                 }
                 pr.ram_pinned = std::move(*pinned);
@@ -294,7 +294,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
     if (nvme_stage_bytes > 0) {
         auto pinned = cuda::try_pin(nvme_stage_bytes);
         if (!pinned) {
-            throw admission::Exhausted({admission::ResourceKind::pin},
+            throw mem::Exhausted({mem::ResourceKind::pin},
                                        "ExpertTier: NVMe stage pin failed", {}, nvme_stage_bytes);
         }
         nvme_stage_pinned_ = std::move(*pinned);
@@ -409,12 +409,12 @@ void ExpertTier::fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_in
     PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(plane_index)];
     const std::byte* staged = stage_nvme_expert(pr, expert_id);
 
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     compute_done_ev_.record(compute_stream);
     compute_done_ev_.wait(copy_stream_.get());
     std::byte* dst = pr.gpu_dst_base() + static_cast<std::size_t>(phys_slot) * pr.stride_bytes;
-    const cuda::DmaCopy copy{dst, staged, pr.stride_bytes};
-    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1), copy_stream_.get());
+    const dma::Copy copy{dst, staged, pr.stride_bytes};
+    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1), copy_stream_.get());
     copy_done_ev_.record(copy_stream_.get());
     nvme_stage_in_flight_ = true;
     copy_done_ev_.wait(compute_stream);
@@ -493,7 +493,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
     LayerRuntime& lr = layers_[layer_index];
     const int total_slots = lr.fetch_scratch_slots + lr.max_lru_slots;
 
-    std::vector<cuda::DmaCopy> direct_copies;
+    std::vector<dma::Copy> direct_copies;
     std::vector<NvmeSeg> nvme_segs;
     direct_copies.reserve(items.size() * static_cast<std::size_t>(lr.plane_count));
     nvme_segs.reserve(items.size() * static_cast<std::size_t>(lr.plane_count) * 2u);
@@ -511,13 +511,13 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
                 pr.gpu_dst_base() + static_cast<std::size_t>(item.phys_slot) * pr.stride_bytes;
             if (ram_slot >= 0 && pr.ram_pinned &&
                 static_cast<std::size_t>(ram_slot + 1) * pr.stride_bytes <= pr.ram_pinned.bytes()) {
-                direct_copies.push_back(cuda::DmaCopy{
+                direct_copies.push_back(dma::Copy{
                     dst, pr.ram_pinned.data() + static_cast<std::size_t>(ram_slot) * pr.stride_bytes,
                     pr.stride_bytes});
                 continue;
             }
             if (pr.external_host_src != nullptr) {
-                direct_copies.push_back(cuda::DmaCopy{
+                direct_copies.push_back(dma::Copy{
                     dst,
                     pr.external_host_src +
                         static_cast<std::size_t>(item.expert_id) * pr.stride_bytes,
@@ -547,7 +547,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
     }
 
     if (nvme_segs.empty() && direct_copies.empty()) return;
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     bool compute_waited = false;
     auto wait_compute_once = [&] {
         if (compute_waited) return;
@@ -560,7 +560,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
         const std::size_t slab_cap =
             nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
         bool sent_direct = direct_copies.empty();
-        std::vector<cuda::DmaCopy> chunk_copies;
+        std::vector<dma::Copy> chunk_copies;
         coalesce_and_read_segments(
             nvme_segs, slab_cap,
             [&](std::size_t need, std::size_t req_align) -> std::byte* {
@@ -579,7 +579,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
                     sent_direct = true;
                 }
                 for (const NvmeSeg& s : chunk_segs) {
-                    chunk_copies.push_back(cuda::DmaCopy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
+                    chunk_copies.push_back(dma::Copy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
                 }
                 wait_compute_once();
                 dma_batch_.copy_async(chunk_copies, copy_stream_.get());
@@ -690,7 +690,7 @@ void ExpertTier::fetch_peer_expert_to_slot(std::size_t layer_index, int plane_in
     SEPPIA_CHECK(phys_slot >= 0 && phys_slot < lr.fetch_scratch_slots + lr.max_lru_slots,
                  "ExpertTier::fetch_peer: phys_slot out of range");
 
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     compute_done_ev_.record(compute_stream);
     compute_done_ev_.wait(copy_stream_.get());
     std::byte* dst = pr.gpu_dst_base() + static_cast<std::size_t>(phys_slot) * pr.stride_bytes;
@@ -710,7 +710,7 @@ bool ExpertTier::start_async_swap(const ExpertSwapJob& job, Stream compute_strea
     if (job.plane < 0 || job.plane >= lr.plane_count) return false;
     if (job.promote_expert < 0 || job.promote_expert >= lr.experts) return false;
     if (job.dst_slot < 0 || job.dst_slot >= lr.fetch_scratch_slots + lr.live_lru_slots) return false;
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     if (!schedule_.try_start_swap()) return false;
     try {
         compute_done_ev_.record(compute_stream);
@@ -730,7 +730,7 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
     const ExpertSwapJob job = *active_swap_;
     LayerRuntime& lr = layers_[static_cast<std::size_t>(job.layer)];
     PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(job.plane)];
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
 
     try {
         if (st == SwapState::usage_in_flight) {
@@ -752,24 +752,24 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
                          "ExpertTier::step_async_swap: no backing source for promote_expert");
             switch (src_kind) {
                 case PlaneSourceKind::external_host: {
-                    const cuda::DmaCopy copy{swap_stage_dev_.data(),
+                    const dma::Copy copy{swap_stage_dev_.data(),
                                              pr.external_host_src + expert_off, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
                                           copy_stream_.get());
                     break;
                 }
                 case PlaneSourceKind::nvme_file: {
                     const std::byte* staged = stage_nvme_expert(pr, job.promote_expert);
-                    const cuda::DmaCopy copy{swap_stage_dev_.data(), staged, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                    const dma::Copy copy{swap_stage_dev_.data(), staged, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
                                           copy_stream_.get());
                     nvme_stage_in_flight_ = true;
                     break;
                 }
                 case PlaneSourceKind::ram_pinned: {
-                    const cuda::DmaCopy copy{swap_stage_dev_.data(),
+                    const dma::Copy copy{swap_stage_dev_.data(),
                                              pr.ram_pinned.data() + expert_off, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&copy, 1),
+                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
                                           copy_stream_.get());
                     break;
                 }
@@ -801,8 +801,8 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             compute_done_ev_.wait(copy_stream_.get());
             std::byte* dst =
                 pr.gpu_dst_base() + static_cast<std::size_t>(job.dst_slot) * pr.stride_bytes;
-            const cuda::DmaCopy commit_copy{dst, swap_stage_dev_.data(), pr.stride_bytes};
-            dma_batch_.copy_async(std::span<const cuda::DmaCopy>(&commit_copy, 1),
+            const dma::Copy commit_copy{dst, swap_stage_dev_.data(), pr.stride_bytes};
+            dma_batch_.copy_async(std::span<const dma::Copy>(&commit_copy, 1),
                                   copy_stream_.get());
             copy_done_ev_.record(copy_stream_.get());
             copy_done_ev_.wait(compute_stream);
@@ -852,7 +852,7 @@ LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream
         }
     } scope{&schedule_};
 
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
     nvme_stage_in_flight_ = false;
@@ -918,7 +918,7 @@ LentVmmBatch ExpertTier::release_vmm_chunks(std::size_t max_detach_bytes, Stream
 
 bool ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream) {
     if (batch.entries.empty()) return false;
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
     nvme_stage_in_flight_ = false;
@@ -961,7 +961,7 @@ bool ExpertTier::reclaim_vmm_chunks(LentVmmBatch&& batch, Stream compute_stream)
 }
 
 bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
-    cuda::DeviceGuard guard(primary_device_id_);
+    cuda::DeviceScope guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
     if (copy_stream_) cuda::sync_setup(copy_stream_.get());
     nvme_stage_in_flight_ = false;
@@ -1007,7 +1007,7 @@ bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
 }
 
 void ExpertTier::drain_streams_noexcept(Stream compute_stream) noexcept {
-    cuda::NothrowDeviceGuard guard(primary_device_id_);
+    cuda::NothrowDeviceScope guard(primary_device_id_);
     if (compute_stream != nullptr) cuda::drain_teardown(compute_stream);
     if (copy_stream_) cuda::drain_teardown(copy_stream_.get());
     nvme_stage_in_flight_ = false;
@@ -1017,12 +1017,12 @@ void ExpertTier::release() noexcept {
     drain_streams_noexcept(nullptr);
     active_swap_.reset();
     schedule_.unwind_swap();
-    cuda::NothrowDeviceGuard primary_guard(primary_device_id_);
+    cuda::NothrowDeviceScope primary_guard(primary_device_id_);
     for (LayerRuntime& lr : layers_) {
         for (int p = 0; p < lr.plane_count; ++p) {
             PlaneRuntime& pr = lr.planes[static_cast<std::size_t>(p)];
             if (pr.peer_buf && pr.peer_device_id >= 0) {
-                cuda::NothrowDeviceGuard peer_guard(pr.peer_device_id);
+                cuda::NothrowDeviceScope peer_guard(pr.peer_device_id);
                 pr.peer_buf.reset();
             }
             pr.fallback_buf.reset();

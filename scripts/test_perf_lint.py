@@ -1996,7 +1996,7 @@ def test_c2b_capacity_os_mem_rules() -> None:
 
         write_case(
             root,
-            "tests/cpu/gpu/bad_slack.cpp",
+            "tests/cpu/mem/bad_slack.cpp",
             "void f(std::size_t used, std::size_t raw_free) { SEPPIA_TEST_CHECK(used <= raw_free + (std::size_t{64} << 30)); }\n",
         )
         findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)

@@ -1,6 +1,6 @@
 #include "core/math.h"
 #include "engine/loop.h"
-#include "engine/plan.h"
+#include "engine/schedule.h"
 #include "pool_case.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/footprint.h"
@@ -9,9 +9,9 @@
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/model_config.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
@@ -35,10 +35,31 @@
 namespace {
 
 using namespace seppia;
+
+struct VecStream final : engine::TokenStream {
+    std::vector<int32_t>* out = nullptr;
+    std::atomic<uint8_t>* cancel_flag = nullptr;
+    bool cancel_on_first = false;
+    VecStream() = default;
+    explicit VecStream(std::vector<int32_t>* o, std::atomic<uint8_t>* cf = nullptr,
+                       bool cof = false)
+        : out(o), cancel_flag(cf), cancel_on_first(cof) {}
+    bool on_tokens(std::span<const int32_t> toks) override {
+        if (out) out->insert(out->end(), toks.begin(), toks.end());
+        if (cancel_on_first && cancel_flag) {
+            cancel_flag->store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                               std::memory_order_release);
+            return false;
+        }
+        return true;
+    }
+};
+
+VecStream g_null_stream{};
 using test_fixtures::k_gib;
 using test_fixtures::k_mib;
 
-gpu::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
+mem::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
     const int cc_major = total_gib >= 32 ? 12 : 8;
     const int cc_minor = total_gib >= 32 ? 0 : (total_gib == 24 ? 6 : 9);
     const int sms = total_gib >= 96 ? 188 : (total_gib >= 32 ? 170 : 82);
@@ -47,14 +68,14 @@ gpu::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
     return card;
 }
 
-gpu::HostSnapshot make_host(std::size_t total_gib = 128, std::size_t avail_gib = 96) {
+mem::HostSnapshot make_host(std::size_t total_gib = 128, std::size_t avail_gib = 96) {
     return test_fixtures::make_host(total_gib, avail_gib);
 }
 
 struct FamilyFixture {
     const char* name = "";
     ModelConfig cfg{};
-    gpu::ModelFootprint fp{};
+    mem::ModelFootprint fp{};
     std::size_t spec_verify_row_bytes = 0;
     std::size_t neural_slot_bytes = 0;
     int max_neural_spec_slots = 4;
@@ -92,9 +113,9 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
                                        std::optional<bool> embed_host,
                                        int& checked_count, int& failure_count) {
     const std::size_t free_mib = vram_gib * 1024 - 512;
-    const gpu::DeviceSnapshot dev = make_dev(vram_gib, free_mib);
-    const gpu::HostSnapshot host = make_host();
-    gpu::PlanRequest req{};
+    const mem::DeviceSnapshot dev = make_dev(vram_gib, free_mib);
+    const mem::HostSnapshot host = make_host();
+    mem::PlanRequest req{};
     req.ctx = ctx_limit;
     req.max_batch_slots = max_batch;
     req.kv_format = fmt;
@@ -103,16 +124,16 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     req.has_drafter = true;
     req.is_embed_host = embed_host;
 
-    const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+    const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host, fx.fp, req);
     if (!mp.is_feasible) return;
 
-    const gpu::KvFormatFootprint& kvf = fx.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
+    const mem::KvFormatFootprint& kvf = fx.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
     if (kvf.bytes_per_page() == 0 || kvf.page_tokens <= 0) return;
 
     const std::size_t vram_floor = mp.cards[0].vram_floor_bytes;
     const std::size_t free_after_weights =
-        vram::sat_add(mp.cards[0].estimated_free_vram_bytes, mp.cards[0].kv_initial_mapped_bytes);
-    const std::size_t avail_vram = vram::sat_sub(free_after_weights, vram_floor);
+        mem::sat_add(mp.cards[0].estimated_free_vram_bytes, mp.cards[0].kv_initial_mapped_bytes);
+    const std::size_t avail_vram = mem::sat_sub(free_after_weights, vram_floor);
 
     models::BatchSpec bspec{};
     bspec.max_slots = std::max(max_batch, 8);
@@ -152,13 +173,13 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     const std::size_t target_kv_bytes =
         static_cast<std::size_t>(pres.reserved_kv_pages) * kvf.bytes_per_page();
     const std::size_t pool_overhead_bytes =
-        vram::sat_add(
-            vram::sat_add(
+        mem::sat_add(
+            mem::sat_add(
                 pres.max_slots > 1
                     ? static_cast<std::size_t>(pres.max_slots - 1) * bspec.slot_state_bytes
                     : std::size_t{0},
                 static_cast<std::size_t>(pres.checkpoint_slots) * bspec.checkpoint_bytes),
-            vram::sat_add(
+            mem::sat_add(
                 static_cast<std::size_t>(pres.max_spec_verify_rows) *
                     bspec.spec_verify_row_bytes,
                 pres.neural_slots > 1
@@ -168,12 +189,12 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
 
     const std::size_t kv_unbacked_growth_reserve =
         (kv_grow && target_kv_bytes > kv_initial_bytes)
-            ? vram::sat_sub(target_kv_bytes - kv_initial_bytes,
+            ? mem::sat_sub(target_kv_bytes - kv_initial_bytes,
                             mp.kv_elastic_reclaimable_bytes)
             : 0;
 
     const std::size_t total_committed_plus_reserve =
-        vram::sat_add(vram::sat_add(kv_initial_bytes, pool_overhead_bytes),
+        mem::sat_add(mem::sat_add(kv_initial_bytes, pool_overhead_bytes),
                       kv_unbacked_growth_reserve);
     if (total_committed_plus_reserve > avail_vram) {
         if (failure_count < 12) {
@@ -263,8 +284,8 @@ class StrictVmmMockRuntime final : public models::Model {
     void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return has_vision_; }
-    image::GridSpec vision_grid() const noexcept override {
-        return has_vision_ ? image::GridSpec{.tile_px = 32} : image::GridSpec{};
+    vision::GridSpec vision_grid() const noexcept override {
+        return has_vision_ ? vision::GridSpec{.tile_px = 32} : vision::GridSpec{};
     }
     void enable_vision() noexcept { has_vision_ = true; }
     bool has_drafter() const noexcept override { return has_drafter_; }
@@ -555,7 +576,7 @@ void test_l1_flush_sync_and_moe_restore_invariants() {
 
     std::vector<int32_t> big_prompt(2048);
     for (int i = 0; i < 2048; ++i) big_prompt[static_cast<std::size_t>(i)] = 10 + (i % 900);
-    const GenerateStats g1 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, {});
+    const GenerateStats g1 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(g1.generated_tokens, 4);
     SEPPIA_TEST_CHECK(rt.mapped_pages() > 32);
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
@@ -567,13 +588,13 @@ void test_l1_flush_sync_and_moe_restore_invariants() {
     SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
     loop.kv_pool().verify_invariants();
 
-    const GenerateStats g2 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, {});
+    const GenerateStats g2 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(g2.generated_tokens, 4);
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
 
     std::vector<int32_t> short_prompt(64, 777);
-    const GenerateStats g3 = loop.generate(Prompt{short_prompt, {}}, 2, Sampling{}, {}, {});
+    const GenerateStats g3 = loop.generate(Prompt{short_prompt, {}}, 2, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(g3.generated_tokens, 2);
     SEPPIA_TEST_EQ(rt.mapped_pages(), 32);
     SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
@@ -591,11 +612,8 @@ void test_restoration_once_per_admission() {
     std::vector<int32_t> prompt(64, 27);
     for (int turn = 0; turn < 3; ++turn) {
         std::vector<int32_t> generated;
-        const auto stats = loop.generate(
-            Prompt{prompt, {}}, 4, Sampling{}, {}, [&](std::span<const int32_t> tokens) {
-                generated.insert(generated.end(), tokens.begin(), tokens.end());
-                return true;
-            });
+        VecStream stream{&generated};
+        const auto stats = loop.generate(Prompt{prompt, {}}, 4, Sampling{}, {}, stream);
         SEPPIA_TEST_EQ(stats.generated_tokens, 4);
         if (turn) SEPPIA_TEST_EQ(stats.reuse, ReuseMode::extend);
         SEPPIA_TEST_EQ(rt.restore_calls(), std::min(2, turn + 1));
@@ -614,7 +632,7 @@ void test_moe_slot_conservation_policy_math() {
     {
         std::vector<std::vector<std::size_t>> chunk_storage;
         std::vector<models::MoePlaneSpec> planes;
-        std::vector<gpu::CacheLayer> layers;
+        std::vector<mem::CacheLayer> layers;
         std::vector<int> live(40, 256);
         chunk_storage.reserve(80);
         planes.reserve(80);
@@ -650,8 +668,8 @@ void test_moe_slot_conservation_policy_math() {
         grow_in.max_pages = 1;
         grow_in.layers = layers;
         grow_in.live = live;
-        grow_in.budget = gpu::Snapshot{{gpu::Limit{
-            .resource = {gpu::ResourceKind::device, 0},
+        grow_in.budget = mem::Snapshot{{mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
             .account = {.free_bytes = 0,
                         .floor_bytes = 0,
                         .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
@@ -666,14 +684,14 @@ void test_moe_slot_conservation_policy_math() {
         for (auto& mp : planes) {
             const std::size_t next_b =
                 models::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
-            released += vram::sat_sub(mp.mapped_bytes, next_b);
+            released += mem::sat_sub(mp.mapped_bytes, next_b);
             mp.mapped_bytes = next_b;
         }
         SEPPIA_TEST_CHECK(released >= deficit);
 
         const auto restored = models::fit_cache_prefix(
-            gpu::Snapshot{{gpu::Limit{
-                .resource = {gpu::ResourceKind::device, 0},
+            mem::Snapshot{{mem::Limit{
+                .resource = {mem::ResourceKind::device, 0},
                 .account = {.free_bytes = released, .floor_bytes = 0},
             }}},
             0, layers, planes);
@@ -683,7 +701,7 @@ void test_moe_slot_conservation_policy_math() {
     {
         std::vector<std::vector<std::size_t>> chunk_storage;
         std::vector<models::MoePlaneSpec> planes;
-        std::vector<gpu::CacheLayer> layers;
+        std::vector<mem::CacheLayer> layers;
         std::vector<int> live;
         chunk_storage.reserve(56);
         planes.reserve(56);
@@ -721,8 +739,8 @@ void test_moe_slot_conservation_policy_math() {
         grow_in.max_pages = 1;
         grow_in.layers = layers;
         grow_in.live = live;
-        grow_in.budget = gpu::Snapshot{{gpu::Limit{
-            .resource = {gpu::ResourceKind::device, 0},
+        grow_in.budget = mem::Snapshot{{mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
             .account = {.free_bytes = 0,
                         .floor_bytes = 0,
                         .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
@@ -734,13 +752,13 @@ void test_moe_slot_conservation_policy_math() {
         for (auto& mp : planes) {
             const std::size_t next_b =
                 models::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
-            released += vram::sat_sub(mp.mapped_bytes, next_b);
+            released += mem::sat_sub(mp.mapped_bytes, next_b);
             mp.mapped_bytes = next_b;
         }
         SEPPIA_TEST_CHECK(released >= 2000 * k_mib);
         const auto restored = models::fit_cache_prefix(
-            gpu::Snapshot{{gpu::Limit{
-                .resource = {gpu::ResourceKind::device, 0},
+            mem::Snapshot{{mem::Limit{
+                .resource = {mem::ResourceKind::device, 0},
                 .account = {.free_bytes = released, .floor_bytes = 0},
             }}},
             0, layers, planes);
@@ -824,29 +842,39 @@ void test_strict_vmm_mock_500step_fuzz() {
     StrictVmmMockRuntime rt(/*max_slots=*/4, /*reserved_pages=*/512, /*init_pages=*/32,
                             /*max_moe_slots=*/256);
     InMemTierStore store(std::size_t{64} << 20);
-    engine::LoopHostOps ops{};
-    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                         std::optional<models::SlotRef>, uint64_t protected_id,
-                         uint64_t& out_id) -> bool {
-        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-        std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5A});
-        auto id = store.park_bytes(entry, blob, protected_id);
-        if (!id.has_value()) return false;
-        out_id = *id;
-        return true;
+    struct FuzzDevice final : engine::LoopDevice {
+        StrictVmmMockRuntime* rt = nullptr;
+        InMemTierStore* store = nullptr;
+        bool transfer_pages(engine::PageTransfer& req) override {
+            if (req.probe_only) {
+                return req.kind == engine::PageTransfer::Kind::park ||
+                       req.kind == engine::PageTransfer::Kind::restore;
+            }
+            if (req.kind == engine::PageTransfer::Kind::park) {
+                (void)rt->pack_pages(req.page_ids, std::nullopt, nullptr, 0, 0, nullptr);
+                std::vector<std::byte> blob(req.page_ids.size() * 64u, std::byte{0x5A});
+                auto id = store->park_bytes(*req.entry, blob, req.id);
+                if (!id.has_value()) return false;
+                req.id = *id;
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::restore) {
+                std::vector<std::byte> buf(req.page_ids.size() * 64u);
+                if (!store->restore_bytes(req.id, buf)) return false;
+                rt->unpack_pages(req.page_ids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
+                return true;
+            }
+            return false;
+        }
     };
-    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>, CancelToken) -> bool {
-        std::vector<std::byte> buf(pids.size() * 64u);
-        if (!store.restore_bytes(store_id, buf)) return false;
-        rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
-        return true;
-    };
+    auto dev = std::make_unique<FuzzDevice>();
+    dev->rt = &rt;
+    dev->store = &store;
 
     engine::LoopConfig lcfg{};
     lcfg.prefill_chunk_tokens = 256;
     lcfg.idle_vmm_reclaim_ms = 0;
-    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
 
     std::mt19937 rng(0x43654355u);
     for (int step = 0; step < 500; ++step) {
@@ -858,39 +886,34 @@ void test_strict_vmm_mock_500step_fuzz() {
             std::vector<int32_t> big(2048);
             for (int i = 0; i < 2048; ++i) big[static_cast<std::size_t>(i)] = (step * 7 + i) % 900;
             try {
-                (void)loop.generate(Prompt{big, {}}, 2, Sampling{}, {}, {});
+                (void)loop.generate(Prompt{big, {}}, 2, Sampling{}, {}, g_null_stream);
             } catch (const std::runtime_error&) {
             }
             rt.set_oom_above_pages(0);
         } else if (action == 2) {
             std::atomic<uint8_t> cancel_flag{0};
             std::vector<int32_t> med(1024, (step % 200) + 1);
-            (void)loop.generate(
-                Prompt{med, {}}, 8, Sampling{}, {},
-                [&](std::span<const int32_t>) {
-                    cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
-                                      std::memory_order_release);
-                    return false;
-                },
-                CancelToken{&cancel_flag});
+            VecStream cancel_stream{nullptr, &cancel_flag, true};
+            (void)loop.generate(Prompt{med, {}}, 8, Sampling{}, {}, cancel_stream,
+                                CancelToken{&cancel_flag});
         } else if (action == 3) {
             std::vector<std::thread> batch;
             for (int c = 0; c < 3; ++c) {
                 batch.emplace_back([&, c, step] {
                     std::vector<int32_t> p(static_cast<std::size_t>(128 + c * 256),
                                            (step + c * 17) % 800 + 1);
-                    (void)loop.generate(Prompt{p, {}}, 3, Sampling{}, {}, {});
+                    (void)loop.generate(Prompt{p, {}}, 3, Sampling{}, {}, g_null_stream);
                 });
             }
             for (auto& th : batch) th.join();
         } else if (action <= 6) {
             std::vector<int32_t> small(64 + static_cast<std::size_t>(rng() % 128),
                                        static_cast<int32_t>(rng() % 700) + 1);
-            (void)loop.generate(Prompt{small, {}}, 2, Sampling{}, {}, {});
+            (void)loop.generate(Prompt{small, {}}, 2, Sampling{}, {}, g_null_stream);
         } else {
             std::vector<int32_t> big(1024 + static_cast<std::size_t>(rng() % 1024),
                                      static_cast<int32_t>(rng() % 700) + 1);
-            (void)loop.generate(Prompt{big, {}}, 2, Sampling{}, {}, {});
+            (void)loop.generate(Prompt{big, {}}, 2, Sampling{}, {}, g_null_stream);
         }
 
         SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
@@ -903,7 +926,7 @@ void test_strict_vmm_mock_500step_fuzz() {
     }
 
     std::vector<int32_t> tail(64, 999);
-    (void)loop.generate(Prompt{tail, {}}, 2, Sampling{}, {}, {});
+    (void)loop.generate(Prompt{tail, {}}, 2, Sampling{}, {}, g_null_stream);
     loop.clear_caches(tier::TierMask::l1_vram);
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
     SEPPIA_TEST_EQ(rt.mapped_pages(), 32);
@@ -945,7 +968,7 @@ void test_vmm_concurrent_stats_tsan() {
             for (int iter = 0; iter < 15; ++iter) {
                 std::vector<int32_t> p(static_cast<std::size_t>((iter % 2 == 0) ? 1024 : 64),
                                        w * 100 + iter + 1);
-                (void)loop.generate(Prompt{p, {}}, 2, Sampling{}, {}, {});
+                (void)loop.generate(Prompt{p, {}}, 2, Sampling{}, {}, g_null_stream);
                 if (w == 0 && iter % 5 == 0) loop.clear_caches(tier::TierMask::l1_vram);
             }
             if (w == 0) done.store(true, std::memory_order_release);
@@ -999,8 +1022,8 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     }
 
     const std::vector<FamilyFixture> families = make_all_family_fixtures();
-    const gpu::HostSnapshot host = make_host();
-    const gpu::DeviceSnapshot dev = make_dev(24, 24 * 1024 - 512);
+    const mem::HostSnapshot host = make_host();
+    const mem::DeviceSnapshot dev = make_dev(24, 24 * 1024 - 512);
 
     for (const FamilyFixture& fx : families) {
         kv::Format fmt = kv::Format::int8;
@@ -1010,20 +1033,20 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
                 break;
             }
         }
-        gpu::PlanRequest req{};
+        mem::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
         req.kv_format = fmt;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.max_decode_m = 1;
-        const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+        const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host, fx.fp, req);
         SEPPIA_TEST_CHECK(mp.is_feasible || !mp.reject_reason.empty());
         if (!mp.is_feasible) continue;
 
-        const gpu::KvFormatFootprint& kvf =
+        const mem::KvFormatFootprint& kvf =
             fx.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
         const std::size_t free_after =
-            vram::sat_add(mp.cards[0].estimated_free_vram_bytes,
+            mem::sat_add(mp.cards[0].estimated_free_vram_bytes,
                           mp.cards[0].kv_initial_mapped_bytes);
         models::BatchSpec bspec{};
         bspec.max_slots = 4;
@@ -1051,13 +1074,13 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         const auto pres = testing::resolve(pin);
         const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
             pres, bspec.page_tokens, mp.fitted_ctx_tokens);
-        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= gpu::k_kv_grow_steady_tokens);
+        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= mem::k_kv_grow_steady_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens < b.reserved_ctx_tokens);
         SEPPIA_TEST_CHECK(b.reserved_ctx_tokens >= 65536);
 
         for (int prompt_len : {4194, 16384, 65536}) {
             std::vector<int32_t> toks(static_cast<std::size_t>(prompt_len), 42);
-            plan::validate(Prompt{toks, {}}, 32, Sampling{}, b.reserved_ctx_tokens, 2048, false, {},
+            engine::validate_prompt(Prompt{toks, {}}, 32, Sampling{}, b.reserved_ctx_tokens, 2048, false, {},
                            false);
         }
     }
@@ -1073,7 +1096,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     engine::Loop loop(rt, nullptr, nullptr, lcfg);
 
     std::vector<int32_t> p4194(4194, 7);
-    const GenerateStats g1 = loop.generate(Prompt{p4194, {}}, 4, Sampling{}, {}, {});
+    const GenerateStats g1 = loop.generate(Prompt{p4194, {}}, 4, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(g1.generated_tokens, 4);
     SEPPIA_TEST_CHECK(rt.mapped_pages() >= (4194 + 4 + 15) / 16);
     SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
@@ -1084,7 +1107,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
 
     std::vector<int32_t> p8192(8192, 9);
-    const GenerateStats g2 = loop.generate(Prompt{p8192, {}}, 4, Sampling{}, {}, {});
+    const GenerateStats g2 = loop.generate(Prompt{p8192, {}}, 4, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(g2.generated_tokens, 4);
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
 }
@@ -1097,36 +1120,96 @@ std::vector<int32_t> make_conv_tokens(int count, int seed_offset) {
     return out;
 }
 
-engine::LoopHostOps make_inmem_tier_ops(StrictVmmMockRuntime& rt, InMemTierStore& store,
-                                        bool with_bg_snapshot = false) {
-    engine::LoopHostOps ops{};
-    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                         std::optional<models::SlotRef>, uint64_t protected_id,
-                         uint64_t& out_id) -> bool {
-        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-        std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5A});
-        auto id = store.park_bytes(entry, blob, protected_id);
-        if (!id.has_value()) return false;
-        out_id = *id;
-        return true;
-    };
-    if (with_bg_snapshot) {
-        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
-                                          std::optional<models::SlotRef>,
-                                          std::vector<std::byte>& out_blob) -> bool {
-            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-            out_blob.assign(pids.size() * 64u, std::byte{0x5A});
+struct InMemTierDevice final : engine::LoopDevice {
+    StrictVmmMockRuntime* rt = nullptr;
+    tier::Store* store = nullptr;
+    std::size_t per_page_bytes = 64u;
+    std::byte fill_byte = std::byte{0x5A};
+    std::byte snap_byte = std::byte{0x5A};
+    bool with_bg_snapshot = false;
+    bool supports_restore = true;
+    bool use_pack_unpack = true;
+    bool tag_from_first_token = false;
+    std::atomic<int>* fail_first_restore_counter = nullptr;
+    std::atomic<bool>* inject_transient_refusal = nullptr;
+    std::atomic<int>* transient_refusals_hit = nullptr;
+    std::atomic<int>* payload_mismatches = nullptr;
+
+    bool transfer_pages(engine::PageTransfer& req) override {
+        if (req.probe_only) {
+            if (req.kind == engine::PageTransfer::Kind::park) return store != nullptr;
+            if (req.kind == engine::PageTransfer::Kind::snapshot) return with_bg_snapshot;
+            if (req.kind == engine::PageTransfer::Kind::restore) return store != nullptr && supports_restore;
+            return false;
+        }
+        if (req.kind == engine::PageTransfer::Kind::park) {
+            if (use_pack_unpack && rt) {
+                (void)rt->pack_pages(req.page_ids, std::nullopt, nullptr, 0, 0, nullptr);
+            }
+            const std::byte tag =
+                tag_from_first_token
+                    ? (req.entry->tokens.empty() ? std::byte{0}
+                                                 : static_cast<std::byte>(req.entry->tokens[0] & 0xFF))
+                    : fill_byte;
+            std::vector<std::byte> blob(req.page_ids.size() * per_page_bytes, tag);
+            auto id = store->park_bytes(*req.entry, blob, req.id);
+            if (!id.has_value()) return false;
+            req.id = *id;
             return true;
-        };
+        }
+        if (req.kind == engine::PageTransfer::Kind::snapshot && with_bg_snapshot) {
+            if (use_pack_unpack && rt) {
+                (void)rt->pack_pages(req.page_ids, std::nullopt, nullptr, 0, 0, nullptr);
+            }
+            req.out_blob->assign(req.page_ids.size() * per_page_bytes, snap_byte);
+            return true;
+        }
+        if (req.kind == engine::PageTransfer::Kind::restore && supports_restore) {
+            if (fail_first_restore_counter &&
+                fail_first_restore_counter->fetch_add(1, std::memory_order_acq_rel) == 0) {
+                return false;
+            }
+            if (inject_transient_refusal &&
+                inject_transient_refusal->exchange(false, std::memory_order_acq_rel)) {
+                if (transient_refusals_hit) {
+                    transient_refusals_hit->fetch_add(1, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            const auto m = store->meta(req.id);
+            std::vector<std::byte> buf(req.page_ids.size() * per_page_bytes, std::byte{0});
+            if (!store->restore_bytes(req.id, buf)) return false;
+            if (use_pack_unpack && rt) {
+                rt->unpack_pages(req.page_ids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
+            }
+            if (payload_mismatches && m && !buf.empty()) {
+                const std::byte expected =
+                    (buf[0] == snap_byte)
+                        ? snap_byte
+                        : (m->entry.tokens.empty()
+                               ? std::byte{0}
+                               : static_cast<std::byte>(m->entry.tokens[0] & 0xFF));
+                for (std::byte b : buf) {
+                    if (b != expected) {
+                        payload_mismatches->fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
     }
-    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>, CancelToken) -> bool {
-        std::vector<std::byte> buf(pids.size() * 64u);
-        if (!store.restore_bytes(store_id, buf)) return false;
-        rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
-        return true;
-    };
-    return ops;
+};
+
+std::unique_ptr<engine::LoopDevice> make_inmem_tier_ops(StrictVmmMockRuntime& rt,
+                                                        InMemTierStore& store,
+                                                        bool with_bg_snapshot = false) {
+    auto dev = std::make_unique<InMemTierDevice>();
+    dev->rt = &rt;
+    dev->store = &store;
+    dev->with_bg_snapshot = with_bg_snapshot;
+    return dev;
 }
 
 void test_alternating_conversations_preserve_tier_reuse() {
@@ -1151,44 +1234,44 @@ void test_alternating_conversations_preserve_tier_reuse() {
         std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 1);
         std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 2);
 
-        const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(a1.generated_tokens, 5);
         SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
         SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
 
-        const GenerateStats b1 = loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats b1 = loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(b1.generated_tokens, 5);
 
         std::vector<int32_t> conv_a2 = conv_a;
         const std::vector<int32_t> delta_a2 = make_conv_tokens(128, 11);
         conv_a2.insert(conv_a2.end(), delta_a2.begin(), delta_a2.end());
-        const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(a2.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_CHECK(a2.reuse != ReuseMode::none);
 
         std::vector<int32_t> conv_b2 = conv_b;
         const std::vector<int32_t> delta_b2 = make_conv_tokens(128, 12);
         conv_b2.insert(conv_b2.end(), delta_b2.begin(), delta_b2.end());
-        const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(b2.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_CHECK(b2.reuse != ReuseMode::none);
 
         std::vector<int32_t> conv_a3 = conv_a2;
         const std::vector<int32_t> delta_a3 = make_conv_tokens(128, 21);
         conv_a3.insert(conv_a3.end(), delta_a3.begin(), delta_a3.end());
-        const GenerateStats a3 = loop.generate(Prompt{conv_a3, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats a3 = loop.generate(Prompt{conv_a3, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(a3.reused_tokens >= static_cast<int>(conv_a2.size()) - 64);
         SEPPIA_TEST_CHECK(a3.reuse != ReuseMode::none);
 
         std::vector<int32_t> conv_b3 = conv_b2;
         const std::vector<int32_t> delta_b3 = make_conv_tokens(128, 22);
         conv_b3.insert(conv_b3.end(), delta_b3.begin(), delta_b3.end());
-        const GenerateStats b3 = loop.generate(Prompt{conv_b3, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats b3 = loop.generate(Prompt{conv_b3, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(b3.reused_tokens >= static_cast<int>(conv_b2.size()) - 64);
         SEPPIA_TEST_CHECK(b3.reuse != ReuseMode::none);
 
         std::vector<int32_t> short_p(64, 777);
-        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(sh.generated_tokens, 2);
         SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
         SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
@@ -1196,7 +1279,7 @@ void test_alternating_conversations_preserve_tier_reuse() {
         std::vector<int32_t> conv_b4 = conv_b3;
         const std::vector<int32_t> delta_b4 = make_conv_tokens(64, 32);
         conv_b4.insert(conv_b4.end(), delta_b4.begin(), delta_b4.end());
-        const GenerateStats b4 = loop.generate(Prompt{conv_b4, {}}, 3, Sampling{}, {}, {});
+        const GenerateStats b4 = loop.generate(Prompt{conv_b4, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(b4.reused_tokens >= static_cast<int>(conv_b3.size()) - 64);
         SEPPIA_TEST_EQ(b4.reuse, ReuseMode::parked);
 
@@ -1218,16 +1301,14 @@ void test_single_conversation_growth_under_elastic_vmm() {
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
         lcfg.idle_vmm_reclaim_ms = 5000;
-        engine::Loop loop(rt, nullptr, with_store ? &store : nullptr, lcfg,
-                          with_store ? make_inmem_tier_ops(rt, store) : engine::LoopHostOps{});
+        engine::Loop loop(
+            rt, nullptr, with_store ? &store : nullptr, lcfg,
+            with_store ? make_inmem_tier_ops(rt, store) : std::unique_ptr<engine::LoopDevice>{});
 
         std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 5);
         std::vector<int32_t> t1_gen;
-        const GenerateStats g1 = loop.generate(
-            Prompt{turn1, {}}, 5, Sampling{}, {}, [&](std::span<const int32_t> toks) {
-                t1_gen.insert(t1_gen.end(), toks.begin(), toks.end());
-                return true;
-            });
+        VecStream t1_stream{&t1_gen};
+        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, t1_stream);
         SEPPIA_TEST_EQ(g1.generated_tokens, 5);
         SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
 
@@ -1235,7 +1316,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
         std::vector<int32_t> turn2 = turn1;
         const std::vector<int32_t> t2_delta = make_conv_tokens(128, 55);
         turn2.insert(turn2.end(), t2_delta.begin(), t2_delta.end());
-        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_EQ(g2.reuse, ReuseMode::checkpoint);
         SEPPIA_TEST_CHECK(rt.live_moe_slots() >= moe_before);
@@ -1244,11 +1325,9 @@ void test_single_conversation_growth_under_elastic_vmm() {
         std::vector<int32_t> turn2_verbatim = turn2;
         const std::vector<int32_t> t2b_delta = make_conv_tokens(64, 56);
         turn2_verbatim.insert(turn2_verbatim.end(), t2b_delta.begin(), t2b_delta.end());
-        const GenerateStats g3 = loop.generate(
-            Prompt{turn2_verbatim, {}}, 5, Sampling{}, {}, [&](std::span<const int32_t> toks) {
-                t3_gen.insert(t3_gen.end(), toks.begin(), toks.end());
-                return true;
-            });
+        VecStream t3_stream{&t3_gen};
+        const GenerateStats g3 =
+            loop.generate(Prompt{turn2_verbatim, {}}, 5, Sampling{}, {}, t3_stream);
         SEPPIA_TEST_CHECK(g3.reused_tokens >= static_cast<int>(turn2.size()) - 64);
         SEPPIA_TEST_EQ(g3.reuse, ReuseMode::checkpoint);
 
@@ -1256,7 +1335,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
         turn4.insert(turn4.end(), t3_gen.begin(), t3_gen.end());
         const std::vector<int32_t> t4_delta = make_conv_tokens(64, 57);
         turn4.insert(turn4.end(), t4_delta.begin(), t4_delta.end());
-        const GenerateStats g4 = loop.generate(Prompt{turn4, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats g4 = loop.generate(Prompt{turn4, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(g4.reused_tokens >= static_cast<int>(turn2_verbatim.size()));
         SEPPIA_TEST_EQ(g4.reuse, ReuseMode::extend);
         SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
@@ -1274,7 +1353,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
         engine::Loop loop(rt, nullptr, &store, lcfg, make_inmem_tier_ops(rt, store));
 
         std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 9);
-        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(g1.generated_tokens, 5);
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1287,7 +1366,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
         std::vector<int32_t> turn2 = turn1;
         const std::vector<int32_t> delta = make_conv_tokens(96, 99);
         turn2.insert(turn2.end(), delta.begin(), delta.end());
-        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, {});
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_EQ(g2.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
@@ -1304,19 +1383,19 @@ void test_single_conversation_growth_under_elastic_vmm() {
         engine::Loop loop(rt, nullptr, nullptr, lcfg);
 
         std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 15);
-        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, {});
+        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(g1.generated_tokens, 5);
         for (int i = 0; i < 64; ++i) std::this_thread::yield();
 
         std::vector<int32_t> turn2 = turn1;
         const std::vector<int32_t> delta = make_conv_tokens(96, 150);
         turn2.insert(turn2.end(), delta.begin(), delta.end());
-        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, {});
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_EQ(g2.reuse, ReuseMode::checkpoint);
 
         std::vector<int32_t> short_p(64, 888);
-        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(sh.generated_tokens, 2);
         SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
         SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
@@ -1329,35 +1408,30 @@ void test_single_conversation_growth_under_elastic_vmm() {
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
                                 models::BranchMode::checkpointed);
         InMemTierStore store(std::size_t{64} << 20);
-        engine::LoopHostOps ops = make_inmem_tier_ops(rt, store);
         std::atomic<int> restore_calls{0};
-        auto real_restore = ops.restore_pages;
-        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef> slot, CancelToken cancel) -> bool {
-            if (restore_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
-                return false;
-            }
-            return real_restore(store_id, pids, slot, cancel);
-        };
+        auto dev = std::make_unique<InMemTierDevice>();
+        dev->rt = &rt;
+        dev->store = &store;
+        dev->fail_first_restore_counter = &restore_calls;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
         lcfg.idle_vmm_reclaim_ms = 5000;
-        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
 
         std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 41);
         std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 42);
-        (void)loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
-        (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, g_null_stream);
+        (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, g_null_stream);
 
         std::vector<int32_t> a2 = conv_a;
         a2.push_back(501);
-        const GenerateStats g_fail = loop.generate(Prompt{a2, {}}, 3, Sampling{}, {}, {});
+        const GenerateStats g_fail = loop.generate(Prompt{a2, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(g_fail.reuse, ReuseMode::none);
 
         loop.clear_caches(tier::TierMask::l1_vram);
         std::vector<int32_t> a3 = conv_a;
         a3.push_back(502);
-        const GenerateStats g_ok = loop.generate(Prompt{a3, {}}, 3, Sampling{}, {}, {});
+        const GenerateStats g_ok = loop.generate(Prompt{a3, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(g_ok.reused_tokens >= k_base_tokens - 64);
         SEPPIA_TEST_EQ(g_ok.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
@@ -1534,62 +1608,32 @@ void test_three_tier_vram_ram_disk_roundtrip() {
                             models::BranchMode::checkpointed);
 
     std::atomic<int> payload_mismatches{0};
-    auto payload_tag = [](std::span<const int32_t> toks) noexcept -> std::byte {
-        return toks.empty() ? std::byte{0} : static_cast<std::byte>(toks[0] & 0xFF);
-    };
 
-    engine::LoopHostOps ops{};
-    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                         std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) -> bool {
-        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-        std::vector<std::byte> blob(pids.size() * k_page_blob_bytes, payload_tag(entry.tokens));
-        auto id = store.park_bytes(entry, blob, prot);
-        if (!id.has_value()) return false;
-        out_id = *id;
-        return true;
-    };
-    ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
-                                      std::optional<models::SlotRef>,
-                                      std::vector<std::byte>& out_blob) -> bool {
-        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-        out_blob.assign(pids.size() * k_page_blob_bytes, std::byte{0xA5});
-        return true;
-    };
-    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>, CancelToken) -> bool {
-        const auto m = store.meta(store_id);
-        std::vector<std::byte> buf(pids.size() * k_page_blob_bytes, std::byte{0});
-        if (!store.restore_bytes(store_id, buf)) return false;
-        rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
-        if (m && !buf.empty()) {
-            const std::byte expected =
-                (buf[0] == std::byte{0xA5}) ? std::byte{0xA5} : payload_tag(m->entry.tokens);
-            for (std::byte b : buf) {
-                if (b != expected) {
-                    payload_mismatches.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        }
-        return true;
-    };
+    auto dev = std::make_unique<InMemTierDevice>();
+    dev->rt = &rt;
+    dev->store = &store;
+    dev->per_page_bytes = k_page_blob_bytes;
+    dev->snap_byte = std::byte{0xA5};
+    dev->with_bg_snapshot = true;
+    dev->tag_from_first_token = true;
+    dev->payload_mismatches = &payload_mismatches;
 
     engine::LoopConfig lcfg{};
     lcfg.prefill_chunk_tokens = 2048;
     lcfg.idle_vmm_reclaim_ms = 5000;
-    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
 
     std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 101);
     std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 202);
     std::vector<int32_t> conv_c = make_conv_tokens(k_base_tokens, 303);
 
-    const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
+    const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(a1.generated_tokens, 5);
     SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
     SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
 
-    (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
-    (void)loop.generate(Prompt{conv_c, {}}, 5, Sampling{}, {}, {});
+    (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, g_null_stream);
+    (void)loop.generate(Prompt{conv_c, {}}, 5, Sampling{}, {}, g_null_stream);
 
     const auto st_after_c1 = store.stats();
     SEPPIA_TEST_CHECK(st_after_c1.host.has_value());
@@ -1598,7 +1642,7 @@ void test_three_tier_vram_ram_disk_roundtrip() {
     std::vector<int32_t> conv_a2 = conv_a;
     const std::vector<int32_t> delta_a2 = make_conv_tokens(96, 111);
     conv_a2.insert(conv_a2.end(), delta_a2.begin(), delta_a2.end());
-    const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, {});
+    const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_CHECK(a2.reused_tokens >= k_base_tokens - 64);
     SEPPIA_TEST_EQ(a2.reuse, ReuseMode::parked);
     SEPPIA_TEST_EQ(a2.reuse_location, tier::Location::disk);
@@ -1607,19 +1651,19 @@ void test_three_tier_vram_ram_disk_roundtrip() {
     std::vector<int32_t> conv_b2 = conv_b;
     const std::vector<int32_t> delta_b2 = make_conv_tokens(96, 222);
     conv_b2.insert(conv_b2.end(), delta_b2.begin(), delta_b2.end());
-    const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, {});
+    const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_CHECK(b2.reused_tokens >= k_base_tokens - 64);
     SEPPIA_TEST_EQ(b2.reuse, ReuseMode::parked);
 
     std::vector<int32_t> short_p(64, 909);
-    (void)loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+    (void)loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
     SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
 
     std::vector<int32_t> conv_c2 = conv_c;
     const std::vector<int32_t> delta_c2 = make_conv_tokens(96, 333);
     conv_c2.insert(conv_c2.end(), delta_c2.begin(), delta_c2.end());
-    const GenerateStats c2 = loop.generate(Prompt{conv_c2, {}}, 3, Sampling{}, {}, {});
+    const GenerateStats c2 = loop.generate(Prompt{conv_c2, {}}, 3, Sampling{}, {}, g_null_stream);
     SEPPIA_TEST_CHECK(c2.reused_tokens >= k_base_tokens - 64);
     SEPPIA_TEST_EQ(c2.reuse, ReuseMode::parked);
 
@@ -1699,59 +1743,23 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
         std::atomic<int> payload_mismatches{0};
         std::atomic<int> transient_refusals_hit{0};
 
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-            const std::byte tag =
-                entry.tokens.empty() ? std::byte{0} : static_cast<std::byte>(entry.tokens[0] & 0xFF);
-            std::vector<std::byte> blob(pids.size() * k_page_blob_bytes, tag);
-            auto id = store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
-                                          std::optional<models::SlotRef>,
-                                          std::vector<std::byte>& out_blob) -> bool {
-            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
-            out_blob.assign(pids.size() * k_page_blob_bytes, std::byte{0xC3});
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>, CancelToken) -> bool {
-            if (inject_transient_refusal.exchange(false, std::memory_order_acq_rel)) {
-                transient_refusals_hit.fetch_add(1, std::memory_order_relaxed);
-                return false;
-            }
-            const auto m = store.meta(store_id);
-            std::vector<std::byte> buf(pids.size() * k_page_blob_bytes, std::byte{0});
-            if (!store.restore_bytes(store_id, buf)) return false;
-            rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
-            if (m && !buf.empty()) {
-                const std::byte expected =
-                    (buf[0] == std::byte{0xC3})
-                        ? std::byte{0xC3}
-                        : (m->entry.tokens.empty()
-                               ? std::byte{0}
-                               : static_cast<std::byte>(m->entry.tokens[0] & 0xFF));
-                for (std::byte b : buf) {
-                    if (b != expected) {
-                        payload_mismatches.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-                }
-            }
-            return true;
-        };
+        auto dev = std::make_unique<InMemTierDevice>();
+        dev->rt = &rt;
+        dev->store = &store;
+        dev->per_page_bytes = k_page_blob_bytes;
+        dev->snap_byte = std::byte{0xC3};
+        dev->with_bg_snapshot = true;
+        dev->tag_from_first_token = true;
+        dev->inject_transient_refusal = &inject_transient_refusal;
+        dev->transient_refusals_hit = &transient_refusals_hit;
+        dev->payload_mismatches = &payload_mismatches;
 
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 4096;
         lcfg.min_park_tokens = 256;
         lcfg.idle_vmm_reclaim_ms = 5000;
         engine::Loop loop(rt, sc.use_hybrid_drafter ? &drafter : nullptr, &store, lcfg,
-                          std::move(ops), clock_fn);
+                          std::move(dev), clock_fn);
 
         struct ConvModel {
             std::vector<int32_t> tokens;
@@ -1810,18 +1818,9 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
             std::atomic<uint8_t> cancel_flag{0};
             std::vector<int32_t> gen_out;
             const int max_new = 2 + static_cast<int>(rng() % 7);
+            VecStream strm{&gen_out, &cancel_flag, do_cancel};
             const GenerateStats st = loop.generate(
-                Prompt{cm.tokens, {}}, max_new, Sampling{}, {},
-                [&](std::span<const int32_t> toks) {
-                    gen_out.insert(gen_out.end(), toks.begin(), toks.end());
-                    if (do_cancel) {
-                        cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
-                                          std::memory_order_release);
-                        return false;
-                    }
-                    return true;
-                },
-                CancelToken{&cancel_flag});
+                Prompt{cm.tokens, {}}, max_new, Sampling{}, {}, strm, CancelToken{&cancel_flag});
 
             const bool refusal_fired =
                 arm_refusal && !inject_transient_refusal.exchange(false, std::memory_order_acq_rel);
@@ -1851,7 +1850,7 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
 
             SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
             SEPPIA_TEST_EQ(payload_mismatches.load(std::memory_order_relaxed), 0);
-            const KvPoolStats ks = loop.kv_pool().stats();
+            const engine::KvPoolStats ks = loop.kv_pool().stats();
             SEPPIA_TEST_CHECK(ks.active_slots <= 1);
             SEPPIA_TEST_EQ(ks.free_pages + ks.active_pages + ks.cached_unpinned_pages,
                            ks.mapped_pages);
@@ -1869,7 +1868,7 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
         SEPPIA_TEST_CHECK(idle_advances >= 1);
 
         std::vector<int32_t> short_tail(64, 991);
-        (void)loop.generate(Prompt{short_tail, {}}, 2, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{short_tail, {}}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
         SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
         loop.clear_caches(tier::TierMask::l1_vram);
@@ -1893,32 +1892,18 @@ void test_vision_bg_park_and_shrink_protected_id() {
                                 models::BranchMode::any_page);
         rt.enable_vision();
 
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(pids.size() * 32u, std::byte{0x42});
-            auto id = store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
-                                          std::optional<models::SlotRef>,
-                                          std::vector<std::byte>& out_blob) -> bool {
-            out_blob.assign(pids.size() * 32u, std::byte{0x42});
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>, CancelToken) -> bool {
-            std::vector<std::byte> buf(pids.size() * 32u);
-            return store.restore_bytes(store_id, buf);
-        };
+        auto dev = std::make_unique<InMemTierDevice>();
+        dev->store = &store;
+        dev->per_page_bytes = 32u;
+        dev->fill_byte = std::byte{0x42};
+        dev->snap_byte = std::byte{0x42};
+        dev->with_bg_snapshot = true;
+        dev->use_pack_unpack = false;
 
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 256;
-        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
 
         std::vector<int32_t> shared_tokens = make_conv_tokens(512, 77);
         shared_tokens[0] = -1;
@@ -1929,26 +1914,26 @@ void test_vision_bg_park_and_shrink_protected_id() {
         const std::array<PromptImage, 1> imgs2{PromptImage{0, 32, 32, rgb2}};
         const std::array<PromptImage, 1> imgs3{PromptImage{0, 32, 32, rgb3}};
 
-        (void)loop.generate(Prompt{shared_tokens, imgs1}, 3, Sampling{}, {}, {});
-        (void)loop.generate(Prompt{shared_tokens, imgs2}, 3, Sampling{}, {}, {});
-        (void)loop.generate(Prompt{make_conv_tokens(64, 999), {}}, 2, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{shared_tokens, imgs1}, 3, Sampling{}, {}, g_null_stream);
+        (void)loop.generate(Prompt{shared_tokens, imgs2}, 3, Sampling{}, {}, g_null_stream);
+        (void)loop.generate(Prompt{make_conv_tokens(64, 999), {}}, 2, Sampling{}, {}, g_null_stream);
         (void)loop.force_park_to_disk();
         loop.clear_caches(tier::TierMask::l1_vram);
 
         std::vector<int32_t> q = shared_tokens;
         q.push_back(999);
-        const GenerateStats r1 = loop.generate(Prompt{q, imgs1}, 2, Sampling{}, {}, {});
+        const GenerateStats r1 = loop.generate(Prompt{q, imgs1}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(r1.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(r1.reused_tokens, 512);
-        const GenerateStats r2 = loop.generate(Prompt{q, imgs2}, 2, Sampling{}, {}, {});
+        const GenerateStats r2 = loop.generate(Prompt{q, imgs2}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(r2.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(r2.reused_tokens, 512);
-        const GenerateStats r3 = loop.generate(Prompt{q, imgs3}, 2, Sampling{}, {}, {});
+        const GenerateStats r3 = loop.generate(Prompt{q, imgs3}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(r3.reuse, ReuseMode::none);
         SEPPIA_TEST_EQ(r3.reused_tokens, 0);
 
         loop.clear_caches(tier::TierMask::all);
-        (void)loop.generate(Prompt{shared_tokens, imgs3}, 0, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{shared_tokens, imgs3}, 0, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(loop.force_park_to_disk(), std::size_t{0});
         SEPPIA_TEST_CHECK(store.list_entries().empty());
     }
@@ -1962,41 +1947,31 @@ void test_vision_bg_park_and_shrink_protected_id() {
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/2,
                                 models::BranchMode::checkpointed);
 
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(pids.size() * k_page_bytes, std::byte{0x55});
-            auto id = tight_store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>, CancelToken) -> bool {
-            std::vector<std::byte> buf(pids.size() * k_page_bytes);
-            return tight_store.restore_bytes(store_id, buf);
-        };
+        auto dev = std::make_unique<InMemTierDevice>();
+        dev->store = &tight_store;
+        dev->per_page_bytes = k_page_bytes;
+        dev->fill_byte = std::byte{0x55};
+        dev->use_pack_unpack = false;
 
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
         lcfg.min_park_tokens = 256;
-        engine::Loop loop(rt, nullptr, &tight_store, lcfg, std::move(ops));
+        engine::Loop loop(rt, nullptr, &tight_store, lcfg, std::move(dev));
 
         const std::vector<int32_t> small_s = make_conv_tokens(512, 41);
         const std::vector<int32_t> large_l = make_conv_tokens(4096, 82);
 
-        (void)loop.generate(Prompt{small_s, {}}, 3, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{small_s, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 1);
         loop.clear_caches(tier::TierMask::l1_vram);
 
-        (void)loop.generate(Prompt{large_l, {}}, 3, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{large_l, {}}, 3, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
         SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
 
         std::vector<int32_t> small_s2 = small_s;
         small_s2.push_back(777);
-        const GenerateStats s2 = loop.generate(Prompt{small_s2, {}}, 2, Sampling{}, {}, {});
+        const GenerateStats s2 = loop.generate(Prompt{small_s2, {}}, 2, Sampling{}, {}, g_null_stream);
         SEPPIA_TEST_EQ(s2.reuse, ReuseMode::parked);
         SEPPIA_TEST_CHECK(s2.reused_tokens >= 496);
         SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
@@ -2006,8 +1981,8 @@ void test_vision_bg_park_and_shrink_protected_id() {
     }
 }
 
-gpu::Snapshot loan_budget(std::size_t spare) {
-    return {{{{gpu::ResourceKind::device, 0}, {.free_bytes = spare}}}};
+mem::Snapshot loan_budget(std::size_t spare) {
+    return {{{{mem::ResourceKind::device, 0}, {.free_bytes = spare}}}};
 }
 
 void test_elastic_vmm_limits() {
@@ -2119,7 +2094,7 @@ void test_retained_chunks() {
 }
 
 void test_cache_prefix_fit() {
-    constexpr std::array<gpu::CacheLayer, 2> layers{{{2, 1, 4, 1}, {4, 1, 4, 1}}};
+    constexpr std::array<mem::CacheLayer, 2> layers{{{2, 1, 4, 1}, {4, 1, 4, 1}}};
     constexpr std::array<models::MoePlaneSpec, 3> planes{{
         {.mapped_bytes = 16, .stride_bytes = 9, .granularity_bytes = 16, .max_slots = 4},
         {.mapped_bytes = 8, .stride_bytes = 4, .granularity_bytes = 8, .max_slots = 4},
@@ -2128,7 +2103,7 @@ void test_cache_prefix_fit() {
     }};
     for (std::size_t spare = 0; spare <= 80; ++spare) {
         for (bool capped : {false, true}) {
-            const gpu::Snapshot observed{{{{gpu::ResourceKind::device, 7},
+            const mem::Snapshot observed{{{{mem::ResourceKind::device, 7},
                                            {.free_bytes = (capped ? 80 : spare) + 10,
                                             .floor_bytes = 10,
                                             .owned_bytes = 32,
@@ -2165,11 +2140,11 @@ void test_loan_order_and_limits() {
                 for (std::size_t cap = 0; cap <= 3 * g; ++cap) {
                     for (std::size_t process = 0; process <= 3 * g; ++process) {
                         in.budget.limits = {
-                            {{gpu::ResourceKind::device, 0},
+                            {{mem::ResourceKind::device, 0},
                              {.free_bytes = free + 5, .floor_bytes = 3, .owned_bytes = 3 * g,
                               .cap_bytes = cap + 3 * g + 2, .pending_bytes = 1,
                               .pending_owned_bytes = 2, .charged_bytes = 1}},
-                            {{gpu::ResourceKind::process, 0},
+                            {{mem::ResourceKind::process, 0},
                              {.free_bytes = 64, .owned_bytes = 4 * g,
                               .cap_bytes = process + 4 * g + 2, .pending_bytes = 1,
                               .pending_owned_bytes = 2}},
@@ -2193,12 +2168,12 @@ void test_loan_order_and_limits() {
     in.budget.limits.front().account.floor_bytes = 1;
     const auto zero_cold = models::plan_elastic_step(in, kv, {});
     SEPPIA_TEST_EQ(zero_cold.cold_bytes, std::size_t{0});
-    SEPPIA_TEST_EQ(zero_cold.fit.status, gpu::FitStatus::fits);
+    SEPPIA_TEST_EQ(zero_cold.fit.status, mem::FitStatus::fits);
     SEPPIA_TEST_EQ(zero_cold.fit.shortfall_bytes, std::size_t{0});
     in.reservoir = std::span(warm).first(1);
     const auto debt = models::plan_elastic_step(in, kv, {});
     SEPPIA_TEST_EQ(debt.cold_bytes, 2 * g);
-    SEPPIA_TEST_EQ(debt.fit.status, gpu::FitStatus::exhausted);
+    SEPPIA_TEST_EQ(debt.fit.status, mem::FitStatus::exhausted);
     SEPPIA_TEST_EQ(debt.fit.shortfall_bytes, 2 * g + 1);
     in.reservoir = warm;
     in.budget.limits.front().is_resolved = false;
@@ -2210,7 +2185,7 @@ void test_loan_order_and_limits() {
 void test_partial_cache_restoration() {
     constexpr std::size_t g = 16;
     constexpr std::array<std::size_t, 4> chunks{g, g, g, g};
-    constexpr std::array<gpu::CacheLayer, 1> layers{{{7, 1, 4, 1}}};
+    constexpr std::array<mem::CacheLayer, 1> layers{{{7, 1, 4, 1}}};
     std::array<int, 1> live{4};
     std::array<models::MoePlaneSpec, 1> cache{{
         {.mapped_bytes = 4 * g, .stride_bytes = g, .granularity_bytes = g, .max_slots = 4,
@@ -2242,7 +2217,7 @@ void test_partial_cache_restoration() {
             live[0] = want;
         }
     }
-    const std::array<gpu::CacheLayer, 2> pair{{{3, 1, 2, 1}, {9, 1, 2, 1}}};
+    const std::array<mem::CacheLayer, 2> pair{{{3, 1, 2, 1}, {9, 1, 2, 1}}};
     std::array<int, 2> counts{1, 1};
     std::array<models::MoePlaneSpec, 2> planes{{
         {.mapped_bytes = g, .stride_bytes = g, .granularity_bytes = g, .max_slots = 2},
@@ -2365,7 +2340,7 @@ void test_elastic_vmm_host_15k_fuzz() {
 
         std::size_t max_release = 0;
         for (const auto& mp : planes) {
-            max_release += vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, floor_slots));
+            max_release += mem::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, floor_slots));
         }
         std::size_t deficit = 0;
         const int mode = trial % 5;
@@ -2380,7 +2355,7 @@ void test_elastic_vmm_host_15k_fuzz() {
         } else {
             deficit = 1 + static_cast<std::size_t>(rng() % (max_one_slot_gran_bound * 4u + 1u));
         }
-        const std::array<gpu::CacheLayer, 1> layer_desc{{{0, floor_slots, max_slots, 1}}};
+        const std::array<mem::CacheLayer, 1> layer_desc{{{0, floor_slots, max_slots, 1}}};
         const std::array<int, 1> live_vec{live_slots};
         std::vector<std::vector<std::size_t>> trial_chunks;
         trial_chunks.reserve(planes.size());
@@ -2422,14 +2397,14 @@ void test_elastic_vmm_host_15k_fuzz() {
             SEPPIA_TEST_CHECK(next >= floor_slots && next <= live_slots);
             std::size_t rel_next = 0;
             for (const auto& mp : planes) {
-                rel_next += vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next));
+                rel_next += mem::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next));
             }
             SEPPIA_TEST_CHECK(rel_next >= kv_need);
             if (next < live_slots) {
                 std::size_t rel_plus1 = 0;
                 for (const auto& mp : planes) {
                     rel_plus1 +=
-                        vram::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next + 1));
+                        mem::sat_sub(mp.mapped_bytes, models::moe_plane_target_bytes(mp, next + 1));
                 }
                 SEPPIA_TEST_CHECK(rel_plus1 < kv_need);
             }
@@ -2453,7 +2428,7 @@ void test_elastic_vmm_host_15k_fuzz() {
         gin.init_mapped_pages = init_pages;
         gin.max_pages = max_pages;
         gin.target_pages = grow_target;
-        const std::array<gpu::CacheLayer, 1> layers{{{0, floor_slots, live_slots, 1}}};
+        const std::array<mem::CacheLayer, 1> layers{{{0, floor_slots, live_slots, 1}}};
         gin.budget = loan_budget((trial % 3 == 0) ? 0 : (std::size_t{16} << 20));
         gin.layers = layers;
         gin.live = std::span(&live_slots, 1);
@@ -2492,7 +2467,7 @@ void test_elastic_vmm_host_15k_fuzz() {
         sin.init_mapped_pages = init_pages;
         sin.max_pages = max_pages;
         sin.target_pages = init_pages;
-        const std::array<gpu::CacheLayer, 1> restore{{{0, floor_slots, max_slots, 1}}};
+        const std::array<mem::CacheLayer, 1> restore{{{0, floor_slots, max_slots, 1}}};
         sin.shrink = true;
         sin.budget = loan_budget(std::size_t{512} << 20);
         sin.layers = restore;
@@ -2520,24 +2495,20 @@ void test_issue523_idle_vmm_reclaim_disabled() {
         StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/256, /*init_pages=*/32,
                                 /*max_moe_slots=*/64, /*checkpoint_slots=*/0,
                                 models::BranchMode::any_page);
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(pids.size() * 32u, std::byte{0x23});
-            auto id = store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
+        auto dev = std::make_unique<InMemTierDevice>();
+        dev->store = &store;
+        dev->per_page_bytes = 32u;
+        dev->fill_byte = std::byte{0x23};
+        dev->supports_restore = false;
+        dev->use_pack_unpack = false;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 64;
         lcfg.idle_vmm_reclaim_ms = engine::resolve_idle_vmm_reclaim_ms(option_ms);
-        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
 
         const std::vector<int32_t> long_prompt = make_conv_tokens(1024, 523 + option_ms);
-        (void)loop.generate(Prompt{long_prompt, {}}, 2, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{long_prompt, {}}, 2, Sampling{}, {}, g_null_stream);
         const int grown_pages = rt.mapped_pages();
         SEPPIA_TEST_CHECK(grown_pages > 32);
 
@@ -2559,11 +2530,11 @@ void test_issue523_idle_vmm_reclaim_disabled() {
 
 void test_summarize_spill_stats_parity() {
     auto make_layers = [](int total, int spilled, int vram_slots, int elastic) {
-        gpu::MemoryPlan plan{};
+        mem::MemoryPlan plan{};
         plan.has_spilled_experts = (spilled > 0);
         plan.expert_layers.reserve(static_cast<std::size_t>(total));
         for (int i = 0; i < total; ++i) {
-            gpu::LayerExpertPlan lp{};
+            mem::LayerExpertPlan lp{};
             lp.layer = i;
             if (i < spilled) {
                 lp.primary_vram_slots = vram_slots;
@@ -2584,7 +2555,7 @@ void test_summarize_spill_stats_parity() {
     };
 
     {
-        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 0);
+        const mem::MemoryPlan plan = make_layers(40, 0, 256, 0);
         const models::MoeCacheSnapshot bank{};
         const SpillStats s = models::summarize_spill_stats_plan(bank, nullptr, plan);
         SEPPIA_TEST_CHECK(!s.is_active);
@@ -2596,7 +2567,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     {
-        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 12);
+        const mem::MemoryPlan plan = make_layers(40, 0, 256, 12);
         const models::MoeCacheSnapshot before{
             .has_planes = true,
             .is_degraded = false,
@@ -2629,7 +2600,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     for (int slots : {246, 106}) {
-        const gpu::MemoryPlan plan = make_layers(40, 40, slots, 0);
+        const mem::MemoryPlan plan = make_layers(40, 40, slots, 0);
         const models::MoeCacheSnapshot bank{
             .has_planes = true,
             .is_degraded = false,
@@ -2662,7 +2633,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     {
-        const gpu::MemoryPlan plan = make_layers(40, 20, 246, 10);
+        const mem::MemoryPlan plan = make_layers(40, 20, 246, 10);
         const models::MoeCacheSnapshot steady{
             .has_planes = true,
             .is_degraded = false,
@@ -2690,7 +2661,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     {
-        const gpu::MemoryPlan plan = make_layers(40, 40, 0, 0);
+        const mem::MemoryPlan plan = make_layers(40, 40, 0, 0);
         const models::MoeCacheSnapshot zero_copy{};
         const SpillStats s = models::summarize_spill_stats_plan(zero_copy, nullptr, plan);
         SEPPIA_TEST_CHECK(s.is_active);
@@ -2703,7 +2674,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     {
-        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 40);
+        const mem::MemoryPlan plan = make_layers(40, 0, 256, 40);
         const models::MoeCacheSnapshot direct_snap{
             .has_planes = true,
             .is_degraded = false,
@@ -2731,7 +2702,7 @@ void test_summarize_spill_stats_parity() {
     }
 
     {
-        const gpu::MemoryPlan plan_no_elastic = make_layers(40, 40, 106, 0);
+        const mem::MemoryPlan plan_no_elastic = make_layers(40, 40, 106, 0);
         SpillStats spill_moe{};
         spill_moe.is_active = true;
         spill_moe.mode = SpillMode::hybrid;
@@ -2748,7 +2719,7 @@ void test_summarize_spill_stats_parity() {
         SEPPIA_TEST_EQ(s0.min_layer_live_slots, 106);
         SEPPIA_TEST_EQ(s0.max_layer_slots, 106);
 
-        const gpu::MemoryPlan plan_with_elastic = make_layers(40, 32, 106, 8);
+        const mem::MemoryPlan plan_with_elastic = make_layers(40, 32, 106, 8);
         spill_moe.spilled_layers = 32;
         const SpillStats s1 =
             models::summarize_spill_stats_plan(models::MoeCacheSnapshot{}, &spill_moe,
@@ -2831,14 +2802,14 @@ void test_shrink_zero_cold_converges_below_floor() {
         .reserved_bytes = 4 * k_gran,
         .layer_index = 0,
     }}};
-    const std::array<gpu::CacheLayer, 1> layers{{
+    const std::array<mem::CacheLayer, 1> layers{{
         {.layer = 0, .floor_slots = 1, .max_slots = 4, .weight = 1},
     }};
     const std::array<int, 1> live{2};
 
-    gpu::Snapshot tight{};
-    tight.limits.push_back(gpu::Limit{
-        .resource = {gpu::ResourceKind::device, 0},
+    mem::Snapshot tight{};
+    tight.limits.push_back(mem::Limit{
+        .resource = {mem::ResourceKind::device, 0},
         .account = {.free_bytes = std::size_t{64} << 20,
                     .floor_bytes = std::size_t{512} << 20,
                     .owned_bytes = 6 * k_gran},
@@ -2885,15 +2856,15 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
         .reserved_bytes = 6 * k_gran,
         .layer_index = 0,
     }}};
-    const std::array<gpu::CacheLayer, 1> layers{{
+    const std::array<mem::CacheLayer, 1> layers{{
         {.layer = 0, .floor_slots = 1, .max_slots = 6, .weight = 1},
     }};
     const std::array<int, 1> live{6};
 
     {
-        gpu::Snapshot recoverable{};
-        recoverable.limits.push_back(gpu::Limit{
-            .resource = {gpu::ResourceKind::device, 0},
+        mem::Snapshot recoverable{};
+        recoverable.limits.push_back(mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
             .account = {.free_bytes = 60 * k_gran,
                         .floor_bytes = 62 * k_gran,
                         .owned_bytes = 8 * k_gran},
@@ -2921,9 +2892,9 @@ void test_grow_zero_cold_and_unborrowed_return_below_floor() {
     }
 
     {
-        gpu::Snapshot deep_below_floor{};
-        deep_below_floor.limits.push_back(gpu::Limit{
-            .resource = {gpu::ResourceKind::device, 0},
+        mem::Snapshot deep_below_floor{};
+        deep_below_floor.limits.push_back(mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
             .account = {.free_bytes = std::size_t{32} << 20,
                         .floor_bytes = std::size_t{256} << 20,
                         .owned_bytes = 8 * k_gran},
@@ -2983,10 +2954,10 @@ struct TestElasticEnv {
     bool returned_release_all_pool = false;
     std::size_t returned_pool_size = 0;
 
-    gpu::Snapshot make_snap() const {
-        gpu::Snapshot snap{};
-        snap.limits.push_back(gpu::Limit{
-            .resource = {gpu::ResourceKind::device, 0},
+    mem::Snapshot make_snap() const {
+        mem::Snapshot snap{};
+        snap.limits.push_back(mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
             .account = {.free_bytes = free_bytes,
                         .floor_bytes = floor_bytes,
                         .owned_bytes = owned_bytes},
@@ -3283,18 +3254,18 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     const models::StartupElasticFillPlan cap_plan = models::plan_startup_elastic_fill(at_cap);
     SEPPIA_TEST_CHECK(!cap_plan.should_fill);
 
-    std::vector<gpu::CacheLayer> layers{
-        gpu::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
-        gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
+    std::vector<mem::CacheLayer> layers{
+        mem::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
+        mem::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
     };
     const std::array<int, 2> zero_extra_committed{8, 8};
     models::finalize_startup_fill_max_slots(layers, zero_extra_committed);
     SEPPIA_TEST_EQ(layers[0].max_slots, 8);
     SEPPIA_TEST_EQ(layers[1].max_slots, 8);
 
-    std::vector<gpu::CacheLayer> partial_layers{
-        gpu::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
-        gpu::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
+    std::vector<mem::CacheLayer> partial_layers{
+        mem::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
+        mem::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},
     };
     const std::array<int, 2> partial_committed{64, 8};
     models::finalize_startup_fill_max_slots(partial_layers, partial_committed);
@@ -3418,9 +3389,9 @@ void test_issue661c_reclaim_lend_moe_first_nested_restore_and_vision_guard() {
     {
         constexpr std::size_t k_gran = 2 * k_mib;
         constexpr std::size_t k_stride = 2 * k_mib;
-        const std::array<gpu::CacheLayer, 2> layers{
-            gpu::CacheLayer{0, 4, 20, 1},
-            gpu::CacheLayer{1, 4, 20, 1},
+        const std::array<mem::CacheLayer, 2> layers{
+            mem::CacheLayer{0, 4, 20, 1},
+            mem::CacheLayer{1, 4, 20, 1},
         };
         const std::array<int, 2> desired{20, 20};
         const std::array<int, 2> live_after_inner{8, 8};
@@ -3465,7 +3436,7 @@ void test_issue590_progressive_fill_backoff() {
     constexpr int k_floor = 64;
     constexpr int k_max = 256;
 
-    std::vector<gpu::CacheLayer> layers;
+    std::vector<mem::CacheLayer> layers;
     std::vector<models::MoePlaneSpec> base_planes;
     layers.reserve(k_layers);
     base_planes.reserve(k_layers);
@@ -3497,11 +3468,11 @@ void test_issue590_progressive_fill_backoff() {
         std::size_t live_free = full_extra_bytes + 128 * k_mib;
         std::size_t mapped_extra = 0;
         bool drifted = false;
-        const auto observe = [&]() -> gpu::Snapshot {
-            gpu::Snapshot snap{};
+        const auto observe = [&]() -> mem::Snapshot {
+            mem::Snapshot snap{};
             snap.limits.push_back({
-                {gpu::ResourceKind::device, 0},
-                admission::Account{.free_bytes = live_free, .floor_bytes = 128 * k_mib},
+                {mem::ResourceKind::device, 0},
+                mem::Account{.free_bytes = live_free, .floor_bytes = 128 * k_mib},
                 true,
             });
             return snap;
@@ -3513,7 +3484,7 @@ void test_issue590_progressive_fill_backoff() {
                 live_free -= 10 * k_mib;
             }
             if (need + 128 * k_mib > live_free) {
-                throw admission::Exhausted({gpu::ResourceKind::device, 0}, "desktop drift");
+                throw mem::Exhausted({mem::ResourceKind::device, 0}, "desktop drift");
             }
             mapped_extra = need;
         };
@@ -3533,11 +3504,11 @@ void test_issue590_progressive_fill_backoff() {
         const std::size_t opaque_cap = static_cast<std::size_t>(k_layers) *
                                        static_cast<std::size_t>(220 - k_floor) * k_stride;
         std::size_t mapped_extra = 0;
-        const auto observe = [&]() -> gpu::Snapshot {
-            gpu::Snapshot snap{};
+        const auto observe = [&]() -> mem::Snapshot {
+            mem::Snapshot snap{};
             snap.limits.push_back({
-                {gpu::ResourceKind::device, 0},
-                admission::Account{.free_bytes = full_extra_bytes + 512 * k_mib,
+                {mem::ResourceKind::device, 0},
+                mem::Account{.free_bytes = full_extra_bytes + 512 * k_mib,
                                    .floor_bytes = 128 * k_mib},
                 true,
             });
@@ -3546,7 +3517,7 @@ void test_issue590_progressive_fill_backoff() {
         const auto apply = [&](std::span<const int> counts) {
             const std::size_t need = total_extra_bytes(counts);
             if (need > opaque_cap) {
-                throw admission::Exhausted({gpu::ResourceKind::device, 0}, "cuMemCreate");
+                throw mem::Exhausted({mem::ResourceKind::device, 0}, "cuMemCreate");
             }
             mapped_extra = need;
         };
@@ -3563,11 +3534,11 @@ void test_issue590_progressive_fill_backoff() {
 
     {
         std::size_t mapped_extra = 0;
-        const auto observe = [&]() -> gpu::Snapshot {
-            gpu::Snapshot snap{};
+        const auto observe = [&]() -> mem::Snapshot {
+            mem::Snapshot snap{};
             snap.limits.push_back({
-                {gpu::ResourceKind::device, 0},
-                admission::Account{.free_bytes = full_extra_bytes + 256 * k_mib,
+                {mem::ResourceKind::device, 0},
+                mem::Account{.free_bytes = full_extra_bytes + 256 * k_mib,
                                    .floor_bytes = 128 * k_mib},
                 true,
             });
@@ -3585,11 +3556,11 @@ void test_issue590_progressive_fill_backoff() {
 
     {
         std::size_t mapped_extra = 0;
-        const auto observe = [&]() -> gpu::Snapshot {
-            gpu::Snapshot snap{};
+        const auto observe = [&]() -> mem::Snapshot {
+            mem::Snapshot snap{};
             snap.limits.push_back({
-                {gpu::ResourceKind::device, 0},
-                admission::Account{.free_bytes = full_extra_bytes + 256 * k_mib,
+                {mem::ResourceKind::device, 0},
+                mem::Account{.free_bytes = full_extra_bytes + 256 * k_mib,
                                    .floor_bytes = 128 * k_mib},
                 true,
             });
@@ -3598,7 +3569,7 @@ void test_issue590_progressive_fill_backoff() {
         const auto res = models::fill_cache(
             0, layers, base_planes, observe,
             [&](std::span<const int>) {
-                throw admission::Exhausted({gpu::ResourceKind::device, 0}, "zero headroom");
+                throw mem::Exhausted({mem::ResourceKind::device, 0}, "zero headroom");
             },
             [&](std::span<const int> counts) { mapped_extra = total_extra_bytes(counts); });
         SEPPIA_TEST_CHECK(res.partial);
@@ -3611,17 +3582,17 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
     constexpr std::size_t k_gran = 2 * k_mib;
 
     {
-        gpu::PoolConfig pool{};
+        mem::PoolConfig pool{};
         pool.max_slots = 2;
         pool.max_spec_verify_rows = 48;
         pool.neural_slots = 2;
-        const std::size_t planned_graph = gpu::prepare_graph_bytes(40, true, true, pool);
+        const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
         SEPPIA_TEST_EQ(planned_graph, 148 * k_mib);
         const std::size_t fill_headroom_floor =
-            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 80 * k_mib, true);
-        SEPPIA_TEST_EQ(fill_headroom_floor, vram::k_min_safety_bytes);
+            mem::elastic_fill_headroom_bytes(planned_graph, 80 * k_mib, true);
+        SEPPIA_TEST_EQ(fill_headroom_floor, mem::k_min_safety_bytes);
         const std::size_t fill_headroom =
-            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 10 * k_mib, true);
+            mem::elastic_fill_headroom_bytes(planned_graph, 10 * k_mib, true);
         SEPPIA_TEST_EQ(fill_headroom, 138 * k_mib);
 
         const auto ceilings = models::compute_elastic_fill_ceilings(
@@ -3654,7 +3625,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .is_fallback = false,
             .chunks = kv_chunks,
         }};
-        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
+        const std::array<mem::CacheLayer, 1> layers{mem::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
         const std::array<int, 1> live{k_moe_max};
         const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_moe_max) * k_moe_stride,
@@ -3666,10 +3637,10 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .layer_index = 0,
         }};
 
-        gpu::Snapshot budget_22g{};
+        mem::Snapshot budget_22g{};
         budget_22g.limits.push_back({
-            {gpu::ResourceKind::device, 0},
-            admission::Account{
+            {mem::ResourceKind::device, 0},
+            mem::Account{
                 .free_bytes = 1280 * k_mib,
                 .floor_bytes = 128 * k_mib,
                 .owned_bytes = 22 * k_gib - 64 * k_mib,
@@ -3747,7 +3718,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         SEPPIA_TEST_EQ(step_borrow.action, models::ReclaimAction::lend_moe);
         SEPPIA_TEST_EQ(step_borrow.deficit_bytes, 268 * k_mib);
 
-        std::vector<gpu::CacheLayer> layers;
+        std::vector<mem::CacheLayer> layers;
         std::vector<int> live;
         std::vector<models::MoePlaneSpec> planes;
         for (int i = 0; i < 40; ++i) {
@@ -3784,7 +3755,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .chunks = kv_chunks,
             .reserved_bytes = 256 * k_mib,
         }};
-        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
+        const std::array<mem::CacheLayer, 1> layers{mem::CacheLayer{0, k_moe_floor, k_moe_max, 1}};
         const std::array<int, 1> live{k_moe_degraded};
         const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_moe_degraded) * k_moe_stride,
@@ -3796,10 +3767,10 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .layer_index = 0,
         }};
 
-        gpu::Snapshot tight_12g{};
+        mem::Snapshot tight_12g{};
         tight_12g.limits.push_back({
-            {gpu::ResourceKind::device, 0},
-            admission::Account{
+            {mem::ResourceKind::device, 0},
+            mem::Account{
                 .free_bytes = 1280 * k_mib,
                 .floor_bytes = 128 * k_mib,
                 .owned_bytes = 12 * k_gib - 160 * k_mib,
@@ -3835,21 +3806,21 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
     }
 
     {
-        gpu::PoolConfig pool{};
+        mem::PoolConfig pool{};
         pool.max_slots = 4;
         pool.max_spec_verify_rows = 48;
         pool.neural_slots = 4;
-        const std::size_t planned_graph = gpu::prepare_graph_bytes(40, true, true, pool);
-        SEPPIA_TEST_CHECK(planned_graph > vram::k_min_safety_bytes + 64 * k_mib);
+        const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
+        SEPPIA_TEST_CHECK(planned_graph > mem::k_min_safety_bytes + 64 * k_mib);
         SEPPIA_TEST_CHECK(
-            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, false) >
-            vram::k_min_safety_bytes);
+            mem::elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, false) >
+            mem::k_min_safety_bytes);
         SEPPIA_TEST_EQ(
-            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, true),
-            vram::k_min_safety_bytes);
+            mem::elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, true),
+            mem::k_min_safety_bytes);
         SEPPIA_TEST_EQ(
-            gpu::compute_elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, false, false),
-            vram::k_min_safety_bytes);
+            mem::elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, false, false),
+            mem::k_min_safety_bytes);
 
         constexpr int k_init_pages = 512;
         constexpr int k_peak_pages = 1024;
@@ -3866,7 +3837,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
             .chunks = kv_chunks,
             .reserved_bytes = 256 * k_mib,
         }};
-        const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 64, k_max_slots, 1}};
+        const std::array<mem::CacheLayer, 1> layers{mem::CacheLayer{0, 64, k_max_slots, 1}};
         const std::array<int, 1> live{k_peak_slots};
         const std::array<models::MoePlaneSpec, 1> moe{models::MoePlaneSpec{
             .mapped_bytes = static_cast<std::size_t>(k_peak_slots) * k_gran,
@@ -4024,7 +3995,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
 }
 
 void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
-    gpu::PoolConfig pool{};
+    mem::PoolConfig pool{};
     pool.max_slots = 4;
     pool.max_spec_verify_rows = 32;
 
@@ -4052,9 +4023,9 @@ void test_startup_elastic_fill_budget_monotonicity_and_release_to_driver() {
         const auto plan = models::plan_startup_elastic_fill(in);
         saw_false |= !plan.allow_direct;
         saw_true |= plan.allow_direct;
-        std::size_t avail = vram::sat_sub(in.cur_free_bytes, plan.fill_ceilings.floor_bytes);
+        std::size_t avail = mem::sat_sub(in.cur_free_bytes, plan.fill_ceilings.floor_bytes);
         if (plan.fill_ceilings.cap_bytes.has_value()) {
-            avail = std::min(avail, vram::sat_sub(*plan.fill_ceilings.cap_bytes,
+            avail = std::min(avail, mem::sat_sub(*plan.fill_ceilings.cap_bytes,
                                                   in.cur_owned_bytes));
         }
         const std::size_t achievable = std::min(avail, in.bytes_to_full_direct);
@@ -4100,7 +4071,7 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
     constexpr std::size_t k_kv_stride = 512 * std::size_t{1024};
     constexpr std::size_t k_moe_stride = 2 * k_mib;
 
-    const std::array<gpu::CacheLayer, 1> layers{gpu::CacheLayer{0, 2, 8, 1}};
+    const std::array<mem::CacheLayer, 1> layers{mem::CacheLayer{0, 2, 8, 1}};
     const std::array<int, 1> live{2};
     const std::vector<std::size_t> kv_chunks(4, k_gran);
     const std::vector<std::size_t> moe_chunks(2, k_gran);
@@ -4121,10 +4092,10 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
         .layer_index = 0,
     }};
 
-    gpu::Snapshot budget{};
+    mem::Snapshot budget{};
     budget.limits.push_back({
-        {gpu::ResourceKind::device, 0},
-        admission::Account{
+        {mem::ResourceKind::device, 0},
+        mem::Account{
             .free_bytes = 128 * k_mib,
             .floor_bytes = 16 * k_mib,
             .owned_bytes = 12 * k_mib,
@@ -4158,13 +4129,13 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
     SEPPIA_TEST_EQ(first.kind, models::ElasticCmdKind::commit_vmm);
 
     obs.vmm_commit_failed = true;
-    obs.failed_resource = {gpu::ResourceKind::device, 0};
+    obs.failed_resource = {mem::ResourceKind::device, 0};
     obs.failed_shortfall_bytes = k_gran;
     const models::ElasticCmd second = models::step_elastic(input, obs);
     SEPPIA_TEST_EQ(second.kind, models::ElasticCmdKind::commit_vmm);
 
     obs.vmm_commit_failed = true;
-    obs.failed_resource = {gpu::ResourceKind::device, 0};
+    obs.failed_resource = {mem::ResourceKind::device, 0};
     obs.failed_shortfall_bytes = 2 * k_gran;
     const models::ElasticCmd third = models::step_elastic(input, obs);
     SEPPIA_TEST_EQ(third.kind, models::ElasticCmdKind::fail_oom);

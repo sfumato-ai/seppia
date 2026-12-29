@@ -63,12 +63,12 @@ void upload_host_embedding(cuda::MappedHost& embed_mapped, cuda::PinnedHost& emb
             if (!device && layout->format != weights::QuantFormat::bf16) {
                 const std::string msg =
                     "quantized host embedding requires a device mapping: " + error;
-                throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
+                throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {}, bytes);
             }
         } else {
             if (layout->format != weights::QuantFormat::bf16) {
                 const std::string msg = "unable to pin host embedding: " + error;
-                throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
+                throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {}, bytes);
             }
             embed_pinned = cuda::PinnedHost::unpinned(bytes);
             host = embed_pinned.data();

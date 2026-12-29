@@ -297,7 +297,7 @@ void test_json_and_gguf_probe() {
     fpin.facts.cc_major = 12;
     fpin.facts.has_fp8 = true;
     fpin.profile.precision.kv = kv::Format::fp8;
-    const gpu::ModelFootprint fp = models::probe_footprint(det_hf, fpin);
+    const mem::ModelFootprint fp = models::probe_footprint(det_hf, fpin);
 
     SEPPIA_TEST_EQ(fp.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
@@ -312,7 +312,7 @@ void test_json_and_gguf_probe() {
     models::FootprintProbeInput gguf_fpin = fpin;
     gguf_fpin.model_path = gguf_path;
     gguf_fpin.config = det_gguf.config;
-    const gpu::ModelFootprint fp_gguf = models::probe_footprint(det_gguf, gguf_fpin);
+    const mem::ModelFootprint fp_gguf = models::probe_footprint(det_gguf, gguf_fpin);
     SEPPIA_TEST_EQ(fp_gguf.bytes_per_slot_state,
                    (std::size_t{78} << 20) +
                        models::sampler_per_slot_state_bytes(det_gguf.config.vocab_size));
@@ -329,7 +329,7 @@ void test_json_and_gguf_probe() {
                    std::size_t{0});
 
     fpin.profile.precision.kv = kv::Format::seal4;
-    const gpu::ModelFootprint fp_seal = models::probe_footprint(det_hf, fpin);
+    const mem::ModelFootprint fp_seal = models::probe_footprint(det_hf, fpin);
     SEPPIA_TEST_CHECK(fp_seal.bytes_per_checkpoint > (std::size_t{78} << 20));
 
     for (const kv::Format fmt :
@@ -359,11 +359,11 @@ void test_json_and_gguf_probe() {
     fpin_full.facts.cc_major = 12;
     fpin_full.facts.has_fp8 = true;
     fpin_full.profile.precision.kv = kv::Format::seal4;
-    const gpu::ModelFootprint fp_full_seal = models::probe_footprint(det_full_only, fpin_full);
+    const mem::ModelFootprint fp_full_seal = models::probe_footprint(det_full_only, fpin_full);
     SEPPIA_TEST_CHECK(fp_full_seal.has_slot_checkpoints);
     SEPPIA_TEST_CHECK(fp_full_seal.bytes_per_checkpoint > 0);
     fpin_full.profile.precision.kv = kv::Format::fp8;
-    const gpu::ModelFootprint fp_full_fp8 = models::probe_footprint(det_full_only, fpin_full);
+    const mem::ModelFootprint fp_full_fp8 = models::probe_footprint(det_full_only, fpin_full);
     SEPPIA_TEST_CHECK(!fp_full_fp8.has_slot_checkpoints);
     SEPPIA_TEST_EQ(fp_full_fp8.bytes_per_checkpoint, std::size_t{0});
 }
@@ -516,11 +516,11 @@ void test_verbatim_chat_template_and_prompt_metadata() {
     SEPPIA_TEST_EQ(dialect.required_stops[1], mg::k_eot_token);
     SEPPIA_TEST_CHECK(dialect.allow_bare_recipient_switch);
     SEPPIA_TEST_CHECK(dialect.inject_json_schema_in_system);
-    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortMode::four_tier_lmhx);
+    SEPPIA_TEST_EQ(dialect.effort_mode, text::EffortMode::four_tier_lmhx);
 
     const text::ChatFormat fmt = test::make_muse_glimmer_chat_format();
     SEPPIA_TEST_EQ(fmt.dialect().name, std::string_view("muse_glimmer"));
-    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortMode::four_tier_lmhx);
+    SEPPIA_TEST_EQ(fmt.dialect().effort_mode, text::EffortMode::four_tier_lmhx);
 
     const auto bos_id = fmt.tokenizer().bos_token_id();
     const auto eos_id = fmt.tokenizer().token_id("<|end_of_text|>");
@@ -762,7 +762,7 @@ void test_concurrent_probe_and_chat_tsan() {
                     fpin.config = det_gguf.config;
                     fpin.facts.cc_major = 12;
                     fpin.facts.has_fp8 = true;
-                    const gpu::ModelFootprint fp = models::probe_footprint(det_gguf, fpin);
+                    const mem::ModelFootprint fp = models::probe_footprint(det_gguf, fpin);
                     SEPPIA_TEST_EQ(fp.bytes_per_slot_state,
                                    (std::size_t{78} << 20) +
                                        models::sampler_per_slot_state_bytes(
@@ -1405,7 +1405,7 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
     pin.facts.has_fp8 = true;
     pin.profile.precision.kv = kv::Format::fp8;
     pin.profile.prefill_chunk_tokens = 2048;
-    const gpu::ModelFootprint fp0 = models::probe_footprint(det, pin);
+    const mem::ModelFootprint fp0 = models::probe_footprint(det, pin);
 
     SEPPIA_TEST_CHECK(fp0.aliases_prefill_decode_scratch);
     SEPPIA_TEST_EQ(fp0.min_verify_rows, mg::k_max_decode_m);
@@ -1420,7 +1420,7 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
     models::FootprintProbeInput pin_dflash = pin;
     pin_dflash.has_drafter = true;
     pin_dflash.drafter_tap_count = 5;
-    const gpu::ModelFootprint fp5 = models::probe_footprint(det, pin_dflash);
+    const mem::ModelFootprint fp5 = models::probe_footprint(det, pin_dflash);
     SEPPIA_TEST_EQ(fp5.drafter.tap_count, 5);
     SEPPIA_TEST_EQ(fp5.decode_scratch_bytes - fp0.decode_scratch_bytes, taps_5 + ptaps_5);
     SEPPIA_TEST_EQ(fp5.prefill.minimum_bytes - fp0.prefill.minimum_bytes, taps_5 + ptaps_5);

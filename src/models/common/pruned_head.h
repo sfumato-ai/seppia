@@ -6,7 +6,7 @@
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -98,14 +98,14 @@ struct PrunedHead {
     static constexpr bool fits_usable_vram(std::size_t usable_vram_bytes, std::size_t idx_bytes,
                                            std::size_t ws_bytes) noexcept {
         return idx_bytes > 0 && ws_bytes > 0 &&
-               usable_vram_bytes >= vram::sat_add(idx_bytes, ws_bytes);
+               usable_vram_bytes >= mem::sat_add(idx_bytes, ws_bytes);
     }
 
     static constexpr bool fits_vram(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
                                     bool has_nvml_free, std::size_t vram_floor_bytes,
                                     std::size_t headroom_bytes, std::size_t idx_bytes,
                                     std::size_t ws_bytes) noexcept {
-        const std::size_t usable = vram::usable_above_floor(
+        const std::size_t usable = mem::usable_above_floor(
             cuda_free_bytes, nvml_free_bytes, has_nvml_free,
             guard_floor_bytes(vram_floor_bytes, headroom_bytes));
         return fits_usable_vram(usable, idx_bytes, ws_bytes);
@@ -144,7 +144,7 @@ struct PrunedHead {
             weights = sliced;
             ready = true;
             return true;
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             report_oom(oom_msg);
             return false;
         }

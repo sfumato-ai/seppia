@@ -2,7 +2,7 @@
 #include "cli/doctor.h"
 #include "cli/models_preset.h"
 #include "cli/ppl_eval.h"
-#include "cli/validate_core.h"
+#include "cli/logits_eval.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "engine/options.h"
@@ -81,13 +81,13 @@ void test_validate_and_ppl_option_shaping() {
     SEPPIA_TEST_CHECK(phase2.overrides.ctx.has_value());
     SEPPIA_TEST_EQ(phase2.overrides.ctx->mode, gpu::CtxMode::auto_fit);
 
-    const gpu::CtxLimit auto_ctx = cli::compute_path_ctx(base, 512, 64);
+    const gpu::CtxLimit auto_ctx = cli::plan_path_ctx(base, 512, 64);
     SEPPIA_TEST_EQ(auto_ctx.mode, gpu::CtxMode::auto_fit);
     SEPPIA_TEST_EQ(auto_ctx.tokens, 4096);
 
     Options fixed_base = base;
     fixed_base.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 256};
-    const gpu::CtxLimit expanded_ctx = cli::compute_path_ctx(fixed_base, 512, 64);
+    const gpu::CtxLimit expanded_ctx = cli::plan_path_ctx(fixed_base, 512, 64);
     SEPPIA_TEST_EQ(expanded_ctx.mode, gpu::CtxMode::fixed);
     SEPPIA_TEST_EQ(expanded_ctx.tokens, 4096);
 
@@ -197,7 +197,7 @@ void test_doctor_mmproj_and_split_gguf_checks() {
     write_minimal_gguf(mm_dir / "custom-mmproj-q8_0.gguf");
     write_minimal_gguf(mm_dir / "custom-mmproj-bf16.gguf");
     write_minimal_gguf(mm_dir / "custom-mmproj-f16.gguf");
-    const cli::DoctorModelReport r_mm = cli::probe_doctor_model(mm_dir / "model-q4.gguf");
+    const cli::doctor::ModelReport r_mm = cli::doctor::probe_model(mm_dir / "model-q4.gguf");
     SEPPIA_TEST_CHECK(r_mm.has_tokenizer);
     SEPPIA_TEST_EQ(r_mm.chat_template, std::string("gguf"));
     SEPPIA_TEST_EQ(r_mm.mmproj_path, mm_dir / "custom-mmproj-bf16.gguf");
@@ -206,8 +206,8 @@ void test_doctor_mmproj_and_split_gguf_checks() {
     const auto split_dir = tmp.child("split_missing");
     std::filesystem::create_directories(split_dir);
     write_minimal_gguf(split_dir / "big-00001-of-00002.gguf", false, false);
-    const cli::DoctorModelReport r_split =
-        cli::probe_doctor_model(split_dir / "big-00001-of-00002.gguf");
+    const cli::doctor::ModelReport r_split =
+        cli::doctor::probe_model(split_dir / "big-00001-of-00002.gguf");
     SEPPIA_TEST_CHECK(!r_split.has_tokenizer);
     SEPPIA_TEST_EQ(r_split.chat_template, std::string("builtin"));
     SEPPIA_TEST_CHECK(r_split.error.find("00002-of-00002") != std::string::npos);
@@ -319,7 +319,7 @@ void test_off_tokens_budgets_xdg_vision_scales_and_idle_reclaim() {
     };
 
     for (std::string_view off_tok : {"off", "none", "0", "false", "  OFF  ", "\tFalse\n"}) {
-        SEPPIA_TEST_CHECK(is_off_token(off_tok));
+        SEPPIA_TEST_CHECK(engine::is_off_token(off_tok));
         const std::string tok(off_tok);
         const Options opt = build_opts({"seppia", "/tmp/m", "--kv-disk", tok}, true);
         SEPPIA_TEST_CHECK(!opt.tier.disk_dir.has_value());
@@ -403,17 +403,17 @@ void test_off_tokens_budgets_xdg_vision_scales_and_idle_reclaim() {
     }
 
     {
-        const PathWithScale p_win = parse_scale_suffix("--lora", R"(C:\adapters\foo.gguf)");
+        const engine::PathWithScale p_win = engine::parse_scale_suffix("--lora", R"(C:\adapters\foo.gguf)");
         SEPPIA_TEST_EQ(p_win.path.string(), std::string(R"(C:\adapters\foo.gguf)"));
         SEPPIA_TEST_CHECK(std::abs(p_win.scale - 1.0f) < 1e-6f);
         SEPPIA_TEST_CHECK(!p_win.has_scale);
 
-        const PathWithScale p_scaled = parse_scale_suffix("--lora", R"(D:\adapters\bar.gguf:0.5)");
+        const engine::PathWithScale p_scaled = engine::parse_scale_suffix("--lora", R"(D:\adapters\bar.gguf:0.5)");
         SEPPIA_TEST_EQ(p_scaled.path.string(), std::string(R"(D:\adapters\bar.gguf)"));
         SEPPIA_TEST_CHECK(std::abs(p_scaled.scale - 0.5f) < 1e-6f);
         SEPPIA_TEST_CHECK(p_scaled.has_scale);
 
-        SEPPIA_TEST_THROWS((void)parse_scale_suffix("--lora", "foo.gguf:abc"),
+        SEPPIA_TEST_THROWS((void)engine::parse_scale_suffix("--lora", "foo.gguf:abc"),
                            std::invalid_argument);
         SEPPIA_TEST_THROWS((void)build_opts({"seppia", "/tmp/m", "--lora", "foo.gguf:abc"}),
                            std::invalid_argument);
@@ -464,9 +464,9 @@ void test_layer_policy_over_24_layers() {
     f4090.sms = 128;
     f4090.vram_bytes = std::size_t{24} << 30;
     f4090.has_fp8 = true;
-    const ResolvedOptions res = resolve_options(opt, f4090, cfg61);
+    const engine::ResolvedOptions res = engine::resolve_options(opt, f4090, cfg61);
     const weights::Policy pol =
-        resolve_weight_policy(res.options, res.profile.precision.dense, false, cfg61);
+        engine::resolve_weight_policy(res.options, res.profile.precision.dense, false, cfg61);
     SEPPIA_TEST_EQ(pol.num_layers(), 61);
     SEPPIA_TEST_EQ(pol.wproj[30], weights::QuantFormat::fp8);
     SEPPIA_TEST_EQ(pol.wproj[45], weights::QuantFormat::int8);
@@ -497,7 +497,7 @@ void test_zdr_central_logging_suppression() {
 
     log::set_zdr(true);
     {
-        log::ScopedContext ctx(log::LogContext{
+        log::Scope ctx(log::Fields{
             .request_id = "req-secret-42",
             .trace_id = "deadbeefdeadbeefdeadbeefdeadbeef",
             .span_id = "0123456789abcdef",

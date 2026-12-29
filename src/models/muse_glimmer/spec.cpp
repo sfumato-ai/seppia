@@ -330,9 +330,9 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
                               0.0f, seppia::kernels::head::pruned::k_max_top_k,
                               [this] { invalidate_step_graphs(); });
 
-    std::span<const int32_t> slot0_pages{};
+    const std::vector<int32_t>* slot0_pages = nullptr;
     if (batch_pool_initialized_ && !slots_.host_slot_pages.empty()) {
-        slot0_pages = slots_.host_slot_pages[0];
+        slot0_pages = &slots_.host_slot_pages[0];
     }
 
     MuseGlimmerVerify verify(*this);

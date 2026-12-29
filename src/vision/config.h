@@ -25,7 +25,7 @@ struct Config {
     int image_break_id = -1;
     int image_end_id = -1;
     bool gelu_tanh = false;
-    image::GridSpec grid{};
+    GridSpec grid{};
 
     [[nodiscard]] constexpr int tile_px() const noexcept { return patch_px * merge_size; }
     [[nodiscard]] constexpr int patch_dim() const noexcept { return patch_px * patch_px * 3; }
@@ -50,7 +50,7 @@ struct Config {
         cfg.pos_grid = 48;
         cfg.rope_theta = 10000.0f;
         cfg.norm_eps = 1e-6f;
-        cfg.grid = image::GridSpec{.tile_px = 32};
+        cfg.grid = GridSpec{.tile_px = 32};
         return cfg;
     }
 

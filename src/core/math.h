@@ -16,6 +16,14 @@ inline constexpr uint64_t k_checksum64_seed = 0x243f6a8885a308d3ULL;
 
 constexpr bool is_pow2(std::size_t x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
 
+inline bool overlaps(const void* a, std::size_t a_bytes, const void* b,
+                     std::size_t b_bytes) noexcept {
+    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+    const auto a0 = reinterpret_cast<std::uintptr_t>(a);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(b);
+    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
+}
+
 template <class T, class U>
 constexpr T ceil_div(T value, U divisor) noexcept {
     if (value == 0) return T{0};
@@ -125,13 +133,6 @@ inline uint64_t checksum64(const void* data, std::size_t bytes,
     Checksum64 cs(seed);
     cs.update(data, bytes);
     return cs.finish();
-}
-
-inline bool overlaps(const void* a, std::size_t a_bytes,
-                     const void* b, std::size_t b_bytes) noexcept {
-    const auto a0 = reinterpret_cast<std::uintptr_t>(a);
-    const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-    return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
 }
 
 }  // namespace seppia::math

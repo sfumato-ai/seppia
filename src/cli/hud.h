@@ -46,7 +46,7 @@ struct HudInFlight {
     double rate_tok_s = 0.0;
 };
 
-struct HudState {
+struct HudSnapshot {
     LiveStats stats{};
     serve::telemetry::Snapshot tel{};
     std::string url;
@@ -62,7 +62,7 @@ struct HudState {
     double median_tok_s = 0.0;
 };
 
-std::string format_hud(const HudState& state, bool color, std::size_t rows, int term_cols = 0);
+std::string format_hud(const HudSnapshot& state, bool color, std::size_t rows, int term_cols = 0);
 
 class HudStats {
   public:
@@ -70,8 +70,8 @@ class HudStats {
     void note_accept(double accept);
     void tick(double elapsed_s);
 
-    HudState& state() { return state_; }
-    const HudState& state() const { return state_; }
+    HudSnapshot& state() { return state_; }
+    const HudSnapshot& state() const { return state_; }
 
   private:
     struct Pending {
@@ -82,7 +82,7 @@ class HudStats {
 
     void reset_in_flight();
 
-    HudState state_;
+    HudSnapshot state_;
     std::vector<double> speeds_;
     std::map<std::string, Pending> pending_;
     double last_accept_ = 0.0;
@@ -107,7 +107,7 @@ class LoadProgressHud {
 
 class Hud {
   public:
-    using Refresh = std::function<void(HudState&)>;
+    using Refresh = std::function<void(HudSnapshot&)>;
 
     Hud();
     ~Hud();

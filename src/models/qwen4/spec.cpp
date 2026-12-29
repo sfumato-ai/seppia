@@ -951,7 +951,7 @@ SpecStats Model::run_spec_decode(
         !state_->slots.host_slot_pos.empty() ? &state_->slots.host_slot_pos[0] : nullptr;
     cfg.taps_dev = vm.taps_ptr();
     if (slot0_block_table() != nullptr && !state_->slots.host_slot_pages.empty()) {
-        cfg.slot0_pages = state_->slots.host_slot_pages[0];
+        cfg.slot0_pages = &state_->slots.host_slot_pages[0];
     }
     cfg.stream = stream_.get();
     cfg.vocab_size = model_.vocab_size;

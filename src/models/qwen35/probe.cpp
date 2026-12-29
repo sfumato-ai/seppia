@@ -7,7 +7,7 @@
 #include "models/qwen35/arch.h"
 #include "models/qwen35/names.h"
 #include "models/qwen35/prompt.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "spec/dflash2/config.h"
 #include "spec/window.h"
 
@@ -127,7 +127,7 @@ constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidde
     const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
     const std::size_t act_bytes =
         static_cast<std::size_t>(chunk_tokens > 0 ? chunk_tokens : 1) * hidden * 32u;
-    return vram::sat_add(std::size_t{64} << 20, act_bytes);
+    return mem::sat_add(std::size_t{64} << 20, act_bytes);
 }
 
 std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt) noexcept {
@@ -153,7 +153,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
-gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     eff.host_table_path.reset();
@@ -168,7 +168,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(
+    mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen35_schema, nullptr, select,
         {.reload_tied_head = true,
          .native_host_only = true,
@@ -188,7 +188,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         fp.prefill.minimum_bytes,
         estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden));
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
-    fp.kv_backing = gpu::KvBacking::vmm_when_growing;
+    fp.kv_backing = mem::KvBacking::vmm_when_growing;
     const int full_layers = full_layer_count(cfg);
     const std::size_t gdn_ckpt_bytes =
         static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
@@ -246,12 +246,12 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
                        weights::k_align_bytes);
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t decode_base =
-        vram::sat_add(std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u),
+        mem::sat_add(std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u),
                       kernels::dense::q8_workspace_bytes());
     fp.decode_scratch_bytes =
         std::max<std::size_t>(fp.decode_scratch_bytes,
-                              vram::sat_add(decode_base,
-                                            vram::sat_add(fixed.total_bytes, sampler_single_logits)));
+                              mem::sat_add(decode_base,
+                                            mem::sat_add(fixed.total_bytes, sampler_single_logits)));
     return fp;
 }
 

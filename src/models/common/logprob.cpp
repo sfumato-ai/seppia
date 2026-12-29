@@ -45,7 +45,8 @@ void LogprobCapture::capture(const float* logits_dev, cudaStream_t stream) {
     SEPPIA_CHECK(static_cast<int>(pending_slots_.size()) < rows_, "logprobs capture ring overflow");
     auto slot = ring_.acquire();
     const std::size_t idx = slot.slot_index();
-    slot.copy_d2h_and_commit(logits_dev, static_cast<std::size_t>(vocab_), stream);
+    slot.copy_d2h(logits_dev, static_cast<std::size_t>(vocab_), stream);
+    slot.commit(stream);
     pending_slots_.push_back(idx);
 }
 

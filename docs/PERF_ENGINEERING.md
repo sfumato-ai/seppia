@@ -64,13 +64,13 @@ python3 scripts/perf_lint.py --report
 ### Rules Checked
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, `src/engine/{live,session,validate}.*`).
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/lora/`, `src/spec/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/weights/`, `src/engine/{live,validate}.*`).
 - `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_noexcept()` in runtime hot-path files outside `__global__`/`__device__` bodies — route justified staging, readback, and teardown barriers through semantic helpers (`src/cuda/check.h` for `Stream` overloads; `src/cuda/stream.h` for `Event` overloads).
 - `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` or `launch_pdl(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including local `auto fn = kernel<...>` aliases and transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
 - `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
 - `static-device-mailbox`: mutable `__device__` global arrays in `src/kernels/` (must come from caller-owned `Arena` workspace).
-- `unbounded-pin`: `PinnedHost` / `MappedHost` / `cudaHostRegister` / `cudaHostAlloc` / `cudaMallocHost` in `PIN_DIRS` (`src/nn/`, `src/lora/`, `src/models/`, `src/tier/`, `src/edit/`, `src/engine/{live,session,validate}.*`) without checking host memory budget (`ram_available_bytes` / `ram_total_bytes` / `budget` / `cuda::try_pin()`).
+- `unbounded-pin`: `PinnedHost` / `MappedHost` / `cudaHostRegister` / `cudaHostAlloc` / `cudaMallocHost` in `PIN_DIRS` (`src/nn/`, `src/lora/`, `src/spec/`, `src/models/`, `src/tier/`, `src/weights/`, `src/engine/{live,validate}.*`) without checking host memory budget (`ram_available_bytes` / `ram_total_bytes` / `budget` / `cuda::try_pin()`).
 - `layer-include-leak`: upward `#include` violations across `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, and `src/models/common/` (excluding `src/models/common/registry.cpp`).
 - `model-leak-identifier`: model-specific predicates (`is_inkling*`, `is_qwen*`, `has_dspark*`, etc.) or hardcoded family identifiers/special-token names leaked into `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, or `src/models/common/`.
 - `msvc-nested-lambda-capture`: nested generic-lambda `constexpr` captures in host code that fail on Windows MSVC / CUDA 12.8.

@@ -8,9 +8,85 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::cuda {
+
+void SegmentCursor::seek(std::size_t byte_offset) noexcept {
+    seg_idx_ = 0;
+    seg_off_ = 0;
+    cur_pos_ = 0;
+    while (seg_idx_ < segments_.size()) {
+        const std::size_t len = segments_[seg_idx_].bytes;
+        if (byte_offset < cur_pos_ + len) {
+            seg_off_ = byte_offset - cur_pos_;
+            cur_pos_ = byte_offset;
+            return;
+        }
+        cur_pos_ += len;
+        ++seg_idx_;
+    }
+    cur_pos_ = byte_offset;
+}
+
+template <bool k_pack, class StagePtr>
+std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_bytes,
+                                       std::vector<Copy>& out_ops) {
+    out_ops.clear();
+    if (limit_bytes == 0) return 0;
+    if (stage_dev == nullptr) {
+        if constexpr (k_pack) return 0;
+        throw std::invalid_argument("cuda::SegmentCursor: null stage pointer");
+    }
+    using StageBytePtr = std::conditional_t<k_pack, std::byte*, const std::byte*>;
+    auto* const stage = static_cast<StageBytePtr>(stage_dev);
+    std::size_t copied = 0;
+    while (copied < limit_bytes && seg_idx_ < segments_.size()) {
+        const Segment& seg = segments_[seg_idx_];
+        if (seg.bytes == 0 || seg_off_ >= seg.bytes) {
+            ++seg_idx_;
+            seg_off_ = 0;
+            continue;
+        }
+        if (seg.ptr == nullptr) {
+            throw std::invalid_argument("cuda::SegmentCursor: null segment pointer");
+        }
+        const std::size_t take = std::min(limit_bytes - copied, seg.bytes - seg_off_);
+        if constexpr (k_pack) {
+            out_ops.push_back(Copy{
+                stage + copied,
+                static_cast<const std::byte*>(seg.ptr) + seg_off_,
+                take,
+            });
+        } else {
+            out_ops.push_back(Copy{
+                static_cast<std::byte*>(seg.ptr) + seg_off_,
+                stage + copied,
+                take,
+            });
+        }
+        copied += take;
+        seg_off_ += take;
+        cur_pos_ += take;
+        if (seg_off_ == seg.bytes) {
+            ++seg_idx_;
+            seg_off_ = 0;
+        }
+    }
+    return copied;
+}
+
+std::size_t SegmentCursor::next_pack_ops(void* stage_dev, std::size_t max_bytes,
+                                         std::vector<Copy>& out_ops) {
+    return advance_ops<true>(stage_dev, max_bytes, out_ops);
+}
+
+std::size_t SegmentCursor::next_unpack_ops(const void* stage_dev, std::size_t chunk_bytes,
+                                           std::vector<Copy>& out_ops) {
+    return advance_ops<false>(stage_dev, chunk_bytes, out_ops);
+}
+
 #if CUDART_VERSION >= 13000
 namespace {
 
@@ -33,40 +109,40 @@ int query_can_use_host_ptr(int device) noexcept {
     return can_use != 0 ? 1 : 0;
 }
 
-dma::DmaPtrAttrs query_cuda_ptr(const void* ptr) noexcept {
+dma::PtrAttrs query_cuda_ptr(const void* ptr) noexcept {
     cudaPointerAttributes attr{};
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
         (void)cudaGetLastError();
-        return {dma::DmaPtrKind::unregistered, nullptr};
+        return {dma::PtrKind::unregistered, nullptr};
     }
     switch (attr.type) {
-        case cudaMemoryTypeHost: return {dma::DmaPtrKind::host_registered, attr.devicePointer};
-        case cudaMemoryTypeDevice: return {dma::DmaPtrKind::device, attr.devicePointer};
-        case cudaMemoryTypeManaged: return {dma::DmaPtrKind::managed, attr.devicePointer};
-        case cudaMemoryTypeUnregistered: return {dma::DmaPtrKind::unregistered, nullptr};
+        case cudaMemoryTypeHost: return {dma::PtrKind::host_registered, attr.devicePointer};
+        case cudaMemoryTypeDevice: return {dma::PtrKind::device, attr.devicePointer};
+        case cudaMemoryTypeManaged: return {dma::PtrKind::managed, attr.devicePointer};
+        case cudaMemoryTypeUnregistered: return {dma::PtrKind::unregistered, nullptr};
     }
-    return {dma::DmaPtrKind::unknown, nullptr};
+    return {dma::PtrKind::unknown, nullptr};
 }
 
-dma::DmaDeviceAliasCache& device_alias_cache() noexcept {
-    static dma::DmaDeviceAliasCache cache;
+DeviceAliasCache& device_alias_cache() noexcept {
+    static DeviceAliasCache cache;
     return cache;
 }
 
 }  // namespace
 #endif
 
-void DmaBatch::copy_per_op_async(std::span<const DmaCopy> ops, Stream stream) {
-    for (const DmaCopy& op : ops) {
+void DmaBatch::copy_per_op_async(std::span<const Copy> ops, Stream stream) {
+    for (const Copy& op : ops) {
         if (op.bytes == 0) continue;
         CUDA_CHECK(cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyDefault, stream));
     }
 }
 
-void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
+void DmaBatch::copy_async(std::span<const Copy> ops, Stream stream) {
     if (ops.empty()) return;
     bool has_nonzero = false;
-    for (const DmaCopy& op : ops) {
+    for (const Copy& op : ops) {
         if (op.bytes == 0) continue;
         if (op.dst == nullptr || op.src == nullptr) {
             throw std::invalid_argument("cuda::DmaBatch::copy_async: null pointer");
@@ -102,8 +178,7 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
     std::size_t offset = 0;
     while (offset < ops.size()) {
         const std::size_t wave_start = offset;
-        const dma::DmaResolvedWave wave =
-            dma::plan_dma_wave(ops, offset, needs_alias, query_cuda_ptr);
+        const dma::Wave wave = dma::plan_wave(ops, offset, needs_alias, query_cuda_ptr);
         offset = wave.next_offset;
         if (wave.count == 0) break;
         if (wave.saw_pageable_src) {

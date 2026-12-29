@@ -293,7 +293,8 @@ void State::reallocate_fixed(int total_slots, Stream stream) {
 
 void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
     init_layout();
-    SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= kv.max_ctx,
+    const int max_phys_ctx = std::max(kv.max_ctx, kv.max_pages * k_page_tokens);
+    SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= max_phys_ctx,
                  "State::map_ctx: fitted_ctx_tokens out of [16, cap_ctx_tokens]");
     const ModelConfig mc = arch.to_model_config();
     const int aligned_ctx = math::align_up(fitted_ctx_tokens, k_page_tokens);
@@ -350,7 +351,7 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         }
         throw;
     }
-    kv.mapped_ctx = fitted_ctx_tokens;
+    kv.mapped_ctx = std::min(kv.max_ctx, fitted_ctx_tokens);
     kv.mapped_pages = math::ceil_div(fitted_ctx_tokens, k_page_tokens);
     kv.k_page_bytes = kv::k_bytes(kv.format, k_page_tokens, mc);
     kv.v_page_bytes = kv::v_bytes(kv.format, k_page_tokens, mc);

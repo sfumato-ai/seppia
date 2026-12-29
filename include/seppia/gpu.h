@@ -60,19 +60,23 @@ inline constexpr auto k_vision_preference_names =
 enum class CtxMode : uint8_t {
     fixed,
     auto_fit,
+    auto_uncapped,
 };
 
 struct CtxLimit {
     CtxMode mode = CtxMode::fixed;
     int tokens = 65536;
-    bool is_uncapped = false;
 
     static constexpr CtxLimit auto_uncapped() noexcept {
-        return CtxLimit{CtxMode::auto_fit, 0, true};
+        return CtxLimit{CtxMode::auto_uncapped, 0};
     }
 
     constexpr bool is_uncapped_auto() const noexcept {
-        return mode == CtxMode::auto_fit && is_uncapped;
+        return mode == CtxMode::auto_uncapped;
+    }
+
+    constexpr bool is_auto() const noexcept {
+        return mode == CtxMode::auto_fit || mode == CtxMode::auto_uncapped;
     }
 
     constexpr bool operator==(const CtxLimit&) const noexcept = default;
@@ -165,13 +169,19 @@ constexpr std::optional<Preset> parse(std::string_view s) noexcept { return look
 constexpr std::string_view name_of_vision(std::optional<weights::QuantFormat> fmt) noexcept {
     return fmt.has_value() ? weights::name_of(*fmt) : "auto";
 }
-constexpr std::optional<std::optional<weights::QuantFormat>> parse_vision(
-    std::string_view s) noexcept {
-    if (s == "auto") return std::optional<weights::QuantFormat>{std::nullopt};
-    if (s == "w4a8") return std::optional<weights::QuantFormat>{weights::QuantFormat::int4};
+struct VisionQuant {
+    std::optional<weights::QuantFormat> format;
+
+    constexpr bool is_auto() const noexcept { return !format.has_value(); }
+    constexpr bool operator==(const VisionQuant&) const noexcept = default;
+};
+
+constexpr std::optional<VisionQuant> parse_vision(std::string_view s) noexcept {
+    if (s == "auto") return VisionQuant{std::nullopt};
+    if (s == "w4a8") return VisionQuant{weights::QuantFormat::int4};
     const auto fmt = weights::parse_quant_format(s);
     if (!fmt.has_value() || !weights::has_cap(*fmt, weights::QuantCap::vision)) return std::nullopt;
-    return fmt;
+    return VisionQuant{fmt};
 }
 constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }
 constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {

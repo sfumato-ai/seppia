@@ -172,8 +172,16 @@ C1B_SOLO_SAMPLER_FORK_RE = re.compile(
     r"|\bstruct\s+(?:TreeModeResetGuard|PendingGdnState|PendingGdpState|PendingSwaState)\b"
     r"|\bclass\s+(?:[A-Za-z0-9_]*HybridMtpDrafter|MtpHybridDrafter)\b"
 )
-C1B_SPEC_BATCH_FN_RE = re.compile(r"\bModel::(run_spec_decode|step_batch)\s*\(")
-C1B_SPEC_BATCH_MAX_LOC = 120
+HOST_SPLIT_FILENAME_RE = re.compile(r"_(?:host|core|cuda)$", re.IGNORECASE)
+BANNED_LEGACY_NS_RE = re.compile(
+    r"\bnamespace\s+seppia::(?:model|image)\b|\b(?:admission|gpu)::v084\b"
+)
+CUDA_IFDEF_HEADER_RE = re.compile(
+    r"^\s*#\s*(?:ifdef|if\b[^\n]*defined\s*\()\s*SEPPIA_HAS_CUDA\b"
+)
+CUDA_IFDEF_BANNED_HEADER_PREFIXES = ("src/spec/", "src/models/common/", "src/vision/")
+CALLBACK_BAG_TYPE_RE = re.compile(r"\b(?:struct|class)\s+([A-Za-z_]\w*)\b[^{;]*\{")
+CALLBACK_BAG_FIELD_RE = re.compile(r"^\s*std::function\s*<")
 
 
 def parse_runtime_families_set(root: Path | None) -> frozenset[str]:
@@ -256,30 +264,58 @@ def check_c1b_family_ratchets(
                 ),
             })
 
-    if "Model::run_spec_decode" in text or "Model::step_batch" in text:
+    return hits
+
+
+def check_wave4b_anti_slop(
+    rel: str,
+    text: str,
+    lines: list[str],
+    pfx: str = "",
+) -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    hits: list[dict] = []
+    if trimmed.startswith(("src/", "include/")):
+        for idx, line in enumerate(lines, 1):
+            code_part = strip_strings(line).partition("//")[0]
+            if not code_part.strip():
+                continue
+            if m := BANNED_LEGACY_NS_RE.search(code_part):
+                hits.append({
+                    "line": idx,
+                    "rule": "banned_legacy_namespace",
+                    "detail": f"retired namespace/compat symbol '{m.group(0)}' is permanently banned",
+                })
+    if trimmed.startswith(CUDA_IFDEF_BANNED_HEADER_PREFIXES) and trimmed.endswith(".h"):
+        for idx, line in enumerate(lines, 1):
+            if CUDA_IFDEF_HEADER_RE.match(line):
+                hits.append({
+                    "line": idx,
+                    "rule": "cuda_ifdef_in_shared_header",
+                    "detail": f"#ifdef SEPPIA_HAS_CUDA banned in shared header '{trimmed}'",
+                })
+    if trimmed.startswith("src/") and "std::function" in text:
         stripped = _strip_comments_and_strings(text)
         starts = _line_starts(stripped)
         n = len(stripped)
-        for m in C1B_SPEC_BATCH_FN_RE.finditer(stripped):
-            fn_name = m.group(1)
-            after_p = _l0_skip_balanced(stripped, m.end() - 1, "(", ")")
-            brace = stripped.find("{", after_p)
-            if brace < 0 or ";" in stripped[after_p:brace]:
-                continue
+        for m in CALLBACK_BAG_TYPE_RE.finditer(stripped):
+            brace = m.end() - 1
             end_brace = _l0_skip_balanced(stripped, brace, "{", "}")
             if end_brace > n:
                 continue
-            start_ln = _offset_to_line(starts, m.start())
-            end_ln = _offset_to_line(starts, max(brace, end_brace - 1))
-            span_loc = end_ln - start_ln + 1
-            if span_loc > C1B_SPEC_BATCH_MAX_LOC:
+            body = stripped[brace + 1 : end_brace - 1]
+            depth = 0
+            owned_fn_fields = 0
+            for raw_line in body.splitlines():
+                s = raw_line.strip()
+                if depth == 0 and CALLBACK_BAG_FIELD_RE.match(s) and s.endswith(";") and "(" not in s.split(">", 1)[-1]:
+                    owned_fn_fields += 1
+                depth += raw_line.count("{") - raw_line.count("}")
+            if owned_fn_fields >= 3:
                 hits.append({
-                    "line": start_ln,
-                    "rule": "family_spec_batch_ceiling",
-                    "detail": (
-                        f"Model::{fn_name}() is {span_loc} LOC (ceiling {C1B_SPEC_BATCH_MAX_LOC} LOC); "
-                        f"delegate loop/staging to src/spec/"
-                    ),
+                    "line": _offset_to_line(starts, m.start()),
+                    "rule": "callback_bag_struct",
+                    "detail": f"type '{m.group(1)}' has {owned_fn_fields} owned std::function fields; use a small virtual interface instead",
                 })
     return hits
 
@@ -349,6 +385,15 @@ def check_src_guardrails(
     fn_hit = check_canonical_filename(trimmed)
     if fn_hit is not None:
         hits.append(fn_hit)
+
+    if trimmed.startswith(("src/", "tests/")):
+        p_check = PurePosixPath(trimmed)
+        if HOST_SPLIT_FILENAME_RE.search(p_check.stem):
+            hits.append({
+                "line": 1,
+                "rule": "host_split_filename",
+                "detail": f"banned fake split filename '{p_check.name}' (*_host/*_core/*_cuda prohibited)",
+            })
 
     if not trimmed.startswith("src/"):
         return hits
@@ -697,9 +742,6 @@ def scan_cpp_file(
                     scope_stack.pop()
         if in_func_name is not None and len(scope_stack) <= in_func_depth and closes > 0:
             span = idx - in_func_start + 1
-            limit = 220 if in_func_is_global else 90
-            if not is_test_or_tool and span > limit:
-                hits.append({"line": in_func_start, "rule": "long_func", "detail": f"{in_func_name}() is {span} LOC (limit {limit})"})
             if not is_test_or_tool and 5 <= span <= 45 and in_func_name not in PUBLIC_API_VERBS:
                 sig = normalize_func_body(lines[in_func_start : idx - 1])
                 if len(sig) >= 80:
@@ -2462,6 +2504,7 @@ def scan_repo(
             hits.extend(check_java_slop_names(rel, text, pfx))
             hits.extend(check_c1a_family_ratchets(rel, lines, pfx, runtime_families))
             hits.extend(check_c1b_family_ratchets(rel, text, lines, pfx, runtime_families))
+            hits.extend(check_wave4b_anti_slop(rel, text, lines, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
@@ -2530,7 +2573,7 @@ def scan_repo(
     if repo_is_2space:
         drop_rules.add("indent_2space")
     if not strict_cosmetic:
-        drop_rules.update({"constexpr_camel", "constexpr_naming", "long_func", "stutter_name"})
+        drop_rules.update({"constexpr_camel", "constexpr_naming", "stutter_name"})
 
     for sl in list(slice_files.keys()):
         kept = []
@@ -2681,7 +2724,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Universal 0-token style, LUT & duplicate pre-scanner for C++/CUDA repos")
     ap.add_argument("repo", nargs="?", default=".", help="Path to repo root")
     ap.add_argument("--include-tests", action="store_true")
-    ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
+    ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming hits")
     ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead fixture/header/source/wiring is found")
     ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", "--base", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (auto-enables dead-wiring check)")

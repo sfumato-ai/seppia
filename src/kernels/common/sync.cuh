@@ -185,7 +185,6 @@ struct CoopGrid {
 };
 
 static_assert(std::is_trivially_copyable_v<CoopGrid>);
-static_assert(!std::is_polymorphic_v<CoopGrid>);
 
 template <class... KArgs, class... Args>
 inline bool try_launch_coop(void (*kernel)(CoopGrid, KArgs...), dim3 grid, dim3 block,

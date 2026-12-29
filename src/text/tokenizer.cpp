@@ -837,7 +837,7 @@ PipelineSpec validate_pipeline(const Json& root, const Json& model) {
                 "pre_tokenizer.Split");
         const std::string regex = split["pattern"].value("Regex", std::string{});
         if (regex == k_contraction_split_pattern) {
-            rule = Tokenizer::SplitRule::qwen2;
+            rule = Tokenizer::SplitRule::cl100k_digit1;
         } else {
             require(regex == k_o200k_split_pattern, "pre_tokenizer.Split");
         }
@@ -1895,7 +1895,7 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
                                    std::string_view tokenizer_config_json) {
     auto impl = std::make_shared<Impl>();
     impl->rank_bpe = true;
-    impl->split_rule = SplitRule::qwen2;
+    impl->split_rule = SplitRule::cl100k_digit1;
 
     std::vector<std::pair<std::int32_t, std::string>> base_entries;
     base_entries.reserve(std::min<std::size_t>(tiktoken_model.size() / 6u + 1u, 262144u));
@@ -1927,7 +1927,7 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
                 if (regex == k_o200k_split_pattern) {
                     impl->split_rule = SplitRule::gpt4_o200k;
                 } else if (regex == k_contraction_split_pattern) {
-                    impl->split_rule = SplitRule::qwen2;
+                    impl->split_rule = SplitRule::cl100k_digit1;
                 }
             }
             if (cfg.contains("added_tokens_decoder") && cfg["added_tokens_decoder"].is_object()) {
@@ -2145,7 +2145,7 @@ Tokenizer Tokenizer::from_gguf(const weights::gguf::File& file) {
     if (const auto pre = file.kv_string("tokenizer.ggml.pre")) {
         impl->pre_tokenizer = std::string(*pre);
         if (pre->starts_with("qwen")) {
-            impl->split_rule = SplitRule::qwen2;
+            impl->split_rule = SplitRule::cl100k_digit1;
         } else if (*pre == "joyai-llm") {
             impl->split_rule = SplitRule::cjk_numeric_v1;
         } else if (*pre == "tekken" || pre->starts_with("tekken-")) {

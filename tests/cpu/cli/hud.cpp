@@ -32,8 +32,8 @@ int visible_cols(std::string_view text) {
     return cols;
 }
 
-cli::HudState make_state() {
-    cli::HudState st;
+cli::HudSnapshot make_state() {
+    cli::HudSnapshot st;
     st.stats.model_id = "qwen4-35b-a3b";
     st.stats.gpu_name = "NVIDIA GeForce RTX 4090";
     st.stats.gpu_cc = 89;
@@ -195,7 +195,7 @@ void test_format_banner() {
 }
 
 void test_layout_and_fields() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     st.recent.push_back(
         {"id-1", "10:42:07.100", 84210, 83960, 250, 360, 0.31, 412.3, 0.16, 2.85, "stop"});
     st.total = 1;
@@ -236,7 +236,7 @@ void test_layout_and_fields() {
 }
 
 void test_row_count_is_stable() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     const auto count_lines = [](const std::string& s) {
         std::size_t n = 0;
         for (const char c : s) n += (c == '\n');
@@ -253,7 +253,7 @@ void test_row_count_is_stable() {
 }
 
 void test_truncation_is_surfaced() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     st.total = 66;
     st.truncated = 3;
     st.median_tok_s = 398.0;
@@ -267,7 +267,7 @@ void test_truncation_is_surfaced() {
 }
 
 void test_in_flight_replaces_idle() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     SEPPIA_TEST_CHECK(cli::format_hud(st, false, 2).find("idle") != std::string::npos);
 
     st.in_flight.active = true;
@@ -280,7 +280,7 @@ void test_in_flight_replaces_idle() {
     SEPPIA_TEST_CHECK(prefill_cold.find("cache 80,000 / 84,210") != std::string::npos);
     SEPPIA_TEST_CHECK(prefill_cold.find("1.2 s") != std::string::npos);
 
-    cli::HudState est = st;
+    cli::HudSnapshot est = st;
     est.in_flight.rate_tok_s = 10000.0;
     est.in_flight.elapsed_s = 4.2;
     const std::string with_bar = cli::format_hud(est, false, 2);
@@ -304,7 +304,7 @@ void test_in_flight_replaces_idle() {
 }
 
 void test_messages_are_shown_and_tinted() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     st.messages.push_back({"10:42:01.000", "info", "listening on 0.0.0.0:8080"});
     st.messages.push_back({"10:42:09.500", "error", "this server does not take images"});
 
@@ -312,7 +312,7 @@ void test_messages_are_shown_and_tinted() {
     SEPPIA_TEST_CHECK(plain.find("listening on 0.0.0.0:8080") != std::string::npos);
     SEPPIA_TEST_CHECK(plain.find("does not take images") != std::string::npos);
 
-    cli::HudState quiet = make_state();
+    cli::HudSnapshot quiet = make_state();
     SEPPIA_TEST_CHECK(cli::format_hud(st, true, 2) != cli::format_hud(quiet, true, 2));
 
     const auto count_lines = [](const std::string& text) {
@@ -323,14 +323,14 @@ void test_messages_are_shown_and_tinted() {
     SEPPIA_TEST_EQ(count_lines(cli::format_hud(st, false, 3)),
                    count_lines(cli::format_hud(quiet, false, 3)));
 
-    cli::HudState many = make_state();
+    cli::HudSnapshot many = make_state();
     for (int i = 0; i < 12; ++i) many.messages.push_back({"10:42:01.000", "warn", "noise"});
     SEPPIA_TEST_EQ(count_lines(cli::format_hud(many, false, 3)),
                    count_lines(cli::format_hud(quiet, false, 3)));
 }
 
 void test_missing_telemetry_is_not_fatal() {
-    cli::HudState st;
+    cli::HudSnapshot st;
     st.url = "http://127.0.0.1:8080";
     const std::string plain = cli::format_hud(st, false, 3);
     SEPPIA_TEST_CHECK(!plain.empty());
@@ -374,7 +374,7 @@ void test_prefill_progress_is_exact() {
     t.feed("prefill", "done=25000 total=100000");
     SEPPIA_TEST_EQ(t.state().in_flight.prefill_done, 25000);
 
-    cli::HudState& st = t.state();
+    cli::HudSnapshot& st = t.state();
     st.url = "http://127.0.0.1:8080";
     const std::string quarter = cli::format_hud(st, false, 2);
     SEPPIA_TEST_CHECK(quarter.find("25%") != std::string::npos);
@@ -406,7 +406,7 @@ void test_prefill_falls_back_without_progress() {
     cli::HudStats t;
     t.feed("start", "id=w1 prompt=50000");
     t.tick(1.0);
-    cli::HudState& st = t.state();
+    cli::HudSnapshot& st = t.state();
     st.url = "http://127.0.0.1:8080";
     const std::string row = line_with(cli::format_hud(st, false, 2), "prefill");
     SEPPIA_TEST_CHECK(!row.empty());
@@ -448,7 +448,7 @@ void test_events_arrive_out_of_order() {
 }
 
 void test_localized_hud_labels() {
-    cli::HudState st = make_state();
+    cli::HudSnapshot st = make_state();
     st.lang = "ja";
     const std::string ja_out = cli::format_hud(st, false, 4, 0);
     SEPPIA_TEST_CHECK(ja_out.find("VRAM") != std::string::npos || ja_out.find("vram") != std::string::npos);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/engine.h"
 
 #include <cstdint>
@@ -10,7 +10,7 @@ namespace seppia::engine {
 
 struct MemoryMapInput {
     const LiveStats* stats = nullptr;
-    const gpu::MemoryPlan* plan = nullptr;
+    const mem::MemoryPlan* plan = nullptr;
     int device_index = 0;
     uint64_t host_total_bytes = 0;
     uint64_t host_used_bytes = 0;
@@ -19,6 +19,6 @@ struct MemoryMapInput {
     std::span<const LayerResidency> layer_residency{};
 };
 
-MemoryMap build_memory_map(const MemoryMapInput& in);
+MemoryMap make_memory_map(const MemoryMapInput& in);
 
 }  // namespace seppia::engine

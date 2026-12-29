@@ -349,8 +349,8 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
                         : t.keep == t.live ? FinishReason::length
                                            : FinishReason::cancelled;
     SEPPIA_TEST_CHECK(stats.finish == finish);
-    SEPPIA_TEST_EQ(perf::state().spec_graph.replays.load(), static_cast<int>(graph));
-    if (repeat) SEPPIA_TEST_EQ(perf::state().spec_graph.captures.load(), 0);
+    SEPPIA_TEST_EQ(perf::state().spec_graph().replays.load(), static_cast<int>(graph));
+    if (repeat) SEPPIA_TEST_EQ(perf::state().spec_graph().captures.load(), 0);
     for (int i = 0; i < 4; ++i) {
         const auto seg = bundle.vram_segments.segments[i];
         Words words(seg.bytes / sizeof(uint16_t));

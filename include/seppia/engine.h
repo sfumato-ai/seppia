@@ -6,12 +6,12 @@
 #include "seppia/kv.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
+#include "seppia/vision.h"
 #include "seppia/weights_policy.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,128 +24,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-namespace seppia::image {
-
-enum class ResizePolicy : uint8_t {
-    area_u8 = 0,
-    max_side_deferred_f32 = 1,
-    smart_resize_deferred = 2,
-};
-
-enum class AlphaBg : uint8_t {
-    checkerboard = 0,
-    white = 1,
-};
-
-struct GridDims {
-    int rows = 0;
-    int cols = 0;
-    int tokens = 0;
-    constexpr bool operator==(const GridDims&) const noexcept = default;
-};
-
-constexpr int round_half_even_pos(double x) noexcept {
-    if (!(x > 0.0)) return 0;
-    const auto lo = static_cast<int64_t>(x);
-    const double frac = x - static_cast<double>(lo);
-    int64_t out = lo;
-    if (frac > 0.5) {
-        out = lo + 1;
-    } else if (frac == 0.5 && ((lo & 1) != 0)) {
-        out = lo + 1;
-    }
-    return static_cast<int>(out);
-}
-
-constexpr double constexpr_sqrt_pos(double x) noexcept {
-    if (!(x > 0.0)) return 0.0;
-    double g = x > 1.0 ? x : 1.0;
-    for (int i = 0; i < 64; ++i) {
-        const double next = 0.5 * (g + x / g);
-        if (next == g) break;
-        g = next;
-    }
-    return g;
-}
-
-struct GridSpec {
-    int tile_px = 40;
-    int row_extra_tokens = 0;
-    int image_extra_tokens = 0;
-    int min_pixels = 0;
-    int max_tokens = 4096;
-    int max_side_px = 0;
-    ResizePolicy resize_policy = ResizePolicy::area_u8;
-    AlphaBg alpha_bg = AlphaBg::checkerboard;
-
-    constexpr GridDims dims(int height_px, int width_px) const noexcept {
-        if (height_px <= 0 || width_px <= 0 || row_extra_tokens < 0 || image_extra_tokens < 0) return {};
-        const int step = tile_px > 0 ? tile_px : 40;
-        int rows, cols;
-        if (resize_policy == ResizePolicy::smart_resize_deferred) {
-            rows = round_axis(height_px, step);
-            cols = round_axis(width_px, step);
-            const int64_t tiles = int64_t{rows} * cols;
-            const int64_t cap = max_tokens > 0 ? max_tokens : 4096;
-            const int64_t tile_area = int64_t{step} * step;
-            if (tiles > cap) {
-                rows = (std::max)(1, floor_root(cap * height_px / width_px));
-                cols = (std::max)(1, floor_root(cap * width_px / height_px));
-            } else if (min_pixels > 0 && tiles <= (min_pixels - 1) / tile_area) {
-                rows = 1 + floor_root((int64_t{min_pixels} * height_px - 1) / width_px / tile_area);
-                cols = 1 + floor_root((int64_t{min_pixels} * width_px - 1) / height_px / tile_area);
-            }
-            if (int64_t{rows} * cols > cap) {
-                if (cols >= rows) {
-                    rows = (std::min)(rows, static_cast<int>(cap));
-                    cols = (std::max)(1, static_cast<int>(cap / rows));
-                } else {
-                    cols = (std::min)(cols, static_cast<int>(cap));
-                    rows = (std::max)(1, static_cast<int>(cap / cols));
-                }
-            }
-        } else {
-            const int longest = (std::max)(height_px, width_px);
-            if (max_side_px > 0 && longest > max_side_px) {
-                height_px = round_axis(int64_t{height_px} * max_side_px, longest);
-                width_px = round_axis(int64_t{width_px} * max_side_px, longest);
-            }
-            rows = 1 + (height_px - 1) / step;
-            cols = 1 + (width_px - 1) / step;
-        }
-        const int64_t count = rows * (int64_t{cols} + row_extra_tokens) + image_extra_tokens;
-        if (!std::in_range<int>(count)) return {};
-        return {rows, cols, static_cast<int>(count)};
-    }
-
-    constexpr int tokens(int height_px, int width_px) const noexcept {
-        return dims(height_px, width_px).tokens;
-    }
-
-    constexpr bool operator==(const GridSpec&) const noexcept = default;
-
-  private:
-    static constexpr int round_axis(int64_t numerator, int denominator) noexcept {
-        const auto whole = numerator / denominator;
-        const auto twice_remainder = 2 * (numerator % denominator);
-        const bool round_up = twice_remainder > denominator ||
-                              (twice_remainder == denominator && whole % 2 != 0);
-        return (std::max)(1, static_cast<int>(whole + round_up));
-    }
-
-    static constexpr int floor_root(int64_t value) noexcept {
-        const auto bits = std::bit_width(static_cast<uint64_t>(value));
-        int64_t root = int64_t{1} << ((bits + 1) / 2);
-        while (root * root > value) root = (root + value / root) / 2;
-        return static_cast<int>(root);
-    }
-};
-
-static_assert(std::is_trivially_copyable_v<GridDims>);
-static_assert(std::is_trivially_copyable_v<GridSpec>);
-
-}  // namespace seppia::image
 
 namespace seppia {
 
@@ -198,7 +76,7 @@ struct Sampling {
 };
 
 struct PromptImageDigest {
-    image::GridSpec grid{};
+    vision::GridSpec grid{};
     std::array<uint64_t, 4> sha256{};
     bool valid = false;
 };
@@ -433,6 +311,7 @@ struct LiveStats {
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
     int moe_cache_direct_experts = 0;
+    std::size_t moe_vram_used_bytes = 0;
     double live_prefill_tok_s = 0.0;
     double live_decode_tok_s = 0.0;
     int max_ctx_tokens = 0;
@@ -513,7 +392,7 @@ class Engine {
     virtual bool supports_prompt_logprobs() const noexcept { return false; }
     virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
     virtual int max_batch_slots() const noexcept { return 1; }
-    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual vision::GridSpec vision_grid() const noexcept { return vision::GridSpec{}; }
     virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::span<const int> device_indices() const noexcept {

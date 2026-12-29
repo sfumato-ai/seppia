@@ -107,7 +107,7 @@ std::size_t mtp_weight_bytes(const weights::checkpoint::Bundle& bundle, int trun
     const bool pack_body = in.profile.precision.draft != F::bf16;
     std::size_t total = 0;
     const auto charge = [&](weights::DensePlanes planes) {
-        total = vram::sat_add(total, planes.reserved_bytes());
+        total = mem::sat_add(total, planes.reserved_bytes());
     };
     const auto charge_matrix = [&](const Matrix& m, bool can_pack) {
         const auto& w = m.weight;
@@ -135,7 +135,7 @@ std::size_t mtp_weight_bytes(const weights::checkpoint::Bundle& bundle, int trun
                                 weights::is_float_storage(ti.storage) &&
                                 !name.ends_with(".suh") && !name.ends_with(".svh");
             const auto bytes = vector && ti.storage != weights::Storage::f32
-                                   ? vram::sat_add(ti.bytes, ti.bytes)
+                                   ? mem::sat_add(ti.bytes, ti.bytes)
                                    : ti.bytes;
             charge({bytes});
             continue;
@@ -165,7 +165,7 @@ std::size_t mtp_weight_bytes(const weights::checkpoint::Bundle& bundle, int trun
         while (i < dsa.size() && dsa[i].weight.cols == run.weight.cols &&
                dsa[i].weight.format == run.weight.format) {
             run.weight.rows = weights::add_matrix_rows(run.weight.rows, dsa[i].weight.rows);
-            run.raw = vram::sat_add(run.raw, dsa[i].raw);
+            run.raw = mem::sat_add(run.raw, dsa[i].raw);
             ++i;
         }
         charge_matrix(run, true);
@@ -183,7 +183,7 @@ void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConf
     cfg = arch.base;
 }
 
-gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     ArchConfig arch{};
     if (!in.model_path.empty()) {
         arch = load_arch_config(in.model_path);
@@ -229,7 +229,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             const auto* v = bundle.find(prefix + "v_conv1d.weight");
             if (q && k && v) {
                 if (&src != q) return {};
-                const auto n = vram::sat_add(q->numel(), vram::sat_add(k->numel(), v->numel()));
+                const auto n = mem::sat_add(q->numel(), mem::sat_add(k->numel(), v->numel()));
                 return weights::vector_planes<float>(n);
             }
             return weights::vector_planes<float>(src.numel());
@@ -286,7 +286,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const auto adapters = [&](const weights::checkpoint::Bundle&) {
         return open_adapters(arch, probe_in.loras);
     };
-    gpu::ModelFootprint fp =
+    mem::ModelFootprint fp =
         probe_standard_footprint(probe_in, schema, &bundle, select, {}, adapters);
     if (fp.embed_bytes) fp.embed_host_payload_bytes = host_embed;
     const bool has_bundle = !in.model_path.empty() && bundle.size() > 0;
@@ -300,7 +300,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         if (!mtp->embedded() || has_bundle) {
             const auto& source = mtp->bundle();
             const auto bytes = mtp_weight_bytes(source, arch.schedule.num_blocks(), in);
-            fp.drafter.storage = gpu::WorkingSet{bytes};
+            fp.drafter.storage = mem::WorkingSet{bytes};
             has_mtp = mtp_projection_stem(source, arch.schedule.num_blocks()).has_value();
             if (has_mtp) fp.drafter.native = draft::Kind::mtp;
         } else if (in.model_path.empty()) {
@@ -329,7 +329,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const int idx_ratio =
             cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
         const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_topk;
-        fp.kv_resident = gpu::KvResidentCapability{
+        fp.kv_resident = mem::KvResidentCapability{
             .supported = true,
             .sparse_block_tokens = idx_ratio,
             .max_selected_blocks_per_row = std::max(1, budget / std::max(1, idx_ratio)),
@@ -393,7 +393,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
     }
     fp.decode_scratch_bytes =
-        vram::sat_add(fp.decode_scratch_bytes, seppia::kernels::dense::q8_workspace_bytes());
+        mem::sat_add(fp.decode_scratch_bytes, seppia::kernels::dense::q8_workspace_bytes());
     const std::size_t prefill_taps_bytes =
         (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
@@ -401,9 +401,9 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                   sizeof(uint16_t)
             : std::size_t{0};
     const std::size_t min_prefill_bytes =
-        vram::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
+        mem::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
     const std::size_t full_prefill_bytes =
-        vram::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
+        mem::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
     fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
 
     if (!in.model_path.empty() && cfg.experts > 0) {
@@ -462,7 +462,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             fp.moe_layers.clear();
             for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
                 if (arch.schedule.blocks[static_cast<std::size_t>(b)].ffn != FfnKind::moe) continue;
-                fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                fp.moe_layers.push_back(mem::LayerExpertFootprint{
                     .layer = b,
                     .experts = cfg.experts,
                     .top_k = cfg.top_k,
@@ -510,9 +510,9 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             };
             const auto w1 = mtp_stride(mtp_mxfp4.packed_planes[0]);
             const auto w2 = mtp_stride(mtp_mxfp4.packed_planes[1]);
-            fp.drafter.storage = gpu::WorkingSet{
-                vram::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            fp.drafter.storage = mem::WorkingSet{
+                mem::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
                 .layer = arch.schedule.num_blocks(),
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,

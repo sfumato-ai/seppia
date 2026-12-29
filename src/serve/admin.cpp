@@ -981,7 +981,7 @@ HttpResponse Admin::on_lora_unload(const HttpRequest& request,
 
 HttpResponse Admin::on_requests_list(std::vector<std::pair<std::string, std::string>> headers) {
     Json requests = Json::array();
-    auto append_snapshot = [&](const JobSnapshot& s) {
+    auto append_snapshot = [&](const engine::JobSnapshot& s) {
         const std::string protocol = chat_ ? chat_->protocol_for_job(s.job_id) : std::string();
         requests.push_back(Json{
             {"job_id", s.job_id},
@@ -1001,9 +1001,9 @@ HttpResponse Admin::on_requests_list(std::vector<std::pair<std::string, std::str
             {"cancel_requested", s.cancel_requested},
         });
     };
-    for (const JobSnapshot& s : router_.in_flight_requests()) append_snapshot(s);
+    for (const engine::JobSnapshot& s : router_.in_flight_requests()) append_snapshot(s);
     if (chat_) {
-        for (const JobSnapshot& s : chat_->pending_requests()) append_snapshot(s);
+        for (const engine::JobSnapshot& s : chat_->pending_requests()) append_snapshot(s);
     }
     return make_json_response(200, Json{{"requests", std::move(requests)}}, std::move(headers));
 }

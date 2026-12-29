@@ -243,7 +243,7 @@ uint16_t parse_port_str(std::string_view port_str) {
     return static_cast<uint16_t>(port);
 }
 
-std::string format_host_header(const ParsedUrl& u) {
+std::string format_host_header(const Parts& u) {
     const bool is_v6 = u.host.find(':') != std::string::npos;
     std::string out = is_v6 ? ("[" + u.host + "]") : u.host;
     const uint16_t def_port = (u.scheme == "https") ? uint16_t{443} : uint16_t{80};
@@ -254,11 +254,11 @@ std::string format_host_header(const ParsedUrl& u) {
     return out;
 }
 
-std::string canonical_url_string(const ParsedUrl& u) {
+std::string canonical_url_string(const Parts& u) {
     return u.scheme + "://" + format_host_header(u) + u.path_and_query;
 }
 
-std::string resolve_redirect_target_impl(const ParsedUrl& base, std::string_view location) {
+std::string resolve_redirect_target_impl(const Parts& base, std::string_view location) {
     if (location.empty()) throw std::runtime_error("url: empty redirect location");
     if (has_uri_scheme(location)) {
         return std::string(location);
@@ -592,7 +592,7 @@ std::vector<uint8_t> read_response_body(BufferedStream& stream, const HttpRespon
     return out;
 }
 
-Connection open_pinned_connection(const ParsedUrl& target, const std::vector<std::string>& pinned_ips,
+Connection open_pinned_connection(const Parts& target, const std::vector<std::string>& pinned_ips,
                                   Clock::time_point deadline, CancelToken cancel) {
     const bool is_ip_host = os::parse_ip_literal(target.host).has_value();
     std::string last_err = "url: connection failed";
@@ -686,7 +686,7 @@ void parse_authority(std::string_view authority, std::string_view scheme, std::s
 
 }  // namespace
 
-ParsedUrl parse(std::string_view raw, bool allow_http) {
+Parts parse(std::string_view raw, bool allow_http) {
     if (raw.empty() || raw.size() > k_max_url_bytes) {
         throw std::invalid_argument("url: empty or oversized URL");
     }
@@ -728,7 +728,7 @@ ParsedUrl parse(std::string_view raw, bool allow_http) {
         path_and_query = std::string(rest);
     }
 
-    return ParsedUrl{scheme, std::move(host), port, std::move(path_and_query)};
+    return Parts{scheme, std::move(host), port, std::move(path_and_query)};
 }
 
 bool is_private_ip(std::string_view ip) noexcept {
@@ -780,11 +780,11 @@ std::vector<std::string> resolve(std::string_view host, uint16_t port) {
 
 namespace detail {
 
-std::string resolve_redirect_target(const ParsedUrl& base, std::string_view location) {
+std::string resolve_redirect_target(const Parts& base, std::string_view location) {
     return resolve_redirect_target_impl(base, location);
 }
 
-FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn resolver) {
+Response fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn resolver) {
     if (opts.timeout_ms <= 0) throw std::invalid_argument("url: timeout_ms must be positive");
     if (opts.max_redirects < 0) throw std::invalid_argument("url: max_redirects must be non-negative");
     if (opts.max_bytes == 0) throw std::invalid_argument("url: max_bytes must be positive");
@@ -795,7 +795,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
 
     for (int hop = 0;; ++hop) {
         if (opts.cancel.is_requested()) throw std::runtime_error("url: request cancelled");
-        const ParsedUrl target = parse(current_raw, opts.allow_http);
+        const Parts target = parse(current_raw, opts.allow_http);
         if (is_blocked_host(target.host)) {
             throw std::runtime_error("url: host is private or forbidden");
         }
@@ -830,7 +830,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
             throw std::runtime_error("url: upstream returned HTTP " + std::to_string(head.status));
         }
 
-        FetchResult result{};
+        Response result{};
         result.body = read_response_body(stream, head, opts.max_bytes, deadline);
         result.content_type = head.content_type;
         result.final_url = canonical_url_string(target);
@@ -840,7 +840,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
 
 }  // namespace detail
 
-FetchResult fetch(std::string_view raw, const FetchOptions& opts) {
+Response fetch(std::string_view raw, const FetchOptions& opts) {
     return detail::fetch_with(raw, opts, [](std::string_view host, uint16_t port) {
         return resolve(host, port);
     });

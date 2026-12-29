@@ -520,7 +520,7 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             if (with_lora) {
                 probe_in.loras.push_back({lora_path, 1.0f});
             }
-            const gpu::ModelFootprint fp = mg::family().probe_footprint(probe_in);
+            const mem::ModelFootprint fp = mg::family().probe_footprint(probe_in);
             const std::size_t probed_weights =
                 fp.static_dense_bytes + fp.embed_bytes + fp.lm_head_bytes;
             SEPPIA_TEST_CHECK(probed_weights > 0);

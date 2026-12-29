@@ -53,16 +53,16 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
 
         auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory);
-        const auto dev_now = ledger.inspect({admission::ResourceKind::device, 0});
+        const auto dev_now = ledger.probe({mem::ResourceKind::device, 0});
         SEPPIA_TEST_CHECK(dev_now.has_value() && dev_now->is_resolved);
         const std::size_t cur_used =
             std::max(dev_now->account.owned_bytes, dev_now->account.observed_used_bytes);
         const std::size_t tight_cap = cur_used + 4 * k_mib;
 
         {
-            admission::Ledger::Budget cap_budget(
-                ledger, std::vector<admission::Ledger::Ceiling>{
-                            {{admission::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
+            mem::Budget cap_budget(
+                ledger, std::vector<mem::Ceiling>{
+                            {{mem::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
             std::uint32_t remap_calls = 0;
             const models::ElasticVmmContext grow_ctx{
                 .kv_planes = planes,
@@ -148,17 +148,17 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
         cuda::Arena arena(std::size_t{4} << 20);
         auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory);
-        const auto dev_now = ledger.inspect({admission::ResourceKind::device, 0});
+        const auto dev_now = ledger.probe({mem::ResourceKind::device, 0});
         SEPPIA_TEST_CHECK(dev_now.has_value() && dev_now->is_resolved);
         const std::size_t cur_used =
             std::max(dev_now->account.owned_bytes, dev_now->account.observed_used_bytes);
         {
-            admission::Ledger::Budget tight(
-                ledger, std::vector<admission::Ledger::Ceiling>{
-                            {{admission::ResourceKind::device, 0}, std::size_t{0},
+            mem::Budget tight(
+                ledger, std::vector<mem::Ceiling>{
+                            {{mem::ResourceKind::device, 0}, std::size_t{0},
                              cur_used + (std::size_t{2} << 20)}});
             SEPPIA_TEST_THROWS(arena.resize(std::size_t{32} << 20, ctx.stream.get()),
-                               admission::Exhausted);
+                               mem::Exhausted);
             SEPPIA_TEST_EQ(arena.capacity_bytes(), std::size_t{0});
         }
         {

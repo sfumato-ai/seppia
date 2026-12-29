@@ -25,7 +25,7 @@ AllocChunkFn make_cuda_chunk_allocator() {
         try {
             auto holder = std::make_shared<cuda::PinnedHost>(cuda::PinnedHost::unpinned(bytes));
             return ChunkBuffer{holder->data(), holder->bytes(), std::move(holder), false};
-        } catch (const admission::Exhausted& err) {
+        } catch (const mem::Exhausted& err) {
             if (error_out != nullptr) *error_out = err.what();
             return std::nullopt;
         }

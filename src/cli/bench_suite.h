@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::bench {
+namespace seppia::cli::bench {
 
 inline constexpr std::string_view k_suite_version = "v3.3";
 inline constexpr std::string_view k_base_url =
@@ -69,7 +69,7 @@ struct LongItem {
     int max_tokens = 256;
 };
 
-struct SuiteData {
+struct SuiteCorpus {
     std::vector<ShortPrompt> short_prompts;
     std::vector<ShortPrompt> code_prompts;
     std::vector<AgentSession> agent_sessions;
@@ -97,7 +97,7 @@ struct ShortCategoryStats {
     long spec_accepted_tokens = 0;
 };
 
-struct ShortResult {
+struct ShortStats {
     std::vector<ShortCategoryStats> categories;
     int total_prompts = 0;
     double decode_tok_s = 0.0;
@@ -108,7 +108,7 @@ struct ShortResult {
     long spec_accepted_tokens = 0;
 };
 
-struct AgentResult {
+struct AgentStats {
     int session_count = 0;
     int turn_count = 0;
     int followup_count = 0;
@@ -139,7 +139,7 @@ struct LongWindowStats {
     std::optional<bool> correct;
 };
 
-struct LongResult {
+struct LongStats {
     std::vector<LongWindowStats> windows;
 };
 
@@ -148,9 +148,9 @@ struct SuiteReport {
     std::string gpu_name;
     int max_ctx_tokens = 0;
     std::filesystem::path bench_dir;
-    std::optional<ShortResult> short_result;
-    std::optional<AgentResult> agent_result;
-    std::optional<LongResult> long_result;
+    std::optional<ShortStats> short_stats;
+    std::optional<AgentStats> agent_stats;
+    std::optional<LongStats> long_stats;
 };
 
 using DownloadFn = std::function<void(const std::string& url, const std::filesystem::path& dst)>;
@@ -161,17 +161,17 @@ std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir = {
                                    const DownloadFn& downloader = {});
 SuiteMask parse_suite(std::string_view spec);
 std::vector<WindowSpec> parse_lengths(std::string_view spec);
-SuiteData load_suite(const std::filesystem::path& dir,
-                     const SuiteMask& mask = {false, true, true, true, true});
+SuiteCorpus load_suite(const std::filesystem::path& dir,
+                       const SuiteMask& mask = {false, true, true, true, true});
 std::string long_prompt(const LongItem& item, int budget_chars);
 std::string parse_answer(std::string_view text);
 
-ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
-                      const std::vector<ShortPrompt>& prompts, const RunConfig& cfg);
-AgentResult run_agent(Engine& engine, const text::ChatFormat& fmt,
-                      const std::vector<AgentSession>& sessions, const RunConfig& cfg);
-LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem& item,
-                    const RunConfig& cfg);
+ShortStats run_short(Engine& engine, const text::ChatFormat& fmt,
+                     const std::vector<ShortPrompt>& prompts, const RunConfig& cfg);
+AgentStats run_agent(Engine& engine, const text::ChatFormat& fmt,
+                     const std::vector<AgentSession>& sessions, const RunConfig& cfg);
+LongStats run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem& item,
+                   const RunConfig& cfg);
 
 double median(std::vector<double> values);
 void write_json(const std::filesystem::path& path, const nlohmann::ordered_json& doc);

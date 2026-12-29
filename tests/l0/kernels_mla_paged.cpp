@@ -551,7 +551,7 @@ void test_kv_resident_heterogeneous_decode_and_prefill_parity(GpuContext& ctx) {
             .max_step_rows = 4,
             .prefill_stage_pages = 16,
             .planes = planes,
-            .headroom_bytes = vram::k_min_host_headroom_bytes,
+            .headroom_bytes = mem::k_min_host_headroom_bytes,
         },
         ctx.stream.get());
 
@@ -966,14 +966,14 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
             std::array<models::SlotInput, 2> cur_in = w_in;
             cur_in[0].seq_tokens = seq_pos;
             cur_in[1].seq_tokens = seq_pos;
-            perf::state().decode_graph.reset();
+            perf::state().decode_graph().reset();
             const models::BatchResult br = rt.step_batch(models::BatchRequest{
                 .bucket_slots = 4, .verify_bucket_rows = 0, .active_slots = 2, .total_rows = 2,
                 .slots = cur_in, .sampling = w_samp, .allow_graph = true});
             SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{2});
-            SEPPIA_TEST_EQ(perf::state().decode_graph.captures.load(), 0);
-            SEPPIA_TEST_CHECK(perf::state().decode_graph.replays.load() > 0);
-            SEPPIA_TEST_CHECK(!perf::state().decode_graph.off.load());
+            SEPPIA_TEST_EQ(perf::state().decode_graph().captures.load(), 0);
+            SEPPIA_TEST_CHECK(perf::state().decode_graph().replays.load() > 0);
+            SEPPIA_TEST_CHECK(!perf::state().decode_graph().off.load());
         };
         run_and_check_replay(20);
         SEPPIA_TEST_EQ(rt.grow_kv_pages(24), 24);

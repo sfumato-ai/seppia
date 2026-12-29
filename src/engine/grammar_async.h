@@ -29,18 +29,17 @@ struct GrammarBitmaskView {
 };
 
 static_assert(std::is_trivially_copyable_v<GrammarBitmaskView>);
-static_assert(!std::is_polymorphic_v<GrammarBitmaskView>);
 
-class GrammarAsyncWorker {
+class AsyncGrammar {
   public:
-    explicit GrammarAsyncWorker(int max_slots = k_grammar_async_max_slots,
-                                int worker_threads = 0);
-    ~GrammarAsyncWorker() noexcept;
+    explicit AsyncGrammar(int max_slots = k_grammar_async_max_slots,
+                          int worker_threads = 0);
+    ~AsyncGrammar() noexcept;
 
-    GrammarAsyncWorker(const GrammarAsyncWorker&) = delete;
-    GrammarAsyncWorker& operator=(const GrammarAsyncWorker&) = delete;
-    GrammarAsyncWorker(GrammarAsyncWorker&&) = delete;
-    GrammarAsyncWorker& operator=(GrammarAsyncWorker&&) = delete;
+    AsyncGrammar(const AsyncGrammar&) = delete;
+    AsyncGrammar& operator=(const AsyncGrammar&) = delete;
+    AsyncGrammar(AsyncGrammar&&) = delete;
+    AsyncGrammar& operator=(AsyncGrammar&&) = delete;
 
     void prefetch(int32_t slot_id, uint64_t request_id, int seq_tokens,
                   std::shared_ptr<TokenConstraint> constraint, int word_count,
@@ -78,8 +77,8 @@ class GrammarAsyncWorker {
     };
 
     struct SlotEntry {
-        std::array<SlotBuf, 2> banks{};
-        uint8_t front_bank = 0;
+        std::array<SlotBuf, 2> buffers{};
+        uint8_t front_buffer = 0;
         SlotJobState state = SlotJobState::idle;
         uint64_t generation = 0;
 
@@ -88,7 +87,7 @@ class GrammarAsyncWorker {
         std::shared_ptr<TokenConstraint> job_constraint;
         int job_word_count = 0;
         int job_stride_words = 0;
-        uint8_t job_bank = 1;
+        uint8_t job_buffer = 1;
     };
 
     struct QueueItem {

@@ -4,7 +4,7 @@
 #include "cuda/probe.h"
 #include "core/parse.h"
 #include "seppia/types.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,7 +42,7 @@ class DeviceBuffer {
     void* data_ = nullptr;
     std::size_t bytes_ = 0;
     int device_ = -1;
-    admission::Ledger::Grant grant_;
+    mem::Reservation grant_;
 };
 
 class PinnedHost {
@@ -73,8 +73,8 @@ class PinnedHost {
 
   private:
     friend std::optional<PinnedHost> try_pin(std::size_t, std::size_t, std::string*, const char*);
-    PinnedHost(std::size_t bytes, std::size_t mapped_bytes, admission::Ledger::Grant backing);
-    void register_pages(std::byte* base, std::size_t span_bytes, admission::Ledger::Grant pin);
+    PinnedHost(std::size_t bytes, std::size_t mapped_bytes, mem::Reservation backing);
+    void register_pages(std::byte* base, std::size_t span_bytes, mem::Reservation pin);
     void unregister_pages();
     void clear_views() noexcept;
 
@@ -85,8 +85,8 @@ class PinnedHost {
     std::size_t mapped_bytes_ = 0;
     std::size_t pinned_bytes_ = 0;
     int device_ = -1;
-    admission::Ledger::Grant backing_;
-    admission::Ledger::Grant pin_;
+    mem::Reservation backing_;
+    mem::Reservation pin_;
 };
 
 class MappedHost {
@@ -111,7 +111,7 @@ class MappedHost {
     void* device_ptr_ = nullptr;
     std::size_t bytes_ = 0;
     int device_ = -1;
-    admission::Ledger::Grant grant_;
+    mem::Reservation grant_;
 };
 
 namespace detail {
@@ -120,7 +120,7 @@ using parse::format_mib;
 
 constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::size_t limit_bytes,
                               std::size_t page_bytes) noexcept {
-    const auto span = vram::align_pin_bytes(bytes, page_bytes);
+    const auto span = mem::align_pin_bytes(bytes, page_bytes);
     return span.has_value() && *span <= limit_bytes && pinned_bytes <= limit_bytes - *span;
 }
 

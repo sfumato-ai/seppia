@@ -51,17 +51,20 @@ void test_pinned_ring_h2d_poison_under_delay(MatrixLedger& ledger) {
     {
         auto s0 = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) s0.span()[i] = expected_word(i, k_seed0);
-        s0.copy_h2d_and_commit(dev0.get(), k_elems, copy_stream.get());
+        s0.copy_h2d(dev0.get(), k_elems, copy_stream.get());
+        s0.commit(copy_stream.get());
     }
     {
         auto s1 = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) s1.span()[i] = expected_word(i, k_seed1);
-        s1.copy_h2d_and_commit(dev1.get(), k_elems, copy_stream.get());
+        s1.copy_h2d(dev1.get(), k_elems, copy_stream.get());
+        s1.commit(copy_stream.get());
     }
     {
         auto s0_reuse = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) s0_reuse.span()[i] = expected_word(i, k_seed2);
-        s0_reuse.copy_h2d_and_commit(dev2.get(), k_elems, copy_stream.get());
+        s0_reuse.copy_h2d(dev2.get(), k_elems, copy_stream.get());
+        s0_reuse.commit(copy_stream.get());
     }
     cuda::sync_download(copy_stream.get());
 
@@ -92,7 +95,8 @@ void test_pinned_ring_d2h_and_unwind(MatrixLedger& ledger) {
         auto slot = ring.acquire();
         std::memset(slot.data(), 0xCC, slot.size_bytes());
         d2h_idx = slot.slot_index();
-        slot.copy_d2h_and_commit(src_dev.get(), k_elems, copy_stream.get());
+        slot.copy_d2h(src_dev.get(), k_elems, copy_stream.get());
+        slot.commit(copy_stream.get());
     }
     const auto host_view = ring.wait_slot_read(d2h_idx);
     for (std::size_t i = 0; i < k_elems; ++i) {
@@ -106,7 +110,7 @@ void test_pinned_ring_d2h_and_unwind(MatrixLedger& ledger) {
         launch_clock_delay(k_delay_cycles, sink.get(), copy_stream.get());
         auto slot = ephemeral_ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed ^ 7u);
-        slot.enqueue_h2d(dst_dev.get(), k_elems, copy_stream.get());
+        slot.copy_h2d(dst_dev.get(), k_elems, copy_stream.get());
         throw std::runtime_error("simulated mid-dma cancel");
     } catch (const std::runtime_error&) {
         caught = true;
@@ -205,7 +209,7 @@ void test_dma_slot_default_stream_and_cross_stream_affinity(MatrixLedger& ledger
         launch_clock_delay(k_delay_cycles, sink.get(), nullptr);
         auto slot = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_s0);
-        slot.enqueue_h2d(dev_s0.get(), k_elems, nullptr);
+        slot.copy_h2d(dev_s0.get(), k_elems, nullptr);
         throw std::runtime_error("simulated default-stream dma unwind");
     } catch (const std::runtime_error&) {
         caught_s0 = true;
@@ -225,8 +229,8 @@ void test_dma_slot_default_stream_and_cross_stream_affinity(MatrixLedger& ledger
         launch_clock_delay(k_delay_cycles, sink.get(), s1.get());
         auto slot = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_enq);
-        slot.enqueue_h2d(dev1.get(), k_elems, s1.get());
-        slot.enqueue_h2d(dev2.get(), k_elems, s2.get());
+        slot.copy_h2d(dev1.get(), k_elems, s1.get());
+        slot.copy_h2d(dev2.get(), k_elems, s2.get());
     } catch (const std::runtime_error&) {
         caught_cross_enq = true;
         auto poison = ring.acquire();
@@ -245,7 +249,7 @@ void test_dma_slot_default_stream_and_cross_stream_affinity(MatrixLedger& ledger
         launch_clock_delay(k_delay_cycles, sink.get(), s1.get());
         auto slot = ring.acquire();
         for (std::size_t i = 0; i < k_elems; ++i) slot.span()[i] = expected_word(i, k_seed_com);
-        slot.enqueue_h2d(dev1.get(), k_elems, s1.get());
+        slot.copy_h2d(dev1.get(), k_elems, s1.get());
         slot.commit(s2.get());
     } catch (const std::runtime_error&) {
         caught_cross_com = true;

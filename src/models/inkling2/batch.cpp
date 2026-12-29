@@ -5,12 +5,12 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "kernels/dense/dense.h"
 #include "nn/dispatch.h"
 #include "spec/verify.h"
 #include "weights/layout.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -267,7 +267,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
     if (total_slots > 1) {
         state_->reallocate_fixed(total_slots, stream_.get());
     }
-    bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
+    bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_kv_pages * k_page_tokens);
     allocate_batch_state();
     state_->batch_pool_initialized = true;
 }

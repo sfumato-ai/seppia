@@ -318,7 +318,7 @@ void run_coalesced_split_nvme_and_lru(GpuContext& ctx, bool fast) {
     ExpertTier tier;
     const auto pinned_before = cuda::PinnedHost::total_pinned_bytes();
     SEPPIA_TEST_THROWS(tier.init(0, descs, 4 * full_stride - 1, 0x3333ULL, ctx.stream.get()),
-                       admission::Exhausted);
+                       mem::Exhausted);
     tier.release();
     SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
     tier.init(0, descs, std::size_t{4} * full_stride, 0x3333ULL, ctx.stream.get());
@@ -361,7 +361,7 @@ void run_swap_staging(GpuContext& ctx) {
                 k_strides_bytes.back());
     auto second = cuda::OwnedStream::create();
     const auto owned = [] {
-        const auto limit = cuda::memory_ledger().inspect({admission::ResourceKind::device, 0});
+        const auto limit = cuda::memory_ledger().probe({mem::ResourceKind::device, 0});
         return limit ? limit->account.owned_bytes : std::size_t{0};
     };
     const auto before = owned();
@@ -456,11 +456,11 @@ void run_nvme_staging_shrink_then_fallback(GpuContext& ctx) {
     ctx.sync();
 
     auto& ledger = cuda::memory_ledger();
-    constexpr admission::Resource k_pin{admission::ResourceKind::pin, 0};
-    const auto pin_now = ledger.inspect(k_pin);
+    constexpr mem::Resource k_pin{mem::ResourceKind::pin, 0};
+    const auto pin_now = ledger.probe(k_pin);
     const std::size_t tight_cap = pin_now ? pin_now->account.owned_bytes : std::size_t{0};
     {
-        const admission::Ledger::Budget pin_block(
+        const mem::Budget pin_block(
             ledger, {{k_pin, std::size_t{0}, tight_cap}});
         const std::array<int32_t, 4> batch_ids{1, 2, 3, 4};
         tier.seed_ram_from_nvme(1, batch_ids);

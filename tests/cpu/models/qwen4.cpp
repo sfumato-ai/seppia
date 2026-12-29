@@ -11,7 +11,7 @@
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "gguf_writer.h"
 #include "test_support.h"
 
@@ -295,7 +295,7 @@ void test_memory_math_and_profiles() {
     q4_fp_in.config = cfg;
     q4_fp_in.facts = f3090;
     q4_fp_in.profile = p3090;
-    const gpu::ModelFootprint fp_q4_sm86 = models::probe_footprint(det_q4, q4_fp_in);
+    const mem::ModelFootprint fp_q4_sm86 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm86.default_kv_format, kv::Format::int8);
     SEPPIA_TEST_EQ(fp_q4_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::int8);
@@ -308,7 +308,7 @@ void test_memory_math_and_profiles() {
     f5090.has_fp8 = true;
     q4_fp_in.facts = f5090;
     q4_fp_in.profile = gpu::pick(f5090, gpu::Preset::auto_pick, {}, cfg);
-    const gpu::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
+    const mem::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm120.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_q4_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::fp8);
@@ -320,11 +320,11 @@ void test_memory_math_and_profiles() {
     f4090.has_fp8 = true;
     q4_fp_in.facts = f4090;
     q4_fp_in.profile = gpu::pick(f4090, gpu::Preset::auto_pick, {}, cfg);
-    const gpu::ModelFootprint fp_q4_sm89 = models::probe_footprint(det_q4, q4_fp_in);
+    const mem::ModelFootprint fp_q4_sm89 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm89.default_kv_format, kv::Format::fp8);
 
     const std::size_t q4_seal2_fixed = kv::fixed_bytes(kv::Format::seal2, cfg) + q4::qsa_index_bytes(0, cfg);
-    const gpu::KvFormatFootprint q4_seal2{
+    const mem::KvFormatFootprint q4_seal2{
         16, (q4::kv_cache_bytes(kv::Format::seal2, 16, cfg) -
                            kv::fixed_bytes(kv::Format::seal2, cfg)) +
                           (q4::qsa_index_bytes(16, cfg) - q4::qsa_index_bytes(0, cfg)), q4_seal2_fixed,
@@ -1245,7 +1245,7 @@ void test_ple_path_override_duplicate_tensor() {
     in.config = det.config;
     in.profile = gpu::pick(gpu::Facts{}, gpu::Preset::auto_pick, {}, det.config);
     in.host_table_path = ple_gguf;
-    const gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    const mem::ModelFootprint fp = models::probe_footprint(det, in);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ext_ple_vals.size() * sizeof(float));
 }
 
@@ -1522,7 +1522,7 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     pin.config = cfg;
     pin.profile.prefill_chunk_tokens = 4096;
     pin.profile.precision.kv = kv::Format::int8;
-    const gpu::ModelFootprint fp = fam->probe_footprint(pin);
+    const mem::ModelFootprint fp = fam->probe_footprint(pin);
     const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 56u;
     const std::size_t expected_4k = std::size_t{4096} * static_cast<std::size_t>(cfg.hidden) * 56u;
     SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, expected_2k);
@@ -1531,7 +1531,7 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
 
     models::FootprintProbeInput pin2k = pin;
     pin2k.profile.prefill_chunk_tokens = 2048;
-    const gpu::ModelFootprint fp2k = fam->probe_footprint(pin2k);
+    const mem::ModelFootprint fp2k = fam->probe_footprint(pin2k);
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(4096, 512), 3072);
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(3072, 512), 2048);
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(2048, 512), 1024);
@@ -1653,7 +1653,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     fp_in.config = det.config;
     fp_in.facts = facts;
     fp_in.profile = gpu::pick(facts, gpu::Preset::auto_pick, {}, det.config);
-    const gpu::ModelFootprint fp = models::probe_footprint(det, fp_in);
+    const mem::ModelFootprint fp = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_CHECK(!fp.moe_layers.empty());
     SEPPIA_TEST_CHECK(fp.moe_layers[0].expert_slab_bytes > 0);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_s0.size() + ple_s1.size());
@@ -1711,8 +1711,8 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
         return models::probe_footprint(det, in);
     };
 
-    const gpu::ModelFootprint fp_int8 = probe_for(kv::Format::int8);
-    const gpu::ModelFootprint fp_seal4 = probe_for(kv::Format::seal4);
+    const mem::ModelFootprint fp_int8 = probe_for(kv::Format::int8);
+    const mem::ModelFootprint fp_seal4 = probe_for(kv::Format::seal4);
 
     const q4::MegaRollbackLayout layout_int8 =
         q4::plan_mega_rollback_arena(cfg, kv::Format::int8, has_ple);
@@ -1754,12 +1754,12 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     pin.config = ModelConfig::qwen4_35b_a3b();
     pin.profile.prefill_chunk_tokens = 4096;
     pin.profile.precision.kv = kv::Format::fp8;
-    const gpu::ModelFootprint std_fp = models::probe_standard_footprint(pin);
+    const mem::ModelFootprint std_fp = models::probe_standard_footprint(pin);
     SEPPIA_TEST_CHECK(std_fp.decode_scratch_bytes >= (std::size_t{64} << 20) + q8_ws);
 
     const models::Family* q4_fam = models::find_family(models::ArchFamily::qwen4);
     SEPPIA_TEST_CHECK(q4_fam != nullptr);
-    const gpu::ModelFootprint q4_fp = q4_fam->probe_footprint(pin);
+    const mem::ModelFootprint q4_fp = q4_fam->probe_footprint(pin);
     const std::size_t q4_base = std::max<std::size_t>(
         std::size_t{144} << 20, static_cast<std::size_t>(pin.config.hidden) * 16384u);
     const std::size_t sampler_logits_extra =
@@ -1770,7 +1770,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
 
     models::FootprintProbeInput pin_drafter = pin;
     pin_drafter.has_drafter = true;
-    const gpu::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
+    const mem::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
     SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
                    static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
     SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 114);
@@ -1782,7 +1782,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     q35_in.config = ModelConfig::qwen35_35b_a3b();
     q35_in.profile.prefill_chunk_tokens = 2048;
     q35_in.profile.precision.kv = kv::Format::fp8;
-    const gpu::ModelFootprint q35_fp = q35_fam->probe_footprint(q35_in);
+    const mem::ModelFootprint q35_fp = q35_fam->probe_footprint(q35_in);
     SEPPIA_TEST_CHECK(q35_fp.decode_scratch_bytes >= (std::size_t{128} << 20) + q8_ws);
 
     const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
@@ -1790,7 +1790,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     models::FootprintProbeInput mg_in{};
     mg_in.config = mg_fam->default_config();
     mg_in.profile.prefill_chunk_tokens = 1;
-    const gpu::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
+    const mem::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
     SEPPIA_TEST_CHECK(mg_fp.aliases_prefill_decode_scratch);
     SEPPIA_TEST_CHECK(mg_fp.prefill.minimum_bytes >= (std::size_t{128} << 20) + q8_ws);
 }
@@ -1833,7 +1833,7 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
         pin.profile.prefill_chunk_tokens = 4096;
         pin.profile.precision.kv = kv::Format::fp8;
         pin.has_drafter = true;
-        const gpu::ModelFootprint fp = q4_fam->probe_footprint(pin);
+        const mem::ModelFootprint fp = q4_fam->probe_footprint(pin);
         if (prev_decode_scratch == 0) {
             prev_decode_scratch = fp.decode_scratch_bytes;
         } else {
@@ -1844,7 +1844,7 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
         SEPPIA_TEST_EQ(fp.min_prefill_chunk_tokens, q4::k_min_vram_clamped_chunk);
         models::FootprintProbeInput pin_min = pin;
         pin_min.profile.prefill_chunk_tokens = fp.min_prefill_chunk_tokens;
-        const gpu::ModelFootprint fp_min = q4_fam->probe_footprint(pin_min);
+        const mem::ModelFootprint fp_min = q4_fam->probe_footprint(pin_min);
         SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, fp_min.prefill.preferred_bytes);
     }
 
@@ -1854,7 +1854,7 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
     pin_nodraft.profile.prefill_chunk_tokens = 4096;
     pin_nodraft.profile.precision.kv = kv::Format::fp8;
     pin_nodraft.has_drafter = false;
-    const gpu::ModelFootprint fp_nodraft = q4_fam->probe_footprint(pin_nodraft);
+    const mem::ModelFootprint fp_nodraft = q4_fam->probe_footprint(pin_nodraft);
     SEPPIA_TEST_EQ(fp_nodraft.expected_warm_graph_count, 0);
     SEPPIA_TEST_EQ(fp_nodraft.min_verify_rows, 0);
 }

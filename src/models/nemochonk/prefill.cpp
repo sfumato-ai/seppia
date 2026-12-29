@@ -128,7 +128,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                  "nemochonk::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
-    cuda::L2PersistSuspendGuard l2_suspend(s);
+    cuda::L2SuspendScope l2_suspend(s);
     flush_pending_gdp_if_needed(s);
     VramLoan vis_loan;
     std::vector<PromptImage> active_imgs;

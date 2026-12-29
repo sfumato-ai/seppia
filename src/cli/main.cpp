@@ -13,14 +13,14 @@ namespace {
 using Command = int (*)(int, char**);
 
 constexpr std::array<std::pair<std::string_view, Command>, 8> k_commands{{
-    {"serve", seppia::cli::serve},
-    {"bench", seppia::cli::bench},
-    {"ppl", seppia::cli::ppl},
-    {"validate", seppia::cli::validate},
-    {"warmup", seppia::cli::warmup},
-    {"suffix-build", seppia::cli::suffix_build},
-    {"doctor", seppia::cli::doctor},
-    {"plan", seppia::cli::plan},
+    {"serve", seppia::cli::cmd_serve},
+    {"bench", seppia::cli::cmd_bench},
+    {"ppl", seppia::cli::cmd_ppl},
+    {"validate", seppia::cli::cmd_validate},
+    {"warmup", seppia::cli::cmd_warmup},
+    {"suffix-build", seppia::cli::cmd_suffix_build},
+    {"doctor", seppia::cli::cmd_doctor},
+    {"plan", seppia::cli::cmd_plan},
 }};
 
 }

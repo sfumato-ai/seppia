@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace seppia {
+namespace seppia::engine {
 namespace {
 
 void require_logic(bool cond, const char* msg) {
@@ -25,9 +25,9 @@ int KvPool::grow_mapped(int new_mapped_pages) {
                 "KvPool::grow_mapped: new_mapped_pages out of range");
     for (int32_t p = mapped_pages_; p < new_mapped_pages; ++p) {
         PageSlot& ps = pages_[static_cast<std::size_t>(p)];
-        require_logic(ps.state == engine::PageState::Unmapped,
+        require_logic(ps.state == PageState::unmapped,
                       "KvPool::grow_mapped: page was not Unmapped");
-        ps.state = engine::PageState::Free;
+        ps.state = PageState::free;
         free_pages_.push(p);
         ++free_page_count_;
     }
@@ -47,8 +47,8 @@ void KvPool::clamp_reserved_max_pages(int new_reserved_max_pages) {
 
 int KvPool::highest_live_page_id_locked() const noexcept {
     for (int32_t p = mapped_pages_ - 1; p >= 0; --p) {
-        const engine::PageState st = pages_[static_cast<std::size_t>(p)].state;
-        if (st != engine::PageState::Free && st != engine::PageState::Shrinking) return p;
+        const PageState st = pages_[static_cast<std::size_t>(p)].state;
+        if (st != PageState::free && st != PageState::shrinking) return p;
     }
     return -1;
 }
@@ -236,10 +236,10 @@ int KvPool::begin_shrink_mapped(int desired_mapped_pages) {
 
     for (int32_t p = actual; p < mapped_pages_; ++p) {
         PageSlot& ps = pages_[static_cast<std::size_t>(p)];
-        require_logic(ps.state == engine::PageState::Free && ps.refcount == 0 &&
+        require_logic(ps.state == PageState::free && ps.refcount == 0 &&
                           ps.radix_node == k_invalid_node && ps.checkpoint_slot < 0,
                       "KvPool::begin_shrink_mapped: live page above shrink floor");
-        ps.state = engine::PageState::Shrinking;
+        ps.state = PageState::shrinking;
         ++shrinking_page_count_;
     }
     rebuild_free_heap_locked();
@@ -252,9 +252,9 @@ void KvPool::commit_shrink_mapped(int target_pages, int rt_after) {
                 "KvPool::commit_shrink_mapped: rt_after out of range");
     for (int32_t p = target_pages; p < mapped_pages_; ++p) {
         PageSlot& ps = pages_[static_cast<std::size_t>(p)];
-        if (ps.state != engine::PageState::Shrinking) continue;
+        if (ps.state != PageState::shrinking) continue;
         --shrinking_page_count_;
-        ps.state = (p < rt_after) ? engine::PageState::Free : engine::PageState::Unmapped;
+        ps.state = (p < rt_after) ? PageState::free : PageState::unmapped;
     }
     mapped_pages_ = rt_after;
     rebuild_free_heap_locked();
@@ -267,8 +267,8 @@ void KvPool::rollback_shrink_mapped(int target_pages) {
     const int begin = std::clamp(target_pages, 0, mapped_pages_);
     for (int32_t p = begin; p < mapped_pages_; ++p) {
         PageSlot& ps = pages_[static_cast<std::size_t>(p)];
-        if (ps.state == engine::PageState::Shrinking) {
-            ps.state = engine::PageState::Free;
+        if (ps.state == PageState::shrinking) {
+            ps.state = PageState::free;
             --shrinking_page_count_;
         }
     }
@@ -359,37 +359,37 @@ void KvPool::verify_pages_locked() const {
         require_logic(ps.refcount == expected_refs[static_cast<std::size_t>(p)],
                       "KvPool::verify_invariants: refcount mismatch");
         if (p >= mapped_pages_) {
-            require_logic(ps.state == engine::PageState::Unmapped && ps.refcount == 0 &&
+            require_logic(ps.state == PageState::unmapped && ps.refcount == 0 &&
                               ps.radix_node == k_invalid_node && ps.checkpoint_slot < 0,
                           "KvPool::verify_invariants: unmapped page has live state");
             continue;
         }
         switch (ps.state) {
-            case engine::PageState::Unmapped:
+            case PageState::unmapped:
                 require_logic(false, "KvPool::verify_invariants: mapped page marked Unmapped");
                 break;
-            case engine::PageState::Free:
+            case PageState::free:
                 require_logic(ps.refcount == 0 && ps.radix_node == k_invalid_node &&
                                   ps.checkpoint_slot < 0,
                               "KvPool::verify_invariants: free page is pinned or cached");
                 ++counted_free;
                 break;
-            case engine::PageState::Evicting:
-            case engine::PageState::Invalidating:
+            case PageState::evicting:
+            case PageState::invalidating:
                 require_logic(ps.refcount == 0 && ps.radix_node == k_invalid_node &&
                                   ps.checkpoint_slot < 0,
                               "KvPool::verify_invariants: retiring page is pinned or cached");
                 ++counted_retiring;
                 break;
-            case engine::PageState::Shrinking:
+            case PageState::shrinking:
                 require_logic(ps.refcount == 0 && ps.radix_node == k_invalid_node &&
                                   ps.checkpoint_slot < 0,
                               "KvPool::verify_invariants: shrinking page is pinned or cached");
                 ++counted_shrinking;
                 break;
-            case engine::PageState::Staging:
-            case engine::PageState::ActivePrivate:
-            case engine::PageState::SealedShared:
+            case PageState::staging:
+            case PageState::active_private:
+            case PageState::sealed_shared:
                 if (ps.refcount > 0) {
                     require_logic(ps.checkpoint_slot < 0,
                                   "KvPool::verify_invariants: active page owned by checkpoint");
@@ -403,7 +403,7 @@ void KvPool::verify_pages_locked() const {
                     ++counted_cached;
                 }
                 break;
-            case engine::PageState::Poisoned:
+            case PageState::poisoned:
                 require_logic(false, "KvPool::verify_invariants: unexpected poisoned page");
                 break;
         }
@@ -482,4 +482,4 @@ void KvPool::verify_invariants() const {
     verify_nodes_locked();
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

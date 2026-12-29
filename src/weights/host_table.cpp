@@ -5,7 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <array>
@@ -238,7 +238,7 @@ HostTableIoMode pick_host_table_io_mode(std::size_t table_bytes,
     }
     const os::HostMemInfo mem = os::host_mem_info();
     if (mem.total_bytes == 0) return HostTableIoMode::mmap;
-    return os::has_ram_headroom(table_bytes, vram::host_table_ram_headroom_bytes(mem))
+    return os::has_ram_headroom(table_bytes, mem::host_table_ram_headroom_bytes(mem))
                ? HostTableIoMode::mmap
                : HostTableIoMode::direct;
 }
@@ -247,8 +247,8 @@ std::size_t plan_host_table_cache_bytes(std::size_t table_bytes,
                                         std::optional<std::size_t> requested,
                                         const os::HostMemInfo& mem,
                                         const char* clamp_note_key, const char* label) {
-    const vram::HostTableCacheChoice choice =
-        vram::resolve_host_table_cache_bytes(table_bytes, requested, mem);
+    const mem::HostTableCacheChoice choice =
+        mem::plan_host_table_cache_bytes(table_bytes, requested, mem);
     if (choice.clamped) {
         const std::string reason =
             std::string(label) + ": host cache clamped to available RAM headroom";
@@ -742,7 +742,7 @@ void HostTable::start_prefault(std::optional<bool> override_flag,
     } else {
         const os::HostMemInfo mem = os::host_mem_info();
         if (mem.total_bytes > 0) {
-            should_prefault = os::has_ram_headroom(total_b, vram::host_table_ram_headroom_bytes(mem));
+            should_prefault = os::has_ram_headroom(total_b, mem::host_table_ram_headroom_bytes(mem));
         }
     }
     if (!should_prefault) {

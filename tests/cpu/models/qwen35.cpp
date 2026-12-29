@@ -161,14 +161,14 @@ void test_hf_config_probe() {
     models::FootprintProbeInput fp_in{};
     fp_in.model_path = dir;
     fp_in.config = det.config;
-    const gpu::ModelFootprint fp = models::probe_footprint(det, fp_in);
+    const mem::ModelFootprint fp = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp.default_kv_format, kv::Format::int8);
     SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
 
     fp_in.facts.cc_major = 8;
     fp_in.facts.cc_minor = 6;
     fp_in.facts.has_fp8 = false;
-    const gpu::ModelFootprint fp_sm86 = models::probe_footprint(det, fp_in);
+    const mem::ModelFootprint fp_sm86 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm86.default_kv_format, kv::Format::int8);
     SEPPIA_TEST_EQ(fp_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::int8);
@@ -176,7 +176,7 @@ void test_hf_config_probe() {
     fp_in.facts.cc_major = 8;
     fp_in.facts.cc_minor = 9;
     fp_in.facts.has_fp8 = true;
-    const gpu::ModelFootprint fp_sm89 = models::probe_footprint(det, fp_in);
+    const mem::ModelFootprint fp_sm89 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm89.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_sm89.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::fp8);
@@ -184,7 +184,7 @@ void test_hf_config_probe() {
     fp_in.facts.cc_major = 12;
     fp_in.facts.cc_minor = 0;
     fp_in.facts.has_fp8 = true;
-    const gpu::ModelFootprint fp_sm120 = models::probe_footprint(det, fp_in);
+    const mem::ModelFootprint fp_sm120 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm120.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::fp8);
@@ -349,7 +349,7 @@ void test_official_fp8_and_bf16_footprint() {
     in_fp8.model_path = fp8_dir;
     in_fp8.config = det_fp8.config;
     in_fp8.profile.precision.dense = weights::QuantFormat::fp8;
-    const gpu::ModelFootprint fp_fp8 = models::probe_footprint(det_fp8, in_fp8);
+    const mem::ModelFootprint fp_fp8 = models::probe_footprint(det_fp8, in_fp8);
     SEPPIA_TEST_CHECK(fp_fp8.static_dense_bytes > 0);
     SEPPIA_TEST_CHECK(fp_fp8.lm_head_bytes > 0);
     SEPPIA_TEST_CHECK(
@@ -357,11 +357,11 @@ void test_official_fp8_and_bf16_footprint() {
 
     models::FootprintProbeInput in_bf16 = in_fp8;
     in_bf16.profile.precision.dense = weights::QuantFormat::bf16;
-    const gpu::ModelFootprint fp_bf16 = models::probe_footprint(det_fp8, in_bf16);
+    const mem::ModelFootprint fp_bf16 = models::probe_footprint(det_fp8, in_bf16);
 
     models::FootprintProbeInput in_mx = in_fp8;
     in_mx.profile.precision.dense = weights::QuantFormat::mxfp8;
-    const gpu::ModelFootprint fp_mx = models::probe_footprint(det_fp8, in_mx);
+    const mem::ModelFootprint fp_mx = models::probe_footprint(det_fp8, in_mx);
 
     SEPPIA_TEST_CHECK(fp_bf16.static_dense_bytes > fp_fp8.static_dense_bytes);
     SEPPIA_TEST_EQ(fp_mx.static_dense_bytes, fp_fp8.static_dense_bytes);

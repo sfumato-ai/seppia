@@ -760,7 +760,7 @@ void Model::verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool 
 
     if (can_switch) {
         verify_switch_graph_.launch(s);
-        perf::state().spec_graph.record_replay();
+        perf::state().spec_graph().record_replay();
         chain_done_[0].record(s);
         cuda::sync_download(chain_done_[0]);
         m = static_cast<const volatile int32_t&>(host_blk->selected_width);
@@ -1075,7 +1075,7 @@ class Inkling2Verify final : public spec::VerifyModel {
             if (round_tree_active) {
                 m_.tree_spec_.verify_graph.launch(stream_);
                 m_.tree_spec_.accept_graph.launch(stream_);
-                perf::state().spec_graph.record_replay();
+                perf::state().spec_graph().record_replay();
                 m_.chain_done_[0].record(stream_);
                 if (do_overlap) {
                     out.overlapped_prop = drafter.advance_device(req.pos, stream_);
@@ -1099,7 +1099,7 @@ class Inkling2Verify final : public spec::VerifyModel {
             } else if (can_switch && use_greedy_switch_) {
                 m_.verify_switch_graph_.launch(stream_);
                 m_.scratch_->greedy_accept_graph.launch(stream_);
-                perf::state().spec_graph.record_replay();
+                perf::state().spec_graph().record_replay();
                 m_.chain_done_[0].record(stream_);
                 if (do_overlap) {
                     out.overlapped_prop = drafter.advance_device(req.pos, stream_);
@@ -1225,9 +1225,9 @@ SpecStats Model::run_spec_decode(
 
     const ctrl::Widths widths = pack_verify_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
-    std::span<const int32_t> slot0_pages{};
+    const std::vector<int32_t>* slot0_pages = nullptr;
     if (state_->batch_pool_initialized && !state_->slots.host_slot_pages.empty()) {
-        slot0_pages = state_->slots.host_slot_pages[0];
+        slot0_pages = &state_->slots.host_slot_pages[0];
     }
 
     const spec::VerifyConfig cfg{

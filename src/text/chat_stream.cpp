@@ -148,7 +148,7 @@ class TextTrimFilter {
   public:
     std::string push(std::string_view chunk) {
         if (!has_started_) {
-            chunk = detail::lstrip_unicode(chunk);
+            chunk = unicode::py_lstrip(chunk);
             if (chunk.empty()) return {};
             has_started_ = true;
         }
@@ -278,8 +278,8 @@ struct StreamDriver {
 
     StreamDriver(std::shared_ptr<const FormatData> format_data, StreamOptions options)
         : fmt(std::move(format_data)),
-          new_id(options.id_factory
-                     ? std::move(options.id_factory)
+          new_id(options.next_call_id
+                     ? std::move(options.next_call_id)
                      : std::function<std::string()>([style = fmt->dialect.call_id_style] {
                            return random_call_id(style);
                        })),

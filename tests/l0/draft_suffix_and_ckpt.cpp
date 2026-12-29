@@ -1,10 +1,14 @@
 #include "l0_harness.h"
 
 #include "cuda/check.h"
+#include "models/common/kv_lifecycle.h"
+#include "models/common/model.h"
+#include "models/common/sampler.h"
 #include "seppia/draft.h"
 #include "spec/pending_commits.h"
 #include "spec/suffix_hybrid.h"
 #include "spec/verify.h"
+#include "contract_runtime.h"
 
 #include <cuda_runtime.h>
 
@@ -355,6 +359,146 @@ void test_run_verify_and_pending_commits(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(!pc.has_pending());
 }
 
+void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& ctx) {
+    struct ForcedConstraint final : public TokenConstraint {
+        std::vector<int32_t> pending;
+        bool armed = false;
+        bool is_active() const noexcept override { return true; }
+        std::span<const int32_t> pending_forced_tokens() const noexcept override { return pending; }
+        bool fill_bitmask(uint32_t* words, int n) override {
+            for (int i = 0; i < n; ++i) words[i] = 0xFFFFFFFFu;
+            return true;
+        }
+        bool try_accept(int32_t) override { return true; }
+        void accept(int32_t) override {
+            if (!armed) {
+                armed = true;
+                pending = {77, 88};
+            } else if (!pending.empty()) {
+                pending.erase(pending.begin());
+            }
+        }
+        int checkpoint() const override { return static_cast<int>(pending.size()); }
+        void rollback_to(int mark) override {
+            pending.resize(static_cast<std::size_t>(std::max(0, mark)));
+        }
+    };
+
+    struct CapturePrefillModel final : public test::ContractRuntime {
+        std::vector<int32_t> captured_pages;
+        CapturePrefillModel() : test::ContractRuntime(test::ContractConfig{.max_ctx_tokens = 1024}) {}
+        models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
+            captured_pages.assign(req.page_ids.begin(), req.page_ids.end());
+            return models::PrefillResult{};
+        }
+    };
+
+    struct ReallocatingSink final : public models::SpecRoundSink {
+        std::vector<int32_t>& pages;
+        int rounds = 0;
+        explicit ReallocatingSink(std::vector<int32_t>& p) : pages(p) {}
+        bool before_round(int, int) override {
+            ++rounds;
+            for (int i = 0; i < 64; ++i) pages.push_back(100 + i);
+            return true;
+        }
+        bool after_round(int, std::span<const int32_t>) override { return true; }
+    };
+
+    struct StubVerifyModel final : public spec::VerifyModel {
+        spec::VerifyMode mode(const Sampling&, bool, const draft::Drafter&, int, int) override {
+            return spec::VerifyMode{};
+        }
+        spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
+                                            draft::Drafter&) override {
+            spec::VerifyStepOutcome out{};
+            out.verified_rows = req.m;
+            out.accepted = 0;
+            out.next_token = 5;
+            out.rng_counter_after = req.rng.counter;
+            return out;
+        }
+        void commit_or_rollback(const spec::StateCommit&) override {}
+    };
+
+    draft::Settings settings{};
+    settings.max_tokens = 4;
+    auto drafter = spec::make_suffix_drafter(settings, 256, ctx.stream.get(), 1024);
+    CapturePrefillModel model;
+    StubVerifyModel vm;
+    spec::DraftCostModel cost{};
+    std::vector<int32_t> slot0_pages{1};
+    ReallocatingSink sink(slot0_pages);
+    int cur_pos = 4;
+    int slot0_pos = 4;
+
+    models::Sampler sampler;
+    sampler.init(1024, 1, 8, ctx.stream.get(), 0.0f, 0, 0);
+    std::vector<float> host_logits(1024, 0.0f);
+    host_logits[5] = 10.0f;
+    DeviceArray<float> dev_logits(1024);
+    dev_logits.upload(host_logits);
+
+    const spec::VerifyConfig cfg{
+        .model = &model,
+        .sampler = &sampler,
+        .solo_draft_cost = &cost,
+        .slot0_pos = &slot0_pos,
+        .cur_pos = &cur_pos,
+        .slot0_pages = &slot0_pages,
+        .stream = ctx.stream.get(),
+        .vocab_size = 1024,
+        .max_ctx_tokens = 1024,
+        .max_decode_m = 8,
+        .max_wide_rows = 8,
+    };
+
+    Sampling sampling{};
+    sampling.temperature = 0.0f;
+    sampling.constraint = std::make_shared<ForcedConstraint>();
+    std::vector<int32_t> emitted;
+    const models::SpecStats st = spec::run_verify(
+        vm, cfg, dev_logits.get(), 4, 3, sampling, {}, *drafter,
+        [&](std::span<const int32_t> toks) {
+            emitted.insert(emitted.end(), toks.begin(), toks.end());
+            return true;
+        },
+        CancelToken{}, std::span<const int32_t>{}, &sink);
+    SEPPIA_TEST_EQ(st.generated_tokens, 3);
+    SEPPIA_TEST_EQ(emitted.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(emitted[0], 5);
+    SEPPIA_TEST_EQ(emitted[1], 77);
+    SEPPIA_TEST_EQ(emitted[2], 88);
+    SEPPIA_TEST_EQ(sink.rounds, 1);
+    SEPPIA_TEST_EQ(model.captured_pages.size(), std::size_t{65});
+    SEPPIA_TEST_CHECK(model.captured_pages == slot0_pages);
+
+    DeviceArray<int32_t> dev_tables(16);
+    models::KvSlots kv_slots;
+    kv_slots.init(1, 0, 16, dev_tables.get());
+    const std::array<int32_t, 5> init_pages{10, 20, 30, 40, 50};
+    kv_slots.set_slot_pages(0, init_pages, ctx.stream.get());
+    const std::span<const int32_t> self_full(kv_slots.host_slot_pages[0]);
+    kv_slots.set_slot_pages(0, self_full, ctx.stream.get());
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0].size(), std::size_t{5});
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0][0], 10);
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0][4], 50);
+
+    const std::span<const int32_t> self_sub =
+        std::span<const int32_t>(kv_slots.host_slot_pages[0]).subspan(1, 3);
+    kv_slots.set_slot_pages(0, self_sub, ctx.stream.get());
+    ctx.sync();
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0].size(), std::size_t{3});
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0][0], 20);
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0][1], 30);
+    SEPPIA_TEST_EQ(kv_slots.host_slot_pages[0][2], 40);
+    const auto dev_out = dev_tables.download();
+    SEPPIA_TEST_EQ(dev_out[0], 20);
+    SEPPIA_TEST_EQ(dev_out[1], 30);
+    SEPPIA_TEST_EQ(dev_out[2], 40);
+    kv_slots.drain_uploads();
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +510,7 @@ int main() {
         test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(ctx);
         test_suffix_and_hybrid_retain_slot_prefix(ctx);
         test_run_verify_and_pending_commits(ctx);
+        test_issue_696_verify_slot0_pages_live_and_self_aliasing(ctx);
         ctx.sync();
         vram.check_clean("draft_suffix_and_ckpt");
     });

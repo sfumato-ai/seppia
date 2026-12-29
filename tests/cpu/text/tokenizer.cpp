@@ -332,8 +332,8 @@ int main() {
         SEPPIA_TEST_EQ(q4_gguf_tok.pre_tokenizer(), std::string_view("qwen35"));
         SEPPIA_TEST_CHECK(hf_tok.split_rule() == Tokenizer::SplitRule::gpt4_o200k);
         SEPPIA_TEST_CHECK(gguf_tok.split_rule() == Tokenizer::SplitRule::gpt4_o200k);
-        SEPPIA_TEST_CHECK(q4_json_tok.split_rule() == Tokenizer::SplitRule::qwen2);
-        SEPPIA_TEST_CHECK(q4_gguf_tok.split_rule() == Tokenizer::SplitRule::qwen2);
+        SEPPIA_TEST_CHECK(q4_json_tok.split_rule() == Tokenizer::SplitRule::cl100k_digit1);
+        SEPPIA_TEST_CHECK(q4_gguf_tok.split_rule() == Tokenizer::SplitRule::cl100k_digit1);
 
         SEPPIA_TEST_EQ(hf_tok.encode("123", false).size(), std::size_t{2});
         SEPPIA_TEST_EQ(q4_json_tok.encode("123", false).size(), std::size_t{3});
@@ -393,7 +393,7 @@ int main() {
             }
 
             const Tokenizer tt = Tokenizer::load(tt_dir.path());
-            SEPPIA_TEST_CHECK(tt.split_rule() == Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_CHECK(tt.split_rule() == Tokenizer::SplitRule::cl100k_digit1);
             SEPPIA_TEST_EQ(*tt.eos_token_id(), 265);
             const auto enc_hw = tt.encode("Hello world", false);
             SEPPIA_TEST_EQ(enc_hw.size(), std::size_t{2});
@@ -427,7 +427,7 @@ int main() {
 
             const Tokenizer tt_null =
                 Tokenizer::from_tiktoken(model_txt, "{\"pretokenize_regex\":null}");
-            SEPPIA_TEST_CHECK(tt_null.split_rule() == Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_CHECK(tt_null.split_rule() == Tokenizer::SplitRule::cl100k_digit1);
             SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken("QQ== 9999999999999\n"),
                                std::invalid_argument);
             SEPPIA_TEST_THROWS(Tokenizer::from_tiktoken("A 0\n"), std::invalid_argument);
@@ -489,14 +489,14 @@ int main() {
             SEPPIA_TEST_EQ(long_s_o200k.size(), std::size_t{1});
             SEPPIA_TEST_EQ(long_s_o200k[0], std::string("don'\xC5\xBF"));
 
-            const auto long_s_q = collect_pieces("don'\xC5\xBF", Tokenizer::SplitRule::qwen2);
+            const auto long_s_q = collect_pieces("don'\xC5\xBF", Tokenizer::SplitRule::cl100k_digit1);
             SEPPIA_TEST_EQ(long_s_q.size(), std::size_t{2});
             SEPPIA_TEST_EQ(long_s_q[0], std::string("don"));
             SEPPIA_TEST_EQ(long_s_q[1], std::string("'\xC5\xBF"));
 
             const auto empty_pieces = collect_pieces("", Tokenizer::SplitRule::gpt4_o200k);
             SEPPIA_TEST_CHECK(empty_pieces.empty());
-            const auto one_piece = collect_pieces("x", Tokenizer::SplitRule::qwen2);
+            const auto one_piece = collect_pieces("x", Tokenizer::SplitRule::cl100k_digit1);
             SEPPIA_TEST_EQ(one_piece.size(), std::size_t{1});
             SEPPIA_TEST_EQ(one_piece[0], std::string("x"));
         }

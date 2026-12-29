@@ -66,7 +66,7 @@ void test_throttle_mask_decode_and_stats_json_186() {
     tel.gpu.ecc_uncorrected = 0;
     tel.gpu.mem_util_pct = 55;
 
-    const Json j = serve::stats_json(st, SchedulerStats{1, 2}, &tel);
+    const Json j = serve::stats_json(st, engine::SchedulerStats{1, 2}, &tel);
     SEPPIA_TEST_EQ(j.at("kv").at("vmm_committed_bytes").get<std::size_t>(), st.kv_vmm_committed_bytes);
     SEPPIA_TEST_EQ(j.at("kv").at("vmm_reserved_bytes").get<std::size_t>(), st.kv_vmm_reserved_bytes);
     SEPPIA_TEST_EQ(j.at("drafter").at("workspace_bytes").get<std::size_t>(),

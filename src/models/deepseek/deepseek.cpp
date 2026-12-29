@@ -20,7 +20,7 @@
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "vision/layout.h"
 #include "weights/qcache.h"
 
@@ -129,14 +129,14 @@ std::size_t Model::estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept {
         static_cast<std::size_t>(schedule_.num_kv_sources()) *
         (static_cast<std::size_t>(mc.head_dim) * 2u * sizeof(float) + sizeof(int32_t));
     const std::size_t logits_b = static_cast<std::size_t>(mc.vocab_size) * sizeof(float);
-    return vram::sat_add(vram::sat_add(win_slot_b, comp_state_b), logits_b);
+    return mem::sat_add(mem::sat_add(win_slot_b, comp_state_b), logits_b);
 }
 
 std::size_t Model::estimate_slot_state_bytes(bool bf16_kv) const noexcept {
     if (!weights_) return 0;
     const std::size_t ckpt_b = estimate_checkpoint_slot_bytes(bf16_kv);
     const std::size_t sampler_b = models::Sampler::per_slot_state_bytes(weights_->cfg.vocab_size);
-    return vram::sat_add(ckpt_b, sampler_b);
+    return mem::sat_add(ckpt_b, sampler_b);
 }
 
 draft::SharedWeights Model::shared_drafter_weights() const noexcept {
@@ -551,7 +551,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
     const bool can_graph =
         allow_graph && cfg_.use_cuda_graphs && weights_->supports_in_graph_experts;
     if (allow_graph && cfg_.use_cuda_graphs && !weights_->supports_in_graph_experts) {
-        perf::state().decode_graph.hit(false, "tier3_nvme_experts", false);
+        perf::state().decode_graph().hit(false, "tier3_nvme_experts", false);
     }
 
     std::vector<int> prev_comp_lens(state_->kv_sources.size(), 0);

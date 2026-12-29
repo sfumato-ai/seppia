@@ -27,6 +27,8 @@
 
 namespace seppia::serve {
 
+using engine::Clock;
+
 constexpr double k_max_router_timeout_s = 86400.0;
 
 inline Clock::duration clamp_timeout_duration(double seconds) noexcept {
@@ -118,7 +120,7 @@ struct ModelHandle {
     std::unique_ptr<Engine> engine;
     text::ChatFormat fmt;
     text::GrammarCache grammar;
-    std::shared_ptr<Scheduler> scheduler;
+    std::shared_ptr<engine::Scheduler> scheduler;
 };
 
 struct ModelSlot;
@@ -150,7 +152,7 @@ class SlotPin {
   public:
     SlotPin() noexcept = default;
     SlotPin(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle,
-            std::shared_ptr<Scheduler> scheduler) noexcept;
+            std::shared_ptr<engine::Scheduler> scheduler) noexcept;
     ~SlotPin() noexcept;
 
     SlotPin(const SlotPin&) = delete;
@@ -160,7 +162,7 @@ class SlotPin {
 
     explicit operator bool() const noexcept { return handle_ != nullptr; }
     const std::shared_ptr<ModelHandle>& handle() const noexcept { return handle_; }
-    const std::shared_ptr<Scheduler>& scheduler() const noexcept { return scheduler_; }
+    const std::shared_ptr<engine::Scheduler>& scheduler() const noexcept { return scheduler_; }
 
     void release() noexcept;
 
@@ -171,7 +173,7 @@ class SlotPin {
 
     std::shared_ptr<ModelSlot> slot_;
     std::shared_ptr<ModelHandle> handle_;
-    std::shared_ptr<Scheduler> scheduler_;
+    std::shared_ptr<engine::Scheduler> scheduler_;
 };
 
 struct ModelAcquire {
@@ -188,10 +190,10 @@ struct ModelSnapshot {
     Sampling sampling_defaults{};
     bool has_vision = false;
     bool is_healthy = true;
-    image::GridSpec vision_grid{};
+    vision::GridSpec vision_grid{};
     int active_pins = 0;
     std::size_t parked_bytes = 0;
-    SchedulerStats queue{};
+    engine::SchedulerStats queue{};
     std::optional<LiveStats> live;
 };
 
@@ -243,7 +245,7 @@ class ModelRouter {
 
     bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
     void cancel_all_requests(CancelReason reason = CancelReason::shutdown) noexcept;
-    std::vector<JobSnapshot> in_flight_requests() const;
+    std::vector<engine::JobSnapshot> in_flight_requests() const;
 
     void set_max_queue(int max_queue) noexcept;
     int max_queue() const noexcept { return max_queue_.load(std::memory_order_acquire); }

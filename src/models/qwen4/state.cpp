@@ -544,7 +544,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
     const int total_ctx = bounds.reserved_ctx_tokens;
     const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
     init_pruned_unembed();
-    allocate_state(total_ctx, init_ctx);
+    allocate_state(total_ctx, init_ctx, bounds.reserved_kv_pages, bounds.initial_kv_pages);
     allocate_batch_state(cfg);
     ensure_mega_rollback_arena();
     allocate_scratch();

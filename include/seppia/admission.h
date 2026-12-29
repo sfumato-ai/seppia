@@ -4,8 +4,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace seppia::admission {
-inline namespace v084 {
+namespace seppia::mem {
 
 enum class ResourceKind : uint8_t {
     device, process, ram, pageable, file, commit, cgroup, pin, disk, descriptors, address, graph_keys,
@@ -53,5 +52,4 @@ constexpr bool applies(const Limit& source, Resource scope) noexcept {
             scope.kind == ResourceKind::cgroup);
 }
 
-}  // namespace v084
-}  // namespace seppia::admission
+}  // namespace seppia::mem

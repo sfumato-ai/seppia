@@ -40,6 +40,83 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
+
+struct SinkStream final : engine::TokenStream {
+    std::vector<int32_t>* out = nullptr;
+    SinkStream() = default;
+    explicit SinkStream(std::vector<int32_t>* o) : out(o) {}
+    bool on_tokens(std::span<const int32_t> toks) override {
+        if (out) out->insert(out->end(), toks.begin(), toks.end());
+        return true;
+    }
+};
+
+struct VoprDevice final : engine::LoopDevice {
+    tier::Store* store = nullptr;
+    std::size_t fixed_blob_bytes = 0;
+    std::size_t per_page_bytes = 64;
+    std::byte fill_byte = std::byte{0x5A};
+    bool verify_fill_on_restore = false;
+    bool supports_restore = true;
+    std::atomic<uint64_t>* ticks_seen = nullptr;
+    std::mutex* tick_mu = nullptr;
+    std::condition_variable* tick_cv = nullptr;
+    uint64_t* ticks_completed = nullptr;
+    std::atomic<int>* park_calls = nullptr;
+    std::atomic<int>* restore_calls = nullptr;
+    std::atomic<int>* non_null_restore_slot = nullptr;
+    std::atomic<int>* fence_calls = nullptr;
+    std::atomic<bool>* park_pending = nullptr;
+
+    void on_worker(engine::WorkerRole, engine::WorkerEvent event, uint64_t tick_id) override {
+        if (event != engine::WorkerEvent::tick_end) return;
+        if (ticks_seen) ticks_seen->fetch_add(1, std::memory_order_relaxed);
+        if (tick_mu && ticks_completed) {
+            {
+                std::lock_guard lk(*tick_mu);
+                *ticks_completed = tick_id;
+            }
+            if (tick_cv) tick_cv->notify_all();
+        }
+    }
+    void sync(bool park_reads_only) override {
+        if (park_reads_only && fence_calls) {
+            fence_calls->fetch_add(1, std::memory_order_relaxed);
+            if (park_pending) park_pending->store(false, std::memory_order_release);
+        }
+    }
+    bool transfer_pages(engine::PageTransfer& req) override {
+        if (req.probe_only) {
+            if (req.kind == engine::PageTransfer::Kind::park) return store != nullptr;
+            if (req.kind == engine::PageTransfer::Kind::restore) return store != nullptr && supports_restore;
+            return false;
+        }
+        const std::size_t nbytes = fixed_blob_bytes > 0 ? fixed_blob_bytes : req.page_ids.size() * per_page_bytes;
+        if (req.kind == engine::PageTransfer::Kind::park) {
+            if (park_calls) park_calls->fetch_add(1, std::memory_order_relaxed);
+            if (park_pending) park_pending->store(true, std::memory_order_release);
+            const std::vector<std::byte> blob(nbytes, fill_byte);
+            const auto id = store->park_bytes(*req.entry, blob, req.id);
+            if (!id.has_value()) return false;
+            req.id = *id;
+            return true;
+        }
+        if (req.kind == engine::PageTransfer::Kind::restore && supports_restore) {
+            if (restore_calls) restore_calls->fetch_add(1, std::memory_order_relaxed);
+            if (non_null_restore_slot && req.state_slot.has_value()) {
+                non_null_restore_slot->fetch_add(1, std::memory_order_relaxed);
+            }
+            std::vector<std::byte> out(nbytes);
+            if (!store->restore_bytes(req.id, out)) return false;
+            if (verify_fill_on_restore) {
+                return !out.empty() && out.front() == fill_byte && out.back() == fill_byte;
+            }
+            return true;
+        }
+        return false;
+    }
+};
 using namespace seppia::test_fixtures;
 namespace fs = std::filesystem;
 
@@ -216,7 +293,7 @@ uint64_t run_vopr_kv_ticks(uint64_t seed, int ticks) {
                 prompt[static_cast<std::size_t>(i)] =
                     (i < 16) ? (prefix_family + i) : static_cast<int32_t>(rng.uniform(256));
             }
-            const KvMatchResult m = pool.match_prefix(prompt, {}, tenant);
+            const PrefixMatch m = pool.match_prefix(prompt, {}, tenant);
             const int rem_toks = std::max(1, len - m.reused_tokens);
             const int extra = (rem_toks + kcfg.page_tokens - 1) / kcfg.page_tokens;
             const int32_t sid = pool.admit_slot(next_req_id++, m, extra, tenant);
@@ -383,39 +460,28 @@ void test_loop_vopr_ticks_and_liveness() {
     cfg.default_tokens = {11, 12, 13, 14};
 
     std::atomic<uint64_t> ticks_seen{0};
-    engine::LoopHostOps ops{};
-    ops.on_tick_end = [&](uint64_t) { ticks_seen.fetch_add(1, std::memory_order_relaxed); };
-    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
-                         std::optional<models::SlotRef>, uint64_t protected_id,
-                         uint64_t& out_store_id) -> bool {
-        const std::vector<std::byte> blob(256, std::byte{0x5A});
-        auto id = disk_store->park_bytes(entry, blob, protected_id);
-        if (!id.has_value()) return false;
-        out_store_id = *id;
-        return true;
-    };
-    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t>,
-                            std::optional<models::SlotRef>, CancelToken) -> bool {
-        std::vector<std::byte> out(256);
-        return disk_store->restore_bytes(store_id, out);
-    };
+    auto dev = std::make_unique<VoprDevice>();
+    dev->store = disk_store.get();
+    dev->fixed_blob_bytes = 256;
+    dev->fill_byte = std::byte{0x5A};
+    dev->ticks_seen = &ticks_seen;
 
     test::ContractRuntime rt(cfg);
     engine::LoopConfig lcfg{};
     lcfg.prefill_chunk_tokens = 64;
     lcfg.min_park_tokens = 32;
     lcfg.sync_bg_park = true;
-    engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(ops));
+    engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(dev));
 
     {
         std::vector<int32_t> warm_ids(48);
         for (int k = 0; k < 48; ++k) warm_ids[static_cast<std::size_t>(k)] = k + 1;
         Prompt wp{};
         wp.ids = warm_ids;
+        SinkStream sink{};
         for (int w = 0; w < 3; ++w) {
             wp.tenant_ns = static_cast<uint64_t>(w % 2);
-            const GenerateStats wst = loop.generate(
-                wp, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            const GenerateStats wst = loop.generate(wp, 2, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(wst.generated_tokens, 2);
         }
         (void)count_tmp_files(tmp.path());
@@ -430,12 +496,8 @@ void test_loop_vopr_ticks_and_liveness() {
         p.ids = prompt_ids;
         p.tenant_ns = static_cast<uint64_t>(i % 2);
         std::vector<int32_t> out;
-        const GenerateStats st = loop.generate(
-            p, 4, Sampling{}, {},
-            [&](std::span<const int32_t> toks) {
-                out.insert(out.end(), toks.begin(), toks.end());
-                return true;
-            });
+        SinkStream sink{&out};
+        const GenerateStats st = loop.generate(p, 4, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(st.generated_tokens, 4);
     }
     loop.clear_caches(tier::TierMask::all);
@@ -468,7 +530,7 @@ void test_all_12_fault_points_m10() {
     int fatal_count = 0;
     for (const auto& [name, pt] : fault::k_point_names) {
         SEPPIA_TEST_CHECK(!name.empty());
-        if (fault::kind_of(pt) == fault::Kind::Recoverable) ++rec_count;
+        if (fault::kind_of(pt) == fault::Kind::recoverable) ++rec_count;
         else ++fatal_count;
     }
     SEPPIA_TEST_EQ(rec_count, 10);
@@ -483,21 +545,19 @@ void test_all_12_fault_points_m10() {
         engine::LoopConfig lcfg{};
         lcfg.sync_bg_park = true;
         engine::Loop loop(rt, nullptr, nullptr, lcfg);
+        SinkStream sink{};
         {
             fault::Scope f(fault::Point::vram_oom);
             const std::vector<int32_t> big_ids(64, 7);
             Prompt big{};
             big.ids = big_ids;
-            SEPPIA_TEST_THROWS(
-                (void)loop.generate(big, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; }),
-                std::exception);
+            SEPPIA_TEST_THROWS((void)loop.generate(big, 2, Sampling{}, {}, sink), std::exception);
         }
         SEPPIA_TEST_CHECK(loop.is_healthy());
         const std::vector<int32_t> ok_ids(16, 3);
         Prompt ok_p{};
         ok_p.ids = ok_ids;
-        const GenerateStats st = loop.generate(
-            ok_p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats st = loop.generate(ok_p, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(st.generated_tokens, 2);
         loop.stop();
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "vram_oom", true,
@@ -597,36 +657,28 @@ void test_all_12_fault_points_m10() {
         std::mutex tick_mu;
         std::condition_variable tick_cv;
         uint64_t ticks_completed = 0;
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
-                             std::optional<models::SlotRef>, uint64_t protected_id,
-                             uint64_t& out_id) -> bool {
-            const std::vector<std::byte> blob(128, std::byte{0x33});
-            auto id = disk_store->park_bytes(entry, blob, protected_id);
-            if (!id) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.on_tick_end = [&](uint64_t tick) {
-            {
-                std::lock_guard lk(tick_mu);
-                ticks_completed = tick;
-            }
-            tick_cv.notify_all();
-        };
+        auto dev = std::make_unique<VoprDevice>();
+        dev->store = disk_store.get();
+        dev->fixed_blob_bytes = 128;
+        dev->fill_byte = std::byte{0x33};
+        dev->supports_restore = false;
+        dev->tick_mu = &tick_mu;
+        dev->tick_cv = &tick_cv;
+        dev->ticks_completed = &ticks_completed;
         engine::LoopConfig lcfg{};
         lcfg.min_park_tokens = 16;
         lcfg.sync_bg_park = true;
-        engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(ops));
+        engine::Loop loop(rt, nullptr, disk_store.get(), lcfg, std::move(dev));
         const std::vector<int32_t> dma_ids(32, 9);
         Prompt p{};
         p.ids = dma_ids;
+        SinkStream sink{};
         const uint64_t triggers_before = fault::stats(fault::Point::dma_stream_throw).triggers;
         {
             fault::Scope f(fault::Point::dma_stream_throw);
             uint64_t tick_at_return = 0;
             try {
-                (void)loop.generate(p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+                (void)loop.generate(p, 2, Sampling{}, {}, sink);
             } catch (const std::runtime_error&) {
             }
             {
@@ -650,8 +702,7 @@ void test_all_12_fault_points_m10() {
         SEPPIA_TEST_CHECK(loop.is_healthy());
         SEPPIA_TEST_EQ(loop.stats().active_slots, 0);
         SEPPIA_TEST_EQ(loop.stats().kv.active_pages, 0);
-        const GenerateStats st = loop.generate(
-            p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats st = loop.generate(p, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(st.generated_tokens, 2);
         loop.stop();
         test::emit_matrix_ledger("seppia_vopr", "M10", "fault", "dma_stream_throw", true,
@@ -723,8 +774,8 @@ void test_all_12_fault_points_m10() {
             const std::array<int32_t, 4> ids{1, 2, 3, 4};
             Prompt p{};
             p.ids = ids;
-            const GenerateStats st = loop.generate(
-                p, 3, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            SinkStream sink{};
+            const GenerateStats st = loop.generate(p, 3, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(st.generated_tokens, 3);
         }
         SEPPIA_TEST_CHECK(loop.is_healthy());
@@ -745,6 +796,7 @@ void test_all_12_fault_points_m10() {
             engine::Loop loop(rt, nullptr, disk_store.get(),
                               engine::LoopConfig{.sync_bg_park = true});
             bool saw_fatal = false;
+            SinkStream sink{};
             {
                 fault::Scope inject(fault::Rule{
                     .point = fault::Point::cuda_device_lost, .max_triggers = 0, .param = code});
@@ -752,8 +804,7 @@ void test_all_12_fault_points_m10() {
                 Prompt p{};
                 p.ids = ids;
                 try {
-                    (void)loop.generate(p, 2, Sampling{}, {},
-                                        [](std::span<const int32_t>) { return true; });
+                    (void)loop.generate(p, 2, Sampling{}, {}, sink);
                 } catch (const DeviceError& e) {
                     saw_fatal = e.is_fatal() && e.code() == code;
                 }
@@ -766,10 +817,7 @@ void test_all_12_fault_points_m10() {
             const std::array<int32_t, 2> ids2{5, 6};
             Prompt p2{};
             p2.ids = ids2;
-            SEPPIA_TEST_THROWS(
-                (void)loop.generate(p2, 2, Sampling{}, {},
-                                    [](std::span<const int32_t>) { return true; }),
-                DeviceError);
+            SEPPIA_TEST_THROWS((void)loop.generate(p2, 2, Sampling{}, {}, sink), DeviceError);
             SEPPIA_TEST_THROWS(loop.clear_caches(tier::TierMask::all), DeviceError);
             SEPPIA_TEST_THROWS((void)loop.force_park_to_disk(), DeviceError);
             loop.stop();
@@ -805,6 +853,7 @@ void test_all_12_fault_points_m10() {
         test::ContractRuntime rt(cfg);
         engine::Loop loop(rt, nullptr, disk_store.get(), engine::LoopConfig{.sync_bg_park = true});
         bool saw_fatal = false;
+        SinkStream sink{};
         {
             fault::Scope inject(
                 fault::Rule{.point = fault::Point::cuda_watchdog_timeout, .max_triggers = 0});
@@ -812,8 +861,7 @@ void test_all_12_fault_points_m10() {
             Prompt p{};
             p.ids = ids;
             try {
-                (void)loop.generate(p, 2, Sampling{}, {},
-                                    [](std::span<const int32_t>) { return true; });
+                (void)loop.generate(p, 2, Sampling{}, {}, sink);
             } catch (const DeviceError& e) {
                 saw_fatal = e.is_fatal();
             }
@@ -838,18 +886,18 @@ void test_real_hardware_vram_tier_planner_matrix() {
         make_deepseek_v41_flash(),
         make_inkling2_mini(),
     };
-    const gpu::HostSnapshot host = make_host(128, 96, false);
+    const mem::HostSnapshot host = make_host(128, 96, false);
     int checked = 0;
 
     for (std::size_t vram_gib : {std::size_t{12}, std::size_t{16}, std::size_t{24},
                                  std::size_t{32}, std::size_t{48}, std::size_t{80},
                                  std::size_t{96}}) {
-        gpu::DeviceSnapshot dev = make_gpu_by_vram(vram_gib);
+        mem::DeviceSnapshot dev = make_gpu_by_vram(vram_gib);
         dev.vmm_granularity_bytes = 2 * k_mib;
         for (const ModelFixture& fx : families) {
             for (int ctx : {8192, 65536, 262144}) {
                 for (bool kv_grow : {false, true}) {
-                    gpu::PlanRequest req{};
+                    mem::PlanRequest req{};
                     req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, ctx};
                     req.kv_format = kv::Format::fp8;
                     req.is_kv_format_explicit = true;
@@ -861,12 +909,12 @@ void test_real_hardware_vram_tier_planner_matrix() {
                     req.is_max_batch_explicit = true;
                     req.max_decode_m = 8;
 
-                    const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+                    const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host, fx.fp, req);
                     if (mp.is_feasible) {
                         SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens > 0);
                         SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages <= mp.kv_reserved_pages);
                         SEPPIA_TEST_CHECK(!mp.cards.empty());
-                        const gpu::CardAllocation& card = mp.cards.front();
+                        const mem::CardAllocation& card = mp.cards.front();
                         const std::size_t initial_kv_bytes = card.kv_initial_mapped_bytes;
                         const std::size_t floor_bytes =
                             mp.kv_layout.extent(mp.kv_floor_pages, dev.vmm_granularity_bytes)
@@ -937,28 +985,28 @@ void test_vopr_kv_01_through_14() {
             auto ck_scope = state.kv_checkpoint(ck.is_newly_attached ? ck.checkpoint_slot : -1);
             ck_scope.commit();
         }
-        scope.commit(engine::SlotState::Decoding);
+        scope.commit();
         state.release_slot(s1);
         pool.verify_invariants();
 
         const KvPoolStats ks = pool.stats();
         const auto counts = pool.page_state_counts();
         const int mapped_sum =
-            counts[static_cast<std::size_t>(engine::PageState::Free)] +
-            counts[static_cast<std::size_t>(engine::PageState::Staging)] +
-            counts[static_cast<std::size_t>(engine::PageState::ActivePrivate)] +
-            counts[static_cast<std::size_t>(engine::PageState::SealedShared)] +
-            counts[static_cast<std::size_t>(engine::PageState::Evicting)] +
-            counts[static_cast<std::size_t>(engine::PageState::Invalidating)] +
-            counts[static_cast<std::size_t>(engine::PageState::Shrinking)] +
-            counts[static_cast<std::size_t>(engine::PageState::Poisoned)];
+            counts[static_cast<std::size_t>(engine::PageState::free)] +
+            counts[static_cast<std::size_t>(engine::PageState::staging)] +
+            counts[static_cast<std::size_t>(engine::PageState::active_private)] +
+            counts[static_cast<std::size_t>(engine::PageState::sealed_shared)] +
+            counts[static_cast<std::size_t>(engine::PageState::evicting)] +
+            counts[static_cast<std::size_t>(engine::PageState::invalidating)] +
+            counts[static_cast<std::size_t>(engine::PageState::shrinking)] +
+            counts[static_cast<std::size_t>(engine::PageState::poisoned)];
         SEPPIA_TEST_EQ(mapped_sum, ks.mapped_pages);
-        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::Unmapped)],
+        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::unmapped)],
                        ks.reserved_max_pages - ks.mapped_pages);
         SEPPIA_TEST_EQ(ks.free_pages + ks.active_pages + ks.cached_unpinned_pages, ks.mapped_pages);
         SEPPIA_TEST_CHECK(ks.mapped_pages <= ks.reserved_max_pages);
-        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::Staging)], 0);
-        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::Shrinking)], 0);
+        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::staging)], 0);
+        SEPPIA_TEST_EQ(counts[static_cast<std::size_t>(engine::PageState::shrinking)], 0);
         SEPPIA_TEST_EQ(pool.staging_checkpoint_count(), 0);
         if (world.kv_resident) {
             const std::array<int32_t, 4> host_pages{0, 1, 2, 3};
@@ -1061,27 +1109,16 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         test::ContractRuntime rt(rcfg);
 
         std::atomic<int> restore_calls{0};
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5C});
-            const auto id = store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>, CancelToken) -> bool {
-            restore_calls.fetch_add(1, std::memory_order_relaxed);
-            std::vector<std::byte> out(pids.size() * 64u);
-            return store.restore_bytes(id, out);
-        };
+        auto dev = std::make_unique<VoprDevice>();
+        dev->store = &store;
+        dev->per_page_bytes = 64u;
+        dev->fill_byte = std::byte{0x5C};
+        dev->restore_calls = &restore_calls;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 64;
         lcfg.sync_bg_park = true;
-        auto loop = std::make_unique<engine::Loop>(rt, nullptr, &store, lcfg, std::move(ops));
+        auto loop = std::make_unique<engine::Loop>(rt, nullptr, &store, lcfg, std::move(dev));
 
         std::vector<int32_t> p(64);
         for (int i = 0; i < 64; ++i) p[static_cast<std::size_t>(i)] = 3000 + i;
@@ -1098,8 +1135,8 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         loop->clear_caches(tier::TierMask::l1_vram);
         auto q = p;
         q.push_back(999);
-        const GenerateStats gs = loop->generate(
-            Prompt{.ids = q}, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        SinkStream sink{};
+        const GenerateStats gs = loop->generate(Prompt{.ids = q}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(gs.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(gs.reused_tokens, 64);
         SEPPIA_TEST_EQ(restore_calls.load(std::memory_order_acquire), 1);
@@ -1121,27 +1158,16 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         test::ContractRuntime rt(rcfg);
 
         constexpr std::size_t k_oversize_bytes = std::size_t{256} << 10;
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t>,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(k_oversize_bytes, std::byte{0x47});
-            const auto id = store.park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t id, std::span<const int32_t>,
-                                std::optional<models::SlotRef>, CancelToken) -> bool {
-            std::vector<std::byte> out(k_oversize_bytes);
-            return store.restore_bytes(id, out) && out.front() == std::byte{0x47} &&
-                   out.back() == std::byte{0x47};
-        };
+        auto dev = std::make_unique<VoprDevice>();
+        dev->store = &store;
+        dev->fixed_blob_bytes = k_oversize_bytes;
+        dev->fill_byte = std::byte{0x47};
+        dev->verify_fill_on_restore = true;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 64;
         lcfg.sync_bg_park = true;
-        auto loop = std::make_unique<engine::Loop>(rt, nullptr, &store, lcfg, std::move(ops));
+        auto loop = std::make_unique<engine::Loop>(rt, nullptr, &store, lcfg, std::move(dev));
 
         std::vector<int32_t> p(64);
         for (int i = 0; i < 64; ++i) p[static_cast<std::size_t>(i)] = 6470 + i;
@@ -1153,8 +1179,8 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         loop->clear_caches(tier::TierMask::l1_vram);
         auto q = p;
         q.push_back(647);
-        const GenerateStats gs = loop->generate(
-            Prompt{.ids = q}, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        SinkStream sink{};
+        const GenerateStats gs = loop->generate(Prompt{.ids = q}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(gs.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(gs.reused_tokens, 64);
         loop->kv_pool().verify_invariants();
@@ -1179,7 +1205,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         void clamp_max_ctx_tokens(int n) override { inner_.clamp_max_ctx_tokens(n); }
         kv::Format kv_format() const noexcept override { return inner_.kv_format(); }
         bool has_vision() const noexcept override { return inner_.has_vision(); }
-        image::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }
+        vision::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }
         bool supports_sliced_vision() const noexcept override { return inner_.supports_sliced_vision(); }
         std::size_t vision_encode_scratch_bytes(std::span<const PromptImage> imgs) const noexcept override {
             return inner_.vision_encode_scratch_bytes(imgs);
@@ -1259,28 +1285,17 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
 
         std::atomic<int> restore_calls{0};
         std::atomic<int> non_null_restore_slot{0};
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x3D});
-            const auto id = disk->park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef> state_slot, CancelToken) -> bool {
-            restore_calls.fetch_add(1, std::memory_order_relaxed);
-            if (state_slot.has_value()) non_null_restore_slot.fetch_add(1, std::memory_order_relaxed);
-            std::vector<std::byte> out(pids.size() * 64u);
-            return disk->restore_bytes(id, out);
-        };
+        auto dev = std::make_unique<VoprDevice>();
+        dev->store = disk.get();
+        dev->per_page_bytes = 64u;
+        dev->fill_byte = std::byte{0x3D};
+        dev->restore_calls = &restore_calls;
+        dev->non_null_restore_slot = &non_null_restore_slot;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 64;
         lcfg.sync_bg_park = true;
-        auto loop = std::make_unique<engine::Loop>(rt, nullptr, disk.get(), lcfg, std::move(ops));
+        auto loop = std::make_unique<engine::Loop>(rt, nullptr, disk.get(), lcfg, std::move(dev));
 
         std::vector<int32_t> p(64);
         for (int i = 0; i < 64; ++i) p[static_cast<std::size_t>(i)] = 4000 + i;
@@ -1288,8 +1303,8 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         loop->clear_caches(tier::TierMask::l1_vram);
         auto q = p;
         q.push_back(77);
-        const GenerateStats ok_gs = loop->generate(
-            Prompt{.ids = q}, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        SinkStream sink{};
+        const GenerateStats ok_gs = loop->generate(Prompt{.ids = q}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(ok_gs.reuse, ReuseMode::parked);
         SEPPIA_TEST_EQ(ok_gs.reused_tokens, 64);
         SEPPIA_TEST_EQ(rt.apply_calls.load(std::memory_order_acquire), 0);
@@ -1307,8 +1322,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         SEPPIA_TEST_CHECK(bad_id.has_value());
         restore_calls.store(0, std::memory_order_release);
         perf::state().reset();
-        const GenerateStats miss1 = loop->generate(
-            Prompt{.ids = q}, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats miss1 = loop->generate(Prompt{.ids = q}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(miss1.reuse, ReuseMode::none);
         SEPPIA_TEST_EQ(restore_calls.load(std::memory_order_acquire), 1);
         SEPPIA_TEST_CHECK(disk->meta(*bad_id) == nullptr);
@@ -1316,8 +1330,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
 
         loop->clear_caches(tier::TierMask::l1_vram);
         const int before_second = restore_calls.load(std::memory_order_acquire);
-        const GenerateStats miss2 = loop->generate(
-            Prompt{.ids = q}, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        const GenerateStats miss2 = loop->generate(Prompt{.ids = q}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(miss2.reuse, ReuseMode::none);
         SEPPIA_TEST_EQ(restore_calls.load(std::memory_order_acquire), before_second);
         loop->stop();
@@ -1380,27 +1393,19 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
 
         std::atomic<int> park_calls{0};
         std::atomic<int> fence_calls{0};
-        engine::LoopHostOps ops{};
-        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
-                             std::optional<models::SlotRef>, uint64_t prot,
-                             uint64_t& out_id) -> bool {
-            park_calls.fetch_add(1, std::memory_order_relaxed);
-            park_pending.store(true, std::memory_order_release);
-            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x6E});
-            const auto id = disk->park_bytes(entry, blob, prot);
-            if (!id.has_value()) return false;
-            out_id = *id;
-            return true;
-        };
-        ops.fence_park_reads = [&] {
-            fence_calls.fetch_add(1, std::memory_order_relaxed);
-            park_pending.store(false, std::memory_order_release);
-        };
+        auto dev = std::make_unique<VoprDevice>();
+        dev->store = disk.get();
+        dev->per_page_bytes = 64u;
+        dev->fill_byte = std::byte{0x6E};
+        dev->supports_restore = false;
+        dev->park_calls = &park_calls;
+        dev->fence_calls = &fence_calls;
+        dev->park_pending = &park_pending;
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 256;
         lcfg.min_park_tokens = 16;
         lcfg.sync_bg_park = true;
-        auto loop = std::make_unique<engine::Loop>(rt, nullptr, disk.get(), lcfg, std::move(ops));
+        auto loop = std::make_unique<engine::Loop>(rt, nullptr, disk.get(), lcfg, std::move(dev));
 
         auto run_prompt = [&](int32_t base, int len) {
             std::vector<int32_t> p(static_cast<std::size_t>(len));
@@ -1409,8 +1414,8 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
             req.ids = p;
             req.checkpoint_splits = {128};
             req.checkpoint_split_count = 1;
-            const GenerateStats gs = loop->generate(
-                req, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            SinkStream sink{};
+            const GenerateStats gs = loop->generate(req, 2, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(gs.generated_tokens, 2);
         };
         run_prompt(1000, 160);
@@ -1428,6 +1433,83 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
                              "state_conservation", 3);
 }
 
+void test_issue_683_wddm_deep_seal_chunk_cap_and_tdr_non_terminating() {
+    const int shallow_wddm = engine::pick_chunk_tokens(engine::ChunkInput{
+        .start_pos = 32768,
+        .prompt_tokens = 131072,
+        .prefill_chunk_tokens = 8192,
+        .is_wddm = true,
+        .is_sealed_kv = true,
+    });
+    SEPPIA_TEST_EQ(shallow_wddm, 8192);
+
+    const int deep_128k_wddm = engine::pick_chunk_tokens(engine::ChunkInput{
+        .start_pos = 131072,
+        .prompt_tokens = 262144,
+        .prefill_chunk_tokens = 8192,
+        .is_wddm = true,
+        .is_sealed_kv = true,
+    });
+    SEPPIA_TEST_CHECK(deep_128k_wddm <= 2048 && deep_128k_wddm >= 1);
+
+    const int deep_384k_wddm = engine::pick_chunk_tokens(engine::ChunkInput{
+        .start_pos = 393216,
+        .prompt_tokens = 409600,
+        .prefill_chunk_tokens = 8192,
+        .is_wddm = true,
+        .is_sealed_kv = true,
+    });
+    SEPPIA_TEST_CHECK(deep_384k_wddm <= 1024 && deep_384k_wddm >= 1);
+
+    const int deep_384k_linux = engine::pick_chunk_tokens(engine::ChunkInput{
+        .start_pos = 393216,
+        .prompt_tokens = 409600,
+        .prefill_chunk_tokens = 8192,
+        .is_wddm = false,
+        .is_sealed_kv = true,
+    });
+    SEPPIA_TEST_EQ(deep_384k_linux, 8192);
+
+    const int deep_384k_fp8 = engine::pick_chunk_tokens(engine::ChunkInput{
+        .start_pos = 393216,
+        .prompt_tokens = 409600,
+        .prefill_chunk_tokens = 8192,
+        .is_wddm = true,
+        .is_sealed_kv = false,
+    });
+    SEPPIA_TEST_EQ(deep_384k_fp8, 8192);
+
+    struct TdrDevice final : engine::LoopDevice {
+        std::atomic<bool> lost{false};
+        bool is_device_fatal() const noexcept override {
+            return lost.load(std::memory_order_acquire);
+        }
+    };
+    test::ContractConfig cfg{};
+    cfg.max_ctx_tokens = 256;
+    test::ContractRuntime rt(cfg);
+    auto dev = std::make_unique<TdrDevice>();
+    auto* dev_ptr = dev.get();
+    engine::Loop loop(rt, nullptr, nullptr, engine::LoopConfig{.sync_bg_park = true},
+                      std::move(dev));
+    bool saw_tdr = false;
+    {
+        fault::Scope inject(
+            fault::Rule{.point = fault::Point::cuda_device_lost, .max_triggers = 0, .param = 702});
+        dev_ptr->lost.store(true, std::memory_order_release);
+        const std::array<int32_t, 8> ids{1, 2, 3, 4, 5, 6, 7, 8};
+        SinkStream sink{};
+        try {
+            (void)loop.generate(Prompt{.ids = ids}, 2, Sampling{}, {}, sink);
+        } catch (const DeviceError& e) {
+            saw_tdr = e.is_fatal() && e.code() == 702;
+        }
+    }
+    SEPPIA_TEST_CHECK(saw_tdr);
+    SEPPIA_TEST_CHECK(!loop.is_healthy());
+    loop.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1442,5 +1524,6 @@ int main() {
         test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence();
         test_all_12_fault_points_m10();
         test_real_hardware_vram_tier_planner_matrix();
+        test_issue_683_wddm_deep_seal_chunk_cap_and_tdr_non_terminating();
     });
 }

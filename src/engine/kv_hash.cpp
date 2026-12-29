@@ -7,7 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace seppia {
+namespace seppia::engine {
 namespace {
 
 constexpr std::array<uint32_t, 64> k_sha256_round = {
@@ -160,8 +160,8 @@ std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept {
 
 std::array<uint64_t, 4> compute_image_rgb_digest(int width_px, int height_px,
                                                  std::span<const uint8_t> rgb,
-                                                 const image::GridSpec& grid) noexcept {
-    const image::GridDims d = grid.dims(height_px, width_px);
+                                                 const vision::GridSpec& grid) noexcept {
+    const vision::GridDims d = grid.dims(height_px, width_px);
     Sha256 h;
     h.update_u32_le(static_cast<uint32_t>(width_px));
     h.update_u32_le(static_cast<uint32_t>(height_px));
@@ -179,7 +179,7 @@ std::array<uint64_t, 4> compute_image_rgb_digest(int width_px, int height_px,
 }
 
 std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage> images,
-                                                     const image::GridSpec& grid) {
+                                                     const vision::GridSpec& grid) {
     if (grid.tile_px <= 0) {
         throw std::invalid_argument("compute_image_digests: tile_px must be > 0");
     }
@@ -194,7 +194,7 @@ std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage
         if (img.rgb->size() != expected_bytes) {
             throw std::invalid_argument("compute_image_digests: RGB buffer size mismatch");
         }
-        const image::GridDims d = grid.dims(img.height_px, img.width_px);
+        const vision::GridDims d = grid.dims(img.height_px, img.width_px);
         const std::array<uint64_t, 4> digest =
             (img.cached_digest.valid && img.cached_digest.grid == grid)
                 ? img.cached_digest.sha256
@@ -256,4 +256,4 @@ uint64_t kv_page_chain_hash(uint64_t parent_hash, uint64_t tenant_ns, bool has_i
     return h;
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

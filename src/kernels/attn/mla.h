@@ -35,7 +35,6 @@ struct RopeSpec {
     int orig_max_pos = 0;
 };
 static_assert(std::is_trivially_copyable_v<RopeSpec>);
-static_assert(!std::is_polymorphic_v<RopeSpec>);
 
 struct CompressState {
     float* state_kv = nullptr;
@@ -47,7 +46,6 @@ struct CompressState {
     int verify_hist_cap = 0;
 };
 static_assert(std::is_trivially_copyable_v<CompressState>);
-static_assert(!std::is_polymorphic_v<CompressState>);
 
 struct KvResidentWrite {
     const int32_t* res_table = nullptr;
@@ -63,7 +61,6 @@ struct KvResidentWrite {
     }
 };
 static_assert(std::is_trivially_copyable_v<KvResidentWrite>);
-static_assert(!std::is_polymorphic_v<KvResidentWrite>);
 
 struct CompressSlotsArgs {
     const void* kv_bf16 = nullptr;
@@ -87,7 +84,6 @@ struct CompressSlotsArgs {
     bool scored = false;
 };
 static_assert(std::is_trivially_copyable_v<CompressSlotsArgs>);
-static_assert(!std::is_polymorphic_v<CompressSlotsArgs>);
 
 struct DualBranchArgs {
     const void* q_bf16 = nullptr;
@@ -127,7 +123,6 @@ struct DualBranchArgs {
     int sms = 0;
 };
 static_assert(std::is_trivially_copyable_v<DualBranchArgs>);
-static_assert(!std::is_polymorphic_v<DualBranchArgs>);
 
 constexpr std::size_t window_row_bytes(LatentKvFormat fmt) noexcept {
     return fmt == LatentKvFormat::fp16 ? static_cast<std::size_t>(k_latent_row_fp16_bytes)

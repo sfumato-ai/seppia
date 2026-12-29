@@ -7,7 +7,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "models/common/batch.h"
 
 #include <algorithm>
@@ -710,8 +710,8 @@ void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
 SuffixSlotPool::SuffixSlotPool(int32_t placeholder_id, int solo_cap_tokens,
                                std::optional<std::size_t> avail_ram_bytes)
     : placeholder_id_(placeholder_id) {
-    const std::size_t eff_ram = avail_ram_bytes.value_or(admission::available_ram_above_floor(
-        nullptr, os::host_mem_info(), vram::k_min_host_headroom_bytes));
+    const std::size_t eff_ram = avail_ram_bytes.value_or(mem::available_ram_above_floor(
+        nullptr, os::host_mem_info(), mem::k_min_host_headroom_bytes));
     const SuffixPoolSizing sz = plan_suffix_pool_sizing(solo_cap_tokens, 1, eff_ram);
     solo_cap_tokens_ = sz.solo_cap_tokens;
     slot_cap_tokens_ = sz.slot_cap_tokens;
@@ -731,8 +731,8 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner,
         return 1;
     }
 
-    const std::size_t eff_ram = avail_ram_bytes.value_or(admission::available_ram_above_floor(
-        nullptr, os::host_mem_info(), vram::k_min_host_headroom_bytes));
+    const std::size_t eff_ram = avail_ram_bytes.value_or(mem::available_ram_above_floor(
+        nullptr, os::host_mem_info(), mem::k_min_host_headroom_bytes));
     const SuffixPoolSizing sz = plan_suffix_pool_sizing(solo_cap_tokens_, clamped_req, eff_ram);
     slot_cap_tokens_ = (sz.fitted_slots < clamped_req) ? k_suffix_min_hist_tokens : sz.slot_cap_tokens;
     if (sz.fitted_slots < clamped_req) {

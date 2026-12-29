@@ -44,9 +44,9 @@ struct DeviceStream {
     Stream stream{};
 };
 
-struct LoadPlanResult {
+struct UploadSummary {
     UploadStats upload{};
-    load::LoadPlanStats plan{};
+    load::Stats plan{};
     bool used_direct_io = false;
     bool fell_back_to_buffered = false;
 };
@@ -70,12 +70,12 @@ class Uploader {
     Uploader(const Uploader&) = delete;
     Uploader& operator=(const Uploader&) = delete;
 
-    LoadPlanResult execute(const load::CompiledLoadPlan& compiled,
-                           std::span<const DeviceStream> device_streams,
-                           bool release_pages = true,
-                           bool release_staging_after = false);
-    LoadPlanResult execute(const load::LoadPlan& plan, Stream stream, int device_id = 0,
-                           bool release_pages = true, bool release_staging_after = false);
+    UploadSummary upload(const load::Compiled& compiled,
+                         std::span<const DeviceStream> device_streams,
+                         bool release_pages = true,
+                         bool release_staging_after = false);
+    UploadSummary upload(const load::Plan& plan, Stream stream, int device_id = 0,
+                         bool release_pages = true, bool release_staging_after = false);
 
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
     void read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
@@ -103,7 +103,7 @@ class Uploader {
         std::size_t align = 64;
     };
 
-    struct FillResult {
+    struct FilledChunk {
         std::size_t base_off = 0;
         bool used_direct = false;
         bool fell_back_buffered = false;
@@ -113,7 +113,7 @@ class Uploader {
                               std::size_t bytes) noexcept;
     bool ensure_gpu();
     std::byte* ensure_host_bounce();
-    FillResult fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
+    FilledChunk fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                               std::size_t span_bytes, FilePlan plan, bool release_pages);
     void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
     void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off,

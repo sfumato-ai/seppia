@@ -18,7 +18,6 @@ struct GdnTreePlan {
 };
 
 static_assert(std::is_trivially_copyable_v<GdnTreePlan>);
-static_assert(!std::is_polymorphic_v<GdnTreePlan>);
 
 namespace detail {
 

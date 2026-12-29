@@ -121,7 +121,7 @@ void print_tally(const Tally& t, bool stats) {
 
 }  // namespace
 
-int suffix_build(int argc, char** argv) {
+int cmd_suffix_build(int argc, char** argv) {
     SuffixBuildFlags flags;
     ArgParser ap("seppia suffix-build", "Build read-only mmap Tier-2 suffix corpus cache (.bin)");
     add_flags(ap, flags);

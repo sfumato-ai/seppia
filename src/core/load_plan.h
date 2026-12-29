@@ -14,7 +14,7 @@ using HookFn = std::function<void()>;
 
 enum class DstKind : uint8_t { host = 0, device = 1 };
 
-struct LoadItem {
+struct Item {
     const os::MappedFile* file = nullptr;
     uint64_t file_offset = 0;
     std::size_t bytes = 0;
@@ -53,7 +53,7 @@ struct CoalescedSpan {
     std::vector<std::size_t> item_indices;
 };
 
-struct LoadPlanStats {
+struct Stats {
     std::size_t total_items = 0;
     std::size_t primary_items = 0;
     std::size_t host_src_items = 0;
@@ -64,47 +64,46 @@ struct LoadPlanStats {
     uint64_t saved_dedup_bytes = 0;
 };
 
-struct CompiledLoadPlan {
-    std::vector<LoadItem> primary_items;
-    std::vector<LoadItem> host_src_items;
+struct Compiled {
+    std::vector<Item> primary_items;
+    std::vector<Item> host_src_items;
     std::vector<CoalescedSpan> spans;
     std::vector<HookFn> after_reads_hooks;
     std::vector<ReuseCopy> reuse_copies;
-    LoadPlanStats stats{};
+    Stats stats{};
 };
 
-class LoadPlan {
+class Plan {
   public:
     void add_host(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
                   void* dst_host, ConvertFn conv_fn = {}, const std::byte* host_src = nullptr);
     void add_device(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
                     void* dst_dev, int device_id = 0, ConvertFn conv_fn = {},
                     const std::byte* host_src = nullptr);
-    void append_reusing(LoadItem item);
+    void append_reusing(Item item);
     void after_reads(HookFn hook);
 
     std::size_t size() const noexcept { return items_.size(); }
     bool empty() const noexcept { return items_.empty(); }
 
-    CompiledLoadPlan compile(std::size_t coalesce_gap_bytes = std::size_t{64} << 10,
-                             std::size_t max_span_bytes = std::size_t{16} << 20,
-                             std::size_t direct_align_bytes = 4096) const;
+    Compiled compile(std::size_t coalesce_gap_bytes = std::size_t{64} << 10,
+                     std::size_t max_span_bytes = std::size_t{16} << 20,
+                     std::size_t direct_align_bytes = 4096) const;
 
   private:
-    std::vector<LoadItem> items_;
+    std::vector<Item> items_;
     std::vector<HookFn> hooks_;
 };
 
 DirectWindow align_direct_window(uint64_t offset, uint64_t bytes, uint64_t file_size,
                                  std::size_t align_bytes = 4096);
 
-struct HostExecResult {
+struct HostReadSummary {
     uint64_t bytes = 0;
     bool used_direct_io = false;
     bool fell_back_to_buffered = false;
 };
 
-HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads = 8,
-                            bool release_pages = true);
+HostReadSummary read_host(const Compiled& compiled, int threads = 8, bool release_pages = true);
 
 }  // namespace seppia::load

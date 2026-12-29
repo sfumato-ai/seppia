@@ -50,7 +50,7 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
 
 }  // namespace
 
-int serve(int argc, char** argv) {
+int cmd_serve(int argc, char** argv) {
     ServeFlags f;
     ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
     add_flags(ap, f);
@@ -168,7 +168,7 @@ int serve(int argc, char** argv) {
 
         std::unique_ptr<serve::ModelRouter> router;
         LiveStats initial_stats{};
-        image::GridSpec vision_grid{};
+        vision::GridSpec vision_grid{};
         bool has_vision = false;
 
         if (!multi_model_cli) {
@@ -281,7 +281,7 @@ int serve(int argc, char** argv) {
                                                                      : base_options.device_index;
             panel.start(
                 [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang,
-                 hud_device](HudState& st) {
+                 hud_device](HudSnapshot& st) {
                     const std::vector<serve::ModelSnapshot> snaps = router_ptr->list();
                     const HudTarget target = pick_hud_target(snaps, hud_model_id, hud_device);
                     if (target.live.has_value()) st.stats = *target.live;

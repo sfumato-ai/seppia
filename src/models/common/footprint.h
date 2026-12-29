@@ -11,14 +11,14 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "lora/lora.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/registry.h"
 #include "models/common/spill/cpu.h"
 #include "vision/probe.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "seppia/weights_policy.h"
 #include "weights/layout.h"
 #include "weights/exl3.h"
@@ -94,7 +94,7 @@ constexpr std::size_t seal_slot_state_bytes(const ModelConfig& cfg,
             math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}));
 }
 
-inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
+inline void fill_gqa_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& fp,
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0,
@@ -118,7 +118,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
         if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
         const int block_tokens = std::max(1, sp.block_tokens);
@@ -144,7 +144,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             aux_bytes = blocks_per_page * heads * sp.aux_block_bytes;
         }
         auto& layout = fp.kv_by_format[i];
-        layout = gpu::KvFormatFootprint::layered(page_tokens, layers, k_bytes, v_bytes, aux_bytes,
+        layout = mem::KvFormatFootprint::layered(page_tokens, layers, k_bytes, v_bytes, aux_bytes,
                                                  pool_bytes);
         const bool sealed = kv::is_sealed(fmt);
         const std::size_t seal_ckpt = sealed ? seal_slot_state_bytes(cfg, layers) : std::size_t{0};
@@ -156,7 +156,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     }
 }
 
-inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
+inline void fill_mla_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& fp,
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0,
@@ -177,17 +177,17 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim > 0 ? cfg.head_dim : 128);
         if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
         const auto page = static_cast<std::size_t>(mla.page_tokens);
         auto& layout = fp.kv_by_format[i];
-        layout = gpu::KvFormatFootprint::layered(
+        layout = mem::KvFormatFootprint::layered(
             mla.page_tokens, layers, page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
             page * mla.indexer_pos_bytes);
         if (extra_bytes_per_token > 0) {
-            layout.index = {vram::sat_add(layout.index.stride_bytes,
+            layout.index = {mem::sat_add(layout.index.stride_bytes,
                                           extra_bytes_per_token * page),
                             std::max<std::size_t>(layout.index.copies, 1u)};
         }
@@ -222,7 +222,7 @@ struct FamilyFootprintSpec {
     int min_verify_rows = 0;
 };
 
-void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
+void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept;
 
 using NativeDrafter = draft::Kind (*)(const weights::checkpoint::Bundle&, const ModelConfig&);
@@ -849,7 +849,7 @@ inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
            name.ends_with(".svh") || name.ends_with(".mcg") || name.ends_with(".mul1");
 }
 
-inline gpu::DrafterLayout probe_external_drafter_footprint(
+inline mem::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0, bool use_strips_shortlist = false, int vocab_override = 0,
     SidecarDrafter sidecar_drafter = nullptr,
@@ -859,14 +859,14 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
     const auto format = profile.precision.draft.value_or(
         profile.precision.dense == weights::QuantFormat::bf16 ? weights::QuantFormat::bf16
                                                               : weights::QuantFormat::int8);
-    gpu::DrafterLayout layout;
+    mem::DrafterLayout layout;
     std::optional<DraftFootprint> probed = precomputed;
     if (!probed.has_value() && probe_draft_footprint != nullptr) {
         probed = probe_draft_footprint(drafter_path, format, use_strips_shortlist, vocab_override,
                                        target_vocab, profile.ctx.tokens);
     }
     if (probed.has_value()) {
-        layout.storage = {probed->bytes, vram::sat_add(probed->bytes, probed->headroom_bytes)};
+        layout.storage = {probed->bytes, mem::sat_add(probed->bytes, probed->headroom_bytes)};
         layout.neural_slot_bytes = probed->neural_slot_bytes;
         layout.max_neural_slots = probed->max_neural_slots;
         layout.tap_count = probed->tap_count;
@@ -881,7 +881,7 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
         if (is_embed_tensor_name(tensor.name) || is_head_tensor_name(tensor.name)) continue;
         total = checked::add(total, storage_tensor_bytes(tensor, format));
     }
-    layout.storage = gpu::WorkingSet{total};
+    layout.storage = mem::WorkingSet{total};
     return layout;
 }
 
@@ -923,18 +923,18 @@ inline std::optional<weights::QuantFormat> infer_moe_expert_format(
 struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
-    void (*host_table)(const weights::checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
+    void (*host_table)(const weights::checkpoint::Bundle&, const ModelConfig&, mem::ModelFootprint&) = nullptr;
     ProjectionConfig fold_policy{};
 };
 
 template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_t>
-inline gpu::ModelFootprint probe_standard_footprint(
+inline mem::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
     weights::checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
     WordTableConfig tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
-    gpu::ModelFootprint fp{};
+    mem::ModelFootprint fp{};
     fp.num_layers = cfg.num_layers;
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
@@ -948,9 +948,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::size_t prefill_chunk =
         static_cast<std::size_t>(std::max(1, profile.prefill_chunk_tokens));
     fp.decode_scratch_bytes =
-        vram::sat_add(std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u),
+        mem::sat_add(std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u),
                       kernels::dense::q8_workspace_bytes());
-    fp.prefill = gpu::WorkingSet{
+    fp.prefill = mem::WorkingSet{
         std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
     fp.max_prefill_chunk_tokens = std::max(1, profile.prefill_chunk_tokens);
     fp.aux_pinned_ram_bytes = std::size_t{64} << 20;
@@ -1140,7 +1140,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 schema.sidecar_drafter, in.draft_footprint, in.probe_draft_footprint);
         } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
-            fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};
+            fp.drafter.storage = mem::WorkingSet{drafter.used_bytes()};
             if (schema.native_drafter) fp.drafter.native = schema.native_drafter(bundle, cfg);
         }
         if (fp.drafter.tap_count == 0 && in.drafter_tap_count > 0) {
@@ -1162,7 +1162,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 if (plane % cfg.experts) throw std::invalid_argument("incomplete expert plane");
                 plane /= cfg.experts;
             }
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
                 .layer = layer,
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,

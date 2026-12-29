@@ -96,10 +96,10 @@ struct MinMaxBucket {
     void observe(const RequestRecord& r) noexcept;
 };
 
-Json stats_json(const LiveStats& stats, const SchedulerStats& queue,
+Json stats_json(const LiveStats& stats, const engine::SchedulerStats& queue,
                 const telemetry::Snapshot* tel_opt = nullptr, int device_index = 0);
 
-RequestRecord make_request_record(const Job& job, std::string_view model_id,
+RequestRecord make_request_record(const engine::Job& job, std::string_view model_id,
                                   std::string_view protocol, const GenerateStats& stats,
                                   int output_tokens, double e2e_s, double ttft_s,
                                   double spec_rate, const std::optional<std::string>& finish_str);

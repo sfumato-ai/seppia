@@ -1,7 +1,5 @@
 #include "core/dma_wave.h"
 
-#include <limits>
-
 namespace seppia::dma {
 
 void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t page_stride_bytes,
@@ -46,105 +44,24 @@ void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t
     }
 }
 
-std::size_t total_segment_bytes(std::span<const DeviceSegment> segments) noexcept {
+std::size_t total_segment_bytes(std::span<const Segment> segments) noexcept {
     std::size_t total = 0;
-    for (const DeviceSegment& seg : segments) total += seg.bytes;
+    for (const Segment& seg : segments) total += seg.bytes;
     return total;
-}
-
-void SegmentCursor::seek(std::size_t byte_offset) noexcept {
-    seg_idx_ = 0;
-    seg_off_ = 0;
-    cur_pos_ = 0;
-    while (seg_idx_ < segments_.size()) {
-        const std::size_t len = segments_[seg_idx_].bytes;
-        if (byte_offset < cur_pos_ + len) {
-            seg_off_ = byte_offset - cur_pos_;
-            cur_pos_ = byte_offset;
-            return;
-        }
-        cur_pos_ += len;
-        ++seg_idx_;
-    }
-    cur_pos_ = byte_offset;
-}
-
-template <bool k_pack, class StagePtr>
-std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_bytes,
-                                       std::vector<DmaCopy>& out_ops) {
-    out_ops.clear();
-    if (limit_bytes == 0) return 0;
-    if (stage_dev == nullptr) {
-        if constexpr (k_pack) return 0;
-        throw std::invalid_argument("dma::SegmentCursor: null stage pointer");
-    }
-    using StageBytePtr = std::conditional_t<k_pack, std::byte*, const std::byte*>;
-    auto* const stage = static_cast<StageBytePtr>(stage_dev);
-    std::size_t copied = 0;
-    while (copied < limit_bytes && seg_idx_ < segments_.size()) {
-        const DeviceSegment& seg = segments_[seg_idx_];
-        if (seg.bytes == 0 || seg_off_ >= seg.bytes) {
-            ++seg_idx_;
-            seg_off_ = 0;
-            continue;
-        }
-        if (seg.ptr == nullptr) {
-            throw std::invalid_argument("dma::SegmentCursor: null segment pointer");
-        }
-        const std::size_t take = std::min(limit_bytes - copied, seg.bytes - seg_off_);
-        if constexpr (k_pack) {
-            out_ops.push_back(DmaCopy{
-                stage + copied,
-                static_cast<const std::byte*>(seg.ptr) + seg_off_,
-                take,
-            });
-        } else {
-            out_ops.push_back(DmaCopy{
-                static_cast<std::byte*>(seg.ptr) + seg_off_,
-                stage + copied,
-                take,
-            });
-        }
-        copied += take;
-        seg_off_ += take;
-        cur_pos_ += take;
-        if (seg_off_ == seg.bytes) {
-            ++seg_idx_;
-            seg_off_ = 0;
-        }
-    }
-    return copied;
-}
-
-std::size_t SegmentCursor::next_pack_ops(void* stage_dev, std::size_t max_bytes,
-                                         std::vector<DmaCopy>& out_ops) {
-    return advance_ops<true>(stage_dev, max_bytes, out_ops);
-}
-
-std::size_t SegmentCursor::next_unpack_ops(const void* stage_dev, std::size_t chunk_bytes,
-                                           std::vector<DmaCopy>& out_ops) {
-    return advance_ops<false>(stage_dev, chunk_bytes, out_ops);
-}
-
-void DmaDeviceAliasCache::reset() noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& slot : state_) {
-        slot.store(-1, std::memory_order_release);
-    }
 }
 
 namespace {
 
 template <class Ptr>
-Ptr resolve_dma_operand_impl(Ptr ptr, bool needs_alias, const DmaPtrAttrs& attrs,
-                             bool* is_pageable_out) noexcept {
+Ptr resolve_operand_impl(Ptr ptr, bool needs_alias, const PtrAttrs& attrs,
+                         bool* is_pageable_out) noexcept {
     if (is_pageable_out != nullptr) *is_pageable_out = false;
     if (!needs_alias || ptr == nullptr) return ptr;
 
-    if (attrs.kind == DmaPtrKind::host_registered && attrs.device_ptr != nullptr) {
+    if (attrs.kind == PtrKind::host_registered && attrs.device_ptr != nullptr) {
         return attrs.device_ptr;
     }
-    if (attrs.kind == DmaPtrKind::unregistered && is_pageable_out != nullptr) {
+    if (attrs.kind == PtrKind::unregistered && is_pageable_out != nullptr) {
         *is_pageable_out = true;
     }
     return ptr;
@@ -152,29 +69,21 @@ Ptr resolve_dma_operand_impl(Ptr ptr, bool needs_alias, const DmaPtrAttrs& attrs
 
 }  // namespace
 
-const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaPtrAttrs& attrs,
-                                bool* is_pageable_out) noexcept {
-    return resolve_dma_operand_impl(ptr, needs_alias, attrs, is_pageable_out);
+const void* resolve_operand(const void* ptr, bool needs_alias, const PtrAttrs& attrs,
+                            bool* is_pageable_out) noexcept {
+    return resolve_operand_impl(ptr, needs_alias, attrs, is_pageable_out);
 }
 
-void* resolve_dma_operand(void* ptr, bool needs_alias, const DmaPtrAttrs& attrs,
-                          bool* is_pageable_out) noexcept {
-    return resolve_dma_operand_impl(ptr, needs_alias, attrs, is_pageable_out);
+void* resolve_operand(void* ptr, bool needs_alias, const PtrAttrs& attrs,
+                      bool* is_pageable_out) noexcept {
+    return resolve_operand_impl(ptr, needs_alias, attrs, is_pageable_out);
 }
 
-bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b,
-                    std::size_t b_bytes) noexcept {
-    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
-    const auto a0 = reinterpret_cast<std::uintptr_t>(a);
-    const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
-}
-
-DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::span<const DmaCopyAttrs> attrs,
-                              std::size_t start_offset, bool needs_alias) noexcept {
-    return detail::plan_dma_wave_impl(
-        ops, start_offset, needs_alias, [&](std::size_t offset, const DmaCopy&) noexcept {
-            return offset < attrs.size() ? attrs[offset] : DmaCopyAttrs{};
+Wave plan_wave(std::span<const Copy> ops, std::span<const CopyAttrs> attrs,
+               std::size_t start_offset, bool needs_alias) noexcept {
+    return detail::plan_wave_impl(
+        ops, start_offset, needs_alias, [&](std::size_t offset, const Copy&) noexcept {
+            return offset < attrs.size() ? attrs[offset] : CopyAttrs{};
         });
 }
 

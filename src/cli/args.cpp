@@ -84,12 +84,6 @@ bool is_option_token(std::string_view token) noexcept {
     return !std::isdigit(next) && next != '.';
 }
 
-constexpr std::array<std::pair<std::string_view, weights::QuantFormat>, 3> k_drafter_quant_names{{
-    {"int4", weights::QuantFormat::int4},
-    {"int8", weights::QuantFormat::int8},
-    {"bf16", weights::QuantFormat::bf16},
-}};
-
 bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
     const std::string lower = parse::ascii_lower(value);
     return std::find(names.begin(), names.end(), lower) != names.end();
@@ -112,7 +106,7 @@ void require_unit_suffix(std::string_view key, std::string_view spec, bool allow
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty size");
     if (allow_auto && lower == "auto") return;
-    if (allow_off && is_off_token(lower)) return;
+    if (allow_off && engine::is_off_token(lower)) return;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
@@ -612,7 +606,7 @@ bool parse_toggle_bool(std::string_view key, std::string_view value) {
     parse::fail(key, value, "expected on, off, 1, 0, true, or false");
 }
 
-std::filesystem::path default_kv_disk_dir() { return seppia::default_kv_disk_dir(); }
+std::filesystem::path default_kv_disk_dir() { return engine::default_kv_disk_dir(); }
 
 std::vector<int> parse_concurrency_list(std::string_view spec) {
     std::vector<int> out;
@@ -830,68 +824,16 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
-    Options opt = options_from_env();
+    Options opt = engine::options_from_env();
 
     if (!f.model.empty()) opt.model_path = os::path_from_utf8(f.model);
     if (ap.given("--profile")) {
         opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }
     for (const std::string& raw : f.quant) {
-        for (const std::string_view item : parse::split(raw, ',')) {
-            const std::string_view part = parse::trim_ascii(item);
-            if (part.empty()) parse::fail("--quant", raw, "empty entry in quantization spec");
-            const std::size_t eq = part.find('=');
-            if (eq == std::string_view::npos) {
-                parse::fail("--quant", raw,
-                            "expected component=format (dense, exl3-dense, drafter, kv, vision)");
-            }
-            std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
-            std::replace(comp.begin(), comp.end(), '_', '-');
-            const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
-            if (comp == "dense") {
-                if (fmt == "native") {
-                    opt.overrides.dense.reset();
-                    opt.overrides.dense_repack = gpu::DenseRepackMode::native;
-                } else if (fmt == "auto") {
-                    opt.overrides.dense.reset();
-                    opt.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
-                } else {
-                    const auto parsed_dense = weights::parse_dense(fmt);
-                    if (!parsed_dense.has_value()) {
-                        parse::fail("--quant", raw, "unknown dense format '" + fmt + "'");
-                    }
-                    const weights::QuantFormat df = *parsed_dense;
-                    opt.overrides.dense = df;
-                    opt.overrides.dense_repack = (df == weights::QuantFormat::fp8)
-                                                     ? gpu::DenseRepackMode::fp8
-                                                     : gpu::DenseRepackMode::native;
-                }
-            } else if (comp == "exl3-dense") {
-                opt.overrides.exl3_dense =
-                    parse::named("--quant", raw, weights::k_exl3_dense_names, fmt);
-            } else if (comp == "drafter" || comp == "draft") {
-                opt.overrides.draft = parse::named("--quant", raw, k_drafter_quant_names, fmt);
-            } else if (comp == "kv") {
-                const auto parsed_kv = kv::parse(fmt);
-                opt.overrides.kv = parsed_kv.has_value()
-                                       ? *parsed_kv
-                                       : parse::named("--quant", raw, kv::k_format_names, fmt);
-            } else if (comp == "vision") {
-                const auto parsed_vision = gpu::parse_vision(fmt);
-                if (!parsed_vision.has_value()) {
-                    parse::fail("--quant", raw,
-                                "unknown vision format '" + fmt +
-                                    "' (expected auto, bf16, fp8, mxfp8, nvfp4, int8, int4)");
-                }
-                opt.overrides.vision = *parsed_vision;
-            } else {
-                parse::fail("--quant", raw,
-                            "unknown component '" + comp +
-                                "' (expected dense, exl3-dense, drafter, kv, vision)");
-            }
-        }
+        engine::apply_quant_spec("--quant", raw, opt.overrides);
     }
-    if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
+    if (ap.given("--ctx")) opt.overrides.ctx = engine::parse_ctx_limit(f.ctx);
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
     if (ap.given("--drafter")) {
         if (f.drafter == "auto") {
@@ -935,11 +877,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.kv_grow = parse_toggle_bool("--kv-grow", f.kv_grow);
     }
     if (ap.given("--kv-resident")) {
-        parse_kv_resident("--kv-resident", f.kv_resident, opt.kv_resident_mode,
-                          opt.kv_resident_tokens);
+        engine::parse_kv_resident("--kv-resident", f.kv_resident, opt.kv_resident_mode,
+                                  opt.kv_resident_tokens);
     }
     if (ap.given("--vision")) {
-        parse_vision_spec("--vision", f.vision, opt.overrides.vision_preference, opt.vision_path);
+        engine::parse_vision_spec("--vision", f.vision, opt.overrides.vision_preference,
+                                  opt.vision_path);
     }
     if (ap.given("--vision-path")) {
         if (f.vision_path.empty()) parse::fail("--vision-path", f.vision_path, "path must be non-empty");
@@ -953,15 +896,15 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = os::path_from_utf8(f.ple_path);
-    if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
-    if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
+    if (ap.given("--ple-io")) opt.ple_io = engine::parse_ple_io("--ple-io", f.ple_io);
+    if (ap.given("--ple-cache")) opt.ple_cache_bytes = engine::parse_ple_cache("--ple-cache", f.ple_cache);
     for (const std::string& raw : f.extra_weights) {
         if (raw.empty()) parse::fail("--extra-weights", raw, "path must be non-empty");
         opt.extra_weights.push_back(os::path_from_utf8(raw));
     }
     if (f.verify_pack) opt.verify_pack = true;
     for (const std::string& raw : f.lora) {
-        const PathWithScale parsed = parse_scale_suffix("--lora", raw);
+        const engine::PathWithScale parsed = engine::parse_scale_suffix("--lora", raw);
         std::string id = os::path_utf8(parsed.path.stem());
         if (id.empty()) id = os::path_utf8(parsed.path);
         opt.loras.push_back(LoraAdapterSpec{std::move(id), parsed.path, parsed.scale, LoraMode::folded});
@@ -979,28 +922,30 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--control-vector")) {
         opt.edit.control_vectors.clear();
         for (const std::string& raw : f.control_vector) {
-            append_control_vectors("--control-vector", raw, opt.edit.control_vectors);
+            engine::append_control_vectors("--control-vector", raw, opt.edit.control_vectors);
         }
     }
     if (ap.given("--control-vector-layer-range")) {
         const auto [lo, hi] =
-            parse_control_layer_range("--control-vector-layer-range", f.control_layer_range);
+            engine::parse_control_layer_range("--control-vector-layer-range", f.control_layer_range);
         opt.edit.control_layer_start = lo;
         opt.edit.control_layer_end = hi;
     }
-    if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
-    if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
+    if (ap.given("--kv-host-budget")) engine::parse_host_budget(f.kv_host_budget, opt.tier);
+    if (ap.given("--vram-budget")) {
+        opt.vram_budget_bytes = engine::parse_vram_budget("--vram-budget", f.vram_budget);
+    }
     if (ap.given("--vram-reserve")) {
         require_unit_suffix("--vram-reserve", f.vram_reserve, true);
-        opt.vram_reserve_bytes = parse_vram_reserve("--vram-reserve", f.vram_reserve);
+        opt.vram_reserve_bytes = engine::parse_vram_reserve("--vram-reserve", f.vram_reserve);
     } else if (ap.given("--vram-reserve-mib")) {
-        opt.vram_reserve_bytes = parse_vram_reserve("--vram-reserve-mib", f.vram_reserve_mib);
+        opt.vram_reserve_bytes = engine::parse_vram_reserve("--vram-reserve-mib", f.vram_reserve_mib);
     }
     if (ap.given("--moe-host-budget")) {
         require_unit_suffix("--moe-host-budget", f.moe_host_budget, true, true);
-        opt.moe_host_bytes = parse_moe_host("--moe-host-budget", f.moe_host_budget);
+        opt.moe_host_bytes = engine::parse_moe_host("--moe-host-budget", f.moe_host_budget);
     } else if (ap.given("--moe-host-mb")) {
-        opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+        opt.moe_host_bytes = engine::parse_moe_host("--moe-host-mb", f.moe_host_mb);
     }
     if (ap.given("--spill-mode")) {
         opt.spill_mode = parse::named("--spill-mode", f.spill_mode, k_spill_mode_names);
@@ -1008,7 +953,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--lm-head-q6")) {
         opt.lm_head_q6 = parse_toggle_bool("--lm-head-q6", f.lm_head_q6);
     }
-    if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
+    if (ap.given("--peer-gpus")) opt.peer_gpu_ids = engine::parse_peer_gpus("--peer-gpus", f.peer_gpus);
     if (ap.given("--plan-reclaim")) {
         opt.plan_reclaim_bytes.clear();
         for (const std::string& raw : f.plan_reclaim) {
@@ -1016,12 +961,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             if (const std::size_t colon = trimmed.find(':'); colon != std::string_view::npos) {
                 require_unit_suffix("--plan-reclaim", trimmed.substr(colon + 1), true);
             }
-            opt.plan_reclaim_bytes.push_back(parse_plan_reclaim("--plan-reclaim", raw));
+            opt.plan_reclaim_bytes.push_back(engine::parse_plan_reclaim("--plan-reclaim", raw));
         }
     } else if (ap.given("--plan-reclaim-mib")) {
         opt.plan_reclaim_bytes.clear();
         for (const std::string& raw : f.plan_reclaim_mib) {
-            opt.plan_reclaim_bytes.push_back(parse_plan_reclaim("--plan-reclaim-mib", raw));
+            opt.plan_reclaim_bytes.push_back(engine::parse_plan_reclaim("--plan-reclaim-mib", raw));
         }
     }
     bool kv_disk_disabled = false;
@@ -1029,7 +974,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         const std::string_view trimmed = parse::trim_ascii(f.kv_disk);
         const std::string v = parse::ascii_lower(trimmed);
         if (trimmed.empty()) parse::fail("--kv-disk", f.kv_disk, "empty directory");
-        if (is_off_token(v)) {
+        if (engine::is_off_token(v)) {
             kv_disk_disabled = true;
             opt.tier.disk_dir.reset();
             opt.tier.disk_budget_bytes.reset();
@@ -1039,7 +984,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--kv-pool-tokens")) {
         const std::string_view trimmed = parse::trim_ascii(f.kv_pool_tokens);
-        if (is_off_token(trimmed)) {
+        if (engine::is_off_token(trimmed)) {
             opt.kv_pool_tokens.reset();
         } else {
             opt.kv_pool_tokens = parse::number<int>("--kv-pool-tokens", f.kv_pool_tokens, trimmed);
@@ -1057,7 +1002,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         if (!opt.tier.disk_dir.has_value()) {
             throw ArgError("--kv-disk-budget requires --kv-disk (or SEPPIA_KV_DISK_DIR)");
         }
-        opt.tier.disk_budget_bytes = parse_disk_budget("--kv-disk-budget", f.kv_disk_budget);
+        opt.tier.disk_budget_bytes = engine::parse_disk_budget("--kv-disk-budget", f.kv_disk_budget);
     }
     if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
         opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
@@ -1075,17 +1020,17 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--checkpoint-slots")) {
-        opt.checkpoint_slots = parse_checkpoint_slots("--checkpoint-slots", f.checkpoint_slots);
+        opt.checkpoint_slots = engine::parse_checkpoint_slots("--checkpoint-slots", f.checkpoint_slots);
     }
     if (ap.given("--cache-isolation")) {
         opt.cache_isolation =
             parse::named("--cache-isolation", f.cache_isolation, tier::k_cache_isolation_names);
     }
     if (ap.given("--cache-isolation") && opt.cache_isolation == tier::CacheIsolation::off) {
-        if (ap.given("--kv-host-budget") && !is_off_token(f.kv_host_budget)) {
+        if (ap.given("--kv-host-budget") && !engine::is_off_token(f.kv_host_budget)) {
             throw ArgError("--cache-isolation off cannot be combined with --kv-host-budget");
         }
-        if (ap.given("--kv-disk") && !is_off_token(f.kv_disk)) {
+        if (ap.given("--kv-disk") && !engine::is_off_token(f.kv_disk)) {
             throw ArgError("--cache-isolation off cannot be combined with --kv-disk");
         }
         if (ap.given("--kv-disk-budget")) {
@@ -1127,7 +1072,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--qcache")) qc.enabled = parse_toggle_bool("--qcache", f.qcache);
     weights::qcache::configure(std::move(qc));
 
-    validate_options(opt);
+    engine::validate_options(opt);
     return opt;
 }
 
@@ -1222,7 +1167,7 @@ void add_flags(ArgParser& ap, WarmupFlags& f) {
 void check_flags(const ArgParser& ap, const WarmupFlags& f, const Options& opt) {
     if (opt.model_path.empty()) throw std::invalid_argument("MODEL is required");
     validate_effort_value("--effort", f.effort);
-    if (ap.given("--kv-disk") && is_off_token(f.engine.kv_disk)) {
+    if (ap.given("--kv-disk") && engine::is_off_token(f.engine.kv_disk)) {
         throw std::invalid_argument("--kv-disk off is not valid for warmup");
     }
 }

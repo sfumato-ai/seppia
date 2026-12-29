@@ -298,7 +298,7 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
                 if (is_boundary_shortlist_tier(tier, tier_count)) continue;
                 try {
                     prepare_tier(tier);
-                } catch (const admission::Exhausted&) {
+                } catch (const mem::Exhausted&) {
                     cuda::trim_device_mem_pools(stream);
                     perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
                     warm_middle = false;

@@ -75,7 +75,7 @@ void test_grammar_async_worker_double_buffer_and_exception_tsan() {
     constexpr int k_slots = 8;
     constexpr int k_words = 64;
     constexpr int k_stride = 64;
-    engine::GrammarAsyncWorker worker(k_slots, 4);
+    engine::AsyncGrammar worker(k_slots, 4);
     SEPPIA_TEST_CHECK(worker.worker_count() >= 1 &&
                       worker.worker_count() <= engine::k_grammar_async_max_workers);
 

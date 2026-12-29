@@ -8,7 +8,7 @@
 #include "serve/history.h"
 #include "serve/trace.h"
 #include "seppia/gpu.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -95,7 +95,7 @@ void exercise_hot_stack_paths() {
         const gpu::Profile prof = gpu::pick(facts, gpu::Preset::auto_pick);
         SEPPIA_TEST_CHECK(prof.prefill_chunk_tokens > 0);
 
-        const auto parsed_tier = parse_ctx_limit("auto:131072");
+        const auto parsed_tier = engine::parse_ctx_limit("auto:131072");
         SEPPIA_TEST_EQ(parsed_tier.tokens, 131072);
     }
 
@@ -169,17 +169,17 @@ void exercise_hot_stack_paths() {
         cfg.hc_count = 4;
         SEPPIA_TEST_EQ(cfg.num_layers, 40);
 
-        gpu::ModelFootprint fp{};
+        mem::ModelFootprint fp{};
         fp.static_dense_bytes = std::size_t{1500} << 20;
         fp.embed_bytes = std::size_t{500} << 20;
         fp.decode_scratch_bytes = std::size_t{128} << 20;
-        fp.prefill = gpu::WorkingSet{std::size_t{256} << 20};
+        fp.prefill = mem::WorkingSet{std::size_t{256} << 20};
         fp.default_kv_format = kv::Format::fp8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {
             16, std::size_t{160} << 10, 0};
         fp.moe_layers.reserve(static_cast<std::size_t>(cfg.num_layers));
         for (int l = 0; l < cfg.num_layers; ++l) {
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
                 .layer = l,
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
@@ -188,25 +188,25 @@ void exercise_hot_stack_paths() {
             });
         }
 
-        gpu::DeviceSnapshot dev{};
+        mem::DeviceSnapshot dev{};
         dev.device_id = 0;
         dev.total_vram_bytes = std::size_t{24} << 30;
         dev.cuda_free_bytes = std::size_t{20} << 30;
         dev.is_blas_prewarmed = true;
 
-        gpu::HostSnapshot host{};
+        mem::HostSnapshot host{};
         host.mem = HostMemInfo{std::size_t{64} << 30, std::size_t{48} << 30,
                                std::size_t{48} << 30, 0};
         host.pin_limit_bytes = default_host_pin_limit_bytes(host.mem.total_bytes, false);
         host.pin_headroom_bytes = std::size_t{2} << 30;
 
-        gpu::PlanRequest req{};
+        mem::PlanRequest req{};
         req.kv_format = kv::Format::fp8;
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
         req.kv_grow = true;
         req.max_decode_m = 4;
-        const std::array<gpu::DeviceSnapshot, 1> devs{dev};
-        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+        const std::array<mem::DeviceSnapshot, 1> devs{dev};
+        const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.expert_layers.size(), static_cast<std::size_t>(cfg.num_layers));
     }

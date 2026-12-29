@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "core/os.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/weights.h"
 #include "weights/repack.h"
 
@@ -167,7 +167,7 @@ constexpr bool supports_cpu_miss_compute_layer(weights::QuantFormat w13_fmt,
 }
 
 inline std::size_t measure_spill_hybrid_stage_bytes(
-    std::span<const gpu::LayerExpertFootprint> layers, std::span<const int> offloaded_slots) {
+    std::span<const mem::LayerExpertFootprint> layers, std::span<const int> offloaded_slots) {
     if (layers.size() != offloaded_slots.size()) {
         throw std::invalid_argument("spill: layer and offloaded slot counts differ");
     }
@@ -175,7 +175,7 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
     std::size_t table_bytes = 0;
     bool has_offloaded = false;
     for (std::size_t idx = 0; idx < layers.size(); ++idx) {
-        const gpu::LayerExpertFootprint& layer = layers[idx];
+        const mem::LayerExpertFootprint& layer = layers[idx];
         const int offloaded = std::min(offloaded_slots[idx], k_spill_prefill_stage_wave_slots);
         if (offloaded <= 0) continue;
         has_offloaded = true;

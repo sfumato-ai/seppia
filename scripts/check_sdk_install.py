@@ -66,7 +66,7 @@ def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) 
 #include <cstdio>
 
 {nominmax_decl}int main() {{
-{nominmax_call}    using namespace seppia::gpu;
+{nominmax_call}    using namespace seppia::mem;
     Snapshot snapshot{{}};
     Limit card{{}};
     card.resource = {{ResourceKind::device, 3}};
@@ -74,9 +74,9 @@ def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) 
     card.account.floor_bytes = 2;
     snapshot.limits.push_back(card);
     PhaseCost acquire{{Phase::prepare, 1, card.resource, 10}};
-    if (!plan_memory(snapshot, std::span(&acquire, 1))) return 2;
+    if (!simulate(snapshot, std::span(&acquire, 1))) return 2;
     ++acquire.acquire_bytes;
-    const auto rejected = plan_memory(snapshot, std::span(&acquire, 1));
+    const auto rejected = simulate(snapshot, std::span(&acquire, 1));
     if (rejected.status != FitStatus::exhausted || rejected.shortfall_bytes != 1) return 3;
     seppia::gpu::Facts facts{{}};
     facts.cc_major = 8;
@@ -145,10 +145,10 @@ def build_nominmax_cpp(headers: list[str]) -> str:
 #undef max
 
 int verify_nominmax_abi() {{
-    seppia::image::GridSpec spec{{}};
+    seppia::vision::GridSpec spec{{}};
     spec.tile_px = 28;
     spec.max_tokens = 16;
-    spec.resize_policy = seppia::image::ResizePolicy::smart_resize_deferred;
+    spec.resize_policy = seppia::vision::ResizePolicy::smart_resize_deferred;
     const auto wide = spec.dims(280, 1120);
     if (wide.rows <= 0 || wide.cols <= 0 || static_cast<int64_t>(wide.rows) * wide.cols > 16) return 11;
     return seppia::gpu::has_sm120a_image(89) ? 13 : 0;

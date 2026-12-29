@@ -197,7 +197,7 @@ bool is_wddm_device(int device) noexcept {
 }
 
 void sync_wddm_device(int device) {
-    DeviceGuard guard(device);
+    DeviceScope guard(device);
     cuda::sync_setup(nullptr);
     g_wddm_sync_count.fetch_add(1, std::memory_order_relaxed);
 }
@@ -207,11 +207,6 @@ uint64_t wddm_sync_count() noexcept {  // dead-wiring-ok: test-hook
 }
 
 }  // namespace detail
-
-std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
-                                         std::size_t min_bytes) noexcept {
-    return std::max(total_vram_bytes, min_bytes);
-}
 
 std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floor_bytes,
                                      std::size_t granularity_bytes) noexcept {
@@ -235,20 +230,20 @@ std::size_t vmm_granularity_bytes(int device) {
 }
 
 VmmChunk::VmmChunk(std::size_t size, int id) : bytes(size), device(id) {
-    DeviceGuard guard(id);
+    DeviceScope guard(id);
     const auto& cu = driver();
     const auto prop = make_prop(id);
-    const admission::Resource resource{admission::ResourceKind::device, id};
-    grant_ = memory_ledger().reserve(std::array{admission::Amount{resource, size}});
+    const mem::Resource resource{mem::ResourceKind::device, id};
+    grant_ = memory_ledger().reserve(std::array{mem::Amount{resource, size}});
     CUmemGenericAllocationHandle allocation = 0;
-    grant_.back([&] {
+    grant_.commit([&] {
         const auto result = cu.mem_create(&allocation, bytes, &prop, 0);
         const bool healthy = (static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem))
                                  ? is_device_healthy_after_os_error(id)
                                  : false;
         const auto kind = classify_vmm_error(static_cast<int>(result), healthy);
         if (kind == VmmErrorKind::exhausted) {
-            throw admission::Exhausted(resource, "cuMemCreate");
+            throw mem::Exhausted(resource, "cuMemCreate");
         }
         check_driver(result, "cuMemCreate",
                      static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem));
@@ -271,7 +266,7 @@ void VmmChunk::unmap() {
 }
 
 void VmmChunk::drop() {
-    NothrowDeviceGuard guard(device);
+    NothrowDeviceScope guard(device);
     std::exception_ptr unmap_error;
     if (address_) {
         try {
@@ -305,7 +300,7 @@ VmmChunk& VmmChunk::operator=(VmmChunk&& other) noexcept {
 }
 
 void VmmChunk::reset() noexcept {
-    if (handle) grant_.teardown([this] { drop(); });
+    if (handle) grant_.close([this] { drop(); });
     handle = 0;
     address_ = 0;
     bytes = 0;
@@ -414,8 +409,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
     const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (min_bytes > max_alignable) throw std::bad_alloc();
     const std::size_t floor_bytes = math::align_up(std::max(min_bytes, gran), gran);
-    const std::size_t desired =
-        std::min(choose_default_reserve_bytes(total_bytes, min_bytes), max_alignable);
+    const std::size_t desired = std::min(std::max(total_bytes, min_bytes), max_alignable);
     std::size_t target = math::align_up(std::max(desired, floor_bytes), gran);
     CUdeviceptr ptr = 0;
     for (;;) {
@@ -460,7 +454,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
     const auto target_chunks = checked::add(prev_chunks, extra_chunks);
     handles_.reserve(target_chunks);
     chunk_bytes_.reserve(target_chunks);
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     bool access_granted = false;
     try {
         while (mapped_bytes_ < aligned_target) {
@@ -493,7 +487,7 @@ void Heap::shrink(std::size_t target_bytes) {
 
 void Heap::unmap_from(std::size_t keep_chunks, bool sync_device) {
     if (keep_chunks >= handles_.size()) return;
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     if (sync_device) {
         const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
         CUDA_CHECK(sync_err);
@@ -523,7 +517,7 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
     }
     if (keep_chunks >= handles_.size()) return {};
 
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     std::vector<VmmChunk> detached;
     detached.reserve(handles_.size() - keep_chunks);
     try {
@@ -579,7 +573,7 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm) {
     const auto total_chunks = checked::add(handles_.size(), chunks.size());
     handles_.reserve(total_chunks);
     chunk_bytes_.reserve(total_chunks);
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     std::size_t mapped_count = 0;
     const std::size_t start_offset = mapped_bytes_;
     std::size_t cursor = mapped_bytes_;
@@ -611,7 +605,7 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm) {
 void Heap::trim() { shrink(used_bytes_); }
 
 void Heap::release() noexcept {
-    NothrowDeviceGuard guard(device_);
+    NothrowDeviceScope guard(device_);
     parked_host_.reset();
     parked_bytes_ = 0;
     parked_chunk_bytes_.clear();
@@ -647,9 +641,9 @@ void Heap::release() noexcept {
             try {
                 std::rethrow_exception(first_error);
             } catch (const std::exception& error) {
-                admission::Ledger::fail_cleanup(ledger_, error.what());
+                mem::Ledger::fail_cleanup(ledger_, error.what());
             } catch (...) {
-                admission::Ledger::fail_cleanup(ledger_, "cuda::Heap::release failed");
+                mem::Ledger::fail_cleanup(ledger_, "cuda::Heap::release failed");
             }
             handles_.clear();
             chunk_bytes_.clear();
@@ -677,7 +671,7 @@ void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
         }
     }
     const auto slab_bytes = std::max(fallback_padded_bytes(bytes, align_bytes), k_fallback_slab_bytes);
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     DeviceBuffer storage(slab_bytes);
     const auto base_addr = reinterpret_cast<std::uintptr_t>(storage.data());
     const auto aligned_addr = checked::align_up(base_addr, align_bytes);
@@ -742,18 +736,18 @@ bool Heap::park_to_host(Stream stream, std::size_t ram_floor_bytes) {
         return true;
     }
     refresh_host_memory();
-    if (admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(),
-                                             ram_floor_bytes) < mapped_bytes_) {
+    if (mem::available_ram_above_floor(&memory_ledger(), os::host_mem_info(),
+                                       ram_floor_bytes) < mapped_bytes_) {
         return false;
     }
 
     PinnedHost host;
     try {
         host = PinnedHost::unpinned(mapped_bytes_);
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         return false;
     }
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     auto sizes = chunk_bytes_;
     const std::size_t saved_bytes = mapped_bytes_;
     bool dma_started = false;
@@ -783,7 +777,7 @@ bool Heap::restore_from_host(Stream stream) {
     if (!parked_host_ || !base_ || is_fallback_ || mapped_bytes_) {
         throw std::logic_error("invalid parked VMM heap");
     }
-    DeviceGuard guard(device_);
+    DeviceScope guard(device_);
     bool dma_started = false;
     auto rollback_mapped = [&]() noexcept {
         if (dma_started) cuda::drain_teardown(stream);
@@ -799,7 +793,7 @@ bool Heap::restore_from_host(Stream stream) {
                                    stream));
         cuda::sync_setup(stream);
         dma_started = false;
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         rollback_mapped();
         return false;
     } catch (...) {

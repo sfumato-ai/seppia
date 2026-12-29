@@ -16,7 +16,7 @@ KvSlabLayout plan_kv_slabs(int max_pages, std::span<const KvResidentPlaneSpec> p
     KvSlabLayout out{};
     out.slab_pages = slab_pages;
     out.max_pages = max_pages;
-    out.max_slabs = static_cast<int>(vram::kv_resident_slab_count(
+    out.max_slabs = static_cast<int>(mem::kv_resident_slab_count(
         static_cast<std::size_t>(max_pages), static_cast<std::size_t>(slab_pages)));
     out.layers.reserve(planes.size());
 
@@ -85,7 +85,7 @@ KvPageOffset kv_page_offset(const KvSlabLayout& layout, int layer, int hpid, KvP
 int needed_kv_slabs(const KvSlabLayout& layout, int current_slabs, int target_pages) {
     if (target_pages <= 0 || layout.max_pages <= 0) return 0;
     const int clamped = std::min(target_pages, layout.max_pages);
-    const int need = static_cast<int>(vram::kv_resident_slab_count(
+    const int need = static_cast<int>(mem::kv_resident_slab_count(
         static_cast<std::size_t>(clamped), static_cast<std::size_t>(layout.slab_pages)));
     const int capped = std::min(need, layout.max_slabs);
     return capped > current_slabs ? (capped - current_slabs) : 0;

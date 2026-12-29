@@ -3,12 +3,12 @@
 #include "core/perf.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "weights/host_table.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/probe.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 
@@ -392,7 +392,7 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
     constexpr std::size_t k_gib = std::size_t{1} << 30;
 
     const HostMemInfo mem128{128 * k_gib, 100 * k_gib, 100 * k_gib, 0};
-    SEPPIA_TEST_EQ(vram::host_table_ram_headroom_bytes(mem128), 4 * k_gib);
+    SEPPIA_TEST_EQ(mem::host_table_ram_headroom_bytes(mem128), 4 * k_gib);
     SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
                    24 * k_gib);
     SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
@@ -414,7 +414,7 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
     SEPPIA_TEST_EQ(weights::plan_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
                    std::size_t{0});
 
-    gpu::DeviceSnapshot dev{};
+    mem::DeviceSnapshot dev{};
     dev.device_id = 0;
     dev.facts.cc_major = 8;
     dev.facts.cc_minor = 9;
@@ -425,14 +425,14 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
     dev.cuda_free_bytes = 22 * k_gib;
     dev.nvml_free_bytes = 22 * k_gib;
     dev.has_nvml_free = true;
-    const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+    const std::array<mem::DeviceSnapshot, 1> devs{dev};
 
-    gpu::ModelFootprint fp{};
+    mem::ModelFootprint fp{};
     fp.static_dense_bytes = 4 * k_gib;
     fp.embed_bytes = 512 * k_mib;
     fp.lm_head_bytes = 512 * k_mib;
     fp.decode_scratch_bytes = 128 * k_mib;
-    fp.prefill = gpu::WorkingSet{256 * k_mib};
+    fp.prefill = mem::WorkingSet{256 * k_mib};
     fp.aux_mmap_bytes = 32 * k_gib;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
@@ -440,7 +440,7 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
     }
 
     for (std::size_t total_gib : {16u, 64u, 128u, 512u}) {
-        gpu::HostSnapshot host{};
+        mem::HostSnapshot host{};
         host.mem.total_bytes = total_gib * k_gib;
         host.mem.available_bytes = (total_gib - 4) * k_gib;
         host.mem.commit_available_bytes = (total_gib - 4) * k_gib;
@@ -448,16 +448,16 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
         host.pin_headroom_bytes = 1 * k_gib;
         host.page_bytes = 4096;
 
-        gpu::PlanRequest req{};
+        mem::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
         req.kv_format = kv::Format::fp8;
         req.ple_io = PleIoPreference::direct;
-        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+        const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::direct);
         SEPPIA_TEST_EQ(
             plan.ple_host_ram_bytes,
-            vram::resolve_host_table_cache_bytes(fp.aux_mmap_bytes, std::nullopt, host.mem).bytes);
+            mem::plan_host_table_cache_bytes(fp.aux_mmap_bytes, std::nullopt, host.mem).bytes);
     }
 }
 
@@ -570,7 +570,7 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     in.facts.cc_minor = 9;
     in.facts.has_fp8 = true;
 
-    gpu::HostSnapshot synth_host{};
+    mem::HostSnapshot synth_host{};
     synth_host.mem.total_bytes = 128u * k_gib;
     synth_host.mem.available_bytes = 96u * k_gib;
     synth_host.mem.commit_available_bytes = 96u * k_gib;
@@ -584,7 +584,7 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     const std::size_t pin_limit = synth_host.pin_limit_bytes;
 
     in.facts.vram_bytes = 24u * k_gib;
-    const gpu::ModelFootprint fp24 = q4::family().probe_footprint(in);
+    const mem::ModelFootprint fp24 = q4::family().probe_footprint(in);
     const std::size_t ring24 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
@@ -596,7 +596,7 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     });
 
     in.facts.vram_bytes = 96u * k_gib;
-    const gpu::ModelFootprint fp96 = q4::family().probe_footprint(in);
+    const mem::ModelFootprint fp96 = q4::family().probe_footprint(in);
     const std::size_t ring96 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,

@@ -177,9 +177,9 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::QuantFor
                                    kind == PrefillGemmKind::mxfp4_120a ||
                                    kind == PrefillGemmKind::mxfp8_120a);
             if (hit_120a) {
-                perf::state().moe_mma.hit(true);
+                perf::state().moe_mma().hit(true);
             } else if (policy.block_scaled_mma) {
-                perf::state().moe_mma.hit(
+                perf::state().moe_mma().hit(
                     false,
                     force_bf16 ? "lora delta requires bf16"
                                : "block-scaled moe wgemm unsupported",
@@ -488,7 +488,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
             auto act_codes = c.alloc<std::uint8_t>(act_rows, self.shape.inter);
             auto act_scales = c.alloc<std::uint8_t>(act_rows, self.shape.inter / 32);
             if (!c.is_measuring()) {
-                perf::state().moe_mma.hit(true);
+                perf::state().moe_mma().hit(true);
                 kernels::moe::quantize_mxfp8(x_u16, tokens, self.shape.hidden, x_codes.data,
                                              x_scales.data, c.stream);
             }
@@ -899,7 +899,7 @@ void MoE::prefill(Ctx& c, const MoePrefillArgs& args) const {
                                             c.stream, shape);
             kernels::norm::f32_to_bf16(out_f32.data, detail::as_bf16(out.data), out.numel(),
                                        c.stream);
-            perf::state().moe_mma.hit(true);
+            perf::state().moe_mma().hit(true);
             return;
         }
     }

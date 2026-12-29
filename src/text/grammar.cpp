@@ -2623,15 +2623,15 @@ void GrammarCache::clear_cache() noexcept {
     }
 }
 
-std::shared_ptr<TokenConstraint> GrammarCache::wrap_thinking_guard(
-    const ThinkingGuardOptions& options, std::span<const int32_t> prefill_ids,
+std::shared_ptr<TokenConstraint> GrammarCache::wrap_thinking_budget(
+    const ThinkingBudget& options, std::span<const int32_t> prefill_ids,
     std::shared_ptr<TokenConstraint> inner) {
     const int budget_tokens = options.budget_tokens > 0 ? options.budget_tokens : 0;
     const int loop_ngram_tokens = options.loop_ngram_tokens > 0 ? options.loop_ngram_tokens : 0;
     SEPPIA_CHECK(loop_ngram_tokens == 0 ||
-                     (loop_ngram_tokens >= k_min_thinking_loop_ngram_tokens &&
-                      loop_ngram_tokens <= k_max_thinking_loop_ngram_tokens),
-                 "thinking_guard: loop_ngram_tokens must be <= 0 or in [8, 128]");
+                     (loop_ngram_tokens >= limits::k_min_thinking_loop_ngram_tokens &&
+                      loop_ngram_tokens <= limits::k_max_thinking_loop_ngram_tokens),
+                 "thinking_budget: loop_ngram_tokens must be <= 0 or in [8, 128]");
     if (budget_tokens == 0 && loop_ngram_tokens == 0) return inner;
 
     const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();

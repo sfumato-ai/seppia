@@ -76,7 +76,7 @@ void test_align_direct_window_and_coalescing() {
     std::vector<std::byte> b2(4096);
     std::vector<std::byte> big(std::size_t{5} << 20);
 
-    load::LoadPlan plan;
+    load::Plan plan;
     plan.add_host(&mf, 0, b0.size(), b0.data());
     plan.add_host(&mf, 4096 + (32u << 10), b1.size(), b1.data());
     plan.add_host(&mf, 4096 + (32u << 10) + 4096 + (128u << 10), b2.size(), b2.data());
@@ -107,11 +107,11 @@ void test_dedup_and_corruption_guards() {
     };
 
     {
-        load::LoadPlan p;
-        p.append_reusing(load::LoadItem{&mf, 0, 4096, load::DstKind::device, &d0, 0});
-        p.append_reusing(load::LoadItem{&mf, 0, 4096, load::DstKind::device, &d1, 1});
-        p.append_reusing(load::LoadItem{&mf, 0, 4096, load::DstKind::host, &h0, 0});
-        p.append_reusing(load::LoadItem{&mf, 0, 4096, load::DstKind::host, &h1, 0, nullptr, xor_conv});
+        load::Plan p;
+        p.append_reusing(load::Item{&mf, 0, 4096, load::DstKind::device, &d0, 0});
+        p.append_reusing(load::Item{&mf, 0, 4096, load::DstKind::device, &d1, 1});
+        p.append_reusing(load::Item{&mf, 0, 4096, load::DstKind::host, &h0, 0});
+        p.append_reusing(load::Item{&mf, 0, 4096, load::DstKind::host, &h1, 0, nullptr, xor_conv});
 
         const auto c = p.compile();
         SEPPIA_TEST_EQ(c.primary_items.size(), std::size_t{1});
@@ -126,10 +126,10 @@ void test_dedup_and_corruption_guards() {
     }
 
     {
-        load::LoadPlan p;
-        p.append_reusing(load::LoadItem{&mf, 8192, 4096, load::DstKind::device, &d0, 0});
-        p.append_reusing(load::LoadItem{&mf, 8192, 4096, load::DstKind::host, &h0, 0, nullptr, xor_conv});
-        p.append_reusing(load::LoadItem{&mf, 8192, 4096, load::DstKind::device, &d1, 1, nullptr, xor_conv});
+        load::Plan p;
+        p.append_reusing(load::Item{&mf, 8192, 4096, load::DstKind::device, &d0, 0});
+        p.append_reusing(load::Item{&mf, 8192, 4096, load::DstKind::host, &h0, 0, nullptr, xor_conv});
+        p.append_reusing(load::Item{&mf, 8192, 4096, load::DstKind::device, &d1, 1, nullptr, xor_conv});
 
         const auto c = p.compile();
         SEPPIA_TEST_EQ(c.primary_items.size(), std::size_t{3});
@@ -137,9 +137,9 @@ void test_dedup_and_corruption_guards() {
     }
 
     {
-        load::LoadPlan p;
-        p.append_reusing(load::LoadItem{&mf, 16384, 4096, load::DstKind::device, &d0, 0});
-        p.append_reusing(load::LoadItem{&mf, 16384, 4096, load::DstKind::device, &d1, 1});
+        load::Plan p;
+        p.append_reusing(load::Item{&mf, 16384, 4096, load::DstKind::device, &d0, 0});
+        p.append_reusing(load::Item{&mf, 16384, 4096, load::DstKind::device, &d1, 1});
         const auto c = p.compile();
         SEPPIA_TEST_EQ(c.primary_items.size(), std::size_t{1});
         SEPPIA_TEST_EQ(c.reuse_copies.size(), std::size_t{1});
@@ -155,15 +155,15 @@ void test_dedup_and_corruption_guards() {
         std::array<std::byte, 64> dst_a{};
         std::array<std::byte, 64> dst_b{};
 
-        load::LoadPlan p;
+        load::Plan p;
         p.append_reusing(
-            load::LoadItem{nullptr, 0, 64, load::DstKind::host, dst_a.data(), 0, src_a.data()});
+            load::Item{nullptr, 0, 64, load::DstKind::host, dst_a.data(), 0, src_a.data()});
         p.append_reusing(
-            load::LoadItem{nullptr, 0, 64, load::DstKind::host, dst_b.data(), 0, src_b.data()});
+            load::Item{nullptr, 0, 64, load::DstKind::host, dst_b.data(), 0, src_b.data()});
         const auto c = p.compile();
         SEPPIA_TEST_EQ(c.host_src_items.size(), std::size_t{2});
         SEPPIA_TEST_EQ(c.reuse_copies.size(), std::size_t{0});
-        const auto hr = load::execute_host(c, 2, false);
+        const auto hr = load::read_host(c, 2, false);
         SEPPIA_TEST_EQ(hr.bytes, uint64_t{128});
         SEPPIA_TEST_EQ(dst_a[0], std::byte{0x11});
         SEPPIA_TEST_EQ(dst_b[0], std::byte{0x22});
@@ -178,47 +178,47 @@ void test_invalid_inputs() {
     std::array<std::byte, 64> dst{};
 
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 0, 0, nullptr);
         const auto c = p.compile();
         SEPPIA_TEST_EQ(c.stats.total_items, std::size_t{0});
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 0, 64, nullptr);
         SEPPIA_TEST_THROWS((void)p.compile(), std::invalid_argument);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(nullptr, 0, 64, dst.data());
         SEPPIA_TEST_THROWS((void)p.compile(), std::invalid_argument);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_device(&mf, 0, 64, dst.data(), -1);
         SEPPIA_TEST_THROWS((void)p.compile(), std::invalid_argument);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 8192, 64, dst.data());
         SEPPIA_TEST_THROWS((void)p.compile(), std::out_of_range);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, UINT64_MAX - 16, 32, dst.data());
         SEPPIA_TEST_THROWS((void)p.compile(), std::out_of_range);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 0, 64, dst.data());
         SEPPIA_TEST_THROWS((void)p.compile(4096, 8192, 3000), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)p.compile(4096, 2048, 4096), std::invalid_argument);
     }
     {
-        load::LoadPlan p;
+        load::Plan p;
         p.add_device(&mf, 0, 64, dst.data(), 0);
         const auto c = p.compile();
-        SEPPIA_TEST_THROWS((void)load::execute_host(c), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)load::read_host(c), std::invalid_argument);
     }
 }
 
@@ -246,12 +246,12 @@ void test_multithreaded_execute_host_stress() {
                 std::vector<std::byte> dst_conv(4096);
                 std::atomic<int> hook_order{0};
 
-                load::LoadPlan plan;
+                load::Plan plan;
                 plan.append_reusing(
-                    load::LoadItem{&mf, 0, sz_big, load::DstKind::host, dst_primary.data(), 0});
+                    load::Item{&mf, 0, sz_big, load::DstKind::host, dst_primary.data(), 0});
                 plan.append_reusing(
-                    load::LoadItem{&mf, 0, sz_big, load::DstKind::host, dst_reuse_raw.data(), 0});
-                plan.append_reusing(load::LoadItem{
+                    load::Item{&mf, 0, sz_big, load::DstKind::host, dst_reuse_raw.data(), 0});
+                plan.append_reusing(load::Item{
                     &mf,
                     0,
                     sz_big,
@@ -281,7 +281,7 @@ void test_multithreaded_execute_host_stress() {
                 });
 
                 const auto compiled = plan.compile();
-                const auto hr = load::execute_host(compiled, (t == 0) ? 8 : 2, false);
+                const auto hr = load::read_host(compiled, (t == 0) ? 8 : 2, false);
                 if (hook_order.load(std::memory_order_acquire) != 1 || hr.bytes == 0) {
                     failures.fetch_add(1, std::memory_order_relaxed);
                     return;
@@ -315,17 +315,17 @@ void test_multithreaded_execute_host_stress() {
 
     {
         std::vector<std::byte> out(4096);
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 0, out.size(), out.data(),
                    [](void*, const void*, std::size_t) { throw std::runtime_error("conv boom"); });
-        SEPPIA_TEST_THROWS((void)load::execute_host(p.compile(), 4, false), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)load::read_host(p.compile(), 4, false), std::runtime_error);
     }
     {
         std::vector<std::byte> out(4096);
-        load::LoadPlan p;
+        load::Plan p;
         p.add_host(&mf, 0, out.size(), out.data());
         p.after_reads([] { throw std::runtime_error("hook boom"); });
-        SEPPIA_TEST_THROWS((void)load::execute_host(p.compile(), 4, false), std::runtime_error);
+        SEPPIA_TEST_THROWS((void)load::read_host(p.compile(), 4, false), std::runtime_error);
     }
 }
 

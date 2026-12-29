@@ -5,12 +5,12 @@
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/tier.h"
+#include "seppia/vision.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace seppia {
+namespace seppia::engine {
 
 struct KvPoolConfig {
     int page_tokens = 16;
@@ -34,7 +34,7 @@ struct KvPoolConfig {
     kv::Format kv_format = kv::Format::fp8;
 };
 
-struct KvMatchResult {
+struct PrefixMatch {
     int reused_tokens = 0;
     int32_t checkpoint_slot = -1;
     uint64_t tier_store_id = 0;
@@ -62,7 +62,7 @@ struct KvStepAllocation {
     int32_t page_id = -1;
 };
 
-struct KvSealResult {
+struct SealStats {
     int newly_sealed_pages = 0;
     int deduplicated_pages = 0;
 };
@@ -73,17 +73,17 @@ enum class KvEvictMode : uint8_t {
     all = 2,
 };
 
-struct KvCowCopy {
+struct CowCopy {
     int32_t old_page_id = -1;
     int32_t new_page_id = -1;
 };
 
-struct KvCowResult {
+struct CowPlan {
     int32_t old_page_id = -1;
     int32_t new_page_id = -1;
     bool is_copied = false;
     bool is_ok = false;
-    std::vector<KvCowCopy> copies;
+    std::vector<CowCopy> copies;
 };
 
 struct KvEvictedCheckpoint {
@@ -106,7 +106,7 @@ struct KvCachedBranch {
     std::vector<tier::ImageDigest> image_digests;
 };
 
-struct KvCheckpointResult {
+struct CheckpointAttach {
     int32_t checkpoint_slot = -1;
     bool is_newly_attached = false;
     std::optional<KvEvictedCheckpoint> evicted;
@@ -157,10 +157,10 @@ std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept;
 
 std::array<uint64_t, 4> compute_image_rgb_digest(int width_px, int height_px,
                                                  std::span<const uint8_t> rgb,
-                                                 const image::GridSpec& grid) noexcept;
+                                                 const vision::GridSpec& grid) noexcept;
 
 std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage> images,
-                                                     const image::GridSpec& grid);
+                                                     const vision::GridSpec& grid);
 
 std::array<uint64_t, 4> compute_page_image_digest(int page_start_token, int page_tokens,
                                                   std::span<const tier::ImageDigest> images,
@@ -176,11 +176,11 @@ class KvPool {
     KvPool(const KvPool&) = delete;
     KvPool& operator=(const KvPool&) = delete;
 
-    KvMatchResult match_prefix(std::span<const int32_t> prompt,
+    PrefixMatch match_prefix(std::span<const int32_t> prompt,
                                std::span<const tier::ImageDigest> images = {},
                                uint64_t tenant_ns = 0);
 
-    int32_t admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
+    int32_t admit_slot(uint64_t request_id, const PrefixMatch& match, int initial_extra_pages,
                        uint64_t tenant_ns = 0, int32_t preferred_slot_id = -1,
                        KvEvictMode evict_policy = KvEvictMode::all);
 
@@ -196,14 +196,14 @@ class KvPool {
 
     void trim_tail_pages(int32_t slot_id, int32_t keep_pages);
 
-    KvCowResult cow_page(int32_t slot_id, int32_t logical_page_idx,
+    CowPlan cow_page(int32_t slot_id, int32_t logical_page_idx,
                          KvEvictMode evict_policy = KvEvictMode::all);
 
-    KvSealResult seal_pages(int32_t slot_id, std::span<const int32_t> all_tokens,
+    SealStats seal_pages(int32_t slot_id, std::span<const int32_t> all_tokens,
                             std::span<const tier::ImageDigest> images = {},
                             bool force_seal_tail = false);
 
-    KvCheckpointResult attach_checkpoint(int32_t slot_id, std::span<const int32_t> prefix_tokens,
+    CheckpointAttach attach_checkpoint(int32_t slot_id, std::span<const int32_t> prefix_tokens,
                                          std::span<const tier::ImageDigest> images = {},
                                          bool is_intermediate = false,
                                          bool pin_as_prompt_end = false,
@@ -218,7 +218,7 @@ class KvPool {
     bool attach_tier_entry(std::span<const int32_t> prefix_tokens,
                            std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
                            uint64_t tier_store_id,
-                           engine::TierLevel level = engine::TierLevel::l2_ram,
+                           TierLevel level = TierLevel::l2_ram,
                            uint64_t generation = 0);
 
     uint64_t find_tier_entry_id(std::span<const int32_t> prefix_tokens,
@@ -266,7 +266,7 @@ class KvPool {
         std::vector<int32_t> pages;
     };
 
-    void set_managed_reclaim(bool enabled, std::function<void()> reclaim_cb = {});
+    void set_reclaimer(KvReclaimer* reclaimer) noexcept;
     void set_park_read_pending(bool pending) noexcept;
     ReclaimBatch begin_reclaim();
     void finish_reclaim(std::span<const int32_t> pages);
@@ -276,7 +276,7 @@ class KvPool {
     std::size_t evict_heap_size() const;
     std::size_t freed_pages_size() const;
     std::size_t nodes_vector_size() const;
-    std::array<int, engine::k_page_state_count> page_state_counts() const;
+    std::array<int, k_page_state_count> page_state_counts() const;
     int staging_checkpoint_count() const;
     const KvPoolConfig& config() const noexcept { return cfg_; }
     void verify_invariants() const;
@@ -285,7 +285,7 @@ class KvPool {
     static constexpr int32_t k_invalid_node = -1;
 
     struct PageSlot {
-        engine::PageState state = engine::PageState::Unmapped;
+        PageState state = PageState::unmapped;
         int32_t refcount = 0;
         int32_t radix_node = k_invalid_node;
         int32_t checkpoint_slot = -1;
@@ -379,7 +379,7 @@ class KvPool {
     int evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pinned);
     int evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool skip_active_pinned,
                                          std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
-    KvCheckpointResult attach_seal_checkpoint_locked(std::unique_lock<std::mutex>& lock,
+    CheckpointAttach attach_seal_checkpoint_locked(std::unique_lock<std::mutex>& lock,
                                                      int32_t slot_id,
                                                      std::span<const int32_t> prefix_tokens,
                                                      std::span<const tier::ImageDigest> images,
@@ -444,9 +444,8 @@ class KvPool {
     uint64_t prefix_query_tokens_ = 0;
     uint64_t evictions_ = 0;
     uint64_t preemptions_ = 0;
-    bool managed_reclaim_ = false;
     bool park_read_pending_ = false;
-    std::function<void()> reclaim_callback_;
+    KvReclaimer* reclaimer_ = nullptr;
 
     std::vector<PageSlot> pages_;
     std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>> free_pages_;
@@ -459,7 +458,7 @@ class KvPool {
     std::priority_queue<EvictEntry, std::vector<EvictEntry>, std::greater<EvictEntry>> evict_heap_;
     std::vector<int32_t> free_checkpoint_slots_;
     std::vector<CheckpointSlot> checkpoints_;
-    engine::TierIndex tier_index_;
+    TierIndex tier_index_;
 };
 
-}  // namespace seppia
+}  // namespace seppia::engine

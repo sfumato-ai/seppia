@@ -7,7 +7,7 @@
 #include "cuda/stream.h"
 #include "kernels/moe/cache.h"
 #include "models/common/expert_tier_plan.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/types.h"
 
 #include <array>

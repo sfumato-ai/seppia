@@ -11,7 +11,7 @@
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
@@ -158,7 +158,7 @@ struct RuntimeConfig {
     gpu::Facts facts{};
     gpu::Profile profile{};
     weights::Policy policy{};
-    gpu::MemoryPlan memory_plan{};
+    mem::MemoryPlan memory_plan{};
     std::size_t vram_floor_bytes = 0;
     std::size_t steady_vram_floor_bytes = 0;
     bool has_user_vram_limit = false;
@@ -244,6 +244,7 @@ struct StateBundle {
 struct ElasticCacheState {
     int live_slots = 0;
     int max_slots = 0;
+    std::size_t moe_vram_used_bytes = 0;
     std::size_t spill_lent_bytes = 0;
     bool partial = false;
     std::vector<LayerResidency> layer_residency;
@@ -275,21 +276,21 @@ constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len,
 inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
                             bool has_s8tc_moe, bool is_moe = true) {
     auto& ps = perf::state();
-    ps.decode_graph.hit(graphs_enabled, "disabled by config", false);
+    ps.decode_graph().hit(graphs_enabled, "disabled by config", false);
     const bool l2_on = (paths.l2_evict_first) &&
                        facts.has_l2_evict_first && facts.has_l2_hints_compiled;
     const std::string_view l2_mode = l2_on ? std::string_view("cache_hint") : std::string_view{};
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false, l2_mode);
+    ps.l2_hints().hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false, l2_mode);
     if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
+        ps.prefill_gemm_pin().hit(true);
     } else if (gpu::prefers_pinned_prefill_gemm(facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
+        ps.prefill_gemm_pin().hit(false, "heuristic cuBLASLt", false);
     }
     if (is_moe) {
-        ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                       "bf16 dequant MMA", false);
+        ps.moe_mma().hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                         "bf16 dequant MMA", false);
     } else {
-        ps.moe_mma.hit(false, "dense model", false);
+        ps.moe_mma().hit(false, "dense model", false);
     }
 }
 
@@ -320,7 +321,7 @@ inline void validate_mlp_steer_only(const weights::edit::Plan& edit_plan,
     }
 }
 
-inline std::vector<gpu::Backing> arena_backings(const auto&... arenas) {
+inline std::vector<mem::Backing> arena_backings(const auto&... arenas) {
     return {{arenas.data(), arenas.capacity_bytes()}...};
 }
 
@@ -355,7 +356,7 @@ class Model {
         return kv::total_bytes(kv_format(), ctx_tokens, config());
     }
     virtual bool has_vision() const noexcept = 0;
-    virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual vision::GridSpec vision_grid() const noexcept { return vision::GridSpec{}; }
     virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::size_t vision_encode_scratch_bytes(
@@ -379,7 +380,7 @@ class Model {
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
     virtual BatchSpec batch_spec() const noexcept = 0;
-    virtual std::vector<gpu::Backing> working_arenas() const { return {}; }
+    virtual std::vector<mem::Backing> working_arenas() const { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,

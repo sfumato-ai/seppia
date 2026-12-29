@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace seppia {
+namespace seppia::engine {
 namespace {
 
 void require_logic(bool cond, const char* msg) {
@@ -172,7 +172,7 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
     mapped_pages_ = cfg_.mapped_pages;
     pages_.resize(static_cast<std::size_t>(cfg_.reserved_max_pages));
     for (int32_t p = 0; p < mapped_pages_; ++p) {
-        pages_[static_cast<std::size_t>(p)].state = engine::PageState::Free;
+        pages_[static_cast<std::size_t>(p)].state = PageState::free;
         free_pages_.push(p);
     }
     free_page_count_ = mapped_pages_;
@@ -610,8 +610,8 @@ void KvPool::compact_evict_heap_locked() {
 
 void KvPool::pin_page_locked(int32_t page_id) {
     PageSlot& ps = pages_[static_cast<std::size_t>(page_id)];
-    require_logic(ps.state == engine::PageState::SealedShared ||
-                      ps.state == engine::PageState::ActivePrivate,
+    require_logic(ps.state == PageState::sealed_shared ||
+                      ps.state == PageState::active_private,
                   "KvPool: attempted to pin a non-live page");
     if (ps.refcount == 0) {
         require_logic(ps.radix_node != k_invalid_node, "KvPool: unowned page has refcount 0");
@@ -648,8 +648,8 @@ int32_t KvPool::pop_free_page_locked() {
     const int32_t pid = free_pages_.top();
     free_pages_.pop();
     PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-    require_logic(ps.state == engine::PageState::Free, "KvPool: popped non-Free page");
-    ps.state = engine::PageState::ActivePrivate;
+    require_logic(ps.state == PageState::free, "KvPool: popped non-Free page");
+    ps.state = PageState::active_private;
     ps.refcount = 1;
     ps.radix_node = k_invalid_node;
     ps.checkpoint_slot = -1;
@@ -664,8 +664,8 @@ int32_t KvPool::pop_free_checkpoint_page_locked(int32_t ckpt_id, bool staged) {
     const int32_t pid = free_pages_.top();
     free_pages_.pop();
     PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-    require_logic(ps.state == engine::PageState::Free, "KvPool: popped non-Free ckpt page");
-    ps.state = staged ? engine::PageState::Staging : engine::PageState::ActivePrivate;
+    require_logic(ps.state == PageState::free, "KvPool: popped non-Free ckpt page");
+    ps.state = staged ? PageState::staging : PageState::active_private;
     ps.refcount = 0;
     ps.radix_node = k_invalid_node;
     ps.checkpoint_slot = ckpt_id;
@@ -677,24 +677,24 @@ int32_t KvPool::pop_free_checkpoint_page_locked(int32_t ckpt_id, bool staged) {
 
 void KvPool::retire_page_locked(int32_t page_id) {
     PageSlot& ps = pages_[static_cast<std::size_t>(page_id)];
-    require_logic(ps.state != engine::PageState::Free && ps.state != engine::PageState::Unmapped &&
-                      ps.state != engine::PageState::Evicting &&
-                      ps.state != engine::PageState::Invalidating && ps.refcount == 0 &&
+    require_logic(ps.state != PageState::free && ps.state != PageState::unmapped &&
+                      ps.state != PageState::evicting &&
+                      ps.state != PageState::invalidating && ps.refcount == 0 &&
                       ps.radix_node == k_invalid_node && ps.checkpoint_slot < 0,
                   "KvPool: invalid page state retired");
     ps.epoch = ++page_epoch_;
-    if (managed_reclaim_) {
+    if (reclaimer_ != nullptr) {
         if (park_read_pending_) {
-            ps.state = engine::PageState::Evicting;
+            ps.state = PageState::evicting;
             evicting_pages_.push_back(page_id);
         } else {
-            ps.state = engine::PageState::Invalidating;
+            ps.state = PageState::invalidating;
             invalidating_pages_.push_back(page_id);
         }
         ++retiring_page_count_;
         return;
     }
-    ps.state = engine::PageState::Free;
+    ps.state = PageState::free;
     free_pages_.push(page_id);
     if (!ps.is_freed_pending) {
         ps.is_freed_pending = true;
@@ -703,10 +703,9 @@ void KvPool::retire_page_locked(int32_t page_id) {
     ++free_page_count_;
 }
 
-void KvPool::set_managed_reclaim(bool enabled, std::function<void()> reclaim_cb) {
+void KvPool::set_reclaimer(KvReclaimer* reclaimer) noexcept {
     std::lock_guard lock(mu_);
-    managed_reclaim_ = enabled;
-    reclaim_callback_ = std::move(reclaim_cb);
+    reclaimer_ = reclaimer;
 }
 
 void KvPool::set_park_read_pending(bool pending) noexcept {
@@ -721,8 +720,8 @@ KvPool::ReclaimBatch KvPool::begin_reclaim() {
     if (!evicting_pages_.empty()) {
         for (int32_t pid : evicting_pages_) {
             PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-            if (ps.state == engine::PageState::Evicting) {
-                ps.state = engine::PageState::Invalidating;
+            if (ps.state == PageState::evicting) {
+                ps.state = PageState::invalidating;
                 invalidating_pages_.push_back(pid);
             }
         }
@@ -737,8 +736,8 @@ void KvPool::finish_reclaim(std::span<const int32_t> pages) {
     for (int32_t pid : pages) {
         if (pid < 0 || pid >= mapped_pages_) continue;
         PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-        if (ps.state != engine::PageState::Invalidating) continue;
-        ps.state = engine::PageState::Free;
+        if (ps.state != PageState::invalidating) continue;
+        ps.state = PageState::free;
         ps.epoch = ++page_epoch_;
         free_pages_.push(pid);
         --retiring_page_count_;
@@ -751,12 +750,12 @@ bool KvPool::ensure_free_pages_locked(std::unique_lock<std::mutex>& lock, int ne
                                       std::vector<KvEvictedCheckpoint>* out_evicted,
                                       int32_t extra_protected_node) {
     auto drain_reclaim = [&]() {
-        if (!managed_reclaim_ || !reclaim_callback_) return;
+        if (reclaimer_ == nullptr) return;
         if (evicting_pages_.empty() && invalidating_pages_.empty()) return;
-        const std::function<void()> cb = reclaim_callback_;
+        KvReclaimer* const reclaimer = reclaimer_;
         lock.unlock();
         try {
-            cb();
+            reclaimer->quiesce_reclaim();
         } catch (...) {
             lock.lock();
             throw;
@@ -800,9 +799,9 @@ std::size_t KvPool::nodes_vector_size() const {  // dead-wiring-ok: test-hook
     return nodes_.size();
 }
 
-std::array<int, engine::k_page_state_count> KvPool::page_state_counts() const {  // dead-wiring-ok: test-hook
+std::array<int, k_page_state_count> KvPool::page_state_counts() const {  // dead-wiring-ok: test-hook
     std::lock_guard lock(mu_);
-    std::array<int, engine::k_page_state_count> counts{};
+    std::array<int, k_page_state_count> counts{};
     for (const PageSlot& ps : pages_) {
         ++counts[static_cast<std::size_t>(ps.state)];
     }
@@ -941,7 +940,7 @@ void KvPool::rebuild_free_heap_locked() {
     std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>> rebuilt;
     int count = 0;
     for (int32_t p = 0; p < mapped_pages_; ++p) {
-        if (pages_[static_cast<std::size_t>(p)].state == engine::PageState::Free) {
+        if (pages_[static_cast<std::size_t>(p)].state == PageState::free) {
             rebuilt.push(p);
             ++count;
         }
@@ -950,7 +949,7 @@ void KvPool::rebuild_free_heap_locked() {
     free_page_count_ = count;
 }
 
-KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
+PrefixMatch KvPool::match_prefix(std::span<const int32_t> prompt,
                                    std::span<const tier::ImageDigest> images, uint64_t tenant_ns) {
     std::lock_guard lock(mu_);
     ++prefix_queries_;
@@ -1040,7 +1039,7 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         if (tier_handle.valid() && tier_pages > 0) {
             const int reused_tokens = tier_pages * cfg_.page_tokens;
             prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
-            return KvMatchResult{reused_tokens, -1, tier_handle.store_id, {}, {}};
+            return PrefixMatch{reused_tokens, -1, tier_handle.store_id, {}, {}};
         }
         return {};
     }
@@ -1048,7 +1047,7 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     if (tier_handle.valid() && tier_pages > best_pages) {
         const int reused_tokens = tier_pages * cfg_.page_tokens;
         prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
-        return KvMatchResult{reused_tokens, -1, tier_handle.store_id, {}, {}};
+        return PrefixMatch{reused_tokens, -1, tier_handle.store_id, {}, {}};
     }
 
     const int reused_tokens = best_pages * cfg_.page_tokens;
@@ -1064,12 +1063,12 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         std::vector<int32_t> sealed_pages =
             ckpt.owner_radix_node > 0 ? collect_path_pages_locked(ckpt.owner_radix_node)
                                       : std::vector<int32_t>{};
-        return KvMatchResult{reused_tokens, best_seal_ckpt, 0, std::move(sealed_pages),
+        return PrefixMatch{reused_tokens, best_seal_ckpt, 0, std::move(sealed_pages),
                              ckpt.tail_pages, page_epoch_};
     }
     if (cfg_.branch_mode == models::BranchMode::checkpointed && best_ckpt_slot < 0 &&
         tier_handle.valid() && tier_pages == best_pages) {
-        return KvMatchResult{reused_tokens, -1, tier_handle.store_id, {}, {}};
+        return PrefixMatch{reused_tokens, -1, tier_handle.store_id, {}, {}};
     }
     const uint64_t tick = ++lru_clock_;
     if (best_ckpt_slot >= 0) {
@@ -1082,7 +1081,7 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     path_pages.resize(static_cast<std::size_t>(best_pages));
     const uint64_t exact_tier_id =
         (tier_handle.valid() && tier_pages == best_pages) ? tier_handle.store_id : best_tier_id;
-    return KvMatchResult{reused_tokens, best_ckpt_slot, exact_tier_id, std::move(path_pages), {},
+    return PrefixMatch{reused_tokens, best_ckpt_slot, exact_tier_id, std::move(path_pages), {},
                          page_epoch_};
 }
 
@@ -1107,7 +1106,7 @@ void KvPool::check_slot_active_locked(int32_t slot_id, const char* caller) const
     }
 }
 
-int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
+int32_t KvPool::admit_slot(uint64_t request_id, const PrefixMatch& match, int initial_extra_pages,
                            uint64_t tenant_ns, int32_t preferred_slot_id,
                            KvEvictMode evict_policy) {
     require_arg(initial_extra_pages >= 0, "KvPool::admit_slot: initial_extra_pages must be >= 0");
@@ -1117,7 +1116,7 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
     for (int32_t pid : match.page_ids) {
         if (pid < 0 || pid >= mapped_pages_) return -1;
         const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-        if (ps.state != engine::PageState::SealedShared || ps.radix_node == k_invalid_node ||
+        if (ps.state != PageState::sealed_shared || ps.radix_node == k_invalid_node ||
             ps.epoch > match.match_epoch) {
             return -1;
         }
@@ -1138,7 +1137,7 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
         for (int32_t pid : match.checkpoint_tail_pages) {
             if (pid < 0 || pid >= mapped_pages_) return -1;
             const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-            if (ps.state != engine::PageState::ActivePrivate ||
+            if (ps.state != PageState::active_private ||
                 ps.checkpoint_slot != match.checkpoint_slot || ps.epoch > match.match_epoch) {
                 return -1;
             }
@@ -1248,7 +1247,7 @@ void KvPool::trim_tail_pages(int32_t slot_id, int32_t keep_pages) {
     slot.pages.resize(static_cast<std::size_t>(keep_pages));
 }
 
-KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
+CowPlan KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
                              KvEvictMode evict_policy) {
     std::unique_lock<std::mutex> lock(mu_);
     check_slot_active_locked(slot_id, "cow_page");
@@ -1270,14 +1269,14 @@ KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
     const int32_t first_old_pid = slot.pages[static_cast<std::size_t>(logical_page_idx)];
     if (to_clone.empty()) {
         slot.sealed_pages = std::min(slot.sealed_pages, logical_page_idx);
-        return KvCowResult{first_old_pid, first_old_pid, false, true, {}};
+        return CowPlan{first_old_pid, first_old_pid, false, true, {}};
     }
     const int need = static_cast<int>(to_clone.size());
     if (!ensure_free_pages_locked(lock, need, -1, evict_policy)) {
-        return KvCowResult{first_old_pid, -1, false, false, {}};
+        return CowPlan{first_old_pid, -1, false, false, {}};
     }
 
-    KvCowResult res{};
+    CowPlan res{};
     res.is_copied = true;
     res.is_ok = true;
     res.copies.reserve(to_clone.size());
@@ -1286,7 +1285,7 @@ KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
         const int32_t new_pid = pop_free_page_locked();
         unpin_page_locked(old_pid);
         slot.pages[static_cast<std::size_t>(idx)] = new_pid;
-        res.copies.push_back(KvCowCopy{old_pid, new_pid});
+        res.copies.push_back(CowCopy{old_pid, new_pid});
     }
     res.old_page_id = res.copies.front().old_page_id;
     res.new_page_id = res.copies.front().new_page_id;
@@ -1294,7 +1293,7 @@ KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
     return res;
 }
 
-KvSealResult KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_tokens,
+SealStats KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_tokens,
                                 std::span<const tier::ImageDigest> images, bool force_seal_tail) {
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "seal_pages");
@@ -1389,7 +1388,7 @@ KvSealResult KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_to
             const int32_t pid = slot.pages[static_cast<std::size_t>(page_idx + k)];
             node.pages.push_back(pid);
             PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-            ps.state = engine::PageState::SealedShared;
+            ps.state = PageState::sealed_shared;
             ps.radix_node = new_node_id;
             ps.epoch = ++page_epoch_;
             node.self_pin_count += ps.refcount;
@@ -1403,7 +1402,7 @@ KvSealResult KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_to
         newly_sealed = count;
     }
     slot.sealed_pages = full_pages;
-    return KvSealResult{newly_sealed, dedup_pages};
+    return SealStats{newly_sealed, dedup_pages};
 }
 
 int32_t KvPool::find_or_split_node_at_prefix_locked(std::span<const int32_t> prefix_tokens,
@@ -1473,7 +1472,7 @@ void KvPool::clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept {
     }
 }
 
-KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
+CheckpointAttach KvPool::attach_seal_checkpoint_locked(
     std::unique_lock<std::mutex>& lock, int32_t slot_id, std::span<const int32_t> prefix_tokens,
     std::span<const tier::ImageDigest> images, bool is_intermediate, bool pin_as_prompt_end,
     KvEvictMode evict_policy, bool stage_only) {
@@ -1509,7 +1508,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
         if (pin_as_prompt_end && !is_intermediate) {
             slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot = c;
         }
-        return KvCheckpointResult{c, false, std::nullopt, {}, {}, {}};
+        return CheckpointAttach{c, false, std::nullopt, {}, {}, {}};
     }
 
     struct NodeCkptPin {
@@ -1571,7 +1570,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
             checkpoints_[static_cast<std::size_t>(victim_ckpt)].tail_pages.size());
     }
 
-    KvCheckpointResult res{};
+    CheckpointAttach res{};
     if (free_page_count_ + victim_tail_pages < tail_count) {
         (void)ensure_free_pages_locked(lock, tail_count - victim_tail_pages, victim_ckpt,
                                        evict_policy, &res.extra_evicted, sealed_node_id);
@@ -1655,7 +1654,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     return res;
 }
 
-KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
+CheckpointAttach KvPool::attach_checkpoint(int32_t slot_id,
                                              std::span<const int32_t> prefix_tokens,
                                              std::span<const tier::ImageDigest> images,
                                              bool is_intermediate, bool pin_as_prompt_end,
@@ -1682,10 +1681,10 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
             slots_[static_cast<std::size_t>(slot_id)].prompt_end_ckpt_slot =
                 target.direct_ckpt_slot;
         }
-        return KvCheckpointResult{target.direct_ckpt_slot, false, std::nullopt, {}, {}, {}};
+        return CheckpointAttach{target.direct_ckpt_slot, false, std::nullopt, {}, {}, {}};
     }
 
-    KvCheckpointResult res{};
+    CheckpointAttach res{};
     int32_t ckpt_id = -1;
     if (!free_checkpoint_slots_.empty()) {
         ckpt_id = free_checkpoint_slots_.back();
@@ -1774,8 +1773,8 @@ void KvPool::commit_checkpoint(int32_t checkpoint_slot) {
         ckpt.epoch = ++page_epoch_;
         for (int32_t pid : ckpt.tail_pages) {
             PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-            if (ps.state == engine::PageState::Staging) {
-                ps.state = engine::PageState::ActivePrivate;
+            if (ps.state == PageState::staging) {
+                ps.state = PageState::active_private;
             }
         }
     }
@@ -1887,10 +1886,10 @@ int KvPool::count_unpinned_pages(std::span<const int32_t> page_ids) const {
     for (int32_t page_id : page_ids) {
         if (page_id >= 0 && page_id < mapped_pages_) {
             const PageSlot& ps = pages_[static_cast<std::size_t>(page_id)];
-            if (ps.state != engine::PageState::Free && ps.refcount == 0) ++unpinned;
+            if (ps.state != PageState::free && ps.refcount == 0) ++unpinned;
         }
     }
     return unpinned;
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

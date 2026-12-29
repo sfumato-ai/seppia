@@ -3,12 +3,12 @@
 #include <cstdint>
 #include <memory>
 
-namespace seppia {
-
-namespace models {
+namespace seppia::models {
 struct FootprintProbeInput;
 struct VisionSource;
-}
+}  // namespace seppia::models
+
+namespace seppia::engine {
 
 struct ResolvedOptions;
 
@@ -26,4 +26,4 @@ class Sources {
     std::shared_ptr<const Inventory> files_;
 };
 
-}  // namespace seppia
+}  // namespace seppia::engine

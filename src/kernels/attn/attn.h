@@ -67,7 +67,6 @@ struct DispatchQuery {
     int window = 0;
 };
 static_assert(std::is_trivially_copyable_v<DispatchQuery>);
-static_assert(!std::is_polymorphic_v<DispatchQuery>);
 
 constexpr inline DecodePath pick_decode_path(const DispatchQuery& q) noexcept {
     if ((q.window != 0 && q.window != k_window) || q.tokens < 1 || q.tokens > k_max_decode_m ||
@@ -325,7 +324,6 @@ struct DecodePaged {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<DecodePaged>);
-static_assert(!std::is_polymorphic_v<DecodePaged>);
 
 void decode_paged(const DecodePaged& args, const gpu::Facts& facts, const gpu::Paths& paths,
                   Stream stream);
@@ -344,7 +342,6 @@ struct CommitConvKvSlots {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<CommitConvKvSlots>);
-static_assert(!std::is_polymorphic_v<CommitConvKvSlots>);
 
 void commit_conv_kv_slots(const CommitConvKvSlots& args, Stream stream);
 
@@ -362,7 +359,6 @@ struct CommitSlidingSlots {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<CommitSlidingSlots>);
-static_assert(!std::is_polymorphic_v<CommitSlidingSlots>);
 
 void commit_sliding_slots(const CommitSlidingSlots& args, Stream stream);
 
@@ -389,7 +385,6 @@ struct CommitFullKvSlots {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<CommitFullKvSlots>);
-static_assert(!std::is_polymorphic_v<CommitFullKvSlots>);
 
 void commit_full_kv_slots(const CommitFullKvSlots& args, Stream stream);
 
@@ -414,7 +409,6 @@ struct PackKvPaged {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<PackKvPaged>);
-static_assert(!std::is_polymorphic_v<PackKvPaged>);
 
 void pack_kv_paged(const PackKvPaged& args, Stream stream);
 
@@ -438,7 +432,6 @@ struct SealStepSlots {
     Shape shape{};
 };
 static_assert(std::is_trivially_copyable_v<SealStepSlots>);
-static_assert(!std::is_polymorphic_v<SealStepSlots>);
 
 void seal_step_slots(const SealStepSlots& args, Stream stream);
 

@@ -162,9 +162,13 @@ void test_vopr_mt_loop_tier_router_globals() {
                     const bool do_cancel = ((i + tid) % 7 == 0);
                     std::atomic<uint8_t> local_cancel{0};
                     int seen = 0;
-                    const GenerateStats st = loop.generate(
-                        p, 6, Sampling{}, {},
-                        [&](std::span<const int32_t> toks) {
+                    struct CancelStream final : engine::TokenStream {
+                        int& seen;
+                        bool do_cancel;
+                        std::atomic<uint8_t>& local_cancel;
+                        CancelStream(int& s, bool dc, std::atomic<uint8_t>& lc)
+                            : seen(s), do_cancel(dc), local_cancel(lc) {}
+                        bool on_tokens(std::span<const int32_t> toks) override {
                             seen += static_cast<int>(toks.size());
                             if (do_cancel && seen >= 2) {
                                 local_cancel.store(static_cast<uint8_t>(CancelReason::client_disconnect),
@@ -172,8 +176,10 @@ void test_vopr_mt_loop_tier_router_globals() {
                                 return false;
                             }
                             return true;
-                        },
-                        CancelToken{&local_cancel});
+                        }
+                    } stream(seen, do_cancel, local_cancel);
+                    const GenerateStats st =
+                        loop.generate(p, 6, Sampling{}, {}, stream, CancelToken{&local_cancel});
                     if (!do_cancel) {
                         SEPPIA_TEST_CHECK(st.generated_tokens >= 1);
                     }

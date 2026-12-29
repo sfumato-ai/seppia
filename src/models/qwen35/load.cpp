@@ -30,15 +30,15 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-gpu::LayerExpertPlan layer_expert_plan_for(const gpu::MemoryPlan& plan, int layer,
+mem::LayerExpertPlan layer_expert_plan_for(const mem::MemoryPlan& plan, int layer,
                                            int experts) noexcept {
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
         if (lp.layer == layer) return lp;
     }
-    return gpu::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
+    return mem::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
 }
 
-bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
+bool is_layer_host_backed(const mem::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
 }
 
@@ -81,7 +81,7 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     w.moe_cache.planes.reserve(w.layers.size() * 2u);
     w.moe_cache.tables.reserve(w.layers.size());
     for (LayerWeights& lw : w.layers) {
-        const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
+        const mem::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
         if (!is_layer_host_backed(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
         const int layer_floor_slots =
@@ -374,7 +374,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->resolved_policy.wo[static_cast<std::size_t>(il)] = lw.gdn.out.format;
         }
 
-        const gpu::LayerExpertPlan layer_plan = layer_expert_plan_for(cfg.memory_plan, il, experts);
+        const mem::LayerExpertPlan layer_plan = layer_expert_plan_for(cfg.memory_plan, il, experts);
         const bool on_host = is_layer_host_backed(layer_plan, experts);
         std::vector<cuda::PinnedHost>* host_pool = on_host ? &w->moe_pinned : nullptr;
         const void* w13_host = nullptr;

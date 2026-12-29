@@ -901,8 +901,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (!cfg.loras.empty()) lora_stack = open_adapters(arch, cfg.loras);
     const lora::Stack* const lora_stack_ptr = lora_stack.has_value() ? &(*lora_stack) : nullptr;
 
-    const std::size_t reserve_bytes = cuda::choose_default_reserve_bytes(
-        cfg.facts.vram_bytes > 0 ? cfg.facts.vram_bytes : (std::size_t{24} << 30));
+    const std::size_t reserve_bytes =
+        cfg.facts.vram_bytes > 0 ? cfg.facts.vram_bytes : (std::size_t{24} << 30);
     w->heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
     if (!w->heap.is_fallback()) w->heap.reserve(reserve_bytes);
 
@@ -1562,7 +1562,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     constexpr std::size_t k_host_ram_floor = std::size_t{2} << 30;
     const bool use_file_mmap_spill =
         use_hybrid_spill && !has_st_exl3 && !has_gguf_nvfp4 && !planned_spilled_blocks.empty() &&
-        (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
+        (cfg.memory_plan.expert_backing == mem::ExpertBacking::file_mmap ||
          cuda::available_ram_above_floor(k_host_ram_floor) < total_spilled_host_bytes ||
          total_spilled_host_bytes > os::host_pin_limit_bytes());
 
@@ -1639,7 +1639,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         };
 
     auto is_layer_elastic_full = [&](int block_idx) noexcept {
-        for (const gpu::LayerExpertPlan& lp : cfg.memory_plan.expert_layers) {
+        for (const mem::LayerExpertPlan& lp : cfg.memory_plan.expert_layers) {
             if (lp.layer == block_idx) {
                 return lp.peer_vram_slots == 0 && lp.primary_vram_slots >= m.experts &&
                        (lp.is_elastic || lp.ram_slots > 0);
@@ -1679,8 +1679,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         return std::move(*pin);
                     }
                     if (!os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor)) {
-                        throw admission::Exhausted(
-                            {admission::ResourceKind::ram},
+                        throw mem::Exhausted(
+                            {mem::ResourceKind::ram},
                             "nemochonk::load: insufficient host RAM headroom for spilled experts",
                             {}, pending_unpinned_bytes + bytes);
                     }
@@ -1705,7 +1705,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                   static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20));
                     const std::string msg =
                         std::string(hdr) + (pin_err.empty() ? "unknown error" : pin_err);
-                    throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                    throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {},
                                                bytes);
                 }
                 dev_out = static_cast<const std::byte*>(dev);

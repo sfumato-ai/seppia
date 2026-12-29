@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia {
+namespace seppia::engine {
 
 std::vector<int32_t> KvPool::checkpoint_pages_locked(int32_t ckpt_slot) const {
     if (ckpt_slot < 0 || ckpt_slot >= cfg_.checkpoint_slots) return {};
@@ -45,7 +45,7 @@ uint64_t KvPool::next_tier_generation() {
 
 bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
                                std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
-                               uint64_t tier_store_id, engine::TierLevel level,
+                               uint64_t tier_store_id, TierLevel level,
                                uint64_t generation) {
     if (tier_store_id == 0) return false;
     std::lock_guard lock(mu_);
@@ -226,4 +226,4 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
     return out;
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

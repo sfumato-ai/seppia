@@ -66,23 +66,22 @@ uint64_t hash_ngram(const int32_t* tokens, int count) noexcept {
     return h;
 }
 
-enum class InvokeHeaderMatch : uint8_t { incomplete, matched, rejected };
-
-InvokeHeaderMatch match_invoke_header(std::string_view after_open, const TagToolSpec& tag_spec) {
+detail::HeaderMatch match_invoke_header(std::string_view after_open, const TagToolSpec& tag_spec) {
     if (after_open.size() < tag_spec.invoke_open.size()) {
-        return tag_spec.invoke_open.starts_with(after_open) ? InvokeHeaderMatch::incomplete
-                                                            : InvokeHeaderMatch::rejected;
+        return tag_spec.invoke_open.starts_with(after_open) ? detail::HeaderMatch::incomplete
+                                                            : detail::HeaderMatch::rejected;
     }
-    if (!after_open.starts_with(tag_spec.invoke_open)) return InvokeHeaderMatch::rejected;
+    if (!after_open.starts_with(tag_spec.invoke_open)) return detail::HeaderMatch::rejected;
     const std::string_view name_tail = after_open.substr(tag_spec.invoke_open.size());
     const std::size_t close_pos = name_tail.find(tag_spec.invoke_name_close);
     const std::string_view scan_span =
         close_pos == std::string_view::npos ? name_tail : name_tail.substr(0, close_pos);
     for (const char ch : scan_span) {
-        if (ch == '\r' || ch == '\n' || ch == '<') return InvokeHeaderMatch::rejected;
+        if (ch == '\r' || ch == '\n' || ch == '<') return detail::HeaderMatch::rejected;
     }
-    if (close_pos == std::string_view::npos) return InvokeHeaderMatch::incomplete;
-    return uni::py_strip(scan_span).empty() ? InvokeHeaderMatch::rejected : InvokeHeaderMatch::matched;
+    if (close_pos == std::string_view::npos) return detail::HeaderMatch::incomplete;
+    return uni::py_strip(scan_span).empty() ? detail::HeaderMatch::rejected
+                                            : detail::HeaderMatch::matched;
 }
 
 std::string_view strip_leading_spaces(std::string_view s) noexcept {
@@ -559,7 +558,7 @@ bool Channels::probe_token(int32_t token, const ChannelSink& sink) {
     ++probe_->probed_tokens;
     probe_->held += sink.detok_push(token);
     const std::string_view after =
-        detail::lstrip_unicode(std::string_view(probe_->held).substr(probe_->trigger_tag_bytes));
+        unicode::py_lstrip(std::string_view(probe_->held).substr(probe_->trigger_tag_bytes));
     const bool hit_cap = probe_->probed_tokens >= limits::k_max_tag_probe_tokens ||
                          probe_->held.size() > limits::k_max_tag_probe_bytes;
     if (probe_->origin == ProbeOrigin::tool_close) {
@@ -576,9 +575,9 @@ bool Channels::probe_token(int32_t token, const ChannelSink& sink) {
         }
         return true;
     }
-    const InvokeHeaderMatch match = match_invoke_header(after, tag_spec);
-    if (match == InvokeHeaderMatch::matched) commit_probe_as_tool(sink);
-    else if (match == InvokeHeaderMatch::rejected || hit_cap) release_probe(sink);
+    const detail::HeaderMatch match = match_invoke_header(after, tag_spec);
+    if (match == detail::HeaderMatch::matched) commit_probe_as_tool(sink);
+    else if (match == detail::HeaderMatch::rejected || hit_cap) release_probe(sink);
     return true;
 }
 

@@ -1,4 +1,4 @@
-#include "cli/plan_core.h"
+#include "cli/plan_run.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"

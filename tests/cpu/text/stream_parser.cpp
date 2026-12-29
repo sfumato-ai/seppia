@@ -182,7 +182,7 @@ Completion run_and_verify_accumulate_parity(const ChatFormat& fmt, std::span<con
     int acc_seq = 0;
     StreamOptions acc_opts = base_opts;
     acc_opts.accumulate = true;
-    acc_opts.id_factory = [&acc_seq] { return "call_" + std::to_string(acc_seq++); };
+    acc_opts.next_call_id = [&acc_seq] { return "call_" + std::to_string(acc_seq++); };
     StreamParser p_acc = fmt.parser(prefill_ids, std::move(acc_opts));
     std::vector<Delta> acc_deltas;
     for (const int32_t id : ids) {
@@ -194,7 +194,7 @@ Completion run_and_verify_accumulate_parity(const ChatFormat& fmt, std::span<con
     int str_seq = 0;
     StreamOptions str_opts = std::move(base_opts);
     str_opts.accumulate = false;
-    str_opts.id_factory = [&str_seq] { return "call_" + std::to_string(str_seq++); };
+    str_opts.next_call_id = [&str_seq] { return "call_" + std::to_string(str_seq++); };
     StreamParser p_str = fmt.parser(prefill_ids, std::move(str_opts));
     std::vector<Delta> str_deltas;
     for (const int32_t id : ids) {
@@ -1584,7 +1584,7 @@ void test_tag_tool_incremental_string_streaming() {
             const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, pieces);
             StreamOptions run_opts = opts;
             run_opts.accumulate = false;
-            run_opts.id_factory = [] { return std::string("call_0"); };
+            run_opts.next_call_id = [] { return std::string("call_0"); };
             StreamParser parser = enc.fmt.parser({}, std::move(run_opts));
 
             std::string all_args;
@@ -1909,7 +1909,7 @@ void test_tag_tool_streaming_adversarial_torture() {
             encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, byte_pieces);
         StreamOptions s_opts = qwen_opts;
         s_opts.accumulate = false;
-        s_opts.id_factory = [] { return std::string("call_0"); };
+        s_opts.next_call_id = [] { return std::string("call_0"); };
         StreamParser sp = enc.fmt.parser({}, std::move(s_opts));
         std::string streamed_json;
         std::size_t body_deltas = 0;
@@ -2179,7 +2179,7 @@ void test_shared_chat_format_and_grammar_16_thread_tsan() {
                         const auto r = fmt_rec.render(msgs, nullptr, ChatOptions{});
                         if (r.ids.empty()) failures.fetch_add(1, std::memory_order_relaxed);
                         StreamOptions opts;
-                        if ((i & 1) == 0) opts.id_factory = {};
+                        if ((i & 1) == 0) opts.next_call_id = {};
                         StreamParser p = fmt_rec.parser({}, std::move(opts));
                         std::vector<Delta> deltas;
                         for (const int32_t id : rec_ids) p.feed(id, deltas);
@@ -3165,7 +3165,7 @@ void test_lock5_inner_delimiter_matrix_bounded_lag_and_10k_storm() {
                 encode_pieces(k_tag_specials, "{{ messages[0].content }}", d, pieces);
             int id_counter = 0;
             StreamOptions lag_opts = opts;
-            lag_opts.id_factory = [&id_counter] { return "call_" + std::to_string(id_counter++); };
+            lag_opts.next_call_id = [&id_counter] { return "call_" + std::to_string(id_counter++); };
             StreamParser p = enc.fmt.parser({}, std::move(lag_opts));
             std::string all_args;
             std::size_t fed_raw_bytes = 0;

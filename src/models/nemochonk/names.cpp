@@ -1024,7 +1024,7 @@ void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m
     }
 }
 
-MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
+MoeSpillSlotPlan resolve_moe_spill_slots(const mem::MemoryPlan& plan, const Schedule& schedule,
                                          int num_experts, int top_k) {
     MoeSpillSlotPlan out{};
     if (schedule.num_moe < 0 || num_experts < 0 || (schedule.num_moe && num_experts <= 0)) {

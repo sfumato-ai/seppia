@@ -98,7 +98,7 @@ class Chat {
     Json live_stats_json() const;
 
     std::string protocol_for_job(std::string_view job_id) const;
-    std::vector<JobSnapshot> pending_requests() const;
+    std::vector<engine::JobSnapshot> pending_requests() const;
     bool cancel_pending(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
     void cancel_all_pending(CancelReason reason = CancelReason::shutdown) noexcept;
 
@@ -147,7 +147,7 @@ class Chat {
     void unregister_job_protocol(const std::string& job_id);
     void register_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry);
     void unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) noexcept;
-    void record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
+    void record_completed(const engine::Job& job, std::string_view model_id, ApiProtocol protocol,
                           const GenerateStats& stats, int output_tokens,
                           const std::optional<Clock::time_point>& first_token_at,
                           const std::optional<std::string>& finish_str);

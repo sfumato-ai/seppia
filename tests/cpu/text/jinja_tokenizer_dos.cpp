@@ -5,16 +5,16 @@
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/model_config.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
 #include "cli/args.h"
-#include "cli/plan_core.h"
+#include "cli/plan_run.h"
 #include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -68,18 +68,18 @@ static_assert(std::is_trivially_copyable_v<kv::CacheView>);
 static_assert(!std::is_polymorphic_v<kv::CacheView>);
 static_assert(std::is_trivially_copyable_v<tier::ImageDigest>);
 static_assert(!std::is_polymorphic_v<tier::ImageDigest>);
-static_assert(std::is_trivially_copyable_v<image::GridDims>);
-static_assert(!std::is_polymorphic_v<image::GridDims>);
-static_assert(std::is_trivially_copyable_v<image::GridSpec>);
-static_assert(!std::is_polymorphic_v<image::GridSpec>);
+static_assert(std::is_trivially_copyable_v<vision::GridDims>);
+static_assert(!std::is_polymorphic_v<vision::GridDims>);
+static_assert(std::is_trivially_copyable_v<vision::GridSpec>);
+static_assert(!std::is_polymorphic_v<vision::GridSpec>);
 static_assert(std::is_trivially_copyable_v<draft::SlotCaps>);
 static_assert(!std::is_polymorphic_v<draft::SlotCaps>);
 static_assert(std::is_trivially_copyable_v<draft::GraphStepIo>);
 static_assert(!std::is_polymorphic_v<draft::GraphStepIo>);
-static_assert(std::is_trivially_copyable_v<gpu::LayerExpertPlan>);
-static_assert(!std::is_polymorphic_v<gpu::LayerExpertPlan>);
-static_assert(std::is_trivially_copyable_v<gpu::CardAllocation>);
-static_assert(!std::is_polymorphic_v<gpu::CardAllocation>);
+static_assert(std::is_trivially_copyable_v<mem::LayerExpertPlan>);
+static_assert(!std::is_polymorphic_v<mem::LayerExpertPlan>);
+static_assert(std::is_trivially_copyable_v<mem::CardAllocation>);
+static_assert(!std::is_polymorphic_v<mem::CardAllocation>);
 static_assert(alignof(weights::Dense) >= alignof(void*));
 static_assert(alignof(weights::Expert) >= alignof(void*));
 
@@ -307,7 +307,7 @@ void test_cli_exit_code_matrix() {
     auto valid_probe = [](const Options&) {
         cli::PlanHardware hw;
         hw.vmm_supported = true;
-        gpu::DeviceSnapshot dev{};
+        mem::DeviceSnapshot dev{};
         dev.device_id = 0;
         dev.facts.cc_major = 8;
         dev.facts.cc_minor = 9;
@@ -364,7 +364,7 @@ void test_cli_exit_code_matrix() {
             try {
                 ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
                 const Options opt = cli::build_engine_options(ap, sf.engine, true);
-                validate_options(opt);
+                engine::validate_options(opt);
                 cli::check_flags(ap, sf, 4096);
             } catch (const std::exception&) {
                 rejected = true;
@@ -676,7 +676,7 @@ void test_cli_zdr_kv_disk_conflict_contract() {
     try {
         ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
         const Options opt = cli::build_engine_options(ap, sf.engine, true);
-        validate_options(opt);
+        engine::validate_options(opt);
         cli::check_flags(ap, sf, 4096);
     } catch (const std::exception&) {
         rejected = true;

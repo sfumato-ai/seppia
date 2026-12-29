@@ -1,5 +1,5 @@
 #include "cli/commands.h"
-#include "cli/plan_core.h"
+#include "cli/plan_run.h"
 
 #include "core/os.h"
 #include "engine/live.h"
@@ -15,10 +15,10 @@ namespace seppia::cli {
 int run_gpu_plan_dry_run(const Options& options, bool as_json,
                          const std::filesystem::path& json_out_path) {
     if (json_out_path.empty()) {
-        return run_plan_options(options, as_json, &probe_live_hardware);
+        return run_plan_options(options, as_json, &engine::probe_live_hardware);
     }
     std::ostringstream ss;
-    const int rc = run_plan_options(options, true, &probe_live_hardware, ss, std::cerr);
+    const int rc = run_plan_options(options, true, &engine::probe_live_hardware, ss, std::cerr);
     const std::string payload = ss.str();
     if (!payload.empty()) {
         if (json_out_path.has_parent_path()) {
@@ -46,6 +46,6 @@ int run_gpu_plan_dry_run(const Options& options, bool as_json,
     return rc;
 }
 
-int plan(int argc, char** argv) { return run_plan(argc, argv, &probe_live_hardware); }
+int cmd_plan(int argc, char** argv) { return run_plan(argc, argv, &engine::probe_live_hardware); }
 
 }  // namespace seppia::cli

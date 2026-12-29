@@ -6,8 +6,8 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
-#include "mem/layout.h"
+#include "seppia/mem.h"
+#include "mem/plan.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
@@ -216,11 +216,11 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                 .max_active_slots = eff_max_slots,
                 .sparse_block_tokens = ratio,
                 .max_selected_blocks_per_row = top_blocks,
-                .max_step_rows = gpu::kv_resident_max_step_rows(max_verify_rows, k_max_step_rows,
+                .max_step_rows = mem::kv_resident_max_step_rows(max_verify_rows, k_max_step_rows,
                                                                 eff_max_slots),
                 .prefill_stage_pages = stage_pages,
                 .planes = planes,
-                .headroom_bytes = vram::k_min_host_headroom_bytes,
+                .headroom_bytes = mem::k_min_host_headroom_bytes,
             },
             stream_.get());
     }
@@ -304,7 +304,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             rec_slot_bytes + static_cast<std::size_t>(st.num_gdp) *
                                  static_cast<std::size_t>(st.gdp_conv_slot_stride) * sizeof(float);
         st.l2_persist.configure(
-            l2::PersistBudget{
+            cuda::L2PersistBudget{
                 .enabled =
                     cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
@@ -658,7 +658,7 @@ models::ElasticKvArgs Model::make_elastic_kv_args() {
     const std::optional<std::size_t> retry_floor =
         cfg_.has_user_vram_limit
             ? std::nullopt
-            : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+            : std::optional<std::size_t>{mem::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
     return models::ElasticKvArgs{
         .moe_cache = weights_ ? &weights_->moe_cache : nullptr,
         .spill_moe = weights_ ? weights_->spill_moe.get() : nullptr,

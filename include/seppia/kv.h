@@ -296,4 +296,9 @@ constexpr std::optional<Format> parse(std::string_view s) noexcept {
     return lookup_value(k_format_names, s);
 }
 
+constexpr int checkpoint_tail_pages(Format fmt, bool has_checkpoints, int page_tokens) noexcept {
+    if (!is_sealed(fmt) || !has_checkpoints || page_tokens <= 0) return 0;
+    return (k_seal_eff_tail_tokens + page_tokens - 1) / page_tokens;
+}
+
 }  // namespace seppia::kv

@@ -133,12 +133,12 @@ def make_repo(root: Path, layout: str) -> Path:
         srv = root / "src" / "serve"
         fam.mkdir(parents=True, exist_ok=True)
         srv.mkdir(parents=True, exist_ok=True)
-        (fam / "load_host.h").write_text("#pragma once\n", encoding="utf-8")
-        (fam / "engram_host.h").write_text("#pragma once\n", encoding="utf-8")
+        (fam / "probe.h").write_text("#pragma once\n", encoding="utf-8")
+        (fam / "engram_table.h").write_text("#pragma once\n", encoding="utf-8")
         (fam / "mtp_window.h").write_text("#pragma once\n", encoding="utf-8")
-        (fam / "load_host.cpp").write_text('#include "models/alpha/load_host.h"\n' + CLEAN_CU, encoding="utf-8")
-        (fam / "engram_host.cpp").write_text(
-            '#include "models/alpha/engram_host.h"\n#include "models/alpha/mtp_window.h"\n' + CLEAN_CU,
+        (fam / "probe.cpp").write_text('#include "models/alpha/probe.h"\n' + CLEAN_CU, encoding="utf-8")
+        (fam / "engram_table.cpp").write_text(
+            '#include "models/alpha/engram_table.h"\n#include "models/alpha/mtp_window.h"\n' + CLEAN_CU,
             encoding="utf-8",
         )
         (fam / "load.cpp").write_text(CLEAN_CU, encoding="utf-8")
@@ -147,8 +147,8 @@ def make_repo(root: Path, layout: str) -> Path:
         (srv / "history.cpp").write_text(CLEAN_CU, encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
             "add_library(t STATIC\n"
-            "  src/models/alpha/load_host.cpp\n"
-            "  src/models/alpha/engram_host.cpp\n"
+            "  src/models/alpha/probe.cpp\n"
+            "  src/models/alpha/engram_table.cpp\n"
             "  src/models/alpha/load.cpp\n"
             "  src/models/alpha/state.cpp\n"
             "  src/serve/reactor.cpp\n"
@@ -1472,11 +1472,61 @@ def main() -> int:
         c1b_ok = (
             c1b_rc.get("no_family_mtp_slots_file", 0) == 1
             and c1b_rc.get("family_solo_sampler_fork", 0) == 5
-            and c1b_rc.get("family_spec_batch_ceiling", 0) == 2
+            and c1b_rc.get("family_spec_batch_ceiling", 0) == 0
+            and c1b_rc.get("long_func", 0) == 0
             and "src/models/zebra/ok.cpp" not in c1b_files
+            and "src/models/zebra/big.cpp" not in c1b_files
         )
         print(f"{'PASS' if c1b_ok else 'FAIL'} c1b-family-ratchets: rules={c1b_rc}")
         if not c1b_ok:
+            failures += 1
+
+        # Wave 4B permanent anti-slop ratchets
+        checks += 1
+        w4_repo = base / "wave4b-ratchets"
+        (w4_repo / "src" / "engine").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "include" / "seppia").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "tests" / "cpu" / "engine").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "src" / "engine" / "foo_host.cpp").write_text("namespace seppia::engine {}\n", encoding="utf-8")
+        (w4_repo / "tests" / "cpu" / "engine" / "bar_core.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        (w4_repo / "src" / "engine" / "bag.h").write_text(
+            "#pragma once\n"
+            "#include <functional>\n"
+            "namespace seppia::engine {\n"
+            "struct BadOps {\n"
+            "    std::function<void()> a;\n"
+            "    std::function<int(int)> b;\n"
+            "    std::function<bool()> c;\n"
+            "};\n"
+            "}  // namespace seppia::engine\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "src" / "spec" / "bad_cuda.h").write_text(
+            "#pragma once\n"
+            "#ifdef SEPPIA_HAS_CUDA\n"
+            "int x();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "include" / "seppia" / "legacy.h").write_text(
+            "#pragma once\n"
+            "namespace seppia::image {}\n"
+            "namespace seppia::model {}\n"
+            "using A = seppia::admission::v084::Foo;\n"
+            "using B = seppia::gpu::v084::Bar;\n",
+            encoding="utf-8",
+        )
+        w4_rep = ss.scan_repo(w4_repo, include_tests=True)
+        w4_rc = w4_rep.get("rule_counts", {})
+        w4_ok = (
+            w4_rc.get("host_split_filename", 0) == 3
+            and w4_rc.get("callback_bag_struct", 0) == 1
+            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 1
+            and w4_rc.get("banned_legacy_namespace", 0) == 4
+        )
+        print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
+        if not w4_ok:
             failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")

@@ -1,5 +1,7 @@
 #include "engine/memory_map.h"
 
+#include "seppia/mem.h"
+
 #include <algorithm>
 #include <string>
 
@@ -9,7 +11,7 @@ namespace {
 uint64_t non_neg(int v) noexcept { return static_cast<uint64_t>(std::max(0, v)); }
 
 void append_tiers(MemoryMap& map, const MemoryMapInput& in, const LiveStats& stats,
-                  const gpu::CardAllocation* card) {
+                  const mem::CardAllocation* card) {
     const uint64_t vram_cap =
         in.plan ? in.plan->vram_budget_bytes.value_or(0) : uint64_t{0};
     const uint64_t vram_floor = card ? card->vram_floor_bytes : uint64_t{0};
@@ -47,7 +49,7 @@ void append_tiers(MemoryMap& map, const MemoryMapInput& in, const LiveStats& sta
 }
 
 void append_segments(MemoryMap& map, const MemoryMapInput& in, const LiveStats& stats,
-                     const gpu::CardAllocation* card) {
+                     const mem::CardAllocation* card) {
     auto add_seg = [&](MemoryTier tier, std::string kind, std::string owner, std::string label,
                        uint64_t used, uint64_t reserved, uint64_t slots_used, uint64_t slots_max) {
         map.segments.push_back(MemorySegment{
@@ -68,9 +70,20 @@ void append_segments(MemoryMap& map, const MemoryMapInput& in, const LiveStats& 
                     card->static_weights_bytes, card->static_weights_bytes,
                     non_neg(stats.resident_layers), non_neg(stats.total_layers));
         }
-        if (card->expert_vram_bytes > 0 || stats.moe_cache_max_slots > 0) {
+        if (card->expert_vram_bytes > 0 || stats.moe_cache_max_slots > 0 ||
+            stats.moe_vram_used_bytes > 0) {
+            uint64_t moe_used = card->expert_vram_bytes;
+            if (stats.moe_vram_used_bytes > 0) {
+                moe_used = stats.moe_vram_used_bytes;
+            } else if (stats.moe_cache_max_slots > 0 &&
+                       stats.moe_cache_live_slots < stats.moe_cache_max_slots) {
+                moe_used = mem::mul_div_floor(card->expert_vram_bytes,
+                                              non_neg(stats.moe_cache_live_slots),
+                                              non_neg(stats.moe_cache_max_slots));
+            }
+            const uint64_t moe_reserved = std::max<uint64_t>(moe_used, card->expert_vram_bytes);
             add_seg(MemoryTier::vram, "moe_cache", "moe.cache", "MoE Hot Expert Cache",
-                    card->expert_vram_bytes, card->expert_vram_bytes,
+                    moe_used, moe_reserved,
                     non_neg(stats.moe_cache_live_slots), non_neg(stats.moe_cache_max_slots));
         }
         if (card->scratch_and_graph_bytes > 0) {
@@ -128,10 +141,10 @@ void append_segments(MemoryMap& map, const MemoryMapInput& in, const LiveStats& 
 
 }  // namespace
 
-MemoryMap build_memory_map(const MemoryMapInput& in) {
+MemoryMap make_memory_map(const MemoryMapInput& in) {
     MemoryMap map{};
     if (in.stats == nullptr) return map;
-    const gpu::CardAllocation* card =
+    const mem::CardAllocation* card =
         (in.plan != nullptr && !in.plan->cards.empty()) ? &in.plan->cards.front() : nullptr;
     append_tiers(map, in, *in.stats, card);
     append_segments(map, in, *in.stats, card);

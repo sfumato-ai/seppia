@@ -19,7 +19,7 @@ struct LayerExpertMeta {
     const weights::checkpoint::TensorInfo* w2_factor_ti = nullptr;
     weights::QuantFormat w13_fmt = weights::QuantFormat::bf16;
     weights::QuantFormat w2_fmt = weights::QuantFormat::bf16;
-    gpu::LayerExpertFootprint layout{};
+    mem::LayerExpertFootprint layout{};
 };
 
 inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& b, const LayerTensorMap& tm,
@@ -139,8 +139,8 @@ inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& 
     return meta;
 }
 
-inline gpu::LayerExpertPlan expert_binding(const gpu::MemoryPlan& plan,
-                                            const gpu::LayerExpertFootprint& layer,
+inline mem::LayerExpertPlan expert_binding(const mem::MemoryPlan& plan,
+                                            const mem::LayerExpertFootprint& layer,
                                             std::size_t layer_count) {
     if (!plan.is_feasible && plan.expert_layers.empty() && plan.cards.empty()) {
         return {.layer = layer.layer, .primary_vram_slots = layer.experts};

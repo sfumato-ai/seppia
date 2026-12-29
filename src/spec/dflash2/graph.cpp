@@ -1436,7 +1436,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
             if (is_boundary_shortlist_tier(t, num_tiers_)) continue;
             try {
                 capture_draft_tier(t);
-            } catch (const admission::Exhausted&) {
+            } catch (const mem::Exhausted&) {
                 cuda::trim_device_mem_pools(stream);
                 perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
                 warm_middle = false;
@@ -1482,7 +1482,7 @@ void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier, bool& warm_mi
             if (is_boundary_shortlist_tier(t, num_tiers_)) continue;
             try {
                 capture_tree_tier(t);
-            } catch (const admission::Exhausted&) {
+            } catch (const mem::Exhausted&) {
                 cuda::trim_device_mem_pools(stream);
                 perf::state().note("dflash2_middle_tier_warmup_skipped", "vram_pressure");
                 warm_middle_tiers = false;

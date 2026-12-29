@@ -9,7 +9,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "weights/layout.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -102,7 +102,7 @@ void build_stage_runs(const KvResidentLayerLayout& lay, const void* vram_k, cons
 KvResident::~KvResident() noexcept { release(); }
 
 void KvResident::release() noexcept {
-    cuda::NothrowDeviceGuard guard(device_);
+    cuda::NothrowDeviceScope guard(device_);
     if (chunks_h2d_pending_ && chunks_h2d_ev_) {
         cuda::drain_teardown(chunks_h2d_ev_);
     }
@@ -301,7 +301,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         const std::size_t actual = std::max<std::size_t>(bytes, 256);
         auto pinned = cuda::try_pin(actual);
         if (!pinned.has_value()) {
-            throw admission::Exhausted(admission::Resource{admission::ResourceKind::pin},
+            throw mem::Exhausted(mem::Resource{mem::ResourceKind::pin},
                                        "kv_resident::init: failed to pin staging buffer", {},
                                        actual);
         }
@@ -348,7 +348,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
 void KvResident::publish_device_addrs(int start_slab, std::span<const std::uint64_t> addrs,
                                       Stream stream) {
     if (addrs.empty()) return;
-    cuda::DeviceGuard guard(device_);
+    cuda::DeviceScope guard(device_);
     if (chunks_h2d_pending_ && chunks_h2d_ev_) {
         cuda::sync_stage(chunks_h2d_ev_);
         chunks_h2d_pending_ = false;
@@ -398,13 +398,13 @@ int KvResident::grow_slabs_locked(int target_pages, Stream compute_stream) {
         for (int i = 0; i < new_slabs; ++i) {
             const int global_slab = start_slab + i;
             if (fail_slab_index_ >= 0 && global_slab == fail_slab_index_) {
-                throw admission::Exhausted(admission::Resource{admission::ResourceKind::ram},
+                throw mem::Exhausted(mem::Resource{mem::ResourceKind::ram},
                                            "kv_resident: injected slab allocation failure",
                                            slab_bytes, slab_bytes);
             }
             const std::size_t avail_ram = cuda::available_ram_above_floor(headroom_bytes_);
             if (avail_ram < slab_bytes) {
-                throw admission::Exhausted(admission::Resource{admission::ResourceKind::ram},
+                throw mem::Exhausted(mem::Resource{mem::ResourceKind::ram},
                                            "kv_resident: insufficient host RAM for mapped slab",
                                            slab_bytes - avail_ram, slab_bytes);
             }
@@ -434,7 +434,7 @@ int KvResident::grow_slabs_locked(int target_pages, Stream compute_stream) {
         }
         return new_slabs;
     } catch (...) {
-        cuda::NothrowDeviceGuard guard(device_);
+        cuda::NothrowDeviceScope guard(device_);
         if (chunks_h2d_pending_ && chunks_h2d_ev_) {
             cuda::drain_teardown(chunks_h2d_ev_);
             chunks_h2d_pending_ = false;

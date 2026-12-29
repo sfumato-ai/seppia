@@ -459,7 +459,7 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
     }
 
     {
-        perf::EnginePerf ep;
+        perf::Metrics ep;
         {
             perf::RequestScope worker_scope(&ep, true);
             perf::state().note("worker_fallback_test", "worker thread slow path");

@@ -68,8 +68,8 @@ struct GraphCache {
         if (preparing) throw std::logic_error("recursive graph preparation");
         const int device = detail::current_graph_device();
         auto& ledger = cuda::memory_ledger();
-        const admission::Resource target{admission::ResourceKind::device, device};
-        const admission::Ledger::Budget budget(ledger, {{target, floor_bytes, {}}});
+        const mem::Resource target{mem::ResourceKind::device, device};
+        const mem::Budget budget(ledger, {{target, floor_bytes, {}}});
         ledger.refresh(cuda::observe_memory, false, {&target, 1});
         ledger.verify({&target, 1});
         core::ScopedRestore restore_preparing(preparing, true);
@@ -94,7 +94,7 @@ struct GraphCache {
         if (!any) return;
         cuda::release_graphs_and_trim(stream, [&] {
             for (auto& entry : entries) {
-                if (pred(entry)) entry.graph.destroy_handles();
+                if (pred(entry)) entry.graph.close();
             }
         });
         std::erase_if(entries, pred);
@@ -110,7 +110,7 @@ struct GraphCache {
 
     void clear(Stream stream) noexcept {
         cuda::release_graphs_and_trim(stream, [&] {
-            for (auto& entry : entries) entry.graph.destroy_handles();
+            for (auto& entry : entries) entry.graph.close();
         });
         entries.clear();
         clock_ = 0;
@@ -143,7 +143,7 @@ struct GraphCache {
             if (!victim || entry.last_use < victim->last_use) victim = &entry;
         }
         if (!victim) {
-            throw admission::Exhausted({admission::ResourceKind::graph_keys},
+            throw mem::Exhausted({mem::ResourceKind::graph_keys},
                                        "required graph keys exceed cache capacity");
         }
         return victim;
@@ -201,14 +201,14 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
             if (!cache.preparing) perf::state().record_live_graph_inst();
         }
         next.graph.launch(stream);
-    } catch (const admission::Exhausted& error) {
+    } catch (const mem::Exhausted& error) {
         if constexpr (mode != GraphUse::replay) {
             throw;
         } else {
             if (cache.preparing) throw;
             const bool already_executed = next.graph.has_replayed();
-            cuda::release_graphs_and_trim(stream, [&] { next.graph.destroy_handles(); });
-            const char* const reason = error.resource.kind == admission::ResourceKind::graph_keys
+            cuda::release_graphs_and_trim(stream, [&] { next.graph.close(); });
+            const char* const reason = error.resource.kind == mem::ResourceKind::graph_keys
                                            ? "graph_cache_full"
                                            : "vram_pressure";
             if (already_executed) {
@@ -234,7 +234,7 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
     if (slot) {
         perf::state().note("step_graph_lru_evict",
                            "step graph cache full; evicting least-recently-used graph");
-        cuda::release_graphs_and_trim(stream, [&] { slot->graph.destroy_handles(); });
+        cuda::release_graphs_and_trim(stream, [&] { slot->graph.close(); });
         *slot = std::move(next);
     } else {
         slot = &cache.entries.emplace_back(std::move(next));

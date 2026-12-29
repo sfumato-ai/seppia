@@ -2,7 +2,7 @@
 #include "core/perf.h"
 #include "contract_runtime.h"
 #include "engine/options.h"
-#include "engine/plan.h"
+#include "engine/schedule.h"
 #include "pool_case.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/batch.h"
@@ -30,6 +30,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
 using Json = nlohmann::json;
 
 struct ScopedPerfReset {
@@ -44,15 +45,15 @@ struct ScopedPerfReset {
 };
 
 bool strict_emit_throws(const perf::RequestScope& sc, std::string_view expected_substr) {
-    SEPPIA_TEST_CHECK(sc.engine_perf != nullptr);
-    const bool prev = sc.engine_perf->strict_fastpath.exchange(true, std::memory_order_acq_rel);
+    SEPPIA_TEST_CHECK(sc.metrics != nullptr);
+    const bool prev = sc.metrics->strict_fastpath.exchange(true, std::memory_order_acq_rel);
     bool threw = false;
     try {
         perf::emit(sc, perf::Summary{});
     } catch (const std::runtime_error& e) {
         threw = std::string_view(e.what()).find(expected_substr) != std::string_view::npos;
     }
-    sc.engine_perf->strict_fastpath.store(prev, std::memory_order_release);
+    sc.metrics->strict_fastpath.store(prev, std::memory_order_release);
     return threw;
 }
 
@@ -90,8 +91,8 @@ void test_registered_model_family_contracts() {
                 SEPPIA_TEST_CHECK(fam.drafter_for_path != nullptr);
             }
             if (!fam.caps.supports_peer_vram_experts) {
-                gpu::MemoryPlan peer_plan{};
-                peer_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+                mem::MemoryPlan peer_plan{};
+                peer_plan.expert_layers.push_back(mem::LayerExpertPlan{
                     .layer = 0,
                     .peer_device_id = 1,
                     .peer_vram_slots = 8,
@@ -100,7 +101,7 @@ void test_registered_model_family_contracts() {
                                    std::invalid_argument);
             }
             {
-                gpu::MemoryPlan empty_plan{};
+                mem::MemoryPlan empty_plan{};
                 weights::Policy pol = weights::resolve(weights::QuantFormat::fp8, false, {}, cfg);
                 pol.wproj[0] = weights::QuantFormat::int8;
                 if (fam.caps.supports_per_layer_policy) {
@@ -314,7 +315,7 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     SEPPIA_TEST_EQ(nn::pick_head_path(hq), nn::HeadSamplePath::s8tc_q6k_topk);
 
     {
-        perf::EnginePerf ep{};
+        perf::Metrics ep{};
         perf::RequestScope sc(&ep);
         perf::state().record_mega_graph(true);
         const std::string line = perf::format_summary(sc, perf::Summary{});
@@ -324,7 +325,7 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     }
 
     {
-        perf::EnginePerf ep{};
+        perf::Metrics ep{};
         perf::RequestScope sc(&ep);
         perf::state().record_mega_graph(false, "constraint", false);
         const std::string line = perf::format_summary(sc, perf::Summary{});
@@ -334,7 +335,7 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     }
 
     {
-        perf::EnginePerf ep{};
+        perf::Metrics ep{};
         perf::RequestScope sc(&ep);
         perf::state().record_mega_graph(false, "non_mega_head", true);
         const std::string line = perf::format_summary(sc, perf::Summary{});
@@ -349,14 +350,14 @@ void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
     ScopedPerfReset guard;
 
     {
-        perf::EnginePerf ep{};
+        perf::Metrics ep{};
         perf::RequestScope sc(&ep);
-        perf::state().l2_persist.hit(true);
+        perf::state().l2_persist().hit(true);
         SEPPIA_TEST_CHECK(perf::format_summary(sc, perf::Summary{}).find("l2_persist=ON") !=
                           std::string::npos);
         SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
 
-        perf::state().l2_persist.hit(false, "apply_failed", true);
+        perf::state().l2_persist().hit(false, "apply_failed", true);
         SEPPIA_TEST_CHECK(
             perf::format_summary(sc, perf::Summary{}).find("l2_persist=OFF(apply_failed)") !=
             std::string::npos);
@@ -483,24 +484,24 @@ void test_batch_spec_contract_invariants() {
 
 void test_perf_gates_multithreaded_tsan() {
     ScopedPerfReset guard;
-    perf::EnginePerf ep_strict{};
-    perf::EnginePerf ep_relaxed{};
+    perf::Metrics ep_strict{};
+    perf::Metrics ep_relaxed{};
     ep_strict.strict_fastpath.store(true, std::memory_order_release);
     ep_relaxed.strict_fastpath.store(false, std::memory_order_release);
 
     {
         perf::RequestScope init_strict(&ep_strict);
-        perf::state().decode_graph.hit(false, "disabled by config", false);
+        perf::state().decode_graph().hit(false, "disabled by config", false);
         perf::state().note_engine("auto_embed_host",
                                   "embeddings placed on pinned host RAM by memory planner",
                                   perf::NoteSeverity::info);
         perf::state().note_engine("spill_mode_gpu_fallback",
                                   "host lacks AVX2/FMA/F16C; using gpu spill mode",
                                   perf::NoteSeverity::info);
-        SEPPIA_TEST_CHECK(!perf::state().decode_graph.seen.load(std::memory_order_acquire));
-        SEPPIA_TEST_CHECK(ep_strict.decode_graph.seen.load(std::memory_order_acquire));
-        SEPPIA_TEST_CHECK(ep_strict.decode_graph.off.load(std::memory_order_acquire));
-        SEPPIA_TEST_CHECK(!ep_relaxed.decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!perf::state().decode_graph().seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph().seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph().off.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!ep_relaxed.decode_graph().seen.load(std::memory_order_acquire));
         SEPPIA_TEST_EQ(perf::state().engine_note_count("auto_embed_host"), std::size_t{1});
         SEPPIA_TEST_EQ(perf::state().engine_note_count("spill_mode_gpu_fallback"), std::size_t{1});
         SEPPIA_TEST_CHECK(perf::format_warnings(init_strict).empty());
@@ -508,7 +509,7 @@ void test_perf_gates_multithreaded_tsan() {
     }
 
     {
-        perf::EnginePerf ep_cap{};
+        perf::Metrics ep_cap{};
         ep_cap.strict_fastpath.store(true, std::memory_order_release);
         perf::RequestScope cap_scope(&ep_cap);
         for (std::size_t i = 0; i <= perf::k_max_perf_note_tags + 4; ++i) {
@@ -550,12 +551,12 @@ void test_perf_gates_multithreaded_tsan() {
             try {
                 sync_point.arrive_and_wait();
                 const bool is_strict_engine = (t % 2 == 0);
-                perf::EnginePerf& ep = is_strict_engine ? ep_strict : ep_relaxed;
+                perf::Metrics& ep = is_strict_engine ? ep_strict : ep_relaxed;
                 for (int i = 0; i < k_iters; ++i) {
                     perf::RequestScope sc(&ep);
                     const bool active = ((t + i) % 3) != 0;
                     perf::state().record_mega_graph(active, active ? "" : "constraint", false);
-                    perf::state().l2_persist.hit((t & 1) == 0, "disabled by profile", false);
+                    perf::state().l2_persist().hit((t & 1) == 0, "disabled by profile", false);
                     if (is_strict_engine) {
                         perf::state().note_engine("auto_embed_host", "planner choice",
                                                   perf::NoteSeverity::info);
@@ -587,9 +588,9 @@ void test_perf_gates_multithreaded_tsan() {
     for (std::thread& th : threads) th.join();
 
     SEPPIA_TEST_EQ(failures.load(std::memory_order_relaxed), 0);
-    SEPPIA_TEST_CHECK(ep_strict.mega_graph.replays.load(std::memory_order_relaxed) > 0);
-    SEPPIA_TEST_CHECK(ep_relaxed.mega_graph.replays.load(std::memory_order_relaxed) > 0);
-    SEPPIA_TEST_CHECK(ep_strict.l2_persist.seen.load(std::memory_order_relaxed));
+    SEPPIA_TEST_CHECK(ep_strict.mega_graph().replays.load(std::memory_order_relaxed) > 0);
+    SEPPIA_TEST_CHECK(ep_relaxed.mega_graph().replays.load(std::memory_order_relaxed) > 0);
+    SEPPIA_TEST_CHECK(ep_strict.l2_persist().seen.load(std::memory_order_relaxed));
     SEPPIA_TEST_EQ(ep_strict.engine_note_count("relaxed_engine_only_warn"), std::size_t{0});
     SEPPIA_TEST_EQ(ep_relaxed.engine_note_count("auto_embed_host"), std::size_t{0});
 }

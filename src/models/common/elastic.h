@@ -3,7 +3,7 @@
 #include "core/math.h"
 #include "cuda/heap.h"
 #include "cuda/vmm.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "models/common/elastic_plan.h"
 #include "seppia/engine.h"
 #include "seppia/weights.h"
@@ -34,7 +34,7 @@ class SpillMoe;
 struct ElasticCacheState;
 
 struct MoeCacheView {
-    std::vector<gpu::CacheLayer> layers;
+    std::vector<mem::CacheLayer> layers;
     std::vector<int> live;
     std::vector<MoePlaneSpec> planes;
     std::vector<cuda::Heap*> heaps;
@@ -66,7 +66,7 @@ struct MoeCachePlane {
 
 struct MoeCache {
     std::vector<MoeCachePlane> planes;
-    std::vector<gpu::CacheLayer> layers;
+    std::vector<mem::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
     std::vector<int> layer_live_slots;
     std::vector<int> layer_max_slots;
@@ -99,7 +99,7 @@ struct MoeCache {
     void bind_spill(SpillMoe& owner);
     void bind_dispatch_owner(Model* owner) noexcept { dispatch_owner_ = owner; }
     int direct_experts() const noexcept;
-    void report(std::span<gpu::LayerExpertPlan> placement) const;
+    void report(std::span<mem::LayerExpertPlan> placement) const;
     template <typename BindDispatchFn>
     void fill(int device, Stream stream, BindDispatchFn&& bind_dispatch, bool allow_direct = true);
     void fill(int device, Stream stream, bool allow_direct = true);
@@ -108,6 +108,7 @@ struct MoeCache {
     void commit_slots(std::span<const int> counts, Stream stream);
 
     std::size_t lent_bytes() const noexcept { return lent_bytes_; }
+    std::size_t live_vram_bytes() const noexcept { return mapped_bytes(); }
     std::size_t lend_vram(std::size_t target_lent_bytes, Stream stream,
                           cuda::VmmReservoir* reservoir = nullptr);
     void restore_vram(std::size_t target_lent_bytes, Stream stream);
@@ -157,7 +158,7 @@ void MoeCache::fill(int device, Stream stream, BindDispatchFn&& bind_dispatch, b
                 bind_dispatch(true, false);
                 fill_verify_device(device, stream);
                 direct_dispatch_ready_ = true;
-            } catch (const admission::Exhausted&) {
+            } catch (const mem::Exhausted&) {
                 remap_only = true;
                 direct_dispatch_ready_ = false;
                 fill_rollback_direct(device, stream);
@@ -220,7 +221,7 @@ ElasticOutcome elastic_restore_moe_view(const MoeCacheView& view, int device,
 ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
                                                 const SpillMoe* spill) noexcept;
 SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
-                                 const gpu::MemoryPlan& plan) noexcept;
+                                 const mem::MemoryPlan& plan) noexcept;
 void report_moe_cache_stats(std::string_view tag,
                             std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
                             Stream stream) noexcept;

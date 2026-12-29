@@ -1,7 +1,7 @@
 #include "core/log.h"
 #include "engine/kv_pool.h"
 #include "engine/loop.h"
-#include "engine/plan.h"
+#include "engine/schedule.h"
 #include "vision/image.h"
 #include "inkling2_chat_fixture.h"
 #include "models/deepseek/prompt.h"
@@ -37,6 +37,11 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
+
+struct SinkStream final : engine::TokenStream {
+    bool on_tokens(std::span<const int32_t>) override { return true; }
+};
 using OJson = serve::Json;
 
 std::vector<uint8_t> make_bmp_bytes(int width_px, int height_px, uint8_t r, uint8_t g, uint8_t b,
@@ -169,7 +174,7 @@ text::ChatFormat make_deepseek_test_format() {
 
 class SnapFakeRuntime final : public models::Model {
   public:
-    explicit SnapFakeRuntime(models::BatchSpec spec, image::GridSpec grid, int max_ctx = 16384)
+    explicit SnapFakeRuntime(models::BatchSpec spec, vision::GridSpec grid, int max_ctx = 16384)
         : spec_(spec), grid_(grid), max_ctx_(max_ctx) {
         cfg_ = ModelConfig::inkling2_mini();
         cfg_.vocab_size = 1024;
@@ -189,7 +194,7 @@ class SnapFakeRuntime final : public models::Model {
     void clamp_max_ctx_tokens(int) override {}
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return true; }
-    image::GridSpec vision_grid() const noexcept override { return grid_; }
+    vision::GridSpec vision_grid() const noexcept override { return grid_; }
     bool supports_sliced_vision() const noexcept override { return allow_sliced_vision; }
     bool has_drafter() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
@@ -304,7 +309,7 @@ class SnapFakeRuntime final : public models::Model {
     weights::edit::Plan edit_{};
     weights::Policy policy_{};
     models::BatchSpec spec_{};
-    image::GridSpec grid_{};
+    vision::GridSpec grid_{};
     int max_ctx_ = 16384;
     std::array<int, 1> widths_{1};
     std::array<float, 16> dummy_logits_{};
@@ -343,7 +348,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
 
     serve::ImageOptions img_opts{};
     img_opts.enabled = true;
-    img_opts.limits.grid = image::GridSpec{.tile_px = 40};
+    img_opts.limits.grid = vision::GridSpec{.tile_px = 40};
 
     serve::ImageCache cache(serve::ImageCacheConfig{.enabled = true, .max_entries = 64, .max_bytes = 64u << 20});
 
@@ -429,7 +434,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
             Prompt p{};
             p.ids = req->prompt_ids;
             p.images = req->images;
-            plan::validate(p, 16, Sampling{}, 16384, 2048, true, img_opts.limits.grid, false, false);
+            engine::validate_prompt(p, 16, Sampling{}, 16384, 2048, true, img_opts.limits.grid, false, false);
         }
 
         serve::CacheBreakpointPlan bp{};
@@ -495,7 +500,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
                 const auto fresh = compute_image_digests(std::span<const PromptImage>(&uncached, 1),
                                                          img_opts.limits.grid);
                 SEPPIA_TEST_CHECK(fresh[0] == dig_t4[i]);
-                const image::GridSpec alt_grid{.tile_px = 32};
+                const vision::GridSpec alt_grid{.tile_px = 32};
                 const auto alt_cached = compute_image_digests(
                     std::span<const PromptImage>(&t4.images[i], 1), alt_grid);
                 const auto alt_fresh = compute_image_digests(
@@ -503,7 +508,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
                 SEPPIA_TEST_CHECK(alt_cached[0] == alt_fresh[0]);
             }
 
-            const int32_t s_t2 = pool.admit_slot(1, KvMatchResult{}, 1);
+            const int32_t s_t2 = pool.admit_slot(1, PrefixMatch{}, 1);
             SEPPIA_TEST_CHECK(s_t2 >= 0);
             const std::array<int, 2> t2_splits = {t2.checkpoint_splits[0], t4_bp.checkpoint_splits[1]};
             seal_and_checkpoint(
@@ -512,7 +517,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
                                                          : std::span<const int>{});
             pool.release_slot(s_t2);
 
-            const KvMatchResult m_t3 = pool.match_prefix(t3.prompt_ids, dig_t3);
+            const PrefixMatch m_t3 = pool.match_prefix(t3.prompt_ids, dig_t3);
             const int expected_t2_aligned = (t2.checkpoint_splits[0] / 16) * 16;
             SEPPIA_TEST_CHECK(m_t3.reused_tokens >= expected_t2_aligned);
 
@@ -525,7 +530,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
                                                          : std::span<const int>{});
             pool.release_slot(s_t3);
 
-            const KvMatchResult m_t4 = pool.match_prefix(t4.prompt_ids, dig_t4);
+            const PrefixMatch m_t4 = pool.match_prefix(t4.prompt_ids, dig_t4);
             const int expected_t3_aligned = (t3.checkpoint_splits[0] / 16) * 16;
             SEPPIA_TEST_CHECK(m_t4.reused_tokens >= expected_t3_aligned);
 
@@ -542,7 +547,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
             const auto dig_mut = compute_image_digests(t4_mut.images, img_opts.limits.grid);
             SEPPIA_TEST_CHECK(!(dig_mut[0] == dig_t4[0]));
 
-            const KvMatchResult m_mut = pool.match_prefix(t4_mut.prompt_ids, dig_mut);
+            const PrefixMatch m_mut = pool.match_prefix(t4_mut.prompt_ids, dig_mut);
             const int img0_page_start = (t4_mut.images[0].token_pos / 16) * 16;
             SEPPIA_TEST_CHECK(m_mut.reused_tokens <= img0_page_start);
         }
@@ -569,7 +574,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
 }
 
 void test_plan_prefill_split_snapping_matrix() {
-    const image::GridSpec grid{.tile_px = 40};
+    const vision::GridSpec grid{.tile_px = 40};
     auto rgb_160 = std::make_shared<const std::vector<uint8_t>>(std::size_t{160} * 160 * 3, 100);
     auto rgb_320 = std::make_shared<const std::vector<uint8_t>>(std::size_t{320} * 320 * 3, 120);
     auto rgb_640 = std::make_shared<const std::vector<uint8_t>>(std::size_t{640} * 640 * 3, 140);
@@ -580,27 +585,27 @@ void test_plan_prefill_split_snapping_matrix() {
     {
         const std::array<PromptImage, 1> imgs{
             PromptImage{.token_pos = 100, .height_px = 640, .width_px = 640, .rgb = rgb_640}};
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(80, 16, imgs, grid, false), 80);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(96, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(100, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(112, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(224, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(355, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(356, 16, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(368, 16, imgs, grid, false), 368);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(224, 16, imgs, grid, true), 224);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(224, 32, imgs, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(224, 64, imgs, grid, false), 64);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(80, 16, imgs, grid, false), 80);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(96, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(100, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(112, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(224, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(355, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(356, 16, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(368, 16, imgs, grid, false), 368);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(224, 16, imgs, grid, true), 224);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(224, 32, imgs, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(224, 64, imgs, grid, false), 64);
     }
 
     {
         const std::array<PromptImage, 1> aligned_img{
             PromptImage{.token_pos = 96, .height_px = 320, .width_px = 320, .rgb = rgb_320}};
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(96, 16, aligned_img, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(97, 16, aligned_img, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(112, 16, aligned_img, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(159, 16, aligned_img, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(160, 16, aligned_img, grid, false), 160);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(96, 16, aligned_img, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(97, 16, aligned_img, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(112, 16, aligned_img, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(159, 16, aligned_img, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(160, 16, aligned_img, grid, false), 160);
     }
 
     {
@@ -608,21 +613,21 @@ void test_plan_prefill_split_snapping_matrix() {
             PromptImage{.token_pos = 100, .height_px = 320, .width_px = 320, .rgb = rgb_320},
             PromptImage{.token_pos = 166, .height_px = 320, .width_px = 320, .rgb = rgb_320},
         };
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(208, 16, back_to_back_unaligned, grid, false), 96);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(240, 16, back_to_back_unaligned, grid, false), 240);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(208, 16, back_to_back_unaligned, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(240, 16, back_to_back_unaligned, grid, false), 240);
 
         const std::array<PromptImage, 2> back_to_back_aligned{
             PromptImage{.token_pos = 96, .height_px = 320, .width_px = 320, .rgb = rgb_320},
             PromptImage{.token_pos = 160, .height_px = 320, .width_px = 320, .rgb = rgb_320},
         };
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(208, 16, back_to_back_aligned, grid, false), 160);
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(144, 16, back_to_back_aligned, grid, false), 96);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(208, 16, back_to_back_aligned, grid, false), 160);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(144, 16, back_to_back_aligned, grid, false), 96);
     }
 
     {
         const std::array<PromptImage, 1> near_zero{
             PromptImage{.token_pos = 10, .height_px = 640, .width_px = 640, .rgb = rgb_640}};
-        SEPPIA_TEST_EQ(plan::snap_split_before_images(200, 16, near_zero, grid, false), 0);
+        SEPPIA_TEST_EQ(engine::snap_split_before_images(200, 16, near_zero, grid, false), 0);
     }
 
     auto run_loop_case = [&](int prompt_len, std::span<const PromptImage> imgs,
@@ -660,9 +665,8 @@ void test_plan_prefill_split_snapping_matrix() {
         p.checkpoint_splits = splits;
         p.checkpoint_split_count = split_count;
 
-        const GenerateStats st = loop.generate(
-            p, max_new_tokens, Sampling{}, {}, [](std::span<const int32_t>) { return true; },
-            CancelToken{}, nullptr, nullptr, nullptr);
+        SinkStream sink{};
+        const GenerateStats st = loop.generate(p, max_new_tokens, Sampling{}, {}, sink, CancelToken{});
         return std::tuple{rt.saved_splits, rt.prefill_chunks, st, ids};
     };
 
@@ -744,9 +748,8 @@ void test_plan_prefill_split_snapping_matrix() {
         p1.images = img1;
         p1.checkpoint_splits = {256, 0, 0, 0};
         p1.checkpoint_split_count = 1;
-        (void)loop.generate(
-            p1, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; }, CancelToken{},
-            nullptr, nullptr, nullptr);
+        SinkStream sink{};
+        (void)loop.generate(p1, 2, Sampling{}, {}, sink, CancelToken{});
         SEPPIA_TEST_CHECK(std::find(rt.saved_splits.begin(), rt.saved_splits.end(), 192) !=
                           rt.saved_splits.end());
 
@@ -754,9 +757,7 @@ void test_plan_prefill_split_snapping_matrix() {
         for (int i = 0; i < 40; ++i) ids2.push_back(700 + i);
         Prompt p2{};
         p2.ids = ids2;
-        const GenerateStats st2 = loop.generate(
-            p2, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; }, CancelToken{},
-            nullptr, nullptr, nullptr);
+        const GenerateStats st2 = loop.generate(p2, 2, Sampling{}, {}, sink, CancelToken{});
         SEPPIA_TEST_EQ(st2.reused_tokens, 192);
         SEPPIA_TEST_EQ(st2.reuse, ReuseMode::checkpoint);
     }
@@ -767,7 +768,7 @@ void test_plan_prefill_split_snapping_matrix() {
 
 void test_image_cache_matrix_and_zdr_invariants() {
     vision::Limits limits{};
-    limits.grid = image::GridSpec{.tile_px = 40};
+    limits.grid = vision::GridSpec{.tile_px = 40};
 
     const std::vector<uint8_t> bmp_a = make_bmp_bytes(40, 40, 200, 10, 20, 0);
     const std::vector<uint8_t> bmp_b = make_bmp_bytes(40, 40, 10, 200, 20, 0);
@@ -923,7 +924,7 @@ void test_image_cache_matrix_and_zdr_invariants() {
         const text::ChatFormat fmt = test::make_qwen4_chat_format();
         test::ContractConfig cfg = test::make_reply_cfg("vis-m", fmt, "</think>ok<|im_end|>");
         cfg.has_vision = true;
-        cfg.vision_grid = image::GridSpec{.tile_px = 40};
+        cfg.vision_grid = vision::GridSpec{.tile_px = 40};
 
         serve::ServerOptions srv_opts{};
         srv_opts.model_id = "vis-m";

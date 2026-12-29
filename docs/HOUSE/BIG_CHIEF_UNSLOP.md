@@ -65,3 +65,14 @@ Treat every item below as a **presumptive blocker** (`BUG` or `CUT`) unless clea
 | **Engine-jargon soup** | `--spec-graph-mode switch@w8:taps=1:greedy=0` (exposes internal graph/tap plumbing) | `--spec` / `--draft dspark` (defaults to best verified graph + tap mode automatically) |
 | **Top-level flag explosion** | 6 separate flags: `--kv-host-enable`, `--kv-host-mb`, `--kv-host-auto`, `--kv-disk-enable`, `--kv-disk-dir`, `--kv-disk-gb` | 3 clean flags: `--kv-host-budget auto\|off\|SIZE`, `--kv-disk auto\|off\|DIR`, `--kv-disk-budget SIZE` |
 | **Unprefixed feature sub-knobs** | Scattering standalone `--qsa-topk 64` or `--lru-slots 128` without clear scoping | Feature-scoped with sensible defaults; expose knobs only when users genuinely need them |
+
+### Disguised-Split & Java-Smell Audit (Mandatory Pre-Merge Checklist)
+
+Actively hunt and reject every disguised split and Java-ism below (all are presumptive `CUT` blockers):
+
+1. **1-Caller Shadow Classes & Fake Splits:** Any `*_host` / `*_core` / `*_cuda` file twin, single-caller wrapper class, or pass-through forwarding struct that only delegates to one owning type — collapse into the owning file or delete.
+2. **0-Byte Static-Method Classes:** Any `struct`/`class` holding zero data members whose only purpose is grouping `static` functions — replace with plain free functions in the owning `seppia::<folder>` namespace.
+3. **Mutually Exclusive Mode-Bool Soup:** Two or more booleans representing mutually exclusive states (`is_auto_ctx` + `is_fixed_ctx` + `is_unlimited`, or `is_draft` + `is_suffix` + `is_hybrid`) — collapse into ONE scoped `enum class` + value struct (e.g. `CtxLimit{CtxMode, int}`).
+4. **Callback-Bag Structs & Manual C-Vtables:** Any `*Ops` / `*Deps` / `*Hooks` struct holding `>= 3` owned `std::function` fields or `void* self` + function pointers — replace with a crisp 3–5 method virtual interface (e.g. `LoopDevice`, `TokenStream`).
+5. **Banned Synonym Verbs & Java Suffixes:** Reject `fetch_*`, `retrieve_*`, `compute_*` (use `plan_*` / `measure_*` / `estimate_*`), `select_*` (use `pick_*`), `build_*` (use `make_*`), `execute` (use `run` / `upload`), and `*Manager`, `*Controller`, `*Handler`, `*Service`, `*Provider`, `*Tracker`, `*Guard` (for non-RAII), `*Result` (prefer domain nouns: `PrefixMatch`, `SealStats`, `UploadSummary`, `Reservation`).
+6. **Folder = Namespace Law:** Every file under `src/<folder>/` lives in `seppia::<folder>` (one namespace per folder; zero `seppia::model`, `seppia::image`, `admission::v084`, `gpu::v084`, or nested stutter namespaces). Every test under `tests/cpu/<folder>/` mirrors `src/<folder>/` 1:1.

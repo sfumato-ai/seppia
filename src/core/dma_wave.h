@@ -1,33 +1,31 @@
 #pragma once
 
-#include <algorithm>
+#include "core/math.h"
+
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <span>
 #include <stdexcept>
-#include <type_traits>
 #include <vector>
 
 namespace seppia::dma {
 
 inline constexpr std::size_t k_max_wave_ops = 128;
 
-struct DmaCopy {
+struct Copy {
     void* dst = nullptr;
     const void* src = nullptr;
     std::size_t bytes = 0;
 };
 
-struct DeviceSegment {
+struct Segment {
     void* ptr = nullptr;
     std::size_t bytes = 0;
 };
 
 struct PackPlan {
-    std::vector<DeviceSegment> segments;
+    std::vector<Segment> segments;
     std::size_t total_bytes = 0;
 
     void clear() noexcept {
@@ -40,7 +38,7 @@ struct PackPlan {
         if (ptr == nullptr) {
             throw std::invalid_argument("dma::PackPlan::push: null segment pointer");
         }
-        segments.push_back(DeviceSegment{ptr, bytes});
+        segments.push_back(Segment{ptr, bytes});
         total_bytes += bytes;
     }
 };
@@ -49,35 +47,9 @@ void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t
                                      std::span<const int32_t> page_ids, int mapped_kv_pages,
                                      std::size_t copy_bytes = 0);
 
-std::size_t total_segment_bytes(std::span<const DeviceSegment> segments) noexcept;
+std::size_t total_segment_bytes(std::span<const Segment> segments) noexcept;
 
-class SegmentCursor {
-  public:
-    explicit SegmentCursor(std::span<const DeviceSegment> segments) noexcept
-        : segments_(segments) {}
-
-    void seek(std::size_t byte_offset) noexcept;
-
-    std::size_t next_pack_ops(void* stage_dev, std::size_t max_bytes,
-                              std::vector<DmaCopy>& out_ops);
-    std::size_t next_unpack_ops(const void* stage_dev, std::size_t chunk_bytes,
-                                std::vector<DmaCopy>& out_ops);
-
-    std::size_t position() const noexcept { return cur_pos_; }
-    bool done() const noexcept { return seg_idx_ >= segments_.size(); }
-
-  private:
-    template <bool k_pack, class StagePtr>
-    std::size_t advance_ops(StagePtr stage_dev, std::size_t limit_bytes,
-                            std::vector<DmaCopy>& out_ops);
-
-    std::span<const DeviceSegment> segments_;
-    std::size_t seg_idx_ = 0;
-    std::size_t seg_off_ = 0;
-    std::size_t cur_pos_ = 0;
-};
-
-enum class DmaPtrKind : uint8_t {
+enum class PtrKind : uint8_t {
     unregistered = 0,
     host_registered = 1,
     device = 2,
@@ -85,17 +57,17 @@ enum class DmaPtrKind : uint8_t {
     unknown = 4,
 };
 
-struct DmaPtrAttrs {
-    DmaPtrKind kind = DmaPtrKind::unknown;
+struct PtrAttrs {
+    PtrKind kind = PtrKind::unknown;
     void* device_ptr = nullptr;
 };
 
-struct DmaCopyAttrs {
-    DmaPtrAttrs dst{};
-    DmaPtrAttrs src{};
+struct CopyAttrs {
+    PtrAttrs dst{};
+    PtrAttrs src{};
 };
 
-struct DmaResolvedWave {
+struct Wave {
     std::array<void*, k_max_wave_ops> dsts{};
     std::array<const void*, k_max_wave_ops> srcs{};
     std::array<std::size_t, k_max_wave_ops> sizes{};
@@ -105,76 +77,35 @@ struct DmaResolvedWave {
     bool saw_pageable_dst = false;
 };
 
-class DmaDeviceAliasCache {
-  public:
-    static constexpr int k_max_devices = 64;
-
-    DmaDeviceAliasCache() noexcept { reset(); }
-
-    DmaDeviceAliasCache(const DmaDeviceAliasCache&) = delete;
-    DmaDeviceAliasCache& operator=(const DmaDeviceAliasCache&) = delete;
-
-    void reset() noexcept;
-
-    template <class CanUseHostPtrFn>
-    bool needs_device_alias(int device, CanUseHostPtrFn&& query_can_use_host_ptr) noexcept {
-        if (device < 0) return true;
-        if (device >= k_max_devices) {
-            return query_can_use_host_ptr(device) <= 0;
-        }
-        const auto idx = static_cast<std::size_t>(device);
-        int8_t cached = state_[idx].load(std::memory_order_acquire);
-        if (cached >= 0) return cached == 0;
-
-        std::lock_guard<std::mutex> lock(mu_);
-        cached = state_[idx].load(std::memory_order_relaxed);
-        if (cached >= 0) return cached == 0;
-
-        const int can_use = query_can_use_host_ptr(device);
-        if (can_use < 0) return true;
-        const int8_t stored = (can_use == 0) ? int8_t{0} : int8_t{1};
-        state_[idx].store(stored, std::memory_order_release);
-        return stored == 0;
-    }
-
-  private:
-    std::mutex mu_;
-    std::array<std::atomic<int8_t>, k_max_devices> state_{};
-};
-
-void* resolve_dma_operand(void* ptr, bool needs_alias, const DmaPtrAttrs& attrs,
-                          bool* is_pageable_out = nullptr) noexcept;
-const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaPtrAttrs& attrs,
-                                bool* is_pageable_out = nullptr) noexcept;
-
-bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b,
-                    std::size_t b_bytes) noexcept;
+void* resolve_operand(void* ptr, bool needs_alias, const PtrAttrs& attrs,
+                      bool* is_pageable_out = nullptr) noexcept;
+const void* resolve_operand(const void* ptr, bool needs_alias, const PtrAttrs& attrs,
+                            bool* is_pageable_out = nullptr) noexcept;
 
 namespace detail {
 
 template <class FetchAttrsFn>
-DmaResolvedWave plan_dma_wave_impl(std::span<const DmaCopy> ops, std::size_t start_offset,
-                                   bool needs_alias, FetchAttrsFn&& fetch_attrs) noexcept {
-    DmaResolvedWave wave{};
+Wave plan_wave_impl(std::span<const Copy> ops, std::size_t start_offset, bool needs_alias,
+                    FetchAttrsFn&& fetch_attrs) noexcept {
+    Wave wave{};
     std::size_t offset = start_offset;
     while (offset < ops.size() && wave.count < k_max_wave_ops) {
-        const DmaCopy& op = ops[offset];
+        const Copy& op = ops[offset];
         if (op.bytes == 0) {
             ++offset;
             continue;
         }
-        const DmaCopyAttrs op_attrs = fetch_attrs(offset, op);
+        const CopyAttrs op_attrs = fetch_attrs(offset, op);
         bool dst_pageable = false;
         bool src_pageable = false;
-        void* const dst = resolve_dma_operand(op.dst, needs_alias, op_attrs.dst, &dst_pageable);
-        const void* const src =
-            resolve_dma_operand(op.src, needs_alias, op_attrs.src, &src_pageable);
+        void* const dst = resolve_operand(op.dst, needs_alias, op_attrs.dst, &dst_pageable);
+        const void* const src = resolve_operand(op.src, needs_alias, op_attrs.src, &src_pageable);
         bool has_hazard = false;
         for (std::size_t i = 0; i < wave.count; ++i) {
-            if (ranges_overlap(wave.srcs[i], wave.sizes[i], src, op.bytes) ||
-                ranges_overlap(wave.dsts[i], wave.sizes[i], src, op.bytes) ||
-                ranges_overlap(wave.srcs[i], wave.sizes[i], dst, op.bytes) ||
-                ranges_overlap(wave.dsts[i], wave.sizes[i], dst, op.bytes)) {
+            if (math::overlaps(wave.srcs[i], wave.sizes[i], src, op.bytes) ||
+                math::overlaps(wave.dsts[i], wave.sizes[i], src, op.bytes) ||
+                math::overlaps(wave.srcs[i], wave.sizes[i], dst, op.bytes) ||
+                math::overlaps(wave.dsts[i], wave.sizes[i], dst, op.bytes)) {
                 has_hazard = true;
                 break;
             }
@@ -194,15 +125,15 @@ DmaResolvedWave plan_dma_wave_impl(std::span<const DmaCopy> ops, std::size_t sta
 
 }  // namespace detail
 
-DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::span<const DmaCopyAttrs> attrs,
-                              std::size_t start_offset, bool needs_alias) noexcept;
+Wave plan_wave(std::span<const Copy> ops, std::span<const CopyAttrs> attrs,
+               std::size_t start_offset, bool needs_alias) noexcept;
 
 template <class QueryPtrFn>
-DmaResolvedWave plan_dma_wave(std::span<const DmaCopy> ops, std::size_t start_offset,
-                              bool needs_alias, QueryPtrFn&& query_ptr) noexcept {
-    return detail::plan_dma_wave_impl(
-        ops, start_offset, needs_alias, [&](std::size_t, const DmaCopy& op) noexcept {
-            DmaCopyAttrs attrs{};
+Wave plan_wave(std::span<const Copy> ops, std::size_t start_offset, bool needs_alias,
+               QueryPtrFn&& query_ptr) noexcept {
+    return detail::plan_wave_impl(
+        ops, start_offset, needs_alias, [&](std::size_t, const Copy& op) noexcept {
+            CopyAttrs attrs{};
             if (needs_alias && op.dst != nullptr) attrs.dst = query_ptr(op.dst);
             if (needs_alias && op.src != nullptr) attrs.src = query_ptr(op.src);
             return attrs;

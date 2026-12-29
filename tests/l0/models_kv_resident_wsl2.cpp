@@ -125,7 +125,7 @@ void test_case2_k_pin_quota_exhaustion_throws_without_false_fallback() {
     {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
         models::KvResident res;
-        SEPPIA_TEST_THROWS(res.init(cfg, stream.get()), admission::Exhausted);
+        SEPPIA_TEST_THROWS(res.init(cfg, stream.get()), mem::Exhausted);
         SEPPIA_TEST_CHECK(!res.is_active());
         SEPPIA_TEST_CHECK(!res.uses_pinned_slabs());
     }
@@ -212,7 +212,7 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
             (void)models::detail::alloc_wsl_kv_slab(std::size_t{2} << 20, k_max);
         } catch (const std::overflow_error&) {
             threw_overflow = true;
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             threw_exhausted = true;
         }
         SEPPIA_TEST_CHECK(!threw_overflow);

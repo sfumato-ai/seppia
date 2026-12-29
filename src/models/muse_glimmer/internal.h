@@ -143,7 +143,7 @@ class Model final : public models::Model {
     void bind_drafter(draft::Drafter* drafter) override;
 
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(decode_scratch_, prefill_io_arena_, prefill_taps_arena_,
                               fixed_io_arena_);
     }

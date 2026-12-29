@@ -706,7 +706,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
     models::MoeCache bank;
     bank.bind_spill(*spill);
-    std::array<gpu::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
+    std::array<mem::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
     for (int i = 0; i < 2; ++i) {
         const auto& d = cfg.layers[i];
@@ -732,12 +732,12 @@ void test_protected_spill_fill(GpuCtx& ctx) {
         check(d.host_experts.w2, view.w2, d.w2_stride_bytes);
     }
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource device{admission::ResourceKind::device, 0};
+    const mem::Resource device{mem::ResourceKind::device, 0};
     ledger.refresh(cuda::observe_memory);
-    const auto acc = ledger.inspect(device).value().account;
+    const auto acc = ledger.probe(device).value().account;
     const auto owned = acc.owned_bytes;
     const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
-    admission::Ledger::Budget cap(ledger, {{device, 0, base_used}});
+    mem::Budget cap(ledger, {{device, 0, base_used}});
     const int tokens = spill->crossover_tokens() + 64;
     const auto gran = cuda::vmm_granularity_bytes();
     std::array<const void*, 2> banks{};
@@ -754,16 +754,16 @@ void test_protected_spill_fill(GpuCtx& ctx) {
                 SEPPIA_TEST_CHECK(spill->live_slots(i) >= cfg.layers[i].initial_slots);
             }
             SEPPIA_TEST_CHECK(banks[0] != banks[1]);
-            SEPPIA_TEST_CHECK(ledger.inspect(device).value().account.owned_bytes <= owned);
+            SEPPIA_TEST_CHECK(ledger.probe(device).value().account.owned_bytes <= owned);
         }
-        SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
+        SEPPIA_TEST_EQ(ledger.probe(device).value().account.owned_bytes, owned);
         SEPPIA_TEST_EQ(spill->lent_bytes(), std::size_t{0});
         for (int i = 0; i < 2; ++i) SEPPIA_TEST_EQ(spill->live_slots(i), cfg.layers[i].vram_slots);
     }
     SEPPIA_TEST_THROWS(spill->start_prefill(tokens, 0, ctx.stream.get(), 1,
                                            std::numeric_limits<std::size_t>::max()),
                        std::overflow_error);
-    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
+    SEPPIA_TEST_EQ(ledger.probe(device).value().account.owned_bytes, owned);
 }
 
 void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
@@ -823,8 +823,8 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
         const std::size_t w13_prev = w13.mapped_bytes();
         bool rolled_back = false;
         try {
-            cuda::vmm_grow_elastic(w13, gran * 2u, &rb_res, gran);
-            cuda::vmm_grow_elastic(w2, gran * 2u, &rb_res, gran);
+            w13.grow(gran * 2u, gran);
+            w2.grow(gran * 2u, gran);
         } catch (...) {
             if (w13.mapped_bytes() > w13_prev) {
                 auto rb = w13.detach_tail_chunks(w13_prev, w13.mapped_bytes() - w13_prev);
@@ -1408,9 +1408,9 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     }
 
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource dev_res{admission::ResourceKind::device, 0};
+    const mem::Resource dev_res{mem::ResourceKind::device, 0};
     ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
-    const std::size_t owned_before = ledger.inspect(dev_res).value().account.owned_bytes;
+    const std::size_t owned_before = ledger.probe(dev_res).value().account.owned_bytes;
 
     const auto verify_partition_and_parity = [&](SpillMoe::PrefillScope& guard, int layer_idx,
                                                  const nn::MoE& moe_sp,
@@ -1493,7 +1493,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     SEPPIA_TEST_EQ(spill->live_slots(0), spill->max_slots(0));
     SEPPIA_TEST_EQ(spill->live_slots(1), spill->max_slots(1));
     ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
-    const std::size_t owned_after = ledger.inspect(dev_res).value().account.owned_bytes;
+    const std::size_t owned_after = ledger.probe(dev_res).value().account.owned_bytes;
     SEPPIA_TEST_EQ(owned_after, owned_before);
 }
 

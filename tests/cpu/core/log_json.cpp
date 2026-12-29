@@ -51,7 +51,7 @@ void test_json_format_and_scoped_context() {
     });
 
     {
-        log::ScopedContext ctx(log::LogContext{
+        log::Scope ctx(log::Fields{
             .request_id = "req-abc",
             .trace_id = "0123456789abcdef0123456789abcdef",
             .span_id = "0123456789abcdef",
@@ -115,7 +115,7 @@ void test_multithreaded_logging_and_perf_fallback_cap() {
     for (int t = 0; t < k_threads; ++t) {
         workers.emplace_back([&, t] {
             gate.arrive_and_wait();
-            log::ScopedContext ctx(log::LogContext{
+            log::Scope ctx(log::Fields{
                 .request_id = "req-" + std::to_string(t),
                 .trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 .span_id = "bbbbbbbbbbbbbbbb",
@@ -128,7 +128,7 @@ void test_multithreaded_logging_and_perf_fallback_cap() {
     }
     for (auto& th : workers) th.join();
 
-    perf::EnginePerf ep;
+    perf::Metrics ep;
     for (std::size_t i = 0; i < perf::k_max_perf_note_tags + 15; ++i) {
         ep.record_fallback("tag_" + std::to_string(i));
     }

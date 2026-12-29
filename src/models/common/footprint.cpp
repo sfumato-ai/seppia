@@ -23,7 +23,7 @@ kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile
     return kv::Format::fp8;
 }
 
-void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
+void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept {
     const ModelConfig& cfg = in.config;
     const kv::Format default_kv = spec.force_default_kv.value_or(
@@ -58,7 +58,7 @@ void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpe
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_kv;
         if ((spec.supported_kv_mask & kv_format_bit(fmt)) == 0u) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
         auto& kv_fp = fp.kv_by_format[i];
@@ -67,17 +67,17 @@ void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpe
             (!is_mla && sealed) ? seal_slot_state_bytes(cfg, layers_u) : std::size_t{0};
         const bool has_ckpt = spec.family_has_checkpoints || (!is_mla && sealed);
         const std::size_t ckpt_bytes =
-            has_ckpt ? vram::sat_add(spec.family_checkpoint_bytes, seal_ckpt) : std::size_t{0};
+            has_ckpt ? mem::sat_add(spec.family_checkpoint_bytes, seal_ckpt) : std::size_t{0};
         kv_fp.has_slot_checkpoints = has_ckpt;
         kv_fp.bytes_per_checkpoint = ckpt_bytes;
         kv_fp.bytes_per_slot_state =
-            vram::sat_add(std::max(base_slot, ckpt_bytes), sampler_slot);
-        kv_fp.bytes_per_verify_row = vram::sat_add(
-            vram::sat_add(default_verify, sealed ? spec.seal_verify_row_extra_bytes : 0u),
+            mem::sat_add(std::max(base_slot, ckpt_bytes), sampler_slot);
+        kv_fp.bytes_per_verify_row = mem::sat_add(
+            mem::sat_add(default_verify, sealed ? spec.seal_verify_row_extra_bytes : 0u),
             sampler_verify);
-        kv_fp.fixed_bytes = vram::sat_add(
+        kv_fp.fixed_bytes = mem::sat_add(
             kv_fp.fixed_bytes,
-            vram::sat_add(spec.base_fixed_bytes, sealed ? spec.seal_fixed_extra_bytes : 0u));
+            mem::sat_add(spec.base_fixed_bytes, sealed ? spec.seal_fixed_extra_bytes : 0u));
         kv_fp.vmm_grow_chunk_bytes = spec.vmm_grow_chunk_bytes;
     }
 

@@ -43,22 +43,24 @@ struct GraphKey {
 };
 
 void verify_graph_admission(const GpuContext& ctx) {
-    using admission::Exhausted;
-    using admission::Ledger;
-    using admission::ResourceKind;
+    using mem::Budget;
+    using mem::Ceiling;
+    using mem::Exhausted;
+    using mem::Ledger;
+    using mem::ResourceKind;
     using models::GraphReplay;
     const auto stream = ctx.stream.get();
     int device = -1;
     std::size_t free_bytes = 0, total_bytes = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const admission::Resource gpu{ResourceKind::device, device};
-    const std::vector<Ledger::Ceiling> blocked{{gpu, checked::add(total_bytes, 1), {}}};
+    const mem::Resource gpu{ResourceKind::device, device};
+    const std::vector<Ceiling> blocked{{gpu, checked::add(total_bytes, 1), {}}};
     auto& ledger = cuda::memory_ledger();
     auto account = [&] {
         const auto balance = ledger.snapshot();
         SEPPIA_TEST_CHECK(balance.healthy);
-        const auto it = std::ranges::find(balance.limits, gpu, &admission::Limit::resource);
+        const auto it = std::ranges::find(balance.limits, gpu, &mem::Limit::resource);
         SEPPIA_TEST_CHECK(it != balance.limits.end());
         return it->account;
     };
@@ -76,7 +78,7 @@ void verify_graph_admission(const GpuContext& ctx) {
         emit(11);
     };
     {
-        const Ledger::Budget pressure(ledger, blocked);
+        const Budget pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.capture(stream, record), Exhausted);
         SEPPIA_TEST_EQ(captures, 0);
     }
@@ -86,7 +88,7 @@ void verify_graph_admission(const GpuContext& ctx) {
                        std::logic_error);
     SEPPIA_TEST_CHECK(!graph.is_ready());
     {
-        const Ledger::Budget pressure(ledger, blocked);
+        const Budget pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.instantiate(stream), Exhausted);
         SEPPIA_TEST_CHECK(!graph.is_ready());
     }
@@ -97,7 +99,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(graph.is_ready() && !graph.has_replayed());
     SEPPIA_TEST_EQ(account().owned_bytes, owned);
     {
-        const Ledger::Budget pressure(ledger, blocked);
+        const Budget pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.launch(stream), Exhausted);
         check_marker(0);
     }
@@ -125,7 +127,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     check_marker(22);
     {
-        std::optional<Ledger::Budget> pressure;
+        std::optional<Budget> pressure;
         SEPPIA_TEST_THROWS(models::prepare_graph(cache, 3, stream, [&] {
             emit(23);
             pressure.emplace(ledger, blocked);
@@ -167,7 +169,7 @@ void verify_graph_admission(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(account().charged_bytes, before.charged_bytes);
     }
     {
-        const Ledger::Budget pressure(ledger, blocked);
+        const Budget pressure(ledger, blocked);
         cache.clear(stream);
     }
     ledger.verify();

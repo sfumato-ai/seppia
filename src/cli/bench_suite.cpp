@@ -26,7 +26,7 @@
 #endif
 #include <unordered_map>
 
-namespace seppia::bench {
+namespace seppia::cli::bench {
 namespace {
 
 int parse_positive_int(std::string_view sv, std::string_view ctx) {
@@ -416,8 +416,8 @@ std::vector<WindowSpec> parse_lengths(std::string_view spec) {
     return out;
 }
 
-SuiteData load_suite(const std::filesystem::path& dir, const SuiteMask& mask) {
-    SuiteData data;
+SuiteCorpus load_suite(const std::filesystem::path& dir, const SuiteMask& mask) {
+    SuiteCorpus data;
     if (mask.run_short) data.short_prompts = read_short_file(dir / "short.jsonl");
     if (mask.run_code) data.code_prompts = read_short_file(dir / "code.jsonl");
     if (mask.run_agent) data.agent_sessions = read_agent_file(dir / "agent.jsonl");
@@ -453,8 +453,8 @@ std::string parse_answer(std::string_view text) {
     return {};
 }
 
-ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
-                      const std::vector<ShortPrompt>& prompts, const RunConfig& cfg) {
+ShortStats run_short(Engine& engine, const text::ChatFormat& fmt,
+                     const std::vector<ShortPrompt>& prompts, const RunConfig& cfg) {
     std::vector<std::string> order;
     std::unordered_map<std::string, std::vector<const ShortPrompt*>> by_cat;
     for (const ShortPrompt& p : prompts) {
@@ -465,7 +465,7 @@ ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
         }
     }
 
-    ShortResult res;
+    ShortStats res;
     std::vector<double> all_ttfts_ms;
     long all_dec_tokens = 0;
     double all_dec_s = 0.0;
@@ -525,12 +525,12 @@ ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
     return res;
 }
 
-AgentResult run_agent(Engine& engine, const text::ChatFormat& fmt,
-                      const std::vector<AgentSession>& sessions, const RunConfig& cfg) {
+AgentStats run_agent(Engine& engine, const text::ChatFormat& fmt,
+                     const std::vector<AgentSession>& sessions, const RunConfig& cfg) {
     const std::size_t n_sessions =
         cfg.limit > 0 ? std::min<std::size_t>(sessions.size(), static_cast<std::size_t>(cfg.limit)) : sessions.size();
 
-    AgentResult res;
+    AgentStats res;
     res.session_count = static_cast<int>(n_sessions);
     std::vector<double> first_ttfts_ms;
     std::vector<double> followup_ttfts_ms;
@@ -583,9 +583,9 @@ AgentResult run_agent(Engine& engine, const text::ChatFormat& fmt,
     return res;
 }
 
-LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem& item,
-                    const RunConfig& cfg) {
-    LongResult res;
+LongStats run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem& item,
+                   const RunConfig& cfg) {
+    LongStats res;
     const std::vector<WindowSpec> windows = cfg.windows.empty() ? parse_lengths({}) : cfg.windows;
     const int max_ctx = engine.max_ctx_tokens();
     const double tok_per_char = calibrate_tok_per_char(fmt, item, cfg.effort);
@@ -727,8 +727,8 @@ void print_report(const SuiteReport& report) {
                 static_cast<int>(k_suite_version.size()), k_suite_version.data(),
                 report.model_id.c_str(), report.gpu_name.c_str(), report.max_ctx_tokens);
 
-    if (report.short_result) {
-        const ShortResult& sr = *report.short_result;
+    if (report.short_stats) {
+        const ShortStats& sr = *report.short_stats;
         std::printf("\n| set | prompts | decode tok/s | tok/verify | TTFT ms (med / p90) |\n"
                     "|---|---:|---:|---:|---:|\n");
         for (const ShortCategoryStats& c : sr.categories) {
@@ -742,8 +742,8 @@ void print_report(const SuiteReport& report) {
                     sr.decode_tok_s, sr_tpv.c_str(), sr.ttft_median_ms, sr.ttft_p90_ms);
     }
 
-    if (report.agent_result) {
-        const AgentResult& ar = *report.agent_result;
+    if (report.agent_stats) {
+        const AgentStats& ar = *report.agent_stats;
         std::printf("\n| agent (%d sessions, %d turns) | decode tok/s | tok/verify | follow-up TTFT ms (med) | prefix reuse |\n"
                     "|---|---:|---:|---:|---:|\n",
                     ar.session_count, ar.turn_count);
@@ -753,8 +753,8 @@ void print_report(const SuiteReport& report) {
                     ar.followup_reused_ratio * 100.0);
     }
 
-    if (report.long_result) {
-        const LongResult& lr = *report.long_result;
+    if (report.long_stats) {
+        const LongStats& lr = *report.long_stats;
         std::printf("\n| window | prompt_tok | runs | prefill tok/s | TTFT ms | decode@depth tok/s | peak VRAM MiB | answer |\n"
                     "|---|---:|---:|---:|---:|---:|---:|---|\n");
         for (const LongWindowStats& w : lr.windows) {
@@ -780,8 +780,8 @@ nlohmann::ordered_json report_json(const SuiteReport& report) {
     out["max_ctx_tokens"] = report.max_ctx_tokens;
     if (!report.bench_dir.empty()) out["bench_dir"] = report.bench_dir.string();
 
-    if (report.short_result) {
-        const ShortResult& sr = *report.short_result;
+    if (report.short_stats) {
+        const ShortStats& sr = *report.short_stats;
         nlohmann::ordered_json cats = nlohmann::ordered_json::object();
         for (const ShortCategoryStats& c : sr.categories) {
             nlohmann::ordered_json entry;
@@ -802,8 +802,8 @@ nlohmann::ordered_json report_json(const SuiteReport& report) {
         out["short"] = std::move(sjson);
     }
 
-    if (report.agent_result) {
-        const AgentResult& ar = *report.agent_result;
+    if (report.agent_stats) {
+        const AgentStats& ar = *report.agent_stats;
         nlohmann::ordered_json ajson;
         ajson["session_count"] = ar.session_count;
         ajson["turn_count"] = ar.turn_count;
@@ -816,9 +816,9 @@ nlohmann::ordered_json report_json(const SuiteReport& report) {
         out["agent"] = std::move(ajson);
     }
 
-    if (report.long_result) {
+    if (report.long_stats) {
         nlohmann::ordered_json ljson = nlohmann::ordered_json::object();
-        for (const LongWindowStats& w : report.long_result->windows) {
+        for (const LongWindowStats& w : report.long_stats->windows) {
             if (!w.fitted) {
                 ljson[w.label] = w.status;
                 continue;

@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "mem/admission.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <array>
@@ -68,11 +68,11 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t cur_owned_bytes,
                                                   std::size_t headroom_bytes) noexcept {
     ElasticFillCeilings out{};
-    const std::size_t desired_floor = vram::sat_add(vram_floor_bytes, headroom_bytes);
+    const std::size_t desired_floor = mem::sat_add(vram_floor_bytes, headroom_bytes);
     out.floor_bytes =
         cur_free_bytes > vram_floor_bytes ? std::min(cur_free_bytes, desired_floor) : vram_floor_bytes;
     if (budget_cap_bytes > 0) {
-        const std::size_t desired_cap = vram::sat_sub(budget_cap_bytes, headroom_bytes);
+        const std::size_t desired_cap = mem::sat_sub(budget_cap_bytes, headroom_bytes);
         out.cap_bytes = cur_owned_bytes < budget_cap_bytes
                             ? std::max(cur_owned_bytes, desired_cap)
                             : budget_cap_bytes;
@@ -84,18 +84,18 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     StartupElasticFillPlan out{};
     out.second_graph_est_bytes =
         (in.use_cuda_graphs && in.can_become_direct)
-            ? gpu::estimate_second_graph_set_bytes(
+            ? mem::estimate_second_graph_set_bytes(
                   in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
                   in.graph_pool_bytes, in.extra_resident_verify_pairs)
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
     if (in.use_cuda_graphs && in.can_become_direct) {
-        const std::size_t dual_planned_graph_bytes = gpu::prepare_graph_bytes(
+        const std::size_t dual_planned_graph_bytes = mem::prepare_graph_bytes(
             in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count, true);
-        const std::size_t dual_fill_headroom = gpu::compute_elastic_fill_headroom_bytes(
+        const std::size_t dual_fill_headroom = mem::elastic_fill_headroom_bytes(
             dual_planned_graph_bytes, in.spent_graph_bytes, true, true, out.second_graph_est_bytes);
         const std::size_t dual_cap_headroom =
-            vram::sat_add(dual_fill_headroom, vram::k_min_safety_bytes / 2u);
+            mem::sat_add(dual_fill_headroom, mem::k_min_safety_bytes / 2u);
         const ElasticFillCeilings dual_ceilings = compute_elastic_fill_ceilings(
             in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
             dual_fill_headroom);
@@ -106,10 +106,10 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
                                                            in.cur_owned_bytes, dual_cap_headroom)
                                  .cap_bytes;
         }
-        std::size_t direct_fill_avail = vram::sat_sub(in.cur_free_bytes, dual_ceilings.floor_bytes);
+        std::size_t direct_fill_avail = mem::sat_sub(in.cur_free_bytes, dual_ceilings.floor_bytes);
         if (dual_cap_bytes.has_value()) {
             direct_fill_avail =
-                std::min(direct_fill_avail, vram::sat_sub(*dual_cap_bytes, in.cur_owned_bytes));
+                std::min(direct_fill_avail, mem::sat_sub(*dual_cap_bytes, in.cur_owned_bytes));
         }
         out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
     } else {
@@ -117,17 +117,17 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     }
     out.expects_dual_dispatch =
         in.use_cuda_graphs && in.can_become_direct && out.allow_direct;
-    out.planned_graph_bytes = gpu::prepare_graph_bytes(
+    out.planned_graph_bytes = mem::prepare_graph_bytes(
         in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.expected_warm_graph_count,
         out.expects_dual_dispatch);
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
-    out.fill_headroom_bytes = gpu::compute_elastic_fill_headroom_bytes(
+    out.fill_headroom_bytes = mem::elastic_fill_headroom_bytes(
         out.planned_graph_bytes, in.spent_graph_bytes, in.use_cuda_graphs, true,
         second_graph_reserve);
     out.cap_headroom_bytes =
         out.expects_dual_dispatch
-            ? vram::sat_add(out.fill_headroom_bytes, vram::k_min_safety_bytes / 2u)
+            ? mem::sat_add(out.fill_headroom_bytes, mem::k_min_safety_bytes / 2u)
             : out.fill_headroom_bytes;
     out.should_fill = !in.budget_cap_bytes.has_value() || in.cur_owned_bytes < *in.budget_cap_bytes;
     out.fill_ceilings = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes, budget_cap,
@@ -143,7 +143,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     return out;
 }
 
-void finalize_startup_fill_max_slots(std::span<gpu::CacheLayer> layers,
+void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
                                      std::span<const int> committed_counts) {
     if (layers.size() != committed_counts.size()) {
         throw std::invalid_argument("VMM: startup fill layer count mismatch");
@@ -178,20 +178,20 @@ std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
     for (const auto& plane : planes) {
         const std::size_t target = moe_plane_target_bytes(plane, plane.max_slots);
         if (target > plane.mapped_bytes) {
-            total = vram::sat_add(total, target - plane.mapped_bytes);
+            total = mem::sat_add(total, target - plane.mapped_bytes);
         }
     }
     return total;
 }
 
-std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
-                                  std::span<const gpu::CacheLayer> layers,
+std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
+                                  std::span<const mem::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes) {
-    const gpu::CacheSchedule schedule(layers);
-    const gpu::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int n) {
+    const mem::CacheSchedule schedule(layers);
+    const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
+    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int n) {
         const auto counts = schedule.prefix(static_cast<std::size_t>(n));
-        gpu::PhaseCost cost{gpu::Phase::fill, 1, {gpu::ResourceKind::device, device}};
+        mem::PhaseCost cost{mem::Phase::fill, 1, {mem::ResourceKind::device, device}};
         for (const auto& plane : planes) {
             const auto idx = plane.layer_index;
             if (idx >= layers.size() || plane.max_slots != layers[idx].max_slots ||
@@ -203,18 +203,18 @@ std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                 cost.acquire_bytes = checked::add(cost.acquire_bytes, target - plane.mapped_bytes);
             }
         }
-        const auto fit = gpu::plan_memory(snapshot, std::span(&cost, 1));
-        if (fit.status == gpu::FitStatus::exhausted) return false;
+        const auto fit = mem::simulate(snapshot, std::span(&cost, 1));
+        if (fit.status == mem::FitStatus::exhausted) return false;
         if (!fit) throw std::runtime_error("invalid expert cache constraints");
         return true;
     });
     if (!best) {
-        throw admission::Exhausted({gpu::ResourceKind::device, device}, "expert cache floor");
+        throw mem::Exhausted({mem::ResourceKind::device, device}, "expert cache floor");
     }
     return schedule.prefix(static_cast<std::size_t>(*best));
 }
 
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
+MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
                                      std::span<const int> live,
                                      std::span<const MoePlaneSpec> planes,
                                      std::size_t need_bytes) {
@@ -232,7 +232,7 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
     }
     if (live_prefix == 0) return out;
 
-    const gpu::CacheSchedule schedule(layers);
+    const mem::CacheSchedule schedule(layers);
     const auto freed_for_counts = [&](std::span<const int> counts) {
         std::size_t freed = 0;
         for (const auto& plane : planes) {
@@ -245,8 +245,8 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
         return freed;
     };
 
-    const gpu::Interval range{0, checked::narrow<int>(live_prefix), true};
-    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+    const mem::Interval range{0, checked::narrow<int>(live_prefix), true};
+    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
         const auto counts = schedule.prefix(static_cast<std::size_t>(prefix));
         return freed_for_counts(counts) >= need_bytes;
     });
@@ -256,7 +256,7 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
     return out;
 }
 
-std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers,
+std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
                                          std::span<const int> live,
                                          std::span<const int> desired,
                                          std::span<const MoePlaneSpec> planes,
@@ -265,7 +265,7 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
     if (layers.size() != live.size() || layers.size() != desired.size()) {
         throw std::logic_error("incomplete restore cache counts");
     }
-    std::vector<gpu::CacheLayer> capped(layers.begin(), layers.end());
+    std::vector<mem::CacheLayer> capped(layers.begin(), layers.end());
     std::vector<int> out(live.begin(), live.end());
     if (layers.empty()) return out;
     for (std::size_t i = 0; i < capped.size(); ++i) {
@@ -279,8 +279,8 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
         for (std::size_t i = 0; i < capped.size(); ++i) out[i] = capped[i].max_slots;
         return out;
     }
-    const gpu::CacheSchedule schedule(capped);
-    const std::size_t max_bytes = vram::sat_sub(initial_vmm_bytes, target_lent_bytes);
+    const mem::CacheSchedule schedule(capped);
+    const std::size_t max_bytes = mem::sat_sub(initial_vmm_bytes, target_lent_bytes);
     const auto mapped_for = [&](std::span<const int> counts) {
         std::size_t total = 0;
         for (const auto& plane : planes) {
@@ -289,8 +289,8 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
         }
         return total;
     };
-    const gpu::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+    const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
+    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
         return mapped_for(schedule.prefix(static_cast<std::size_t>(prefix))) <= max_bytes;
     });
     const auto target = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
@@ -371,12 +371,12 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         }
     }
 
-    const gpu::CacheSchedule schedule(in.layers);
-    const gpu::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
+    const mem::CacheSchedule schedule(in.layers);
+    const mem::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
                               checked::narrow<int>(schedule.extra_slots()), monotone};
     std::vector<cuda::VmmExtent> pool;
     const auto price = [&](int prefix, bool allow_zero_cold_below_floor,
-                           const gpu::Snapshot& active_budget, bool enforce_projected_balance) {
+                           const mem::Snapshot& active_budget, bool enforce_projected_balance) {
         out.counts = schedule.prefix(static_cast<std::size_t>(prefix));
         out.targets.clear();
         pool.assign(in.reservoir.begin(), in.reservoir.end());
@@ -419,34 +419,34 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         std::size_t return_bytes = 0;
         if (unborrowed_donated > 0) {
             const auto lim = std::ranges::find(
-                active_budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
-                &gpu::Limit::resource);
+                active_budget.limits, mem::Resource{mem::ResourceKind::device, in.device},
+                &mem::Limit::resource);
             if (lim != active_budget.limits.end() && lim->is_resolved) {
                 return_bytes = std::min(unborrowed_donated, lim->account.owned_bytes);
             }
         }
-        const gpu::Phase phase = in.shrink ? gpu::Phase::restore : gpu::Phase::grow;
-        const gpu::Resource dev_res{gpu::ResourceKind::device, in.device};
+        const mem::Phase phase = in.shrink ? mem::Phase::restore : mem::Phase::grow;
+        const mem::Resource dev_res{mem::ResourceKind::device, in.device};
         if (out.cold_bytes > 0 && return_bytes > 0) {
-            const std::array<gpu::PhaseCost, 2> phases{{
+            const std::array<mem::PhaseCost, 2> phases{{
                 {phase, 1, dev_res, out.cold_bytes, 0},
                 {phase, 2, dev_res, 0, return_bytes},
             }};
-            out.fit = gpu::plan_memory(active_budget, phases);
+            out.fit = mem::simulate(active_budget, phases);
         } else {
-            const gpu::PhaseCost cost{phase, 1, dev_res, out.cold_bytes, return_bytes};
-            out.fit = gpu::plan_memory(active_budget, std::span(&cost, 1));
+            const mem::PhaseCost cost{phase, 1, dev_res, out.cold_bytes, return_bytes};
+            out.fit = mem::simulate(active_budget, std::span(&cost, 1));
         }
-        if (out.fit.status == gpu::FitStatus::overflow) {
+        if (out.fit.status == mem::FitStatus::overflow) {
             throw std::overflow_error("VMM budget overflow");
         }
         if (out.fit && enforce_projected_balance) {
             const auto proj = std::ranges::find(
-                out.fit.projection.limits, dev_res, &gpu::Limit::resource);
+                out.fit.projection.limits, dev_res, &mem::Limit::resource);
             if (proj != out.fit.projection.limits.end() && proj->is_resolved) {
                 const auto gap = proj->account.check(0, 0);
                 if (gap.physical_shortfall_bytes || gap.ownership_shortfall_bytes) {
-                    out.fit.status = gpu::FitStatus::exhausted;
+                    out.fit.status = mem::FitStatus::exhausted;
                     out.fit.is_ownership =
                         gap.ownership_shortfall_bytes > gap.physical_shortfall_bytes;
                     out.fit.shortfall_bytes =
@@ -454,9 +454,9 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                 }
             }
         }
-        if (out.fit.status == gpu::FitStatus::exhausted) {
+        if (out.fit.status == mem::FitStatus::exhausted) {
             if (allow_zero_cold_below_floor && out.cold_bytes == 0) {
-                out.fit.status = gpu::FitStatus::fits;
+                out.fit.status = mem::FitStatus::fits;
                 out.fit.shortfall_bytes = 0;
                 return true;
             }
@@ -467,23 +467,23 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
     };
 
     std::optional<int> best;
-    const gpu::Snapshot* chosen_budget = &in.budget;
+    const mem::Snapshot* chosen_budget = &in.budget;
     bool chosen_enforce_balance = false;
     bool used_zero_cold = false;
-    gpu::Snapshot headroom_budget;
+    mem::Snapshot headroom_budget;
     if (in.elastic_headroom_bytes > 0 && !in.layers.empty()) {
         headroom_budget = in.budget;
         const auto lim = std::ranges::find(
-            headroom_budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
-            &gpu::Limit::resource);
+            headroom_budget.limits, mem::Resource{mem::ResourceKind::device, in.device},
+            &mem::Limit::resource);
         if (lim != headroom_budget.limits.end() && lim->is_resolved) {
             lim->account.floor_bytes =
-                vram::sat_add(lim->account.floor_bytes, in.elastic_headroom_bytes);
+                mem::sat_add(lim->account.floor_bytes, in.elastic_headroom_bytes);
             if (lim->account.cap_bytes) {
                 *lim->account.cap_bytes =
-                    vram::sat_sub(*lim->account.cap_bytes, in.elastic_headroom_bytes);
+                    mem::sat_sub(*lim->account.cap_bytes, in.elastic_headroom_bytes);
             }
-            best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+            best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
                 return price(prefix, false, headroom_budget, true);
             });
             if (best) {
@@ -493,12 +493,12 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         }
     }
     if (!best) {
-        best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+        best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
             return price(prefix, false, in.budget, false);
         });
     }
     if (!best) {
-        best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+        best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
             return price(prefix, true, in.budget, false);
         });
         used_zero_cold = best.has_value();
@@ -563,10 +563,10 @@ ElasticCmd finish_elastic(const ElasticRequest& req, ElasticState& state,
 }
 
 ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& state) {
-    const gpu::CacheSchedule schedule(req.layers);
+    const mem::CacheSchedule schedule(req.layers);
     while (state.bisect_hi > state.bisect_lo) {
         const int mid = state.bisect_lo + (state.bisect_hi - state.bisect_lo + 1) / 2;
-        std::vector<gpu::CacheLayer> capped_layers(req.layers.begin(), req.layers.end());
+        std::vector<mem::CacheLayer> capped_layers(req.layers.begin(), req.layers.end());
         const auto cand_counts = schedule.prefix(static_cast<std::size_t>(mid));
         for (std::size_t i = 0; i < capped_layers.size(); ++i) {
             capped_layers[i].max_slots = cand_counts[i];
@@ -602,7 +602,7 @@ ElasticCmd start_bisect_moe_restore(const ElasticRequest& req, ElasticState& sta
     if (state.moe_planes.empty() || req.layers.empty()) {
         return finish_elastic(req, state, true);
     }
-    const gpu::CacheSchedule schedule(req.layers);
+    const mem::CacheSchedule schedule(req.layers);
     std::size_t live_prefix = 0;
     for (std::size_t i = 0; i < req.layers.size(); ++i) {
         live_prefix = checked::add(live_prefix, req.live[i] - req.layers[i].floor_slots);
@@ -807,7 +807,7 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
                 return finish_elastic(req, state, req.shrink || req.release_to_driver);
             }
             state.outcome.shortfall_bytes = state.failed_shortfall_bytes;
-            state.outcome.plan.fit = {.status = gpu::FitStatus::exhausted,
+            state.outcome.plan.fit = {.status = mem::FitStatus::exhausted,
                                       .resource = state.failed_resource,
                                       .shortfall_bytes = state.failed_shortfall_bytes.value_or(1)};
             if (req.shrink) {
@@ -834,7 +834,7 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
             if (state.vmm_commit_failed) {
                 state.outcome.shortfall_bytes = state.failed_shortfall_bytes;
                 state.outcome.plan.fit = {
-                    .status = gpu::FitStatus::exhausted,
+                    .status = mem::FitStatus::exhausted,
                     .resource = state.failed_resource,
                     .shortfall_bytes = state.failed_shortfall_bytes.value_or(1)};
                 state.phase = ElasticPhase::finished;
@@ -869,10 +869,10 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
 
 SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
-                                      const gpu::MemoryPlan& plan) noexcept {
+                                      const mem::MemoryPlan& plan) noexcept {
     int elastic = 0;
     int planned_spilled = 0;
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
         if (lp.is_elastic) {
             ++elastic;
         } else if (lp.peer_vram_slots == 0 && (lp.ram_slots > 0 || lp.nvme_slots > 0)) {

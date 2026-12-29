@@ -40,12 +40,12 @@
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
-#include "seppia/memory_cost.h"
+#include "seppia/mem.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
@@ -57,10 +57,10 @@
 namespace {
 
 void test_grid_spec_under_minmax_macros() {
-    seppia::image::GridSpec smart{};
+    seppia::vision::GridSpec smart{};
     smart.tile_px = 28;
     smart.max_tokens = 16;
-    smart.resize_policy = seppia::image::ResizePolicy::smart_resize_deferred;
+    smart.resize_policy = seppia::vision::ResizePolicy::smart_resize_deferred;
 
     const auto wide = smart.dims(280, 1120);
     SEPPIA_TEST_CHECK(wide.rows > 0 && wide.cols > 0);
@@ -70,7 +70,7 @@ void test_grid_spec_under_minmax_macros() {
     SEPPIA_TEST_CHECK(tall.rows > 0 && tall.cols > 0);
     SEPPIA_TEST_CHECK(static_cast<int64_t>(tall.rows) * tall.cols <= smart.max_tokens);
 
-    seppia::image::GridSpec bounded{};
+    seppia::vision::GridSpec bounded{};
     bounded.tile_px = 40;
     bounded.max_side_px = 160;
     const auto clamped = bounded.dims(400, 200);
@@ -87,34 +87,29 @@ void test_vram_and_host_mem_helpers() {
     SEPPIA_TEST_CHECK(seppia::default_host_pin_limit_bytes(mem.total_bytes, false) > 0);
     SEPPIA_TEST_CHECK(seppia::default_host_pin_limit_bytes(mem.total_bytes, true) > 0);
 
-    const std::size_t avail = seppia::vram::usable_above_floor(
+    const std::size_t avail = seppia::mem::usable_above_floor(
         std::size_t{12} << 30, std::size_t{10} << 30, true, std::size_t{1} << 30);
     SEPPIA_TEST_CHECK(avail == (std::size_t{9} << 30));
 
-    const std::size_t uma = seppia::vram::usable_above_floor_uma(
-        std::size_t{12} << 30, std::size_t{10} << 30, true, std::size_t{8} << 30, true,
-        std::size_t{1} << 30);
-    SEPPIA_TEST_CHECK(uma == (std::size_t{7} << 30));
-
-    const std::size_t budget = seppia::vram::probe_host_budget(
+    const std::size_t budget = seppia::mem::probe_host_budget(
         mem, std::size_t{1} << 30, std::size_t{12} << 30, std::size_t{1} << 30, false, true, true,
         false, std::size_t{8} << 30);
     SEPPIA_TEST_CHECK(budget > 0 && budget <= (std::size_t{8} << 30));
 
-    const std::size_t kv_pin = seppia::vram::avail_pin_for_host_kv(std::size_t{4} << 30);
-    SEPPIA_TEST_CHECK(kv_pin == (std::size_t{4} << 30) - seppia::vram::k_host_kv_runtime_pin_reserve_bytes);
+    const std::size_t kv_pin = seppia::mem::avail_pin_for_host_kv(std::size_t{4} << 30);
+    SEPPIA_TEST_CHECK(kv_pin == (std::size_t{4} << 30) - seppia::mem::k_host_kv_runtime_pin_reserve_bytes);
 
-    const std::size_t auto_kv = seppia::vram::auto_host_kv_budget_bytes(
+    const std::size_t auto_kv = seppia::mem::auto_host_kv_budget_bytes(
         mem.total_bytes, std::size_t{1} << 30, std::size_t{8} << 30, std::size_t{512} << 20,
         std::size_t{64} << 20);
     SEPPIA_TEST_CHECK(auto_kv == (std::size_t{8} << 30));
 
-    const auto table = seppia::vram::resolve_host_table_cache_bytes(
+    const auto table = seppia::mem::plan_host_table_cache_bytes(
         std::size_t{2} << 30, std::nullopt, mem);
     SEPPIA_TEST_CHECK(table.bytes == (std::size_t{2} << 30) && !table.clamped);
 
     const std::size_t bounce =
-        seppia::vram::choose_vram_park_bounce_bytes(std::size_t{256} << 20, std::size_t{4} << 30);
+        seppia::mem::pick_vram_park_bounce_bytes(std::size_t{256} << 20, std::size_t{4} << 30);
     SEPPIA_TEST_CHECK(bounce == (std::size_t{64} << 20));
 }
 

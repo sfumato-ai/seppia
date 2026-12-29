@@ -1,7 +1,7 @@
 #include "weights/host_table_uva.h"
 
 #include "cuda/check.h"
-#include "cuda/device.h"
+#include "cuda/check.h"
 #include "cuda/stream.h"
 
 #include <algorithm>
@@ -79,7 +79,7 @@ std::optional<HostTableUvaSlices> HostTableUvaSlices::try_create(
 
 void cuda_host_table_stage(const HostTablePrefetchJob& job, bool after_gather) {
     if (job.device_id < 0) return;
-    cuda::DeviceGuard guard(job.device_id);
+    cuda::DeviceScope guard(job.device_id);
     if (!after_gather) {
         if (job.wait_host_done != nullptr && !job.wait_host_done->is_ready()) {
             cuda::sync_stage(*job.wait_host_done);

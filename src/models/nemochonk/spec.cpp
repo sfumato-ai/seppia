@@ -421,9 +421,9 @@ SpecStats Model::run_spec_decode(
                               0.0f, seppia::kernels::head::pruned::k_max_top_k,
                               [this] { invalidate_step_graphs(); });
 
-    std::span<const int32_t> slot0_pages{};
+    const std::vector<int32_t>* slot0_pages = nullptr;
     if (state_->batch_pool_initialized && !slots_.host_slot_pages.empty()) {
-        slot0_pages = slots_.host_slot_pages[0];
+        slot0_pages = &slots_.host_slot_pages[0];
     }
     const uint16_t* taps_ptr =
         (num_taps_ > 0 && state_->dev_taps != nullptr)

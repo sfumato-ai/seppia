@@ -40,7 +40,7 @@ struct DocScore {
     ppl_eval::KahanSum nll;
 };
 
-struct EvalResult {
+struct PplStats {
     int window = 0;
     int stride = 0;
     int vocab_size = 0;
@@ -77,7 +77,7 @@ void validate_token_ids(std::span<const int32_t> ids, int vocab_size, std::strin
     }
 }
 
-DocScore score_spans(validate::LogitsSession& session, std::span<const int32_t> ids,
+DocScore score_spans(engine::LogitsSession& session, std::span<const int32_t> ids,
                      std::span<const ppl_eval::EvalSpan> spans) {
     DocScore out;
     auto record = [&](const std::vector<float>& logits, int32_t target) {
@@ -109,16 +109,16 @@ std::optional<text::Tokenizer> load_tokenizer_if_needed(
     return std::nullopt;
 }
 
-EvalResult evaluate_corpus(const Options& opt, const PplFlags& args,
+PplStats evaluate_corpus(const Options& opt, const PplFlags& args,
                            std::span<const ppl_eval::CorpusDoc> docs,
                            std::span<const std::string> filters) {
     const std::optional<text::Tokenizer> tok =
         load_tokenizer_if_needed(opt.model_path, docs, filters);
-    validate::LogitsSession session(opt);
+    engine::LogitsSession session(opt);
     const int max_ctx = session.max_ctx_tokens();
     if (max_ctx < 2) throw std::runtime_error("seppia ppl requires max_ctx >= 2");
 
-    EvalResult res;
+    PplStats res;
     res.window = args.window > 0 ? std::clamp(args.window, 2, max_ctx) : max_ctx;
     res.stride = args.stride > 0 ? std::clamp(args.stride, 1, res.window - 1)
                                  : std::max(1, res.window / 2);
@@ -198,7 +198,7 @@ nlohmann::ordered_json print_domain_summary(const std::map<std::string, DomainAg
     return reports;
 }
 
-void emit_ppl_report(const Options& opt, const PplFlags& args, EvalResult& res) {
+void emit_ppl_report(const Options& opt, const PplFlags& args, PplStats& res) {
     const double overall_mean = res.total_nll.sum / static_cast<double>(res.total_tokens);
     const double overall_ppl = std::exp(overall_mean);
     const double tok_per_s =
@@ -233,7 +233,7 @@ void emit_ppl_report(const Options& opt, const PplFlags& args, EvalResult& res) 
 
 }  // namespace
 
-int ppl(int argc, char** argv) {
+int cmd_ppl(int argc, char** argv) {
     PplFlags args;
     ArgParser ap("seppia ppl",
                  "Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession.");
@@ -259,7 +259,7 @@ int ppl(int argc, char** argv) {
         const std::vector<ppl_eval::CorpusDoc> docs =
             ppl_eval::load_corpus(os::path_from_utf8(args.corpus_path));
         const std::vector<std::string> filters = ppl_eval::split_csv(args.domains_filter);
-        EvalResult res = evaluate_corpus(opt, args, docs, filters);
+        PplStats res = evaluate_corpus(opt, args, docs, filters);
         if (res.total_tokens == 0) {
             std::fprintf(stderr, "seppia ppl: no scoreable tokens found in %s\n",
                          args.corpus_path.c_str());

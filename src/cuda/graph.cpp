@@ -1,18 +1,19 @@
 #include "cuda/graph.h"
 
-#include "cuda/probe.h"
-#include "cuda/check.h"
 #include "core/perf.h"
+#include "cuda/check.h"
+#include "cuda/probe.h"
 
 #include <cstddef>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
 namespace seppia::cuda {
 namespace {
 
-using admission::Resource;
-using admission::ResourceKind;
+using mem::Resource;
+using mem::ResourceKind;
 
 thread_local int t_capture_depth = 0;
 
@@ -39,16 +40,41 @@ void require_uncaptured(Stream stream) {
 }
 
 template <class Fn>
-void acquire(int device, Stream stream, const char* operation, Fn&& call) {
+void run_scoped_cuda_op(int device, Stream stream, const char* operation, Fn&& call) {
     const Resource target{ResourceKind::device, device};
-    memory_ledger().opaque([&] { sync_setup(stream); }, observe_memory, [&] {
+    auto scope = memory_ledger().lock_scope(target);
+    auto sample_fenced = [&] {
+        try {
+            sync_setup(stream);
+            scope.sample(observe_memory);
+        } catch (...) {
+            scope.poison();
+            throw;
+        }
+    };
+    sample_fenced();
+    scope.verify();
+    std::exception_ptr error;
+    try {
         const auto status = call();
         if (status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
-            throw admission::Exhausted(target, operation);
+            throw mem::Exhausted(target, operation);
         }
         check(status, operation, __FILE__, __LINE__);
-    }, target);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    sample_fenced();
+    if (error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const mem::Exhausted&) {
+            scope.verify();
+            throw;
+        }
+    }
+    scope.verify();
 }
 
 template <class Fn>
@@ -61,7 +87,7 @@ void record(Stream stream, cudaGraph_t target, Fn&& body) {
         body();
     } catch (...) {
         const auto status = cudaStreamEndCapture(stream, &captured);
-        if (status != cudaSuccess) (void)cudaGetLastError();
+        if (status != cudaSuccess) clear_nonfatal_error();
         if (captured != nullptr && captured != target) {
             (void)cudaGraphDestroy(captured);
         }
@@ -81,37 +107,45 @@ void trim_pools_on_device(int device) {
         if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool != nullptr) {
             const cudaError_t status = cudaMemPoolTrimTo(pool, 0);
             if (status == cudaErrorNotSupported) {
-                (void)cudaGetLastError();
+                clear_nonfatal_error();
             } else {
                 CUDA_CHECK(status);
             }
         } else {
-            (void)cudaGetLastError();
+            clear_nonfatal_error();
         }
     } else {
-        (void)cudaGetLastError();
+        clear_nonfatal_error();
     }
 }
 
 }  // namespace
 
-void trim_device_mem_pools(Stream stream) noexcept {
-    release_graphs_and_trim(stream, {});
-}
+void trim_device_mem_pools(Stream stream) noexcept { release_graphs_and_trim(stream, {}); }
 
-void release_graphs_and_trim(Stream stream, const std::function<void()>& destroy_handles) noexcept {
+void release_graphs_and_trim(Stream stream, const std::function<void()>& close_graphs) noexcept {
     try {
         require_uncaptured(stream);
         int device = -1;
         CUDA_CHECK(cudaGetDevice(&device));
         const Resource target{ResourceKind::device, device};
-        memory_ledger().release_opaque(
-            [&] { sync_setup(stream); }, observe_memory,
-            [&] {
-                if (destroy_handles) destroy_handles();
+        auto scope = memory_ledger().lock_scope(target);
+        try {
+            sync_setup(stream);
+            std::exception_ptr error;
+            try {
+                if (close_graphs) close_graphs();
                 trim_pools_on_device(device);
-            },
-            target);
+            } catch (...) {
+                error = std::current_exception();
+            }
+            sync_setup(stream);
+            scope.sample(observe_memory);
+            if (error) std::rethrow_exception(error);
+        } catch (...) {
+            scope.poison();
+            throw;
+        }
     } catch (...) {
         memory_ledger().fail_cleanup("cuda::trim_device_mem_pools");
     }
@@ -150,9 +184,8 @@ Graph Graph::create(Stream stream) {
     result.last_stream_id_ = stream_id_of(stream);
     result.ledger_ = memory_ledger().state();
     CUDA_CHECK(cudaGetDevice(&result.device_));
-    acquire(result.device_, stream, "cudaGraphCreate", [&] {
-        return cudaGraphCreate(&result.graph_, 0);
-    });
+    run_scoped_cuda_op(result.device_, stream, "cudaGraphCreate",
+                       [&] { return cudaGraphCreate(&result.graph_, 0); });
     return result;
 }
 
@@ -165,7 +198,7 @@ void Graph::capture(Stream stream, const std::function<void()>& body) {
 
 void Graph::instantiate(Stream upload_stream) {
     if (graph_ == nullptr) throw std::logic_error("cuda::Graph::instantiate: empty graph");
-    DeviceGuard guard(device_);
+    DeviceScope scope(device_);
     require_uncaptured(upload_stream);
     Graph next;
     next.device_ = device_;
@@ -173,23 +206,21 @@ void Graph::instantiate(Stream upload_stream) {
     next.last_stream_id_ = stream_id_of(upload_stream);
     next.ledger_ = ledger_ ? ledger_ : memory_ledger().state();
     try {
-        acquire(device_, upload_stream, "cudaGraphInstantiateWithFlags", [&] {
+        run_scoped_cuda_op(device_, upload_stream, "cudaGraphInstantiateWithFlags", [&] {
             return cudaGraphInstantiateWithFlags(&next.exec_, graph_,
-                                                  cudaGraphInstantiateFlagUseNodePriority);
+                                                 cudaGraphInstantiateFlagUseNodePriority);
         });
     } catch (const Error& error) {
         if (error.code() != cudaErrorNotSupported || next.exec_) throw;
-        (void)cudaGetLastError();
+        clear_nonfatal_error();
         perf::state().note("graph_node_priority_unsupported",
                            "CUDA graph node priorities unavailable, using default flags");
-        acquire(device_, upload_stream, "cudaGraphInstantiate", [&] {
-            return cudaGraphInstantiate(&next.exec_, graph_, 0);
-        });
+        run_scoped_cuda_op(device_, upload_stream, "cudaGraphInstantiate",
+                           [&] { return cudaGraphInstantiate(&next.exec_, graph_, 0); });
     }
     if (!next.exec_) throw std::logic_error("CUDA returned an empty graph executable");
-    acquire(device_, upload_stream, "cudaGraphUpload", [&] {
-        return cudaGraphUpload(next.exec_, upload_stream);
-    });
+    run_scoped_cuda_op(device_, upload_stream, "cudaGraphUpload",
+                       [&] { return cudaGraphUpload(next.exec_, upload_stream); });
     next.arm_done_event(upload_stream);
     release();
     *this = std::move(next);
@@ -208,7 +239,7 @@ void Graph::arm_done_event(Stream stream) const {
 
 void Graph::launch(Stream stream) const {
     if (!exec_) throw std::logic_error("cuda::Graph::launch: empty executable");
-    DeviceGuard guard(device_);
+    DeviceScope scope(device_);
     require_uncaptured(stream);
     if (!done_event_) done_event_ = Event::create(cudaEventDisableTiming);
     const unsigned long long sid = stream_id_of(stream);
@@ -218,23 +249,15 @@ void Graph::launch(Stream stream) const {
     if (has_replayed_) {
         CUDA_CHECK(cudaGraphLaunch(exec_, stream));
     } else {
-        const Resource target{ResourceKind::device, device_};
         bool launched = false;
         try {
-            memory_ledger().opaque(
-                [&] { sync_setup(stream); }, observe_memory,
-                [&] {
-                    const cudaError_t status = cudaGraphLaunch(exec_, stream);
-                    if (status == cudaErrorMemoryAllocation) {
-                        (void)cudaGetLastError();
-                        throw admission::Exhausted(target, "cudaGraphLaunch");
-                    }
-                    check(status, "cudaGraphLaunch", __FILE__, __LINE__);
-                    launched = true;
-                },
-                target);
+            run_scoped_cuda_op(device_, stream, "cudaGraphLaunch", [&] {
+                const cudaError_t status = cudaGraphLaunch(exec_, stream);
+                if (status == cudaSuccess) launched = true;
+                return status;
+            });
             has_replayed_ = true;
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             if (launched) has_replayed_ = true;
             throw;
         }
@@ -243,26 +266,26 @@ void Graph::launch(Stream stream) const {
     last_stream_id_ = sid;
 }
 
-void Graph::destroy_handles() {
+void Graph::close() {
     if (!exec_ && !graph_) return;
-    DeviceGuard guard(device_);
+    DeviceScope scope(device_);
     cudaError_t first_err = cudaSuccess;
     if (exec_) {
         const cudaError_t st = cudaGraphExecDestroy(std::exchange(exec_, nullptr));
         if (st != cudaSuccess) {
-            (void)cudaGetLastError();
+            clear_nonfatal_error();
             first_err = st;
         }
     }
     if (graph_) {
         const cudaError_t st = cudaGraphDestroy(std::exchange(graph_, nullptr));
         if (st != cudaSuccess) {
-            (void)cudaGetLastError();
+            clear_nonfatal_error();
             if (first_err == cudaSuccess) first_err = st;
         }
     }
     has_replayed_ = false;
-    check(first_err, "cuda::Graph::destroy_handles", __FILE__, __LINE__);
+    check(first_err, "cuda::Graph::close", __FILE__, __LINE__);
 }
 
 void Graph::release() {
@@ -270,41 +293,54 @@ void Graph::release() {
     if (t_capture_depth > 0) {
         throw std::logic_error("cannot release a graph during stream capture");
     }
-    DeviceGuard guard(device_);
+    DeviceScope scope(device_);
     const Resource target{ResourceKind::device, device_};
-    auto destroy_handles = [&] {
+    auto destroy_raw = [&] {
         std::exception_ptr err;
         if (exec_) {
             const cudaError_t st = cudaGraphExecDestroy(std::exchange(exec_, nullptr));
             if (st != cudaSuccess) {
-                (void)cudaGetLastError();
+                clear_nonfatal_error();
                 if (!err) err = std::make_exception_ptr(Error(st, "cudaGraphExecDestroy failed"));
             }
         }
         if (graph_) {
             const cudaError_t st = cudaGraphDestroy(std::exchange(graph_, nullptr));
             if (st != cudaSuccess) {
-                (void)cudaGetLastError();
+                clear_nonfatal_error();
                 if (!err) err = std::make_exception_ptr(Error(st, "cudaGraphDestroy failed"));
             }
         }
         if (err) std::rethrow_exception(err);
     };
     try {
-        admission::Ledger::release_opaque(
-            ledger_,
-            [&] {
-                if (event_armed_ && done_event_) {
-                    sync_setup(done_event_);
-                    event_armed_ = false;
-                }
-            },
-            observe_memory, destroy_handles, target);
+        auto lock = mem::Ledger::lock_scope(ledger_, target);
+        auto fence = [&] {
+            if (event_armed_ && done_event_) {
+                sync_setup(done_event_);
+                event_armed_ = false;
+            }
+        };
+        try {
+            fence();
+            std::exception_ptr err;
+            try {
+                destroy_raw();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            fence();
+            lock.sample(observe_memory);
+            if (err) std::rethrow_exception(err);
+        } catch (...) {
+            lock.poison();
+            throw;
+        }
     } catch (...) {
         event_armed_ = false;
         if (exec_ || graph_) {
             try {
-                destroy_handles();
+                destroy_raw();
             } catch (...) {
             }
         }
@@ -320,7 +356,7 @@ void Graph::reset() noexcept {
     try {
         release();
     } catch (...) {
-        admission::Ledger::fail_cleanup(ledger_, "CUDA graph release");
+        mem::Ledger::fail_cleanup(ledger_, "CUDA graph release");
     }
 }
 
@@ -333,7 +369,7 @@ Graph Graph::capture_switch(Stream capture_stream, Stream upload_stream, int bra
     }
     Graph result = create(capture_stream);
     ConditionalHandle handle{};
-    acquire(result.device_, capture_stream, "cudaGraphConditionalHandleCreate", [&] {
+    run_scoped_cuda_op(result.device_, capture_stream, "cudaGraphConditionalHandleCreate", [&] {
         return cudaGraphConditionalHandleCreate(&handle, result.graph_, 0, 0);
     });
 

@@ -627,7 +627,7 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
     {
         ScopedEnv e_prof("SEPPIA_PROFILE", "4090");
         ScopedEnv e_kv("SEPPIA_KV", "bf16");
-        const Options opt = options_from_env();
+        const Options opt = engine::options_from_env();
         SEPPIA_TEST_EQ(opt.preset, gpu::Preset::rtx_4090);
         SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::bf16);
         ledger.record_positive("M3", "env:SEPPIA_KV", "env_gt_profile_precedence", "roundtrip", 2);
@@ -676,7 +676,7 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
 
     {
         ScopedEnv bad_ci("SEPPIA_CACHE_ISOLATION", "bogus");
-        SEPPIA_TEST_THROWS((void)options_from_env(), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)engine::options_from_env(), std::invalid_argument);
         ledger.record_negative("M7", "cache_isolation", "invalid_env_reject", "exception", 1);
     }
 

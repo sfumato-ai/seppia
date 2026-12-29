@@ -440,10 +440,8 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
             : ((wants_final_h_ && dev_final_h_ != nullptr)
                    ? reinterpret_cast<const uint16_t*>(dev_final_h_)
                    : nullptr);
-    const std::span<const int32_t> slot0_pages =
-        !slots_.host_slot_pages.empty()
-            ? std::span<const int32_t>(slots_.host_slot_pages[0])
-            : std::span<const int32_t>{};
+    const std::vector<int32_t>* slot0_pages =
+        !slots_.host_slot_pages.empty() ? &slots_.host_slot_pages[0] : nullptr;
 
     const spec::VerifyConfig cfg{
         .model = this,

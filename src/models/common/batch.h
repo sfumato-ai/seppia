@@ -35,12 +35,12 @@ inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_checkpoint_slots = k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
-using gpu::floor_verify_bucket_rows;
-using gpu::k_slot_buckets;
-using gpu::k_verify_bucket_rows;
-using gpu::pick_slot_bucket;
-using gpu::pick_verify_bucket_rows;
-using gpu::slot_bucket_index;
+using mem::floor_verify_bucket_rows;
+using mem::k_slot_buckets;
+using mem::k_verify_bucket_rows;
+using mem::pick_slot_bucket;
+using mem::pick_verify_bucket_rows;
+using mem::slot_bucket_index;
 
 enum class BranchMode : uint8_t {
     any_page = 0,
@@ -122,7 +122,7 @@ constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
     return nullptr;
 }
 
-using gpu::PoolConfig;
+using mem::PoolConfig;
 
 constexpr int resolve_sampler_max_rows(int max_slots, int fitted_spec_verify_rows,
                                        int solo_spec_rows, bool has_drafter) noexcept {
@@ -144,14 +144,15 @@ constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int
                                                       int cap_ctx_tokens = 0) {
     if (page_tokens <= 0 || !math::is_pow2(page_tokens) || cfg.reserved_kv_pages <= 0 ||
         cfg.initial_kv_pages < 0 || cfg.initial_kv_pages > cfg.reserved_kv_pages ||
-        cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
+        cfg.checkpoint_tail_pages < 0 || cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
         throw std::invalid_argument("invalid KV page geometry");
     }
     const int physical = checked::narrow<int>(checked::mul(cfg.reserved_kv_pages, page_tokens));
     const int limit = cap_ctx_tokens ? std::min(cap_ctx_tokens, physical) : physical;
     const int ctx = cfg.ctx_tokens ? cfg.ctx_tokens : limit;
-    const int pages = math::ceil_div(ctx, page_tokens);
-    if (ctx > limit || (cfg.ctx_tokens && pages != cfg.reserved_kv_pages)) {
+    const int pages = checked::narrow<int>(
+        checked::add(math::ceil_div(ctx, page_tokens), cfg.checkpoint_tail_pages));
+    if (ctx > limit || (cfg.ctx_tokens && cfg.reserved_kv_pages != pages)) {
         throw std::invalid_argument("logical context disagrees with KV reservation");
     }
     const int initial = cfg.initial_kv_pages ? std::min(pages, cfg.initial_kv_pages) : pages;

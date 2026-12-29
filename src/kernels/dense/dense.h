@@ -113,7 +113,6 @@ struct DenseEpilogue {
     float act_clamp = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
-static_assert(!std::is_polymorphic_v<DenseEpilogue>);
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
@@ -255,7 +254,6 @@ struct SiluQ8Spec {
     int q8_out_slot = 1;
 };
 static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
-static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
 
 constexpr std::size_t q8_workspace_bytes() noexcept {
     constexpr std::size_t k_inputs = 3;
@@ -328,7 +326,6 @@ struct Fp8A16Workspace {
     std::size_t scratch_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<Fp8A16Workspace>);
-static_assert(!std::is_polymorphic_v<Fp8A16Workspace>);
 
 struct SigmoidGateSpec {
     void* dst = nullptr;
@@ -340,7 +337,6 @@ struct SigmoidGateSpec {
     bool add_to_dst = false;
 };
 static_assert(std::is_trivially_copyable_v<SigmoidGateSpec>);
-static_assert(!std::is_polymorphic_v<SigmoidGateSpec>);
 
 struct ResidualSpec {
     void* dst = nullptr;
@@ -353,7 +349,6 @@ struct ResidualSpec {
     const float* bias_vec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<ResidualSpec>);
-static_assert(!std::is_polymorphic_v<ResidualSpec>);
 
 bool supports_fp8_a16(const weights::Dense& w, int m) noexcept;
 
@@ -422,7 +417,6 @@ struct W8A8Gemm {
     bool w_sign_mag = false;
 };
 static_assert(std::is_trivially_copyable_v<W8A8Gemm>);
-static_assert(!std::is_polymorphic_v<W8A8Gemm>);
 
 bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
                         const gpu::Facts& facts) noexcept;
@@ -438,7 +432,6 @@ struct Q8TcGemm {
     int m = 0;
 };
 static_assert(std::is_trivially_copyable_v<Q8TcGemm>);
-static_assert(!std::is_polymorphic_v<Q8TcGemm>);
 
 bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts) noexcept;
 

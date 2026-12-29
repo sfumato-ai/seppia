@@ -1,14 +1,17 @@
 #include "engine/options.h"
 
 #include "core/checked.h"
+#include "core/json.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/json.h"
-#include "engine/plan.h"
+#include "core/perf.h"
+#include "engine/schedule.h"
+#include "models/common/spill/cpu.h"
+#include "seppia/mem.h"
 #include "spec/dflash2/config.h"
 #include "spec/gate.h"
 #include "spec/window.h"
-#include "models/common/spill/cpu.h"
 
 #include <nlohmann/json.hpp>
 
@@ -18,13 +21,14 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
 
-namespace seppia {
+namespace seppia::engine {
 namespace {
 
 constexpr int k_min_ctx_tokens = 16;
@@ -57,13 +61,9 @@ std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool a
     if (lower.empty()) parse::fail(key, spec, "empty size");
     if (allow_off && is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
-        parse::fail(key, spec,
-                    allow_off ? "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)"
-                              : "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
+        parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
-    const std::size_t bytes = parse::bytes(key, spec);
-    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
-    return bytes;
+    return parse::bytes(key, spec, parse::ByteLimits{.max_bytes = max_bytes});
 }
 
 std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::string_view spec,
@@ -73,66 +73,9 @@ std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::
     if (lower == "auto") return std::nullopt;
     if (is_off_token(lower)) return std::size_t{0};
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
-        parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB, auto, or off)");
+        parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
-    const std::size_t bytes = parse::bytes(key, spec);
-    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
-    return bytes;
-}
-
-void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides) {
-    for (const std::string_view item : parse::split(raw, ',')) {
-        const std::string_view part = parse::trim_ascii(item);
-        if (part.empty()) parse::fail(key, raw, "empty entry in quantization spec");
-        const std::size_t eq = part.find('=');
-        if (eq == std::string_view::npos) {
-            parse::fail(key, raw,
-                        "expected component=format (dense, exl3-dense, drafter, kv, vision)");
-        }
-        std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
-        std::replace(comp.begin(), comp.end(), '_', '-');
-        const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
-        if (comp == "dense") {
-            if (fmt == "native") {
-                overrides.dense.reset();
-                overrides.dense_repack = gpu::DenseRepackMode::native;
-            } else if (fmt == "auto") {
-                overrides.dense.reset();
-                overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
-            } else {
-                const auto parsed_dense = weights::parse_dense(fmt);
-                if (!parsed_dense.has_value()) {
-                    parse::fail(key, raw, "unknown dense format '" + fmt + "'");
-                }
-                const weights::QuantFormat df = *parsed_dense;
-                overrides.dense = df;
-                overrides.dense_repack = (df == weights::QuantFormat::fp8)
-                                             ? gpu::DenseRepackMode::fp8
-                                             : gpu::DenseRepackMode::native;
-            }
-        } else if (comp == "exl3-dense") {
-            overrides.exl3_dense = parse::named(key, raw, weights::k_exl3_dense_names, fmt);
-        } else if (comp == "drafter" || comp == "draft") {
-            overrides.draft = parse::named(key, raw, k_drafter_quant_names, fmt);
-        } else if (comp == "kv") {
-            const auto parsed_kv = kv::parse(fmt);
-            overrides.kv = parsed_kv.has_value()
-                               ? *parsed_kv
-                               : parse::named(key, raw, kv::k_format_names, fmt);
-        } else if (comp == "vision") {
-            const auto parsed_vision = gpu::parse_vision(fmt);
-            if (!parsed_vision.has_value()) {
-                parse::fail(key, raw,
-                            "unknown vision format '" + fmt +
-                                "' (expected auto, bf16, fp8, mxfp8, nvfp4, int8, int4)");
-            }
-            overrides.vision = *parsed_vision;
-        } else {
-            parse::fail(key, raw,
-                        "unknown component '" + comp +
-                            "' (expected dense, exl3-dense, drafter, kv, vision)");
-        }
-    }
+    return parse::bytes(key, spec, parse::ByteLimits{.max_bytes = max_bytes});
 }
 
 bool parse_env_bool(const char* name) {
@@ -250,6 +193,61 @@ PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, boo
     }
     if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
     return PathWithScale{os::path_from_utf8(part), 1.0f, false};
+}
+
+void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides) {
+    for (const std::string_view item : parse::split(raw, ',')) {
+        const std::string_view part = parse::trim_ascii(item);
+        if (part.empty()) parse::fail(key, raw, "empty entry in quantization spec");
+        const std::size_t eq = part.find('=');
+        if (eq == std::string_view::npos) {
+            parse::fail(key, raw,
+                        "expected component=format (dense, exl3-dense, drafter, kv, vision)");
+        }
+        std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
+        std::replace(comp.begin(), comp.end(), '_', '-');
+        const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
+        if (comp == "dense") {
+            if (fmt == "native") {
+                overrides.dense.reset();
+                overrides.dense_repack = gpu::DenseRepackMode::native;
+            } else if (fmt == "auto") {
+                overrides.dense.reset();
+                overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+            } else {
+                const auto parsed_dense = weights::parse_dense(fmt);
+                if (!parsed_dense.has_value()) {
+                    parse::fail(key, raw, "unknown dense format '" + fmt + "'");
+                }
+                const weights::QuantFormat df = *parsed_dense;
+                overrides.dense = df;
+                overrides.dense_repack = (df == weights::QuantFormat::fp8)
+                                             ? gpu::DenseRepackMode::fp8
+                                             : gpu::DenseRepackMode::native;
+            }
+        } else if (comp == "exl3-dense") {
+            overrides.exl3_dense = parse::named(key, raw, weights::k_exl3_dense_names, fmt);
+        } else if (comp == "drafter" || comp == "draft") {
+            overrides.draft = parse::named(key, raw, k_drafter_quant_names, fmt);
+        } else if (comp == "kv") {
+            const auto parsed_kv = kv::parse(fmt);
+            overrides.kv = parsed_kv.has_value()
+                               ? *parsed_kv
+                               : parse::named(key, raw, kv::k_format_names, fmt);
+        } else if (comp == "vision") {
+            const auto parsed_vision = gpu::parse_vision(fmt);
+            if (!parsed_vision.has_value()) {
+                parse::fail(key, raw,
+                            "unknown vision format '" + fmt +
+                                "' (expected auto, bf16, fp8, mxfp8, nvfp4, int8, int4)");
+            }
+            overrides.vision = parsed_vision->format;
+        } else {
+            parse::fail(key, raw,
+                        "unknown component '" + comp +
+                            "' (expected dense, exl3-dense, drafter, kv, vision)");
+        }
+    }
 }
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
@@ -522,7 +520,7 @@ Options options_from_env(Options base) {
         if (!parsed.has_value()) {
             parse::fail("SEPPIA_VISION_QUANT", v, "unknown vision format");
         }
-        base.overrides.vision = *parsed;
+        base.overrides.vision = parsed->format;
     }
     if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
         base.overrides.ctx = parse_ctx_limit(v);
@@ -1046,7 +1044,7 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     return std::nullopt;
 }
 
-models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
+models::FootprintProbeInput make_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter) {
     const Options& options = resolved.options;
@@ -1143,8 +1141,8 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     return {kind, std::move(off_reason)};
 }
 
-gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
-    gpu::PlanRequest req{};
+mem::PlanRequest make_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
+    mem::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
     req.is_max_batch_explicit = resolved.options.max_batch_slots > 0;
     req.max_batch_slots =
@@ -1194,14 +1192,23 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     return req;
 }
 
-models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
-                                           bool allow_pruned_unembed, bool enable_multi_shape) {
+models::RuntimeConfig plan_runtime_config(const PlannedMemory& selection,
+                                          bool allow_pruned_unembed, bool enable_multi_shape) {
+    if (selection.resolved.options.kv_grow && !selection.vmm_supported) {
+        static std::once_flag vmm_warn_once;
+        std::call_once(vmm_warn_once, [] {
+            log::info("cuda: VMM unavailable on device (e.g. Windows TCC); disabling --kv-grow "
+                      "and using contiguous cudaMalloc fallback");
+        });
+        perf::state().note("vmm_fallback",
+                           "cuda: VMM unavailable on device; disabled --kv-grow");
+    }
     if (selection.drafter_measurement_deferred) {
         throw std::runtime_error("DFlash2 placement requires a runtime measurement provider");
     }
     selection.sources.revalidate();
     const ResolvedOptions& resolved = selection.resolved;
-    const gpu::MemoryPlan& memory_plan = selection.plan;
+    const mem::MemoryPlan& memory_plan = selection.plan;
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
@@ -1243,7 +1250,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.vram_floor_bytes =
         !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
     const bool is_wddm = memory_plan.is_wddm || selection.facts.is_wddm;
-    const std::size_t raw_steady_floor = vram::steady_floor_bytes(
+    const std::size_t raw_steady_floor = mem::steady_floor_bytes(
         is_wddm, selection.facts.vram_bytes, resolved.options.vram_reserve_bytes);
     cfg.steady_vram_floor_bytes =
         cfg.vram_floor_bytes > 0 ? std::min(cfg.vram_floor_bytes, raw_steady_floor)
@@ -1256,7 +1263,12 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
                                                             : 65536)
                    : resolved.profile.ctx.tokens);
     cfg.max_ctx_tokens = ctx_tokens;
-    cfg.cap_ctx_tokens = ctx_tokens;
+    const int kv_cap_tokens =
+        memory_plan.kv_reserved_pages > 0 && memory_plan.kv_layout.page_tokens > 0
+            ? checked::narrow<int>(
+                  checked::mul(memory_plan.kv_reserved_pages, memory_plan.kv_layout.page_tokens))
+            : ctx_tokens;
+    cfg.cap_ctx_tokens = std::max(ctx_tokens, kv_cap_tokens);
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow && selection.vmm_supported &&
@@ -1278,9 +1290,9 @@ bool requires_drafter(const Options& options) {
            s.min_confidence_explicit || s.tree_mode != draft::TreeMode::auto_pick || s.tree_nodes > 0;
 }
 
-gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
-                             const gpu::PlanRequest& req, const draft::Settings& settings,
-                             int target_vocab, const spec::dflash2::Config& config) {
+mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
+                              const mem::PlanRequest& req, const draft::Settings& settings,
+                              int target_vocab, const spec::dflash2::Config& config) {
     const auto limit = req.context_limit(fp, hw.devices.front().total_vram_bytes);
     spec::dflash2::PlacementInput input{
         .drafter_path = *settings.weights_path,
@@ -1299,7 +1311,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
     }
     fp.drafter.storage = {};
     const int cap = std::min(limit.tokens, input.full_ring_cap);
-    gpu::MemoryPlan rejected{};
+    mem::MemoryPlan rejected{};
     for (const auto format : spec::dflash2_formats(settings.weight_format,
                                                    settings.weight_format_explicit)) {
         input.format = format;
@@ -1307,12 +1319,12 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
         if (choices.empty()) continue;
         fp.drafter.choices = std::move(choices);
         auto plan = mem::plan(hw.devices, hw.host, fp, req);
-        if (limit.mode == gpu::CtxMode::auto_fit && config.has_full_attention_layer() &&
+        if (limit.is_auto() && config.has_full_attention_layer() &&
             (!plan.is_feasible || plan.fitted_ctx_tokens < cap)) {
             auto trial = req;
-            gpu::MemoryPlan resized_best{};
-            const gpu::Interval span{k_min_ctx_tokens, cap, true};
-            const auto best_tokens = gpu::largest_fitting({&span, 1}, [&](int tokens) {
+            mem::MemoryPlan resized_best{};
+            const mem::Interval span{k_min_ctx_tokens, cap, true};
+            const auto best_tokens = mem::largest_fitting({&span, 1}, [&](int tokens) {
                 trial.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens};
                 for (auto& choice : fp.drafter.choices) {
                     choice = spec::dflash2::resize_placement(config, choice, tokens);
@@ -1384,11 +1396,11 @@ uint64_t PlanHardware::snapshot_id() const noexcept {
     return id;
 }
 
-MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
+PlannedMemory plan_model_memory(const Options& options, models::DetectedModel detected,
                                    const PlanHardware& hardware, bool enable_spec) {
     if (hardware.devices.empty()) throw std::invalid_argument("plan_model_memory: no devices");
     const auto& primary = hardware.devices.front();
-    MemoryPlanResult out{};
+    PlannedMemory out{};
     out.detected = std::move(detected);
     out.facts = primary.facts;
     if (primary.total_vram_bytes > 0) out.facts.vram_bytes = primary.total_vram_bytes;
@@ -1401,16 +1413,16 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens;
     out.drafter_required = enable_spec && requires_drafter(resolved.options);
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
-    auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
+    auto probe = make_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
     probe.host = hardware.host;
     if (resolved.options.vram_budget_bytes > 0) {
         const std::size_t cap_safety =
             resolved.options.vram_reserve_bytes
-                ? vram::min_size(*resolved.options.vram_reserve_bytes, vram::k_min_safety_bytes)
-                : vram::k_min_safety_bytes;
-        probe.vram_budget_bytes = vram::effective_vram_budget_bytes(
+                ? mem::min_size(*resolved.options.vram_reserve_bytes, mem::k_min_safety_bytes)
+                : mem::k_min_safety_bytes;
+        probe.vram_budget_bytes = mem::effective_vram_budget_bytes(
             resolved.options.vram_budget_bytes, primary.process_used_bytes, cap_safety);
     }
     const auto vision = models::resolve_vision(out.detected.family, probe);
@@ -1525,14 +1537,14 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         settings.weight_format = preferred;
     }
     auto request = [&](bool with_drafter) {
-        auto req = build_plan_request(resolved, with_drafter);
-        req.vram_budget_bytes = gpu::effective_vram_budget(primary, req);
+        auto req = make_plan_request(resolved, with_drafter);
+        req.vram_budget_bytes = mem::effective_vram_budget(primary, req);
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
         req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
         if (!family) throw std::invalid_argument("missing runtime geometry");
         const auto& batch = family->caps.batch;
-        gpu::PoolLimitsInput lim_in{
+        mem::PoolLimitsInput lim_in{
             .max_slots = batch.max_slots,
             .recommended_max_slots = batch.recommended_max_slots,
             .checkpoint_slots = batch.checkpoint_slots,
@@ -1556,10 +1568,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
                 lim_in.max_suffix_slots = batch.max_slots;
             }
         }
-        req.pool_limits = gpu::build_pool_limits(lim_in);
+        req.pool_limits = mem::make_pool_limits(lim_in);
         return req;
     };
-    gpu::MemoryPlan& plan = out.plan;
+    mem::MemoryPlan& plan = out.plan;
     const auto req = request(out.has_drafter());
     int block_size = 0;
     if (dflash) {
@@ -1613,7 +1625,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         plan.resident_ratio = 0.0;
         return out;
     }
-    const auto residency = gpu::summarize_residency(plan, model.num_layers, model.experts);
+    const auto residency = mem::summarize_residency(plan, model.num_layers, model.experts);
     plan.resident_layers = residency.resident_layers;
     plan.total_layers = residency.total_layers;
     plan.resident_ratio = residency.resident_ratio;
@@ -1627,13 +1639,13 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     const auto spec = plan_auto_spec(resolved, out.detected, choice, block_size);
     settings.max_verify_nodes = spec.max_verify_nodes;
     settings.initial_mtp_depth = spec.initial_mtp_depth;
-    plan.spec_plan = gpu::SpecPlanSummary{spec.is_auto, choice.kind, spec.max_verify_nodes,
-                                           spec.initial_mtp_depth, spec.drafter_format,
-                                           spec.summary_label};
+    plan.spec_plan = mem::SpecPlanSummary{spec.is_auto, choice.kind, spec.max_verify_nodes,
+                                          spec.initial_mtp_depth, spec.drafter_format,
+                                          spec.summary_label};
     return out;
 }
 
-DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
+DrafterResolution validate_runtime_drafter(const PlannedMemory& selection,
                                            bool has_native_mtp, bool has_shared_embed) {
     const DrafterResolution choice{selection.plan.spec_plan.value().kind, {}};
     if (choice.kind == draft::Kind::none || choice.kind == draft::Kind::suffix) return choice;
@@ -1670,4 +1682,4 @@ spec::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
     return spec::plan_auto_spec_budget(in);
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

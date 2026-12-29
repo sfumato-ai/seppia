@@ -48,7 +48,7 @@ cublasLtHandle_t handle(int device_id) {
         ~PerDeviceHandles() noexcept {
             for (const auto& [dev, h] : map) {
                 if (h != nullptr) {
-                    cuda::NothrowDeviceGuard guard(dev);
+                    cuda::NothrowDeviceScope guard(dev);
                     (void)cublasLtDestroy(h);
                 }
             }
@@ -57,7 +57,7 @@ cublasLtHandle_t handle(int device_id) {
     static PerDeviceHandles handles;
     std::lock_guard lock(handles.mu);
     if (auto it = handles.map.find(device_id); it != handles.map.end()) return it->second;
-    cuda::DeviceGuard guard(device_id);
+    cuda::DeviceScope guard(device_id);
     struct CaptureRelaxedGuard {
         cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
         bool active = false;
@@ -80,17 +80,16 @@ cublasLtHandle_t handle(int device_id) {
         }
     } capture_guard;
     cublasLtHandle_t created = nullptr;
-    const admission::Resource target{admission::ResourceKind::device, device_id};
-    cuda::memory_ledger().opaque(
-        [] {}, cuda::observe_memory,
-        [&] {
-            const cublasStatus_t status = cublasLtCreate(&created);
-            if (status == CUBLAS_STATUS_ALLOC_FAILED) {
-                throw admission::Exhausted(target, "cublasLtCreate");
-            }
-            check(status, "cublasLtCreate");
-        },
-        target);
+    const mem::Resource target{mem::ResourceKind::device, device_id};
+    auto scope = cuda::memory_ledger().lock_scope(target);
+    scope.sample(cuda::observe_memory);
+    scope.verify();
+    const cublasStatus_t status = cublasLtCreate(&created);
+    scope.sample(cuda::observe_memory);
+    if (status == CUBLAS_STATUS_ALLOC_FAILED) {
+        throw mem::Exhausted(target, "cublasLtCreate");
+    }
+    check(status, "cublasLtCreate");
     handles.map.emplace(device_id, created);
     return created;
 }
@@ -559,7 +558,7 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
             entry.used_pinned = true;
             return entry;
         }
-        perf::state().prefill_gemm_pin.hit(false, "algo_check_rejected");
+        perf::state().prefill_gemm_pin().hit(false, "algo_check_rejected");
     } else if (want_pinned && g.ab_type == CUDA_R_8I) {
         const uint32_t tile =
             sm86_pin.valid ? sm86_pin.tile : static_cast<uint32_t>(CUBLASLT_MATMUL_TILE_128x128);
@@ -571,7 +570,7 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
             entry.used_pinned = true;
             return entry;
         }
-        perf::state().prefill_gemm_pin.hit(false, "algo_check_rejected");
+        perf::state().prefill_gemm_pin().hit(false, "algo_check_rejected");
     }
 
     check(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
@@ -739,7 +738,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
 
     CachedAlgo& entry = it->second;
     if (!entry.found) return false;
-    if (want_pinned && entry.used_pinned) perf::state().prefill_gemm_pin.hit(true);
+    if (want_pinned && entry.used_pinned) perf::state().prefill_gemm_pin().hit(true);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     if (g.block_scale != BlockScaleMode::none) {
         const void* ptr_a = g.w_scales;
@@ -787,7 +786,7 @@ bool probe_block_scaled_gemm(int device_id, BlockScaleMode mode) noexcept {
         }
         bool supported = false;
         if (device_cc(dev) >= 120) {
-            cuda::DeviceGuard guard(dev);
+            cuda::DeviceScope guard(dev);
             Descs d;
             constexpr int k_dim = 128;
             constexpr int k_mn = 16;
@@ -860,7 +859,7 @@ void prewarm(int device_id, Stream stream) {
     std::lock_guard lock(prewarm_mu);
     if (prewarmed.contains(device_id)) return;
 
-    cuda::DeviceGuard guard(device_id);
+    cuda::DeviceScope guard(device_id);
     cuda::OwnedStream local_stream;
     Stream exec_stream = stream;
     if (exec_stream == nullptr) {

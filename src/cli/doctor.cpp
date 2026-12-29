@@ -4,10 +4,10 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
-#include "cuda/probe.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "cuda/device.h"
+#include "cuda/probe.h"
+#include "engine/options.h"
 #include "weights/qcache.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
@@ -63,9 +63,9 @@ std::uint64_t probe_dir_free_bytes(const fs::path& target) {
                : static_cast<std::uint64_t>(sp.available);
 }
 
-DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& dir,
-                            std::string_view extension) {
-    DoctorCacheEntry out{};
+doctor::CacheEntry scan_cache(std::string key, std::string label, const fs::path& dir,
+                              std::string_view extension) {
+    doctor::CacheEntry out{};
     out.key = std::move(key);
     out.label = std::move(label);
     out.dir = dir;
@@ -86,11 +86,13 @@ DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& 
         out.total_bytes += sz;
     }
     std::sort(out.files.begin(), out.files.end(),
-              [](const DoctorCacheFile& a, const DoctorCacheFile& b) { return a.name < b.name; });
+              [](const doctor::CacheFile& a, const doctor::CacheFile& b) {
+                  return a.name < b.name;
+              });
     return out;
 }
 
-void probe_gpu_into(DoctorReport& r, int device) {
+void probe_gpu_into(doctor::Report& r, int device) {
     r.device = device;
     try {
         const gpu::Facts f = gpu::read(device);
@@ -121,8 +123,8 @@ void probe_gpu_into(DoctorReport& r, int device) {
     }
 }
 
-DoctorHistoryReport probe_history() {
-    DoctorHistoryReport h{};
+doctor::HistoryReport probe_history() {
+    doctor::HistoryReport h{};
     std::error_code ec;
     h.opencode_dir = history::opencode_root();
     h.has_opencode_db = fs::is_regular_file(h.opencode_dir / "opencode.db", ec);
@@ -139,8 +141,10 @@ DoctorHistoryReport probe_history() {
 
 }
 
-DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
-    DoctorReport r{};
+namespace doctor {
+
+Report collect(int device, const fs::path& model_path) {
+    Report r{};
     r.version = std::string(k_version);
     r.build = BuildInfo::from(cuda::cuda_toolkit_version(), cuda::l2_hints_enabled());
 #if defined(SEPPIA_HAS_SM120A) || defined(SEPPIA_HAS_SM120F)
@@ -149,10 +153,10 @@ DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
     probe_gpu_into(r, device);
     r.ram_total_bytes = os::ram_total_bytes();
     r.ram_avail_bytes = os::ram_available_bytes();
-    if (!model_path.empty()) r.model = probe_doctor_model(model_path);
+    if (!model_path.empty()) r.model = probe_model(model_path);
     fs::path kv_dir;
     try {
-        kv_dir = default_kv_disk_dir();
+        kv_dir = engine::default_kv_disk_dir();
     } catch (...) {
     }
     r.caches.push_back(scan_cache("kv_disk", "kv disk", kv_dir, ".kv"));
@@ -165,7 +169,9 @@ DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
     return r;
 }
 
-int doctor(int argc, char** argv) {
+}  // namespace doctor
+
+int cmd_doctor(int argc, char** argv) {
     DoctorFlags f;
     ArgParser ap("seppia doctor", "Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora.");
     add_flags(ap, f);
@@ -178,10 +184,11 @@ int doctor(int argc, char** argv) {
         return 2;
     }
 
-    const DoctorReport report =
-        collect_doctor_report(f.device, f.model.empty() ? fs::path{} : os::path_from_utf8(f.model));
+    const doctor::Report report =
+        doctor::collect(f.device, f.model.empty() ? fs::path{} : os::path_from_utf8(f.model));
     const std::string out =
-        f.json_out ? (to_json(report).dump(2) + "\n") : format_doctor_text(report, has_colour());
+        f.json_out ? (doctor::to_json(report).dump(2) + "\n")
+                   : doctor::format_text(report, has_colour());
     std::fwrite(out.data(), 1, out.size(), stdout);
     return report.is_healthy() ? 0 : 1;
 }

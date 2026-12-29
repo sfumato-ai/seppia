@@ -15,7 +15,7 @@
 #include "vision/layout.h"
 #include "weights/layout.h"
 #include "nn/moe.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -51,7 +51,7 @@ models::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
     const std::optional<std::size_t> retry_floor =
         cfg_.has_user_vram_limit
             ? std::nullopt
-            : std::optional<std::size_t>{vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+            : std::optional<std::size_t>{mem::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
     return models::ElasticKvArgs{
         .moe_cache = &weights_->moe_cache,
         .spill_moe = weights_->spill_moe.get(),
@@ -157,7 +157,7 @@ std::size_t Model::measure_fixed_overhead_bytes() const noexcept {
     const std::size_t sampler_single_logits =
         math::align_up(static_cast<std::size_t>(std::max(0, model_.vocab_size)) * sizeof(float),
                        k_align);
-    return vram::sat_add(layout.total_bytes, sampler_single_logits);
+    return mem::sat_add(layout.total_bytes, sampler_single_logits);
 }
 
 void Model::allocate_gdn_stash(int max_rows) {
@@ -541,7 +541,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
             per_slot_rec_bytes +
             ng * static_cast<std::size_t>(gdn_conv_slot_stride_elems_) * sizeof(float);
         l2_persist_.configure(
-            l2::PersistBudget{
+            cuda::L2PersistBudget{
                 .enabled =
                     cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
@@ -735,7 +735,7 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
     const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
 
-    std::vector<cuda::DmaCopy> ops;
+    std::vector<dma::Copy> ops;
     ops.reserve(static_cast<std::size_t>(num_gdn_) * 3u);
     for (int g = 0; g < num_gdn_; ++g) {
         const auto gi = static_cast<std::size_t>(g);
@@ -744,12 +744,12 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
         for (int b = 0; b < 2; ++b) {
             float* dc = gdn_conv_[static_cast<std::size_t>(b)][gi] +
                         static_cast<std::size_t>(d_phys) * gdn_conv_slot_stride_elems_;
-            ops.push_back(cuda::DmaCopy{dc, sc, conv_b});
+            ops.push_back(dma::Copy{dc, sc, conv_b});
         }
         const float* sr =
             gdn_rec_[gi] + static_cast<std::size_t>(s_phys) * gdn_rec_slot_stride_elems_;
         float* dr = gdn_rec_[gi] + static_cast<std::size_t>(d_phys) * gdn_rec_slot_stride_elems_;
-        ops.push_back(cuda::DmaCopy{dr, sr, rec_b});
+        ops.push_back(dma::Copy{dr, sr, rec_b});
     }
     if (!ops.empty()) dma_batch_.copy_async(ops, stream);
     kv_.copy_seal_slot(d_phys, s_phys, stream);
@@ -820,11 +820,11 @@ void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
     const auto dst_bank = src_bank ^ 1u;
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
     const std::size_t slot_off = static_cast<std::size_t>(phys) * gdn_conv_slot_stride_elems_;
-    std::vector<cuda::DmaCopy> ops;
+    std::vector<dma::Copy> ops;
     ops.reserve(static_cast<std::size_t>(num_gdn_));
     for (int g = 0; g < num_gdn_; ++g) {
         const auto gi = static_cast<std::size_t>(g);
-        ops.push_back(cuda::DmaCopy{
+        ops.push_back(dma::Copy{
             gdn_conv_[dst_bank][gi] + slot_off,
             gdn_conv_[src_bank][gi] + slot_off,
             conv_b,

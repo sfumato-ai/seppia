@@ -272,11 +272,11 @@ void test_thinking_guard_budget_and_loop_exact() {
     const std::vector<int32_t> open_prefill = {think_open};
 
     const auto raw_guard = [](int budget, int ngram) {
-        return ThinkingGuardOptions{budget, ngram, 0, "", ""};
+        return ThinkingBudget{budget, ngram, 0, "", ""};
     };
 
     {
-        auto c = engine.wrap_thinking_guard(raw_guard(4, 0), open_prefill, nullptr);
+        auto c = engine.wrap_thinking_budget(raw_guard(4, 0), open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
         SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 4);
         for (int i = 0; i < 3; ++i) {
@@ -305,7 +305,7 @@ void test_thinking_guard_budget_and_loop_exact() {
 
     {
         constexpr int k_n = 8;
-        auto c = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+        auto c = engine.wrap_thinking_budget(raw_guard(0, k_n), open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
         for (int i = 0; i < k_n; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -329,14 +329,14 @@ void test_thinking_guard_budget_and_loop_exact() {
 
     {
         constexpr int k_n = 8;
-        auto c0 = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+        auto c0 = engine.wrap_thinking_budget(raw_guard(0, k_n), open_prefill, nullptr);
         for (int i = 0; i < k_n; ++i) SEPPIA_TEST_CHECK(c0->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c0->try_accept(pool[20]));
         for (int i = 1; i < k_n; ++i) SEPPIA_TEST_CHECK(c0->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(!c0->is_active());
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c0));
 
-        auto c1 = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+        auto c1 = engine.wrap_thinking_budget(raw_guard(0, k_n), open_prefill, nullptr);
         for (int i = 0; i < k_n; ++i) SEPPIA_TEST_CHECK(c1->try_accept(pool[static_cast<std::size_t>(i)]));
         for (int i = 0; i < k_n - 1; ++i) SEPPIA_TEST_CHECK(c1->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c1->try_accept(pool[21]));
@@ -346,7 +346,7 @@ void test_thinking_guard_budget_and_loop_exact() {
 
     {
         constexpr int k_n = 8;
-        auto c = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+        auto c = engine.wrap_thinking_budget(raw_guard(0, k_n), open_prefill, nullptr);
         for (int i = 0; i < k_n; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
             SEPPIA_TEST_CHECK(!c->is_active());
@@ -359,7 +359,7 @@ void test_thinking_guard_budget_and_loop_exact() {
     {
         constexpr int k_n = 8;
         const auto run_distance = [&](int distance) -> bool {
-            auto c = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+            auto c = engine.wrap_thinking_budget(raw_guard(0, k_n), open_prefill, nullptr);
             auto emit_filler = [&](int count, int seed_offset) {
                 for (int i = 0; i < count; ++i) {
                     const int blk = (i + seed_offset) / 4;
@@ -396,7 +396,7 @@ void test_thinking_guard_budget_and_loop_exact() {
 
     {
         auto c_budget_first =
-            engine.wrap_thinking_guard(raw_guard(5, 8), open_prefill, nullptr);
+            engine.wrap_thinking_budget(raw_guard(5, 8), open_prefill, nullptr);
         for (int i = 0; i < 5; ++i) {
             SEPPIA_TEST_CHECK(c_budget_first->try_accept(pool[static_cast<std::size_t>(i)]));
         }
@@ -404,7 +404,7 @@ void test_thinking_guard_budget_and_loop_exact() {
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c_budget_first));
 
         auto c_loop_first =
-            engine.wrap_thinking_guard(raw_guard(100, 8), open_prefill, nullptr);
+            engine.wrap_thinking_budget(raw_guard(100, 8), open_prefill, nullptr);
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) {
                 SEPPIA_TEST_CHECK(c_loop_first->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -415,10 +415,10 @@ void test_thinking_guard_budget_and_loop_exact() {
     }
 
     SEPPIA_TEST_THROWS(
-        (void)engine.wrap_thinking_guard(ThinkingGuardOptions{0, 7}, open_prefill, nullptr),
+        (void)engine.wrap_thinking_budget(ThinkingBudget{0, 7}, open_prefill, nullptr),
         std::runtime_error);
     SEPPIA_TEST_THROWS(
-        (void)engine.wrap_thinking_guard(ThinkingGuardOptions{0, 129}, open_prefill, nullptr),
+        (void)engine.wrap_thinking_budget(ThinkingBudget{0, 129}, open_prefill, nullptr),
         std::runtime_error);
 }
 
@@ -431,7 +431,7 @@ void test_thinking_guard_rollback_and_zero_false_latch() {
     const std::vector<int32_t> pool = pick_plain_tokens(fmt, 24);
 
     constexpr int k_n = 8;
-    auto c = engine.wrap_thinking_guard(ThinkingGuardOptions{64, k_n, 0, "", ""}, {}, nullptr);
+    auto c = engine.wrap_thinking_budget(ThinkingBudget{64, k_n, 0, "", ""}, {}, nullptr);
     SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
 
     const int waiting_mark = c->checkpoint();
@@ -493,13 +493,13 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         const int32_t think_close = *qfmt.tokenizer().token_id("</think>");
         const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 12);
 
-        auto closed = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{8, 8}, qfmt.no_thinking_prefill(), nullptr);
+        auto closed = engine.wrap_thinking_budget(
+            ThinkingBudget{8, 8}, qfmt.no_thinking_prefill(), nullptr);
         SEPPIA_TEST_CHECK(closed == nullptr);
 
         auto json_inner = engine.create_constraint(rf, std::vector<int32_t>{think_open});
-        auto q_json = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{0, 8, 0, "", ""}, std::vector<int32_t>{think_open}, std::move(json_inner));
+        auto q_json = engine.wrap_thinking_budget(
+            ThinkingBudget{0, 8, 0, "", ""}, std::vector<int32_t>{think_open}, std::move(json_inner));
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(q_json->try_accept(pool[static_cast<std::size_t>(i)]));
         }
@@ -514,8 +514,8 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         ToolChoice tc{ToolChoiceKind::required, ""};
         auto tool_inner = engine.create_tool_constraint(
             tc, tools, false, true, std::vector<int32_t>{think_open});
-        auto q_tool = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{0, 8, 0, "", ""}, std::vector<int32_t>{think_open}, std::move(tool_inner));
+        auto q_tool = engine.wrap_thinking_budget(
+            ThinkingBudget{0, 8, 0, "", ""}, std::vector<int32_t>{think_open}, std::move(tool_inner));
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(q_tool->try_accept(pool[static_cast<std::size_t>(i)]));
         }
@@ -537,12 +537,12 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         const int32_t think_close = *ifmt.tokenizer().token_id(k_end_message);
         const std::vector<int32_t> pool = pick_plain_tokens(ifmt, 12);
 
-        auto closed = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{8, 8}, ifmt.no_thinking_prefill(), nullptr);
+        auto closed = engine.wrap_thinking_budget(
+            ThinkingBudget{8, 8}, ifmt.no_thinking_prefill(), nullptr);
         SEPPIA_TEST_CHECK(closed == nullptr);
 
-        auto prefilled_think = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{0, 8, 0, "", ""}, std::vector<int32_t>{msg_model, think_open}, nullptr);
+        auto prefilled_think = engine.wrap_thinking_budget(
+            ThinkingBudget{0, 8, 0, "", ""}, std::vector<int32_t>{msg_model, think_open}, nullptr);
         SEPPIA_TEST_CHECK(prefilled_think != nullptr && !prefilled_think->is_active());
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) {
@@ -555,8 +555,8 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*prefilled_think));
 
         auto json_inner = engine.create_constraint(rf, {});
-        auto i_json = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{0, 8, 0, "", ""}, {}, std::move(json_inner));
+        auto i_json = engine.wrap_thinking_budget(
+            ThinkingBudget{0, 8, 0, "", ""}, {}, std::move(json_inner));
         SEPPIA_TEST_CHECK(i_json->try_accept(msg_model));
         SEPPIA_TEST_CHECK(i_json->try_accept(think_open));
         for (int rep = 0; rep < 2; ++rep) {
@@ -574,8 +574,8 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
 
         ToolChoice tc{ToolChoiceKind::named, "read"};
         auto tool_inner = engine.create_tool_constraint(tc, tools, false, true, {});
-        auto i_tool = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{0, 8, 0, "", ""}, {}, std::move(tool_inner));
+        auto i_tool = engine.wrap_thinking_budget(
+            ThinkingBudget{0, 8, 0, "", ""}, {}, std::move(tool_inner));
         SEPPIA_TEST_CHECK(i_tool->try_accept(msg_model));
         SEPPIA_TEST_CHECK(i_tool->try_accept(think_open));
         for (int rep = 0; rep < 2; ++rep) {
@@ -595,10 +595,10 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
     {
         const ChatFormat plain_fmt = make_non_thinking_format();
         GrammarCache engine(plain_fmt);
-        auto none = engine.wrap_thinking_guard(ThinkingGuardOptions{16, 16}, {}, nullptr);
+        auto none = engine.wrap_thinking_budget(ThinkingBudget{16, 16}, {}, nullptr);
         SEPPIA_TEST_CHECK(none == nullptr);
         auto inner = engine.create_constraint(rf, {});
-        auto wrapped = engine.wrap_thinking_guard(ThinkingGuardOptions{16, 16}, {}, inner);
+        auto wrapped = engine.wrap_thinking_budget(ThinkingBudget{16, 16}, {}, inner);
         SEPPIA_TEST_CHECK(wrapped.get() == inner.get());
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*wrapped));
     }
@@ -627,8 +627,8 @@ void test_thinking_guard_close_note_and_rollback() {
             return pool[0];
         };
 
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 4, .close_note = std::string(k_custom_close_note)},
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 4, .close_note = std::string(k_custom_close_note)},
             open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
         for (int i = 0; i < 3; ++i) {
@@ -687,7 +687,7 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(c->try_accept(pool[2]));
 
-        auto raw = engine.wrap_thinking_guard(ThinkingGuardOptions{.budget_tokens = 3},
+        auto raw = engine.wrap_thinking_budget(ThinkingBudget{.budget_tokens = 3},
                                               open_prefill, nullptr);
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(raw->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(raw->is_active());
@@ -700,8 +700,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(raw->is_active() && raw->pending_forced_tokens().empty());
 
         const int seq_len = static_cast<int>(expected.size());
-        auto tight = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 4,
+        auto tight = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 4,
                                  .max_new_tokens = 4 + seq_len - 1,
                                  .close_note = std::string(k_custom_close_note)},
             open_prefill, nullptr);
@@ -718,8 +718,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(tight->try_accept(think_close));
         SEPPIA_TEST_CHECK(tight->is_active() && tight->pending_forced_tokens().empty());
 
-        auto exact = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 4,
+        auto exact = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 4,
                                  .max_new_tokens = 4 + seq_len,
                                  .close_note = std::string(k_custom_close_note)},
             open_prefill, nullptr);
@@ -740,8 +740,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(diff_idx > 0 && diff_idx < loop_expected.size() &&
                           diff_idx < expected.size());
 
-        auto both = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 16,
+        auto both = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 16,
                                  .loop_ngram_tokens = 8,
                                  .close_note = std::string(k_custom_close_note)},
             open_prefill, nullptr);
@@ -777,8 +777,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(both->is_active() && both->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*both));
 
-        auto raw_loop = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
+        auto raw_loop = engine.wrap_thinking_budget(
+            ThinkingBudget{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) {
                 SEPPIA_TEST_CHECK(raw_loop->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -791,8 +791,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(raw_loop->is_active() && raw_loop->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*raw_loop));
 
-        auto spaced_loop = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
+        auto spaced_loop = engine.wrap_thinking_budget(
+            ThinkingBudget{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
         for (int i = 0; i < 8; ++i) {
             SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
         }
@@ -828,8 +828,8 @@ void test_thinking_guard_close_note_and_rollback() {
         rf.schema_json =
             R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
         auto json_inner = engine.create_constraint(rf, std::vector<int32_t>{q_open});
-        auto wrapped = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 3, .close_note = std::string(k_custom_close_note)},
+        auto wrapped = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 3, .close_note = std::string(k_custom_close_note)},
             std::vector<int32_t>{q_open}, std::move(json_inner));
         const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 6);
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(wrapped->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -847,8 +847,8 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(wrapped->is_active() && !wrapped->try_accept(q_open));
 
         auto def_json_inner = engine.create_constraint(rf, std::vector<int32_t>{q_open});
-        auto def_wrapped = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 3}, std::vector<int32_t>{q_open},
+        auto def_wrapped = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 3}, std::vector<int32_t>{q_open},
             std::move(def_json_inner));
         for (int i = 0; i < 3; ++i) {
             SEPPIA_TEST_CHECK(def_wrapped->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -877,8 +877,8 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     GrammarCache engine(qfmt);
     const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 8);
 
-    auto c = engine.wrap_thinking_guard(
-        ThinkingGuardOptions{.budget_tokens = 100}, std::vector<int32_t>{q_open}, nullptr);
+    auto c = engine.wrap_thinking_budget(
+        ThinkingBudget{.budget_tokens = 100}, std::vector<int32_t>{q_open}, nullptr);
     SEPPIA_TEST_CHECK(!c->is_active());
     SEPPIA_TEST_CHECK(!c->may_activate_mid_round());
     SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
@@ -908,8 +908,8 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     SEPPIA_TEST_CHECK(c->is_active() && !c->try_accept(q_open));
     SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
 
-    auto loop_c = engine.wrap_thinking_guard(
-        ThinkingGuardOptions{.budget_tokens = 1536, .loop_ngram_tokens = 16},
+    auto loop_c = engine.wrap_thinking_budget(
+        ThinkingBudget{.budget_tokens = 1536, .loop_ngram_tokens = 16},
         std::vector<int32_t>{q_open}, nullptr);
     SEPPIA_TEST_CHECK(!loop_c->is_active());
     SEPPIA_TEST_CHECK(!loop_c->may_activate_within(64));
@@ -980,8 +980,8 @@ void test_thinking_guard_solo_gate_boundaries() {
     std::array<int32_t, 64> wide_buf{};
 
     {
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 40, .loop_ngram_tokens = 32},
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 40, .loop_ngram_tokens = 32},
             std::vector<int32_t>{q_open}, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
 
@@ -1074,8 +1074,8 @@ void test_thinking_guard_solo_gate_boundaries() {
         SEPPIA_TEST_CHECK(!gd.constrain_round && !gd.allow_mega && !gd.allow_wide &&
                           !gd.allow_cascade);
 
-        auto wrapped_json = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 200, .loop_ngram_tokens = 32},
+        auto wrapped_json = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 200, .loop_ngram_tokens = 32},
             std::vector<int32_t>{q_open}, std::move(dormant_json));
         const auto gw = seppia::spec::eval_solo_constraint_gate(
             wrapped_json.get(), 256, k_tree_m, k_min_wide, k_cascade);
@@ -1084,8 +1084,8 @@ void test_thinking_guard_solo_gate_boundaries() {
     }
 
     {
-        auto loop_only = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 0, .loop_ngram_tokens = 8, .max_new_tokens = 256},
+        auto loop_only = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 0, .loop_ngram_tokens = 8, .max_new_tokens = 256},
             std::vector<int32_t>{q_open}, nullptr);
         SEPPIA_TEST_CHECK(loop_only != nullptr && !loop_only->is_active());
         const auto g_pre = seppia::spec::eval_solo_constraint_gate(
@@ -1154,8 +1154,8 @@ void test_thinking_guard_spec_round_forcing_close() {
     const std::array<int32_t, 0> no_stops{};
 
     {
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 256,
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 256,
                                  .loop_ngram_tokens = 8,
                                  .max_new_tokens = 256,
                                  .close_note = "\nClosing thought.\n"},
@@ -1210,8 +1210,8 @@ void test_thinking_guard_spec_round_forcing_close() {
     }
 
     {
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 5,
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 5,
                                  .loop_ngram_tokens = 0,
                                  .max_new_tokens = 64,
                                  .close_note = "\nTime limit.\n"},
@@ -1228,8 +1228,8 @@ void test_thinking_guard_spec_round_forcing_close() {
     }
 
     {
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 256, .loop_ngram_tokens = 8, .max_new_tokens = 256},
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 256, .loop_ngram_tokens = 8, .max_new_tokens = 256},
             std::vector<int32_t>{q_open}, nullptr);
         for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         LoopWideDrafter loop_drafter{};
@@ -1545,8 +1545,8 @@ void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
         auto inner = engine.create_constraint(rf, open_prefill);
         SEPPIA_TEST_CHECK(inner != nullptr && !inner->is_active());
 
-        const ThinkingGuardOptions loop_only{0, 8, 0, "", ""};
-        auto wrapped = engine.wrap_thinking_guard(loop_only, open_prefill, std::move(inner));
+        const ThinkingBudget loop_only{0, 8, 0, "", ""};
+        auto wrapped = engine.wrap_thinking_budget(loop_only, open_prefill, std::move(inner));
         SEPPIA_TEST_CHECK(wrapped != nullptr);
         SEPPIA_TEST_CHECK(!wrapped->is_active());
         SEPPIA_TEST_CHECK(wrapped->may_activate_within(8));
@@ -1565,8 +1565,8 @@ void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
     }
 
     {
-        const ThinkingGuardOptions empty_notes{3, 8, 0, "", ""};
-        auto c = engine.wrap_thinking_guard(empty_notes, open_prefill, nullptr);
+        const ThinkingBudget empty_notes{3, 8, 0, "", ""};
+        auto c = engine.wrap_thinking_budget(empty_notes, open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c->is_active());
@@ -1614,8 +1614,8 @@ void test_g6_mistral5_grammar_reliability_pack() {
     ])");
 
     {
-        auto guard = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
+        auto guard = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
             std::vector<int32_t>{think_open}, nullptr);
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(guard->try_accept(pool[static_cast<std::size_t>(i)]));
         const int before_close = guard->checkpoint();
@@ -1664,8 +1664,8 @@ void test_g6_mistral5_grammar_reliability_pack() {
         SEPPIA_TEST_CHECK(!inner->is_active());
 
         auto inner_for_wrap = engine.create_tool_constraint(tc, hyphen_tools, false, true, {});
-        auto wrapped = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
+        auto wrapped = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
             {}, std::move(inner_for_wrap));
         SEPPIA_TEST_CHECK(wrapped->try_accept(think_open));
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(wrapped->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -2289,8 +2289,8 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
         GrammarCache engine(mfmt);
         const int32_t eom_id = *tok.token_id("<|eom|>");
         const int32_t msg_id = *tok.token_id("<|message|>");
-        auto c = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .max_new_tokens = 64},
+        auto c = engine.wrap_thinking_budget(
+            ThinkingBudget{.budget_tokens = 3, .loop_ngram_tokens = 0, .max_new_tokens = 64},
             {}, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr);
         SEPPIA_TEST_CHECK(accept_sequence(*c, tok, " to=self"));
@@ -2313,8 +2313,8 @@ void test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard() {
         c->rollback_to(mark);
         SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3);
 
-        auto tight = engine.wrap_thinking_guard(
-            ThinkingGuardOptions{
+        auto tight = engine.wrap_thinking_budget(
+            ThinkingBudget{
                 .budget_tokens = 2,
                 .loop_ngram_tokens = 0,
                 .max_new_tokens = 8,

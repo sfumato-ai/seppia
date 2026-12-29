@@ -84,7 +84,6 @@ static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
 static_assert(std::is_trivially_copyable_v<PenaltyParams>);
 static_assert(std::is_trivially_copyable_v<SlotSampling>);
-static_assert(!std::is_polymorphic_v<SlotSampling>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
@@ -302,7 +301,6 @@ struct SlotModifierArgs {
     bool has_penalties = false;
 };
 static_assert(std::is_trivially_copyable_v<SlotModifierArgs>);
-static_assert(!std::is_polymorphic_v<SlotModifierArgs>);
 
 void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
                                 int64_t logits_stride_elems, const SlotInput* slots_dev,

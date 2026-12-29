@@ -441,6 +441,8 @@ struct ProcMemInfo {
 
 ProcMemInfo parse_proc_meminfo(std::string_view text) noexcept;
 CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept;
+std::size_t parse_proc_buddyinfo_huge_bytes(std::string_view text, std::size_t page_bytes,
+                                            std::size_t huge_page_bytes = std::size_t{2} << 20) noexcept;
 
 constexpr std::size_t effective_linux_cma_free_bytes(const CmaMemInfo& cma) noexcept {
     return cma.has_total ? std::min(cma.free_bytes, cma.total_bytes) : cma.free_bytes;

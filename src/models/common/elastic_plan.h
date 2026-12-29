@@ -2,9 +2,9 @@
 
 #include "core/checked.h"
 #include "mem/admission.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "mem/solver.h"
-#include "mem/vmm_layout.h"
+#include "cuda/vmm_layout.h"
 #include "seppia/engine.h"
 
 #include <algorithm>
@@ -57,9 +57,9 @@ struct ElasticRequest {
     int device = 0;
     std::optional<std::size_t> retry_vram_floor_bytes = std::nullopt;
     std::size_t elastic_headroom_bytes = 0;
-    gpu::Snapshot budget{};
+    mem::Snapshot budget{};
     std::span<const cuda::VmmExtent> reservoir{};
-    std::span<const gpu::CacheLayer> layers{};
+    std::span<const mem::CacheLayer> layers{};
     std::span<const int> live{};
 };
 
@@ -70,7 +70,7 @@ struct ElasticStepPlan {
     std::size_t cold_bytes = 0;
     std::vector<int> counts;
     std::vector<cuda::VmmTarget> targets;
-    gpu::Fit fit{};
+    mem::Fit fit{};
 };
 
 struct ElasticOutcome {
@@ -115,12 +115,12 @@ enum class ElasticPhase : uint8_t {
 };
 
 struct ElasticState {
-    gpu::Snapshot budget{};
+    mem::Snapshot budget{};
     std::span<const cuda::VmmExtent> pool{};
     std::span<const KvPlaneSpec> kv_planes{};
     std::span<const MoePlaneSpec> moe_planes{};
     bool vmm_commit_failed = false;
-    admission::Resource failed_resource{};
+    mem::Resource failed_resource{};
     std::optional<std::size_t> failed_shortfall_bytes{};
 
     ElasticOutcome outcome{};
@@ -153,7 +153,7 @@ struct StartupElasticFillInput {
     bool can_become_direct = false;
     int num_layers = 0;
     bool has_drafter = false;
-    gpu::PoolConfig pool{};
+    mem::PoolConfig pool{};
     int expected_warm_graph_count = 0;
     std::size_t graph_pool_bytes = 0;
     std::size_t spent_graph_bytes = 0;
@@ -196,7 +196,7 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t cur_owned_bytes,
                                                   std::size_t headroom_bytes) noexcept;
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept;
-void finalize_startup_fill_max_slots(std::span<gpu::CacheLayer> layers,
+void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
                                      std::span<const int> committed_counts);
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
@@ -206,14 +206,14 @@ constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
 }
 
 std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes);
-std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
-                                  std::span<const gpu::CacheLayer> layers,
+std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
+                                  std::span<const mem::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes);
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
+MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
                                      std::span<const int> live,
                                      std::span<const MoePlaneSpec> planes,
                                      std::size_t need_bytes);
-std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers,
+std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
                                          std::span<const int> live,
                                          std::span<const int> desired,
                                          std::span<const MoePlaneSpec> planes,
@@ -221,11 +221,11 @@ std::vector<int> plan_moe_restore_counts(std::span<const gpu::CacheLayer> layers
                                          std::size_t target_lent_bytes);
 
 template <typename ObserveFn, typename ApplyFn, typename RollbackFn>
-CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
+CacheFill fill_cache(int device, std::span<const mem::CacheLayer> layers,
                      std::span<const MoePlaneSpec> base_planes, ObserveFn&& observe_snapshot,
                      ApplyFn&& apply_prefix, RollbackFn&& rollback_to_prefix) {
     constexpr int k_max_backoff_probes = 8;
-    const gpu::CacheSchedule schedule(layers);
+    const mem::CacheSchedule schedule(layers);
     const auto extra_of = [&](std::span<const int> counts) {
         std::size_t sum = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -253,7 +253,7 @@ CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
     try {
         apply_prefix(requested);
         return out;
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         rollback_to_prefix(schedule.prefix(0));
     }
 
@@ -265,7 +265,7 @@ CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
     try {
         refreshed_extra =
             extra_of(fit_cache_prefix(observe_snapshot(), device, layers, base_planes));
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         refreshed_extra = 0;
     }
     if (refreshed_extra > 0 && refreshed_extra <= hi) {
@@ -276,7 +276,7 @@ CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
             apply_prefix(counts);
             lo = refreshed_extra;
             hi = refreshed_extra;
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             rollback_to_prefix(schedule.prefix(lo));
             hi = refreshed_extra - 1;
         }
@@ -290,7 +290,7 @@ CacheFill fill_cache(int device, std::span<const gpu::CacheLayer> layers,
         try {
             apply_prefix(counts);
             lo = mid;
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             rollback_to_prefix(schedule.prefix(lo));
             hi = mid - 1;
         }
@@ -323,6 +323,6 @@ static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
 
 SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
-                                      const gpu::MemoryPlan& plan) noexcept;
+                                      const mem::MemoryPlan& plan) noexcept;
 
 }  // namespace seppia::models

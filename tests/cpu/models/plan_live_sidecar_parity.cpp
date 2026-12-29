@@ -1,4 +1,4 @@
-#include "cli/plan_core.h"
+#include "cli/plan_run.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "weights/io/pack_v3.h"
@@ -14,7 +14,7 @@
 #include "models/qwen35/probe.h"
 #include "models/qwen4/probe.h"
 #include "plan_fixtures.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>
@@ -314,7 +314,7 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
                 const auto plan = select();
                 SEPPIA_TEST_CHECK(plan.plan.is_feasible && plan.has_drafter());
                 SEPPIA_TEST_EQ(plan.resolved.profile.drafter, draft::Kind::dspark);
-                SEPPIA_TEST_EQ(build_runtime_config(plan, false).drafter_path.value(), path);
+                SEPPIA_TEST_EQ(plan_runtime_config(plan, false).drafter_path.value(), path);
                 SEPPIA_TEST_EQ(validate_runtime_drafter(plan, false, true).kind, draft::Kind::dspark);
             } else {
                 SEPPIA_TEST_THROWS((void)select(), std::invalid_argument);
@@ -390,22 +390,22 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
     in.host_table_path = ple_path;
     in.config = det.config;
     in.use_pruned_unembed = false;
-    const gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    const mem::ModelFootprint fp = models::probe_footprint(det, in);
     SEPPIA_TEST_CHECK(!fp.supports_embed_host);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_override.size());
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint > 0);
 
-    gpu::ModelFootprint tight_fp = fp;
+    mem::ModelFootprint tight_fp = fp;
     tight_fp.embed_bytes = std::size_t{4} << 30;
     tight_fp.lm_head_bytes = std::size_t{4} << 30;
     tight_fp.static_dense_bytes = std::size_t{10} << 30;
     const auto hw = make_hw_24g();
-    gpu::PlanRequest req{};
+    mem::PlanRequest req{};
     req.kv_format = kv::Format::fp8;
     req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
     req.vram_budget_bytes = std::size_t{16} << 30;
-    const gpu::MemoryPlan plan = gpu::plan_memory(hw.devices, hw.host, tight_fp, req);
+    const mem::MemoryPlan plan = mem::plan(hw.devices, hw.host, tight_fp, req);
     SEPPIA_TEST_CHECK(!plan.is_embed_host);
 
     const fs::path pack_dir = tmp.child("ds_pack");

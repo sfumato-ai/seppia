@@ -41,6 +41,7 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger);
 void run_u6_sampling_logprobs_adversarial(const LawConfig& cfg, MatrixLedger& ledger);
 void run_u7_vision_multimodal(const LawConfig& cfg, MatrixLedger& ledger);
 void run_u8_lethal_intersection(const LawConfig& cfg, MatrixLedger& ledger);
+void run_u9_cancel_mid_generation(const LawConfig& cfg, MatrixLedger& ledger);
 
 void run_all_laws(const LawConfig& cfg, MatrixLedger& ledger);
 

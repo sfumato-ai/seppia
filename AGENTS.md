@@ -31,8 +31,8 @@ Define each persona via `define_subagent` with its exact `docs/HOUSE/<NAME>.md` 
 ## Canonical `src/` Layout
 
 Keep the layer dependency DAG strictly acyclic (full architecture & anti-slop rules live in [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §1–2):
-`core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `text/`, `image/` feeding upward without cycles).
+`core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
+(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `text/`, `vision/` feeding upward without cycles).
 
 - **ONE `src/cuda/` hardware layer & ONE pure-CPU `src/mem/` owner:** All ML-free CUDA primitives live in `src/cuda/`; all memory headroom, pin-budget, and planning math live in `src/mem/`.
 - **Zero hard LOC caps:** Never cap file or function line counts (`<= 120 LOC`, forced `< 1000`-LOC splits). Keep cohesive logic together; split only on independent domains or uniform model phases.
@@ -66,7 +66,7 @@ Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scrip
 
 Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/weights/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/spec/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/weights/`, or `src/engine/{live,validate}.*` (`hot-path-sync-alloc`).
 - Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/cuda/check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/cuda/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
 - `pdl_launch(..., enable_pdl)` / `launch_pdl(..., enable_pdl)` where the target `__global__` kernel (including transitive `__device__` helpers) lacks `pdl_wait()` / `pdl_wait_fenced()` (`pdl-missing-wait`).
 - Plain stores to mapped-host / doorbell payloads before `__threadfence_system()` / `st.release.sys` (`sys-release-plain-store`) or `__ldcv`/`__ldcg`/`__ldg` reads inside `.sys`-synchronized kernels (`sys-acquire-weak-load`): use explicit `st.relaxed.sys.global.*` / `ld.relaxed.sys.global.*`.
@@ -79,7 +79,7 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
 - `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
 - `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{weights,models/common,nn,kernels,lora,text}/`.
-- `family_duplicate_boilerplate`, `family_direct_head_launch`, `probe_hardcoded_graph_bytes`, `no_family_mtp_slots_file`, `family_solo_sampler_fork`, `host_split_filename`, & `callback_bag_struct`: enforces shared primitives, zero `*_host`/`*_core`/`*_cuda` splits, and zero callback bags across `src/` (zero hard LOC caps).
+- `family_duplicate_boilerplate`, `family_direct_head_launch`, `probe_hardcoded_graph_bytes`, `no_family_mtp_slots_file`, `family_solo_sampler_fork`, `host_split_filename`, `callback_bag_struct`, `banned_legacy_namespace`, & `cuda_ifdef_in_shared_header`: enforces shared primitives, zero `*_host`/`*_core`/`*_cuda` splits across `src/` & `tests/`, zero callback bags, zero legacy namespaces (`seppia::model`, `seppia::image`, `admission::v084`, `gpu::v084`), and zero `#ifdef SEPPIA_HAS_CUDA` in `src/{spec,models/common,vision}/` headers (zero hard LOC caps).
 - `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces uniform model family filenames and deletes retired allowlist entries.
 
 Review requirement enforced by runtime `[seppia:perf]` and code review:

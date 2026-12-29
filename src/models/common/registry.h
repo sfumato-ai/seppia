@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "models/common/model.h"
 #include "vision/layout.h"
 
@@ -66,7 +66,7 @@ struct FootprintProbeInput {
     int drafter_tap_count = 0;
     gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
     std::optional<weights::Policy> weight_policy;
-    std::optional<gpu::HostSnapshot> host;
+    std::optional<mem::HostSnapshot> host;
     std::optional<std::size_t> vram_budget_bytes;
 };
 
@@ -85,7 +85,7 @@ struct Family {
     void (*parse_json)(const JsonProbeView& view, ModelConfig& cfg) = nullptr;
     void (*parse_gguf)(const weights::gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
-    gpu::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
+    mem::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
     bool (*matches_json)(const JsonProbeView& view) noexcept = nullptr;
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};
@@ -105,15 +105,15 @@ DetectedModel detect_model(const std::filesystem::path& model_path);
 std::optional<std::filesystem::path> discover_sidecar_drafter(
     ArchFamily family, const std::filesystem::path& model_path);
 VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in);
-gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
                                     const VisionSource& vision);
-gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
+mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 
 void register_factory(ArchFamily family, MakeRuntimeFn factory);
 
-void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
-void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+void validate_family_plan(ArchFamily family, const mem::MemoryPlan& plan);
+void validate_family_plan(ArchFamily family, const mem::MemoryPlan& plan,
                           const weights::Policy& policy, weights::QuantFormat base_dense);
 
 std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);

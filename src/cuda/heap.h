@@ -43,7 +43,7 @@ struct VmmChunk {
     void release();
 
     std::uintptr_t address_ = 0;
-    admission::Ledger::Grant grant_;
+    mem::Reservation grant_;
 };
 
 inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t{2} << 20;
@@ -84,8 +84,6 @@ uint64_t wddm_sync_count() noexcept;
 
 }  // namespace detail
 
-std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
-                                         std::size_t min_bytes = 0) noexcept;
 std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floor_bytes,
                                      std::size_t granularity_bytes) noexcept;
 std::size_t vmm_granularity_bytes(int device = -1);
@@ -159,7 +157,7 @@ class Heap {
     bool is_fallback_ = false;
     bool force_fallback_ = false;
     bool fallback_noted_ = false;
-    std::shared_ptr<admission::Ledger::State> ledger_;
+    std::shared_ptr<mem::Ledger::State> ledger_;
     std::vector<VmmChunk> handles_;
     std::vector<std::size_t> chunk_bytes_;
     std::vector<Slab> slabs_;

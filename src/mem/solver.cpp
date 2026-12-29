@@ -1,7 +1,7 @@
 #include "mem/solver.h"
 
 #include "core/checked.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <numeric>
@@ -9,9 +9,7 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace seppia::gpu {
-
-inline namespace v084 {
+namespace seppia::mem {
 namespace {
 
 bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
@@ -25,7 +23,7 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
     if (cost.return_bytes > account.owned_bytes) return false;
     account.owned_bytes -= cost.return_bytes;
     if (account.observed_used_bytes > 0) {
-        account.observed_used_bytes = vram::sat_sub(account.observed_used_bytes, cost.return_bytes);
+        account.observed_used_bytes = sat_sub(account.observed_used_bytes, cost.return_bytes);
     }
     account.returned_bytes = checked::add(account.returned_bytes, cost.return_bytes);
     const auto gap = account.check(cost.acquire_bytes, cost.acquire_bytes);
@@ -46,14 +44,14 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
 
 }  // namespace
 
-Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
+Fit simulate(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
     Fit fit{.status = FitStatus::invalid};
     if (snapshot.limits.empty()) return fit;
     Snapshot next = snapshot;
     const auto find = [&](Resource target) {
         return std::ranges::find(next.limits, target, &Limit::resource);
     };
-    if (const auto invalid = admission::invalid_limit(next.limits)) {
+    if (const auto invalid = invalid_limit(next.limits)) {
         fit.resource = *invalid;
         return fit;
     }
@@ -63,7 +61,7 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
             fit.phase = cost.phase;
             fit.step = cost.step;
             fit.resource = cost.resource;
-            if (cost.phase > Phase::release || !admission::valid(cost.resource)) return fit;
+            if (cost.phase > Phase::release || !valid(cost.resource)) return fit;
             const auto source = find(cost.resource);
             if (source == next.limits.end() || !source->is_resolved) {
                 fit.status = FitStatus::unresolved;
@@ -82,12 +80,12 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
             } else {
                 fill_owned.clear();
                 if (cost.return_bytes &&
-                    !admission::covers_sources(next.limits, *source, cost.return_bytes)) {
+                    !covers_sources(next.limits, *source, cost.return_bytes)) {
                     return fit;
                 }
             }
             for (auto& limit : next.limits) {
-                if (!admission::applies(*source, limit.resource)) continue;
+                if (!applies(*source, limit.resource)) continue;
                 if (!project(limit, cost, fit)) return fit;
             }
         }
@@ -97,8 +95,6 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
     }
     return {.status = FitStatus::fits, .projection = std::move(next)};
 }
-
-}  // namespace v084
 
 std::optional<int> largest_fitting(std::span<const Interval> intervals,
                                    const std::function<bool(int)>& fits) {
@@ -218,7 +214,7 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
         for (const auto& cost : costs) {
             const auto owner = std::ranges::find(snapshot.limits, cost.resource, &Limit::resource);
             if (owner == snapshot.limits.end()) throw std::invalid_argument("unknown resource");
-            if (!admission::applies(*owner, effective_resource)) continue;
+            if (!applies(*owner, effective_resource)) continue;
             if (live < cost.return_bytes) throw std::invalid_argument("unowned return in preparation");
             live = checked::add(live - cost.return_bytes, cost.acquire_bytes);
             const bool phase_ok =
@@ -236,9 +232,9 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
     }
     if (!peak) return {};
     if (shortfall_bytes) {
-        const std::size_t underestimate = vram::sat_sub(observed_demand_bytes, *peak);
+        const std::size_t underestimate = sat_sub(observed_demand_bytes, *peak);
         if (underestimate > 0) {
-            shortfall_bytes = vram::sat_add(*shortfall_bytes, underestimate);
+            shortfall_bytes = sat_add(*shortfall_bytes, underestimate);
         }
     }
     return Pressure{choice.id, phase, step, effective_resource, *peak, shortfall_bytes,
@@ -262,21 +258,21 @@ bool preserves(const Choice& choice) noexcept {
 
 Fit evaluate(const Snapshot& snapshot, const Choice& choice) {
     if (!preserves(choice)) return {.status = FitStatus::invalid};
-    auto base = plan_memory(snapshot, choice.prepare);
+    auto base = simulate(snapshot, choice.prepare);
     if (!base) return base;
     if (!choice.protected_path.empty()) {
-        auto path = plan_memory(base.projection, choice.protected_path);
+        auto path = simulate(base.projection, choice.protected_path);
         if (!path) return path;
     }
     if (choice.fill.empty()) return base;
     for (const auto& cost : choice.fill) {
         if (cost.phase != Phase::fill) return {.status = FitStatus::invalid};
     }
-    auto filled = plan_memory(base.projection, choice.fill);
+    auto filled = simulate(base.projection, choice.fill);
     if (!filled) return filled;
     const auto& route = choice.filled_path.empty() ? choice.protected_path : choice.filled_path;
     if (!route.empty()) {
-        auto path = plan_memory(filled.projection, route);
+        auto path = simulate(filled.projection, route);
         if (!path) return path;
     }
     return filled;
@@ -354,4 +350,4 @@ Fit Frontier::consider(const Choice& choice, bool publish) {
     return fit;
 }
 
-}  // namespace seppia::gpu
+}  // namespace seppia::mem

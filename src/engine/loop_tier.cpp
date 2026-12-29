@@ -100,7 +100,7 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
     if (page_ids.empty() || entry.tokens.empty()) return false;
 
-    if (sync_disk && store_->kind() == tier::Kind::disk) {
+    if (sync_disk && bg_park_worker_.joinable()) {
         drain_bg_park();
         if (is_stopping_requested()) return false;
     }
@@ -144,7 +144,7 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
                 throw std::runtime_error("fault: dma_stream_throw");
             }
             ok = submit();
-        } catch (const admission::Exhausted& e) {
+        } catch (const mem::Exhausted& e) {
             perf::state().note("tier_park_pressure", e.what());
         } catch (const std::bad_alloc&) {
             perf::state().note("tier_bg_park_oversize",
@@ -162,10 +162,10 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
         drain_store_evictions();
         return ok;
     };
-    const bool use_bg_disk =
-        !sync_disk && out_store_id == nullptr && store_->kind() == tier::Kind::disk &&
-        ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
-    if (use_bg_disk) {
+    const bool can_bg_park =
+        !sync_disk && out_store_id == nullptr && device_ != nullptr &&
+        device_->supports_transfer(PageTransfer::Kind::snapshot) && bg_park_worker_.joinable();
+    if (can_bg_park) {
         if (bg_park_has_matching_prefix(entry.tokens, entry.image_digests, entry.tenant_ns,
                                         static_cast<int>(entry.tokens.size()), true)) {
             return true;
@@ -176,33 +176,50 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
         const std::size_t max_bg_park_bytes = tier::detail::pick_bg_park_budget_bytes(
             os::host_mem_info().effective_available_bytes());
         if (est_bytes > max_bg_park_bytes) {
-            perf::state().note("tier_bg_park_oversize",
-                               "background KV disk park entry exceeds single-entry RAM cap");
-            return false;
-        }
-        {
-            std::lock_guard lock(bg_park_mu_);
-            if (est_bytes > 0 && bg_park_inflight_bytes_ + est_bytes > max_bg_park_bytes) {
-                perf::state().note("tier_bg_park_inflight_cap",
-                                   "skipped background KV disk park under in-flight RAM cap");
+            if (store_->kind() == tier::Kind::disk) {
+                perf::state().note("tier_bg_park_oversize",
+                                   "background KV disk park entry exceeds single-entry RAM cap");
                 return false;
             }
+        } else {
+            bool over_inflight_cap = false;
+            {
+                std::lock_guard lock(bg_park_mu_);
+                over_inflight_cap =
+                    est_bytes > 0 && bg_park_inflight_bytes_ + est_bytes > max_bg_park_bytes;
+            }
+            if (over_inflight_cap) {
+                perf::state().note("tier_bg_park_inflight_cap",
+                                   "skipped background KV park under in-flight RAM cap");
+                return false;
+            }
+            const uint64_t submit_gen = kv_pool_.next_tier_generation();
+            std::vector<std::byte> blob;
+            PageTransfer req{
+                .kind = PageTransfer::Kind::snapshot,
+                .page_ids = page_ids,
+                .state_slot = state_slot,
+                .out_blob = &blob,
+            };
+            if (!transfer([&] { return device_->transfer_pages(req); })) {
+                return false;
+            }
+            enqueue_bg_park(std::move(entry), std::move(blob), protected_id, submit_gen);
+            return true;
         }
-        const uint64_t submit_gen = kv_pool_.next_tier_generation();
-        std::vector<std::byte> blob;
-        if (!transfer([&] { return ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob); })) {
-            return false;
-        }
-        enqueue_bg_park(std::move(entry), std::move(blob), protected_id, submit_gen);
-        return true;
     }
 
-    if (ops_.park_pages == nullptr) return false;
+    if (device_ == nullptr || !device_->supports_transfer(PageTransfer::Kind::park)) return false;
     const uint64_t submit_gen = kv_pool_.next_tier_generation();
-    uint64_t store_id = 0;
-    const bool ok = transfer([&] {
-        return ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
-    });
+    PageTransfer req{
+        .kind = PageTransfer::Kind::park,
+        .entry = &entry,
+        .page_ids = page_ids,
+        .state_slot = state_slot,
+        .id = protected_id,
+    };
+    const bool ok = transfer([&] { return device_->transfer_pages(req); });
+    const uint64_t store_id = req.id;
     if (!ok || store_id == 0) return false;
     (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id,
                                      tier_level_for_store(*store_, store_id), submit_gen);

@@ -60,7 +60,7 @@ std::optional<std::filesystem::path> newest_kv(const std::filesystem::path& dir,
 
 }
 
-int warmup(int argc, char** argv) {
+int cmd_warmup(int argc, char** argv) {
     WarmupFlags f;
     ArgParser ap("seppia warmup",
                  "Prefill an agent's system prompt + tool schemas once and park the KV on NVMe,\n"

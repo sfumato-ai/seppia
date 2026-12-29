@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "kernels/moe/cache.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -31,13 +31,13 @@ inline std::size_t expert_plane_bytes(std::size_t stride, int slots, std::size_t
     return unit ? checked::align_up(bytes, unit) : bytes;
 }
 
-inline gpu::TierBytes measure_expert_tier(const gpu::LayerExpertFootprint& layer, int lru, int ram,
+inline mem::TierBytes measure_expert_tier(const mem::LayerExpertFootprint& layer, int lru, int ram,
                                           std::size_t device_unit, std::size_t page_bytes) {
     if (layer.resident_only || layer.fetch_slots <= 0 || ram < 0 || ram > layer.experts ||
         (ram && !page_bytes)) {
         throw std::invalid_argument("invalid expert tier geometry");
     }
-    gpu::TierBytes cost{};
+    mem::TierBytes cost{};
     cost.device_bytes = kernels::moe::cache::bytes(layer.experts, lru, layer.fetch_slots);
     std::size_t slab = 0;
     for (const auto stride : layer.plane_strides) {

@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "engine/kv_pool.h"
+#include "engine/loop.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -336,13 +337,15 @@ void TierIndex::verify_invariants() const {
                   "TierIndex::verify_invariants: handle count mismatch");
 }
 
-KvState::KvState(KvPool& pool, models::Model& runtime,
-                 std::function<void()> fence_park_reads_fn)
+KvState::KvState(KvPool& pool, models::Model& runtime, LoopDevice* device)
     : pool_(pool),
       runtime_(runtime),
-      fence_park_reads_fn_(std::move(fence_park_reads_fn)),
-      slot_states_(static_cast<std::size_t>(pool.config().max_slots), SlotState::Free) {
-    pool_.set_managed_reclaim(true, [this] { quiesce_reclaim(); });
+      device_(device) {
+    pool_.set_reclaimer(this);
+}
+
+KvState::~KvState() noexcept {
+    pool_.set_reclaimer(nullptr);
 }
 
 void KvState::quiesce_reclaim() {
@@ -363,9 +366,9 @@ void KvState::fence_park_reads() noexcept {
     park_read_pending_ = false;
     park_read_overflow_ = false;
     pool_.set_park_read_pending(false);
-    if (!fence_park_reads_fn_) return;
+    if (device_ == nullptr) return;
     try {
-        fence_park_reads_fn_();
+        device_->sync(true);
     } catch (const std::exception& error) {
         perf::state().note("park_read_fence_error", error.what());
     } catch (...) {
@@ -379,7 +382,7 @@ void KvState::force_fence_park_reads() {
     park_read_pending_ = false;
     park_read_overflow_ = false;
     pool_.set_park_read_pending(false);
-    if (fence_park_reads_fn_) fence_park_reads_fn_();
+    if (device_ != nullptr) device_->sync(true);
 }
 
 void KvState::record_park_read(std::optional<models::SlotRef> state_slot) noexcept {
@@ -411,31 +414,27 @@ void KvState::fence_park_slot(models::SlotRef dst_slot) noexcept {
     if (overlaps) fence_park_reads();
 }
 
-void KvState::AdmitScope::commit(SlotState next_state) noexcept {
-    if (state_ != nullptr && slot_id_ >= 0) {
-        state_->set_slot_state(slot_id_, next_state);
-    }
+void KvState::AdmitScope::commit() noexcept {
     slot_id_ = -1;
 }
 
-void KvState::AdmitScope::discard() noexcept {
-    if (state_ == nullptr || slot_id_ < 0) return;
+bool KvState::AdmitScope::discard() noexcept {
+    if (state_ == nullptr || slot_id_ < 0) return false;
     const int32_t sid = slot_id_;
     slot_id_ = -1;
     try {
-        if (restore_order != 0 && !state_->release_admission(sid, restore_order)) {
-            return;
+        if (restore_order != 0) {
+            return state_->release_admission(sid, restore_order);
         }
-        if (on_discard_) on_discard_(sid, spec_bound);
-        if (restore_order == 0) state_->release_slot(sid);
+        state_->release_slot(sid);
+        return true;
     } catch (...) {
+        return false;
     }
 }
 
-KvState::AdmitScope KvState::kv_admit(int32_t slot_id,
-                                      std::function<void(int32_t, bool)> on_discard) {
-    set_slot_state(slot_id, SlotState::Admitting);
-    return AdmitScope(*this, slot_id, std::move(on_discard));
+KvState::AdmitScope KvState::kv_admit(int32_t slot_id) {
+    return AdmitScope(*this, slot_id);
 }
 
 void KvState::CheckpointScope::commit() noexcept {
@@ -506,30 +505,22 @@ void KvState::restore_expert_cache(int mapped_pages) {
 }
 
 void KvState::release_slot(int32_t slot_id) {
-    set_slot_state(slot_id, SlotState::Releasing);
     pool_.release_slot(slot_id);
-    set_slot_state(slot_id, SlotState::Free);
     quiesce_reclaim();
 }
 
 bool KvState::release_admission(int32_t slot_id, uint64_t admit_order) {
     const bool released = pool_.release_admission(slot_id, admit_order);
     if (released) {
-        set_slot_state(slot_id, SlotState::Free);
         quiesce_reclaim();
     }
     return released;
 }
 
 std::optional<KvPreemptedSlot> KvState::preempt_slot(int32_t slot_id) {
-    const SlotState prev = slot_state(slot_id);
-    set_slot_state(slot_id, SlotState::Preempting);
     auto res = pool_.preempt_slot(slot_id);
     if (res.has_value()) {
-        set_slot_state(slot_id, SlotState::Free);
         quiesce_reclaim();
-    } else {
-        set_slot_state(slot_id, prev);
     }
     return res;
 }
@@ -551,35 +542,21 @@ int KvState::evict_unpinned_excluding(std::span<const int32_t> protected_pages) 
     return n;
 }
 
-KvCowResult KvState::cow_page(int32_t slot_id, int32_t logical_page_idx,
-                              KvEvictMode evict_policy) {
-    KvCowResult res = pool_.cow_page(slot_id, logical_page_idx, evict_policy);
+CowPlan KvState::cow_page(int32_t slot_id, int32_t logical_page_idx,
+                            KvEvictMode evict_policy) {
+    CowPlan res = pool_.cow_page(slot_id, logical_page_idx, evict_policy);
     quiesce_reclaim();
     return res;
-}
-
-SlotState KvState::slot_state(int32_t slot_id) const noexcept {
-    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slot_states_.size())) {
-        return SlotState::Free;
-    }
-    return slot_states_[static_cast<std::size_t>(slot_id)];
-}
-
-void KvState::set_slot_state(int32_t slot_id, SlotState state) noexcept {
-    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slot_states_.size())) return;
-    slot_states_[static_cast<std::size_t>(slot_id)] = state;
 }
 
 void KvState::enter_idle_warm(WarmSlot warm) noexcept {
     warm_slot_ = std::move(warm);
     warm_slot_.active = true;
-    set_slot_state(0, SlotState::IdleWarm);
 }
 
 WarmSlot KvState::take_idle_warm() noexcept {
     WarmSlot out = std::move(warm_slot_);
     warm_slot_ = {};
-    set_slot_state(0, SlotState::Admitting);
     return out;
 }
 

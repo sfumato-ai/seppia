@@ -4,45 +4,45 @@
 
 ## Architecture
 
-Dependencies flow strictly downward:
-`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, and `image/` feeding upward cleanly).
+Dependencies flow strictly downward across 14 folders (Folder = Namespace Law: `src/<folder>/` = `seppia::<folder>`):
+`core/ -> mem/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ & vision/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
+(with pure-CPU side-branches `weights/`, `tier/`, and `text/` feeding upward cleanly).
 
 ```text
 src/
-├── core/              # OS (os.h + os/{fs,mem,proc,term}.cpp), Bump, layout, math, GGUF, Safetensors, Perf, CUDA RAII (cuda_check.h, stream.h, Arena, Heap, Graph, Uploader)
-├── weights/           # Dense and expert weight policies, storage descriptors, and host s8tc MoE repacking (policy.cpp, repack_moe.{h,cpp})
-├── gpu/               # Hardware facts and runtime precision/path selection (profile.cpp, device.cpp, cluster_probe.cu)
-├── kernels/           # Hand-tuned CUDA/PTX kernels (common w/ s8tc_moe_layout.h, attn, blas, control, dense, gdn, head, moe w/ repack.cu & s8tc.cu, norm, rope)
-├── lora/              # Model-agnostic LoRA/DoRA/Kronecker/LoHa parsing, stacking, and GPU folding (lora.h, keys.cpp, stack.cpp, fold.cu)
-├── edit/              # Model-agnostic activation ablation/steering parser and uploader (edit.h, parse.cpp, upload.cpp)
-├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, embedding, attn, moe, head)
+├── core/              # Pure-CPU OS (os.h + os/{direct_io,fs,mapped,mem,proc,term}.cpp), Bump, layout, math, parse, json, url, dma_wave, load_plan, perf (Metrics), log
+├── mem/               # Pure-CPU memory admission, headroom, capacity, profile, planner & VMM solver (ONE seppia::mem namespace + gpu:: hardware profile policy)
+├── cuda/              # ML-free CUDA RAII (check, error, stream, doorbell, pinned_ring, device, l2_window, probe, nvml, heap, vmm, arena, buffer, dma, uploader, graph)
+├── weights/           # Dense/expert weight policies, checkpoint I/O (GGUF, Safetensors, pack_v3), EXL3/NVFP4/MXFP4/s8tc repacking, qcache, host tables, activation edits
+├── kernels/           # Hand-tuned CUDA/PTX kernels (common, attn, blas, control, dense, gdn, head, moe, norm, rope)
+├── lora/              # Model-agnostic LoRA/DoRA/Kronecker/LoHa parsing, stacking, and GPU folding
+├── nn/                # Composable primitives: one primitive per file pair (dispatch, tensor, ctx, norm, linear, mlp, embedding, attn, moe, head)
+├── spec/              # Unified speculative decoding (dflash2/, gate, mtp, mtp_pool, pending_commits, policy, suffix, suffix_drafter, suffix_hybrid, verify, window)
+├── vision/            # Native image decode/resize + shared ViT-merger vision encoder & CUDA kernels
 ├── models/
-│   ├── common/        # 100% model-agnostic runtime (root seams + 5 cohesive subdirs: dflash2/, spill/, spec/, vision/, hybrid/; zero *_helpers.*)
+│   ├── common/        # 100% model-agnostic runtime (registry, elastic, reclaim, kv_lifecycle, kv_resident, footprint, loader, sampler, step_graph, hybrid/, spill/)
 │   └── <family>/      # Self-contained model family folder (scaffolded via scripts/new_model.py) + kernels/, mtp/, dspark/ subdirs only
-├── tier/              # KV and weight residency tiers (slab, disk, host_ram, make)
-├── engine/            # Session lifecycle, scheduler, options, validate, fake, live
-├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8, XGrammar
-├── image/             # Native image decode for multimodal prompts
-├── serve/             # OpenAI-compatible HTTP/SSE server and web UI
-└── cli/               # CLI binary (serve, bench, ppl, validate, warmup, suffix-build, doctor), HUD, and bench suite
+├── tier/              # KV and weight residency tiers (budget, prefix, slab, chunked_slab, disk, host_ram, make)
+├── engine/            # Loop (virtual LoopDevice + TokenStream), KvPool/KvState, schedule, scheduler, memory_map, options, sources, fake, live, validate
+├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8, channels, tool_args, XGrammar
+├── serve/             # OpenAI/Anthropic/Responses/Admin HTTP/SSE server, router, metrics, telemetry, and web UI
+└── cli/               # CLI binary (serve, bench, ppl, validate, warmup, suffix-build, doctor, plan), HUD, and bench suite
 ```
 
 Rules of thumb:
 - Put one primitive per file pair in `src/nn/`.
-- Keep `src/models/common/`, `src/lora/`, `src/edit/`, and `src/text/` free of model-specific tensor names, layer counts, or special token IDs (only `src/models/common/registry.cpp` includes family headers).
+- Keep `src/weights/`, `src/models/common/`, `src/spec/`, `src/vision/`, `src/lora/`, and `src/text/` free of model-specific tensor names, layer counts, or special token IDs (only `src/models/common/registry.cpp` includes family headers).
 - Put every model family in its own self-contained `src/models/<family>/` folder with family-only CUDA kernels under `src/models/<family>/kernels/`.
-- List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core_{host,cuda}`, `seppia_edit_{host,}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_<family>{_host,}`). Never use `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
-- See [docs/CODING_STYLE.md](CODING_STYLE.md) for Code Judo, naming, RAII, portability, and comment hygiene.
+- List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/weights/`, `src/nn/`, `src/lora/`, `src/spec/`, `src/vision/`, or `src/models/`.
+- See [docs/CODING_STYLE.md](CODING_STYLE.md) for Code Judo, Folder = Namespace Law, naming, RAII, portability, and comment hygiene.
 
 ## Host SDK memory checks
 
-Rebuild beta SDK consumers with matching 0.8.4 headers and archives. CMake consumers can use
-`find_package(Seppia 0.8.4 EXACT REQUIRED)` and link `seppia::sdk`. The library exports the changed
-memory API in the inline namespace `seppia::gpu::v084`. The previous aggregate model estimator has
-left the SDK. Executable plans and model layouts are private to the engine.
+SDK consumers can use `find_package(Seppia REQUIRED)` and link `seppia::sdk`. All public memory
+accounting and simulation types live in ONE unified namespace `seppia::mem` across
+`<seppia/mem.h>`, `<seppia/admission.h>`, and `<seppia/memory_plan.h>`.
 
-`<seppia/memory_plan.h>` exposes `gpu::plan_memory(snapshot, costs)`. Supply an observed limit per
+`<seppia/memory_plan.h>` exposes `mem::simulate(snapshot, costs)`. Supply an observed limit per
 resource and an ordered sequence of physical acquisitions and completed returns. Each acquisition
 increases ownership. A detached handle stays charged until its physical return. Charge each device
 once and include its process limit, if applicable. Unified memory devices also debit shared host
@@ -62,7 +62,7 @@ exercise its dispatches, fence and verify its backing before reporting readiness
 python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]
 ```
 
-This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward}.cpp` backed by `spec::MtpHost`/`spec::MtpOps` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp` backed by `spec::Verify`/`spec::Target`/`spec::PendingCommits`, optional `vision.{h,cpp}`), and `tests/common/synthetic/<family>.{h,cpp}`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, and `CMakeLists.txt`. Add the family to `SEPPIA_RUNTIME_FAMILIES` once. CMake generates both host probe and runtime factory registrations in that order. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
+This creates the canonical CPU files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward}.cpp` backed by `spec::MtpDrafter` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp` backed by `spec::VerifyModel`/`spec::run_verify`/`spec::PendingCommits`, optional `vision.{h,cpp}`), and `tests/common/synthetic/<family>.{h,cpp}`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, and `CMakeLists.txt`. Add the family to `SEPPIA_RUNTIME_FAMILIES` once. CMake generates both CPU probe and runtime factory registrations in that order. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp

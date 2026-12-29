@@ -4,7 +4,7 @@
 #include "cuda/probe.h"
 #include "core/json.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include <cuda_bf16.h>
 #include <algorithm>
 

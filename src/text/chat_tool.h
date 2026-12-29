@@ -145,9 +145,17 @@ class TagToolParser {
                                      bool is_eof) const;
     CloseVerdict validate_invoke_tail(std::string_view after_invoke, bool nested_active,
                                       bool is_eof) const;
-    CloseVerdict validate_next_param(std::string_view after_param_open, std::string_view param_name,
-                                     bool has_string_attr, std::size_t probe_bytes,
-                                     bool nested_active, bool has_explicit_close, bool is_eof,
+    struct ParamCloseProbe {
+        std::string_view after_param_open;
+        std::string_view param_name;
+        std::size_t probe_bytes = 0;
+        bool has_string_attr = false;
+        bool nested_active = false;
+        bool has_explicit_close = false;
+        bool is_eof = false;
+    };
+
+    CloseVerdict validate_next_param(const ParamCloseProbe& probe,
                                      const nlohmann::ordered_json& tools) const;
     CloseVerdict classify_value_close(std::size_t pos, std::string_view matched_tag, bool is_eof,
                                       const nlohmann::ordered_json& tools) const;

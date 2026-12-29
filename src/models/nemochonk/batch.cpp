@@ -192,7 +192,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         graphs_enabled_ = false;
     }
 
-    std::optional<cuda::L2PersistSuspendGuard> l2_suspend;
+    std::optional<cuda::L2SuspendScope> l2_suspend;
     if (capture_slots > 1) l2_suspend.emplace(stream);
 
     const bool had_graph = step_graphs_.contains(key);

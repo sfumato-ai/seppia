@@ -86,8 +86,8 @@ class ImageCache {
         int grid_min_pixels = 0;
         int grid_max_tokens = 0;
         int grid_max_side_px = 0;
-        image::ResizePolicy resize_policy = image::ResizePolicy::area_u8;
-        image::AlphaBg alpha_bg = image::AlphaBg::checkerboard;
+        vision::ResizePolicy resize_policy = vision::ResizePolicy::area_u8;
+        vision::AlphaBg alpha_bg = vision::AlphaBg::checkerboard;
 
         bool operator==(const Key&) const noexcept = default;
     };

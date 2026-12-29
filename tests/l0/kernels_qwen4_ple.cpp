@@ -710,15 +710,15 @@ void test_try_pin_sliced_atomic_partial_rollback() {
     constexpr std::size_t k_slice_bytes = std::size_t{256} << 10;
 
     const auto pin_lim =
-        cuda::memory_ledger().inspect(admission::Resource{admission::ResourceKind::pin});
+        cuda::memory_ledger().probe(mem::Resource{mem::ResourceKind::pin});
     SEPPIA_TEST_CHECK(pin_lim.has_value());
     const std::size_t base_owned =
         std::max(pin_lim->account.owned_bytes, pin_lim->account.observed_used_bytes);
 
     {
-        admission::Ledger::Budget tight_pin(
+        mem::Budget tight_pin(
             cuda::memory_ledger(),
-            {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin}, 0u,
+            {mem::Ceiling{mem::Resource{mem::ResourceKind::pin}, 0u,
                                         base_owned + 2u * k_slice_bytes}});
         std::string err;
         auto failed = cuda::try_pin_sliced(3u * k_slice_bytes, k_slice_bytes, 0u, &err);

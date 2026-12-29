@@ -236,7 +236,7 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
     const bool allow_block_scaled_lt =
-        (c.is_measuring() && !has_prefill_act) ? true : can_block_scaled_lt(lin.w, step, facts);
+        c.is_measuring() ? true : can_block_scaled_lt(lin.w, step, facts);
     const LinearPath path =
         pick_linear_path({.w = lin.w,
                           .rows = step,

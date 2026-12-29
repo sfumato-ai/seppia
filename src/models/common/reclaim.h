@@ -2,7 +2,7 @@
 
 #include "core/checked.h"
 #include "seppia/gpu_facts.h"
-#include "seppia/memory_cost.h"
+#include "seppia/mem.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -68,14 +68,14 @@ constexpr ReclaimStep next_reclaim_step(const ReclaimState& state) {
         }
         return {};
     }
-    const std::size_t required = vram::sat_add(state.need_bytes, state.floor_bytes);
+    const std::size_t required = mem::sat_add(state.need_bytes, state.floor_bytes);
     const std::size_t deficit =
-        vram::vram_reclaim_deficit_bytes(required, *state.free_vram_bytes);
+        mem::vram_reclaim_deficit_bytes(required, *state.free_vram_bytes);
     if (deficit == 0) return {};
     if (state.reservoir_bytes > 0) return {ReclaimAction::clear_reservoir, deficit, 0};
     if (state.can_release_scratch) return {ReclaimAction::release_scratch, deficit, 0};
     if (state.can_lend_moe) {
-        return {ReclaimAction::lend_moe, deficit, vram::sat_add(state.prev_lent_bytes, deficit)};
+        return {ReclaimAction::lend_moe, deficit, mem::sat_add(state.prev_lent_bytes, deficit)};
     }
     if (state.can_clear_caches) return {ReclaimAction::clear_caches, deficit, 0};
     if (state.mode == ReclaimMode::strict_floor) {

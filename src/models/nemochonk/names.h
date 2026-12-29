@@ -3,9 +3,9 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "lora/lora.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "models/nemochonk/arch.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "weights/io/checkpoint.h"
 #include "weights/layout.h"
@@ -140,7 +140,7 @@ std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model
                                               const std::filesystem::path& qcache_dir,
                                               std::size_t total_file_bytes);
 
-MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
+MoeSpillSlotPlan resolve_moe_spill_slots(const mem::MemoryPlan& plan, const Schedule& schedule,
                                          int num_experts, int top_k);
 
 void reorder_updates_bf16(const uint16_t* src, uint16_t* dst, int n_heads, int num_updates,
@@ -195,8 +195,8 @@ constexpr std::size_t prefill_arena_reclaim_bytes(const PrefillArenaDemand& d,
         const std::size_t delta = need - cur;
         return alloc_gran_bytes > 1u ? math::align_up(delta, alloc_gran_bytes) : delta;
     };
-    return vram::sat_add(
-        vram::sat_add(aligned_delta(d.need_scratch_bytes, d.cur_scratch_bytes),
+    return mem::sat_add(
+        mem::sat_add(aligned_delta(d.need_scratch_bytes, d.cur_scratch_bytes),
                       aligned_delta(d.need_io_bytes, d.cur_io_bytes)),
         aligned_delta(d.need_taps_bytes, d.cur_taps_bytes));
 }

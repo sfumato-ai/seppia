@@ -1,6 +1,6 @@
 #include "cuda/buffer.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "tier/budget.h"
 #include "tier/chunked_slab.h"
 #include "tier/disk.h"
@@ -386,12 +386,12 @@ void test_choose_host_stage_bg_park_and_vram_bounce() {
     SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(16 * k_gib), 1 * k_gib);
     SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(128 * k_gib), 1 * k_gib);
 
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(0, 16 * k_gib), std::size_t{0});
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(8 * k_mib, 16 * k_gib), 8 * k_mib);
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 2 * k_gib), 32 * k_mib);
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 16 * k_gib), 64 * k_mib);
-    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 96 * k_gib), 64 * k_mib);
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(0, 16 * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(8 * k_mib, 16 * k_gib), 8 * k_mib);
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(1 * k_gib, 2 * k_gib), 32 * k_mib);
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(1 * k_gib, 16 * k_gib), 64 * k_mib);
+    SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(1 * k_gib, 96 * k_gib), 64 * k_mib);
 }
 
 void test_chunked_slab_8thread_tsan() {

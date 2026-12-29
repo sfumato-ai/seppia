@@ -178,8 +178,8 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
                         std::memcpy(dst + std::size_t(i) * std::size_t(dim()),
                                     base + std::size_t(id) * std::size_t(dim()), row_bytes);
                     }
-                    slot.copy_h2d_bytes_and_commit(out.row(t0), std::size_t(chunk) * row_bytes,
-                                                   c.stream);
+                    slot.copy_h2d_bytes(out.row(t0), std::size_t(chunk) * row_bytes, c.stream);
+                    slot.commit(c.stream);
                 }
             } else {
                 const auto* base_bytes = static_cast<const std::byte*>(table.data);
@@ -191,7 +191,8 @@ void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_id
                         const std::size_t chunk_bytes = std::min(slab_bytes, row_bytes - off);
                         auto slot = stage.ring.acquire();
                         std::memcpy(slot.data(), row_src + off, chunk_bytes);
-                        slot.copy_h2d_bytes_and_commit(row_dst + off, chunk_bytes, c.stream);
+                        slot.copy_h2d_bytes(row_dst + off, chunk_bytes, c.stream);
+                        slot.commit(c.stream);
                     }
                 }
             }

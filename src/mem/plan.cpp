@@ -3,8 +3,7 @@
 #include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "seppia/memory_cost.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <array>
@@ -20,13 +19,18 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::gpu {
+namespace seppia::mem {
 
 namespace {
 
+using gpu::CtxLimit;
+using gpu::CtxMode;
+using gpu::DenseRepackMode;
+using gpu::KvResidentMode;
+using gpu::VisionMode;
+using gpu::VisionPreference;
+
 constexpr int k_min_ctx_tokens = 16;
-constexpr int k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages;
-constexpr std::size_t k_kv_resident_plane_align_bytes = vram::k_kv_resident_plane_align_bytes;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{16} << 20;
@@ -280,7 +284,7 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
             commit_bytes = add(commit_bytes, reclaim_bytes);
         }
         const std::size_t usable_free_bytes = add(free_bytes, reclaim_bytes);
-        const std::size_t floor_bytes = vram::startup_floor_bytes(
+        const std::size_t floor_bytes = startup_floor_bytes(
             device.is_wddm, usable_free_bytes, device.total_vram_bytes,
             request.vram_reserve_bytes);
         if (device.is_unified_memory) {
@@ -292,7 +296,7 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
                                    true,
                                    device.is_unified_memory});
     }
-    const std::size_t pin_budget_bytes = vram::probe_host_budget(
+    const std::size_t pin_budget_bytes = probe_host_budget(
         mem, host.pinned_bytes, host.pin_limit_bytes, host.pin_headroom_bytes,
         host.has_pin_limit_override, host.is_windows, host.is_wddm_host || host.is_windows, false,
         host.platform_pin_budget_bytes);
@@ -303,7 +307,7 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
     return observed;
 }
 
-const admission::Account& find_account(const Snapshot& snapshot, Resource resource) {
+const Account& find_account(const Snapshot& snapshot, Resource resource) {
     const auto found = std::ranges::find(snapshot.limits, resource, &Limit::resource);
     if (found == snapshot.limits.end()) throw std::invalid_argument("missing resource account");
     return found->account;
@@ -360,7 +364,7 @@ std::size_t kv_resident_slab_pin_bytes(const KvFormatFootprint& layout,
     std::size_t slab_bytes = 0;
     for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
         if (plane.stride_bytes == 0 || plane.copies == 0) continue;
-        const std::size_t plane_slab = vram::kv_resident_plane_span_bytes(
+        const std::size_t plane_slab = kv_resident_plane_span_bytes(
             static_cast<std::size_t>(k_kv_resident_slab_pages), plane.stride_bytes,
             k_kv_resident_plane_align_bytes);
         slab_bytes = add(slab_bytes, mul(plane_slab, plane.copies));
@@ -371,8 +375,8 @@ std::size_t kv_resident_slab_pin_bytes(const KvFormatFootprint& layout,
 std::size_t kv_resident_host_bytes(const KvFormatFootprint& layout, int reserved_pages,
                                    std::size_t host_page_bytes) {
     const std::size_t total_slabs = std::max<std::size_t>(
-        1, vram::kv_resident_slab_count(static_cast<std::size_t>(std::max(1, reserved_pages)),
-                                        static_cast<std::size_t>(k_kv_resident_slab_pages)));
+        1, kv_resident_slab_count(static_cast<std::size_t>(std::max(1, reserved_pages)),
+                                  static_cast<std::size_t>(k_kv_resident_slab_pages)));
     return mul(total_slabs, kv_resident_slab_pin_bytes(layout, host_page_bytes));
 }
 
@@ -507,7 +511,7 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
     fixed.resident_bytes.resize(devices.size());
     fixed.device_slots.resize(devices.size());
     const std::size_t pin_headroom_bytes =
-        vram::sat_sub(find_account(snapshot, k_pin).free_bytes, reserved_pin_bytes);
+        sat_sub(find_account(snapshot, k_pin).free_bytes, reserved_pin_bytes);
     std::size_t available_pin_bytes = std::min(
         request.moe_host_bytes.value_or(std::numeric_limits<std::size_t>::max()),
         pin_headroom_bytes);
@@ -736,7 +740,8 @@ int recommended_batch_slots(const ModelFootprint& footprint,
 
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
-                           int prefill_chunk_tokens, AcceptsFn&& accepts, bool prepare_only) {
+                           int prefill_chunk_tokens, int checkpoint_tail_pages, AcceptsFn&& accepts,
+                           bool prepare_only) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
@@ -763,6 +768,7 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     pool.prefill_chunk_tokens = std::min(prefill_chunk_tokens, pool.ctx_tokens);
     pool.reserved_kv_pages = plan.kv_reserved_pages;
     pool.initial_kv_pages = plan.kv_initial_mapped_pages;
+    pool.checkpoint_tail_pages = checkpoint_tail_pages;
     if (!accepts(pool)) return {.max_slots = 0};
 
     const int active_cap = std::min(max_slots, limits.target_active_slots);
@@ -795,9 +801,13 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
     const auto fit_verify_rows = [&](int cap) {
-        const int draft_slots = limits.use_multi_slot_spec ? pool.max_slots : 1;
-        if (draft_slots > 1 && (max_neural_slots > 0 || max_suffix_slots > 0)) {
-            maximize(&PoolConfig::max_spec_verify_rows, cap);
+        if (max_neural_slots <= 0 && max_suffix_slots <= 0) return;
+        const int effective_cap =
+            (limits.use_multi_slot_spec && pool.max_slots > 1)
+                ? cap
+                : std::min(cap, k_initial_auto_expand_verify_rows);
+        if (effective_cap > 1) {
+            maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
         }
     };
 
@@ -972,7 +982,16 @@ struct PlannerState {
         const auto to_pages = [&](int tokens) {
             return checked::narrow<int>(checked::ceil_div(tokens, plan.kv_layout.page_tokens));
         };
-        plan.kv_reserved_pages = to_pages(ctx_tokens);
+        const bool fmt_has_checkpoints = footprint.format_has_slot_checkpoints(format);
+        const bool has_seal_checkpoints =
+            kv::is_sealed(format) && fmt_has_checkpoints &&
+            (!request.pool_limits ||
+             (request.pool_limits->checkpoint_slots > 0 &&
+              request.pool_limits->target_checkpoint_slots > 0));
+        const int seal_tail_pages =
+            kv::checkpoint_tail_pages(format, has_seal_checkpoints, plan.kv_layout.page_tokens);
+        plan.kv_reserved_pages =
+            checked::narrow<int>(checked::add(to_pages(ctx_tokens), seal_tail_pages));
         const bool use_min_prefill =
             placement.mode == SpillMode::hybrid && !placement.cache_layers.empty() &&
             footprint.min_prefill_chunk_tokens > 0;
@@ -1038,8 +1057,8 @@ struct PlannerState {
             policy.ple_io == PleIoPreference::ram
                 ? footprint.aux_mmap_bytes
                 : (policy.ple_io == PleIoPreference::direct
-                       ? vram::resolve_host_table_cache_bytes(footprint.aux_mmap_bytes,
-                                                              request.ple_cache_bytes, host.mem)
+                       ? plan_host_table_cache_bytes(footprint.aux_mmap_bytes,
+                                                     request.ple_cache_bytes, host.mem)
                              .bytes
                        : 0);
         plan.lm_head_q6 = request.lm_head_q6 && footprint.lm_head_q6_bytes > 0;
@@ -1077,7 +1096,6 @@ struct PlannerState {
         const std::size_t load_pin_bytes = add(pinned_aux_bytes, is_ple_pinned ? ple_host_aligned_bytes : 0);
         const std::size_t load_ram_bytes = add(pinned_aux_bytes, ple_host_aligned_bytes);
 
-        const bool fmt_has_checkpoints = footprint.format_has_slot_checkpoints(format);
         const std::size_t fmt_slot_state_bytes = footprint.format_bytes_per_slot_state(format);
         const std::size_t fmt_checkpoint_bytes = footprint.format_bytes_per_checkpoint(format);
         const std::size_t fmt_verify_row_bytes = footprint.format_bytes_per_verify_row(format);
@@ -1099,12 +1117,11 @@ struct PlannerState {
                 const auto& ram_acc = find_account(observed, k_ram);
                 const auto& commit_acc = find_account(observed, k_commit);
                 const std::size_t raw_avail_pin_bytes =
-                    std::min({vram::sat_sub(pin_acc.free_bytes, load_pin_bytes),
-                              vram::sat_sub(ram_acc.free_bytes, load_ram_bytes),
-                              vram::sat_sub(commit_acc.free_bytes, load_ram_bytes)});
-                const std::size_t avail_pin_bytes =
-                    vram::avail_pin_for_host_kv(raw_avail_pin_bytes);
-                plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
+                    std::min({sat_sub(pin_acc.free_bytes, load_pin_bytes),
+                              sat_sub(ram_acc.free_bytes, load_ram_bytes),
+                              sat_sub(commit_acc.free_bytes, load_ram_bytes)});
+                const std::size_t avail_pin_bytes = avail_pin_for_host_kv(raw_avail_pin_bytes);
+                plan.host_kv_budget_bytes = auto_host_kv_budget_bytes(
                     host.mem.total_bytes, add(host.pinned_bytes, load_pin_bytes), avail_pin_bytes,
                     add(reserved_kv_base_bytes, fmt_checkpoint_bytes), host.page_bytes);
                 if (!plan.host_kv_budget_bytes) {
@@ -1178,12 +1195,12 @@ struct PlannerState {
         const int active_target = request.is_max_batch_explicit ? request.max_batch_slots : 2;
         const auto& primary_acc = observed.limits.front().account;
         const std::size_t primary_vram_headroom_bytes =
-            vram::sat_sub(primary_acc.free_bytes, primary_acc.floor_bytes);
+            sat_sub(primary_acc.free_bytes, primary_acc.floor_bytes);
         const std::size_t park_bounce_bytes =
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
              request.charge_park_bounce && !uses_kv_resident &&
              request.kv_host_mode != tier::HostMode::disabled)
-                ? vram::choose_vram_park_bounce_bytes(
+                ? pick_vram_park_bounce_bytes(
                       add(reserved_kv_base_bytes, fmt_checkpoint_bytes),
                       primary_vram_headroom_bytes)
                 : std::size_t{0};
@@ -1375,7 +1392,8 @@ struct PlannerState {
                         .initial_kv_pages = plan.kv_initial_mapped_pages,
                         .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
                         .ctx_tokens = ctx_tokens,
-                        .prefill_chunk_tokens = prefill_chunk};
+                        .prefill_chunk_tokens = prefill_chunk,
+                        .checkpoint_tail_pages = seal_tail_pages};
         if (fixed_pool) {
             pool = *fixed_pool;
         } else if (request.pool_limits) {
@@ -1387,7 +1405,7 @@ struct PlannerState {
             const bool suppress_auto_expand =
                 eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
             pool = fit_pool_config(
-                eff_limits, plan, prefill_chunk,
+                eff_limits, plan, prefill_chunk, seal_tail_pages,
                 [&](const PoolConfig& candidate) {
                     if (minimum_only &&
                         (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
@@ -2173,7 +2191,7 @@ void append_int_array(std::string& out, const std::vector<LayerExpertPlan>& laye
 int reconcile_pages(const ReconcileInput& in) noexcept {
     const std::size_t eff_gran =
         std::max(in.vmm_granularity_bytes, in.kv_layout.vmm_grow_chunk_bytes);
-    vram::ReconcilePagesInput req{};
+    ReconcilePagesInput req{};
     req.planned_reserved_pages = in.planned_reserved_pages;
     req.initial_mapped_pages = in.initial_mapped_pages;
     req.is_auto_ctx = in.is_auto_ctx;
@@ -2187,7 +2205,7 @@ int reconcile_pages(const ReconcileInput& in) noexcept {
     req.host_ram_headroom_bytes = in.host_ram_headroom_bytes;
     req.kv = in.kv_layout.extent_input(in.initial_mapped_pages, eff_gran, in.uses_kv_resident,
                                        in.host_page_bytes);
-    return vram::reconcile_pages(req);
+    return mem::reconcile_pages(req);
 }
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
@@ -2250,7 +2268,7 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
                                                    expected_warm_graph_count, false);
     const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool,
                                                  expected_warm_graph_count, true);
-    const std::size_t planned_second = vram::sat_sub(dual, single);
+    const std::size_t planned_second = sat_sub(dual, single);
     const std::size_t extra_pairs =
         static_cast<std::size_t>(std::max(0, extra_resident_verify_pairs));
     const std::size_t extra_verify_graphs =
@@ -2262,32 +2280,31 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
     const std::size_t extra_drafter_bytes =
         (has_drafter && extra_pairs > 0) ? mul(k_prepare_drafter_graph_bytes, std::size_t{2})
                                          : std::size_t{0};
-    return vram::sat_add(std::max(measured_first_set_bytes, planned_second),
-                         vram::sat_add(extra_verify_bytes, extra_drafter_bytes));
+    return sat_add(std::max(measured_first_set_bytes, planned_second),
+                   sat_add(extra_verify_bytes, extra_drafter_bytes));
 }
 
-std::size_t compute_elastic_fill_headroom_bytes(
+std::size_t elastic_fill_headroom_bytes(
     std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
     bool graphs_captured, std::size_t pending_second_graph_set_bytes) noexcept {
-    if (!use_cuda_graphs) return vram::k_min_safety_bytes;
+    if (!use_cuda_graphs) return k_min_safety_bytes;
     if (graphs_captured) {
-        return std::max(vram::k_min_safety_bytes, pending_second_graph_set_bytes);
+        return std::max(k_min_safety_bytes, pending_second_graph_set_bytes);
     }
     const std::size_t unspent_graph_bytes =
-        vram::sat_sub(planned_graph_bytes, graph_pool_reserved_bytes);
-    return std::max({vram::k_min_safety_bytes, unspent_graph_bytes,
-                     pending_second_graph_set_bytes});
+        sat_sub(planned_graph_bytes, graph_pool_reserved_bytes);
+    return std::max({k_min_safety_bytes, unspent_graph_bytes, pending_second_graph_set_bytes});
 }
 
-PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
-                       const std::function<bool(const PoolConfig&)>& accepts, bool prepare_only) {
+PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
+                     const std::function<bool(const PoolConfig&)>& accepts, bool prepare_only) {
     return fit_pool_config(
-        limits, plan, prefill_chunk_tokens,
+        limits, plan, prefill_chunk_tokens, plan.pool.checkpoint_tail_pages,
         [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); }, prepare_only);
 }
 
-MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
-                       const ModelFootprint& footprint, const PlanRequest& request) {
+MemoryPlan plan(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
+                const ModelFootprint& footprint, const PlanRequest& request) {
     MemoryPlan result;
     result.reject_reason = validate_inputs(devices, footprint, request);
     if (!result.reject_reason.empty()) return result;
@@ -2355,7 +2372,7 @@ ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
 }
 
 std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64_t generation,
-                          std::span<const Backing> arenas, const admission::Account& account) {
+                          std::span<const Backing> arenas, const Account& account) {
     const PoolConfig& pool = plan.pool;
     std::string out;
     out.reserve(512);
@@ -2422,4 +2439,4 @@ std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64
     return out;
 }
 
-}  // namespace seppia::gpu
+}  // namespace seppia::mem

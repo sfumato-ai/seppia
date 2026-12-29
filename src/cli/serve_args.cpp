@@ -355,17 +355,18 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     }
     (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
     if (f.zdr) {
-        if (ap.given("--kv-disk") && !is_off_token(f.engine.kv_disk)) {
+        if (ap.given("--kv-disk") && !engine::is_off_token(f.engine.kv_disk)) {
             throw std::invalid_argument("--zdr cannot be combined with --kv-disk");
         }
         if (ap.given("--kv-disk-budget")) {
             throw std::invalid_argument("--zdr cannot be combined with --kv-disk-budget");
         }
-        if (ap.given("--kv-host-budget") && !is_off_token(f.engine.kv_host_budget)) {
+        if (ap.given("--kv-host-budget") && !engine::is_off_token(f.engine.kv_host_budget)) {
             throw std::invalid_argument("--zdr cannot be combined with --kv-host-budget");
         }
         if (ap.given("--checkpoint-slots")) {
-            const auto ckpt = parse_checkpoint_slots("--checkpoint-slots", f.engine.checkpoint_slots);
+            const auto ckpt =
+                engine::parse_checkpoint_slots("--checkpoint-slots", f.engine.checkpoint_slots);
             if (!ckpt.has_value() || *ckpt > 0) {
                 throw std::invalid_argument("--zdr cannot be combined with --checkpoint-slots");
             }
@@ -408,26 +409,23 @@ std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
 std::size_t parse_model_cache_bytes(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("--model-cache", spec, "empty model cache budget");
-    if (is_off_token(lower)) return 0;
+    if (engine::is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail("--model-cache", spec,
                     "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)");
     }
-    const std::size_t bytes = parse::bytes("--model-cache", spec);
-    if (bytes > k_max_ram_budget_bytes) {
-        parse::fail("--model-cache", spec, "exceeds maximum allowed size");
-    }
-    return bytes;
+    return parse::bytes("--model-cache", spec, parse::ByteLimits{0, engine::k_max_ram_budget_bytes});
 }
 
 int parse_thinking_loop_guard(std::string_view value) {
     const std::string_view trimmed = parse::trim_ascii(value);
     const std::string lower = parse::ascii_lower(trimmed);
     if (lower == "off" || lower == "false") return 0;
-    if (lower == "on" || lower == "true") return text::k_default_thinking_loop_ngram_tokens;
+    if (lower == "on" || lower == "true") return text::limits::k_default_thinking_loop_ngram_tokens;
     const int n = parse::number<int>("--thinking-loop-guard", value, trimmed);
     if (n == 0) return 0;
-    if (n < text::k_min_thinking_loop_ngram_tokens || n > text::k_max_thinking_loop_ngram_tokens) {
+    if (n < text::limits::k_min_thinking_loop_ngram_tokens ||
+        n > text::limits::k_max_thinking_loop_ngram_tokens) {
         throw std::invalid_argument("--thinking-loop-guard must be 'off', 'on', 0, or in [8, 128]");
     }
     return n;

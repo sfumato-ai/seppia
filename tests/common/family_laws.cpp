@@ -4,7 +4,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/live.h"
-#include "family_laws_host.h"
+#include "family_laws_cpu.h"
 #include "gpu_support.h"
 #include "l0_harness.h"
 #include "spec/dflash2/config.h"
@@ -39,10 +39,10 @@ struct GenResult {
     GenerateStats stats{};
 };
 
-admission::Account device_owned_account(int device = 0) {
-    const auto lim = cuda::memory_ledger().inspect(
-        admission::Resource{admission::ResourceKind::device, device});
-    return lim ? lim->account : admission::Account{};
+mem::Account device_owned_account(int device = 0) {
+    const auto lim = cuda::memory_ledger().probe(
+        mem::Resource{mem::ResourceKind::device, device});
+    return lim ? lim->account : mem::Account{};
 }
 
 std::optional<std::filesystem::path> drafter_path_for_kind(const LawConfig& cfg, draft::Kind kind) {
@@ -329,7 +329,7 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
         probe_in.profile = gpu::pick(facts, gpu::Preset::auto_pick);
         probe_in.profile.precision.kv = kv_fmt;
         probe_in.profile.vision_mode = gpu::VisionMode::off;
-        const gpu::ModelFootprint fp = models::probe_footprint(det, probe_in);
+        const mem::ModelFootprint fp = models::probe_footprint(det, probe_in);
         if (fp.kv_resident.supported) {
             const auto& kv_layout = fp.kv_by_format[static_cast<std::size_t>(kv_fmt)];
             const int page_tokens = std::max(1, kv_layout.page_tokens);
@@ -415,9 +415,9 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
 
     int neg = 0;
     for (draft::Kind bad_dk : synthetic::unsupported_drafters(fam->caps)) {
-        gpu::MemoryPlan plan{};
+        mem::MemoryPlan plan{};
         plan.resolved_kv_format = base_kv;
-        plan.spec_plan = gpu::SpecPlanSummary{.kind = bad_dk};
+        plan.spec_plan = mem::SpecPlanSummary{.kind = bad_dk};
         SEPPIA_TEST_THROWS(models::validate_family_plan(det.family, plan), std::invalid_argument);
         ++neg;
     }
@@ -492,13 +492,13 @@ void run_u4_grammar_stream_contract(const LawConfig& cfg, MatrixLedger& ledger) 
     rf.kind = text::ResponseFormatKind::json_schema;
     rf.schema_json = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})";
     auto constraint = grammar.create_constraint(rf, rendered.prefill_ids);
-    text::ThinkingGuardOptions guard_opts{};
+    text::ThinkingBudget guard_opts{};
     guard_opts.budget_tokens = 0;
-    guard_opts.loop_ngram_tokens = text::k_min_thinking_loop_ngram_tokens;
+    guard_opts.loop_ngram_tokens = text::limits::k_min_thinking_loop_ngram_tokens;
     guard_opts.max_new_tokens = cfg.decode_steps;
 
     Sampling sp = greedy();
-    sp.constraint = grammar.wrap_thinking_guard(guard_opts, rendered.prefill_ids, constraint);
+    sp.constraint = grammar.wrap_thinking_budget(guard_opts, rendered.prefill_ids, constraint);
     const GenResult res = run_gen(*eng, Prompt{rendered.ids, {}}, cfg.decode_steps, sp);
     SEPPIA_TEST_CHECK(!res.tokens.empty());
     ledger.record_positive("M1", fam->name, "U4_gpu_grammar_forced_close", OracleKind::roundtrip,
@@ -659,7 +659,7 @@ void run_u7_vision_multimodal(const LawConfig& cfg, MatrixLedger& ledger) {
     const kv::Format kv_fmt = default_safe_kv(fam->caps, facts);
 
     if (fam->probe_vision == nullptr) {
-        gpu::MemoryPlan plan{};
+        mem::MemoryPlan plan{};
         plan.resolved_kv_format = kv_fmt;
         plan.vision_mode = gpu::VisionMode::resident;
         SEPPIA_TEST_THROWS(models::validate_family_plan(det.family, plan), std::invalid_argument);
@@ -682,7 +682,7 @@ void run_u7_vision_multimodal(const LawConfig& cfg, MatrixLedger& ledger) {
         auto eng = open_engine(opt);
         if (!eng->has_vision()) continue;
 
-        const image::GridSpec grid = eng->vision_grid();
+        const vision::GridSpec grid = eng->vision_grid();
         const int img_tokens = grid.tokens(33, 19);
         SEPPIA_TEST_CHECK(img_tokens > 0);
         std::vector<int32_t> ids = make_tokens(cfg, std::max(det.config.vocab_size, 256), 8,
@@ -775,13 +775,13 @@ void run_u8_lethal_intersection(const LawConfig& cfg, MatrixLedger& ledger) {
 
     run_lethal_cycle(0);
     {
-        const admission::Account acc0 = device_owned_account(0);
+        const mem::Account acc0 = device_owned_account(0);
         SEPPIA_TEST_EQ(acc0.owned_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(acc0.pending_owned_bytes, std::size_t{0});
     }
     const VramScope vram_warm{};
     run_lethal_cycle(1);
-    const admission::Account acc1 = device_owned_account(0);
+    const mem::Account acc1 = device_owned_account(0);
     SEPPIA_TEST_EQ(acc1.owned_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(acc1.pending_owned_bytes, std::size_t{0});
     vram_warm.check_clean("U8_lethal_intersection");
@@ -790,6 +790,60 @@ void run_u8_lethal_intersection(const LawConfig& cfg, MatrixLedger& ledger) {
                            OracleKind::state_conservation, assertions);
     ledger.record_positive("M4", fam->name, "U8_decode_graph_and_vram_zero_leak",
                            OracleKind::state_conservation, 2);
+}
+
+void run_u9_cancel_mid_generation(const LawConfig& cfg, MatrixLedger& ledger) {
+    const models::DetectedModel det = models::detect_model(cfg.model_path);
+    const models::Family* fam = models::find_family(det.family);
+    SEPPIA_TEST_CHECK(fam != nullptr);
+    const gpu::Facts facts = gpu::read(0);
+    const kv::Format kv_fmt = default_safe_kv(fam->caps, facts);
+    const int vocab = std::max(det.config.vocab_size, 256);
+
+    const VramScope vram{};
+    {
+        Options opt = make_options(cfg, kv_fmt, true, draft::Kind::none);
+        opt.max_batch_slots = std::min(4, std::max(1, fam->caps.batch.max_slots));
+        auto eng = open_engine(opt);
+        assert_vram_within_budget(cfg);
+
+        const std::vector<int32_t> prompt_ids = make_tokens(cfg, vocab, 48, cfg.seed + 909u);
+        Sampling greedy{};
+        greedy.temperature = 0.0f;
+        const int target_tokens = std::max(8, cfg.decode_steps);
+        Prompt p{};
+        p.ids = prompt_ids;
+        const GenResult baseline = run_gen(*eng, p, target_tokens, greedy);
+        SEPPIA_TEST_EQ(static_cast<int>(baseline.tokens.size()), target_tokens);
+
+        std::atomic<uint8_t> cancel_flag{0};
+        std::vector<int32_t> partial;
+        const GenerateStats cancelled_st = eng->generate(
+            p, target_tokens, greedy, {},
+            [&](std::span<const int32_t> toks) {
+                partial.insert(partial.end(), toks.begin(), toks.end());
+                if (partial.size() >= 2u) {
+                    cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                                      std::memory_order_release);
+                    return false;
+                }
+                return true;
+            },
+            CancelToken{&cancel_flag});
+        SEPPIA_TEST_EQ(cancelled_st.finish, FinishReason::cancelled);
+        SEPPIA_TEST_CHECK(!partial.empty());
+        SEPPIA_TEST_CHECK(static_cast<int>(partial.size()) < target_tokens);
+
+        const GenResult reused = run_gen(*eng, p, target_tokens, greedy);
+        SEPPIA_TEST_EQ(reused.tokens, baseline.tokens);
+    }
+
+    const mem::Account acc = device_owned_account(0);
+    SEPPIA_TEST_EQ(acc.owned_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(acc.pending_owned_bytes, std::size_t{0});
+    vram.check_clean("U9_cancel_mid_generation");
+    ledger.record_positive("M1", fam->name, "U9_cancel_mid_generation",
+                           OracleKind::state_conservation, 7);
 }
 
 void run_all_laws(const LawConfig& cfg, MatrixLedger& ledger) {
@@ -801,6 +855,7 @@ void run_all_laws(const LawConfig& cfg, MatrixLedger& ledger) {
     run_u6_sampling_logprobs_adversarial(cfg, ledger);
     run_u7_vision_multimodal(cfg, ledger);
     run_u8_lethal_intersection(cfg, ledger);
+    run_u9_cancel_mid_generation(cfg, ledger);
 }
 
 }  // namespace seppia::test::laws

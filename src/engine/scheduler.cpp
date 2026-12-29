@@ -13,7 +13,7 @@
 #include <string>
 #include <utility>
 
-namespace seppia {
+namespace seppia::engine {
 namespace {
 
 std::string random_hex32() {
@@ -504,7 +504,7 @@ void Scheduler::worker_loop() {
 }
 
 void Scheduler::run_job(Job& job) {
-    log::ScopedContext log_ctx(log::LogContext{
+    log::Scope log_ctx(log::Fields{
         .request_id = job.request_id,
         .trace_id = job.trace_id,
         .span_id = job.span_id,
@@ -638,4 +638,4 @@ void Scheduler::run_job(Job& job) {
     }
 }
 
-}  // namespace seppia
+}  // namespace seppia::engine

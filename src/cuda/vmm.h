@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cuda/heap.h"
-#include "mem/vmm_layout.h"
+#include "cuda/vmm_layout.h"
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -39,16 +39,8 @@ class VmmReservoir {
     std::vector<VmmChunk> pool_;
 };
 
-using KvReservoir = VmmReservoir;
-
 void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targets,
                   std::vector<VmmChunk>& pool);
-
-void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reservoir = nullptr,  // dead-wiring-ok: test-hook
-                      std::size_t chunk_bytes = 0);
-
-std::size_t vmm_shrink_elastic(Heap& heap, std::size_t target_bytes, Stream drain_stream,  // dead-wiring-ok: test-hook
-                               VmmReservoir* reservoir = nullptr);
 
 std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floor_bytes,
                            bool is_elastic, std::size_t elastic_chunk_bytes = 0);

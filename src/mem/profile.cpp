@@ -1,4 +1,5 @@
-#include "mem/profile.h"
+#include "seppia/gpu.h"
+#include "seppia/gpu_facts.h"
 
 #include "core/math.h"
 

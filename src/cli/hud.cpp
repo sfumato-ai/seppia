@@ -111,7 +111,7 @@ std::string_view finish_tint(std::string_view finish) {
     return palette::err;
 }
 
-std::string format_header_line(const HudState& state, bool color) {
+std::string format_header_line(const HudSnapshot& state, bool color) {
     const LiveStats& s = state.stats;
     std::string line = " ";
     line += color ? std::string(palette::sfumato_mark) : std::string(".:=#");
@@ -128,7 +128,7 @@ std::string format_header_line(const HudState& state, bool color) {
     return line;
 }
 
-std::string format_vram_line(const HudState& state, bool color) {
+std::string format_vram_line(const HudSnapshot& state, bool color) {
     const LiveStats& s = state.stats;
     const serve::telemetry::GpuMetrics& g = state.tel.gpu;
     char buf[160];
@@ -156,7 +156,7 @@ std::string format_vram_line(const HudState& state, bool color) {
     return line;
 }
 
-std::string format_ram_line(const HudState& state, bool color) {
+std::string format_ram_line(const HudSnapshot& state, bool color) {
     const serve::telemetry::SystemMetrics& sys = state.tel.system;
     char buf[160];
     std::string line = " ";
@@ -180,7 +180,7 @@ std::string format_ram_line(const HudState& state, bool color) {
     return line;
 }
 
-std::string format_ctx_line(const HudState& state, bool color) {
+std::string format_ctx_line(const HudSnapshot& state, bool color) {
     const LiveStats& s = state.stats;
     std::string line = " ";
     tint(line, color, palette::smoke500, "ctx      ");
@@ -201,7 +201,7 @@ std::string format_ctx_line(const HudState& state, bool color) {
     return line;
 }
 
-std::string format_draft_line(const HudState& state, bool color) {
+std::string format_draft_line(const HudSnapshot& state, bool color) {
     const LiveStats& s = state.stats;
     char up_buf[32];
     std::snprintf(up_buf, sizeof(up_buf), "up %.0fs", s.ready_s);
@@ -219,7 +219,7 @@ std::string format_draft_line(const HudState& state, bool color) {
     return line;
 }
 
-std::string format_status_line(const HudState& state, bool color) {
+std::string format_status_line(const HudSnapshot& state, bool color) {
     const serve::HudLabels& lbl = serve::hud_labels(state.lang);
     char buf[128];
     std::string line = " ";
@@ -331,7 +331,7 @@ std::string format_message_line(const HudMessage& m, bool color) {
     return line;
 }
 
-std::string format_footer_line(const HudState& state, bool color) {
+std::string format_footer_line(const HudSnapshot& state, bool color) {
     const serve::HudLabels& lbl = serve::hud_labels(state.lang);
     const double pct = state.total > 0 ? 100.0 * static_cast<double>(state.truncated) /
                                              static_cast<double>(state.total)
@@ -358,7 +358,7 @@ std::string format_footer_line(const HudState& state, bool color) {
 
 }
 
-std::string format_hud(const HudState& state, bool color, std::size_t rows, int term_cols) {
+std::string format_hud(const HudSnapshot& state, bool color, std::size_t rows, int term_cols) {
     std::string out;
     out.reserve(2048);
 
@@ -657,7 +657,7 @@ struct Hud::Impl {
     }
 
     bool paint() {
-        HudState snapshot;
+        HudSnapshot snapshot;
         {
             std::lock_guard<std::mutex> lk(mu);
             if (refresh) refresh(tracker.state());

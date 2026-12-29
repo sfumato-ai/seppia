@@ -23,7 +23,7 @@ namespace {
 
 constexpr std::size_t k_ring_capacity = 512;
 
-thread_local const LogContext* t_current_ctx = nullptr;
+thread_local const Fields* t_current_ctx = nullptr;
 
 struct RingState {
     std::mutex mu;
@@ -144,7 +144,7 @@ Entry make_entry(std::string_view level, std::string_view message) {
     entry.ts_utc = os::utc_time_iso8601_ms();
     entry.level = std::string(level);
     entry.message = cleaned;
-    if (const LogContext* ctx = t_current_ctx) {
+    if (const Fields* ctx = t_current_ctx) {
         entry.request_id = std::string(ctx->request_id);
         entry.trace_id = std::string(ctx->trace_id);
         entry.span_id = std::string(ctx->span_id);
@@ -216,7 +216,7 @@ spdlog::level::level_enum to_spdlog(Level level) noexcept {
 
 }  // namespace
 
-ScopedContext::ScopedContext(LogContext ctx)
+Scope::Scope(Fields ctx)
     : request_id_(ctx.request_id),
       trace_id_(ctx.trace_id),
       span_id_(ctx.span_id),
@@ -226,9 +226,9 @@ ScopedContext::ScopedContext(LogContext ctx)
     t_current_ctx = &ctx_;
 }
 
-ScopedContext::~ScopedContext() noexcept { t_current_ctx = prev_; }
+Scope::~Scope() noexcept { t_current_ctx = prev_; }
 
-const LogContext* current_context() noexcept { return t_current_ctx; }
+const Fields* fields() noexcept { return t_current_ctx; }
 
 void init(Level level) {
     static std::once_flag once;

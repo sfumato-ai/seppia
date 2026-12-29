@@ -85,10 +85,10 @@ void Loop::BatchDraftProposals::assign_slot(int decode_index, const int32_t* src
     }
 }
 
-GrammarAsyncWorker& Loop::ensure_grammar_worker() {
+AsyncGrammar& Loop::ensure_grammar_worker() {
     const int bounded_slots = std::clamp(batch_spec_.max_slots, 1, k_grammar_async_max_slots);
     if (grammar_worker_ == nullptr || grammar_worker_->max_slots() < bounded_slots) {
-        grammar_worker_ = std::make_unique<GrammarAsyncWorker>(bounded_slots);
+        grammar_worker_ = std::make_unique<AsyncGrammar>(bounded_slots);
     }
     return *grammar_worker_;
 }
@@ -237,7 +237,7 @@ bool Loop::try_admit_idle_warm(const std::shared_ptr<Request>& req,
     const int start_pos_tokens = static_cast<int>(cached_tokens);
     const int saved_split = warm.saved_split;
     const bool drafter_synced = warm.drafter_synced;
-    auto slot_guard = make_admit_scope(0);
+    auto slot_scope = make_admit_scope(0);
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
@@ -247,14 +247,14 @@ bool Loop::try_admit_idle_warm(const std::shared_ptr<Request>& req,
     }
     sync_slot_pages(0);
     spec_gate_.bind_slot(0, req->id);
-    slot_guard.spec_bound = true;
+    slot_scope.spec_bound = true;
     if (drafter_ != nullptr) {
         if (drafter_synced) drafter_->retain_slot_prefix(0, start_pos_tokens, runtime_.stream());
         else drafter_->reset_slot(0, runtime_.stream());
     }
 
     const std::vector<int32_t> penalty_history =
-        plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
+        resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
     runtime_.set_slot_modifiers(0, req->sampling, penalty_history);
 
     auto active_req = std::make_unique<ActiveReq>();
@@ -284,7 +284,7 @@ bool Loop::try_admit_idle_warm(const std::shared_ptr<Request>& req,
         req->billing_frozen = true;
     }
     active_.push_back(std::move(active_req));
-    slot_guard.commit(SlotState::Prefilling);
+    slot_scope.commit();
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
     return true;
 }
@@ -437,7 +437,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         active_req.req->rng_counter += chunk.size();
         const bool keep =
             !is_stopping_requested() &&
-            (active_req.req->on_tokens ? active_req.req->on_tokens(chunk) : true);
+            (active_req.req->stream != nullptr ? active_req.req->stream->on_tokens(chunk) : true);
         if (!keep) callback_cancelled = true;
         return keep;
     };
@@ -482,7 +482,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         reason = FinishReason::cancelled;
     } else if (handoff_to_batch && reason != FinishReason::stop &&
                reason != FinishReason::ctx_limit) {
-        const std::vector<int32_t> penalty_history = plan::resume_penalties(
+        const std::vector<int32_t> penalty_history = resume_penalties(
             active_req.req->prompt_ids, active_req.req->committed_gen,
             active_req.req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(active_req.slot_id, active_req.req->sampling, penalty_history);
@@ -581,10 +581,11 @@ bool Loop::commit_tokens(ActiveReq& active_req, std::span<const int32_t> tokens,
     bool keep_going = commit_tokens_state_only(active_req, tokens, logprobs, valid_tokens,
                                                valid_logprobs, out_reason);
     if (!valid_tokens.empty()) {
-        if (!valid_logprobs.empty() && active_req.req->on_token_logprobs) {
-            active_req.req->on_token_logprobs(valid_logprobs);
+        if (!valid_logprobs.empty() && active_req.req->stream != nullptr) {
+            active_req.req->stream->on_token_logprobs(valid_logprobs);
         }
-        const bool stopped = active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens);
+        const bool stopped =
+            active_req.req->stream != nullptr && !active_req.req->stream->on_tokens(valid_tokens);
         if ((stopped && keep_going) || is_abort(active_req.req->cancel.cancel_reason())) {
             out_reason = FinishReason::cancelled;
             keep_going = false;
@@ -625,7 +626,7 @@ bool Loop::try_inject_forced_close(ActiveReq& active_req, FinishReason& out_reas
 
     invalidate_pending_batch_draft_slot(active_req.slot_id);
     if (active_req.req->sampling.has_penalties()) {
-        const std::vector<int32_t> pen_hist = plan::resume_penalties(
+        const std::vector<int32_t> pen_hist = resume_penalties(
             active_req.req->prompt_ids, active_req.req->committed_gen,
             active_req.req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(active_req.slot_id, active_req.req->sampling, pen_hist);
@@ -1158,7 +1159,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                         sampled_tokens_override[static_cast<std::size_t>(
                             row_offset + committed_tokens - 1)] = bonus_out[0];
                         if (active_req.req->sampling.has_penalties()) {
-                            const std::vector<int32_t> pen_hist = plan::resume_penalties(
+                            const std::vector<int32_t> pen_hist = resume_penalties(
                                 active_req.req->prompt_ids, active_req.req->committed_gen,
                                 active_req.req->sampling.repeat_last_n);
                             runtime_.set_slot_modifiers(active_req.slot_id,
@@ -1301,10 +1302,11 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         ActiveReq& active_req = *active_[emit.active_index];
         if (!emit.error && !emit.tokens.empty()) {
             try {
-                if (!emit.logprobs.empty() && active_req.req->on_token_logprobs) {
-                    active_req.req->on_token_logprobs(emit.logprobs);
+                if (!emit.logprobs.empty() && active_req.req->stream != nullptr) {
+                    active_req.req->stream->on_token_logprobs(emit.logprobs);
                 }
-                const bool stopped = active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens);
+                const bool stopped = active_req.req->stream != nullptr &&
+                                     !active_req.req->stream->on_tokens(emit.tokens);
                 if ((stopped && emit.keep_going) || is_abort(active_req.req->cancel.cancel_reason())) {
                     emit.reason = FinishReason::cancelled;
                     emit.keep_going = false;
@@ -1354,16 +1356,16 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         reset_slot_and_drafter(old_slot_id);
 
         const std::shared_ptr<Request>& req = target->req;
-        const KvMatchResult match =
+        const PrefixMatch match =
             req->cache_prompt
                 ? kv_pool_.match_prefix(target->all_tokens, req->image_digests, req->tenant_ns)
-                : KvMatchResult{};
+                : PrefixMatch{};
         const bool use_l1_match =
             req->cache_prompt &&
             (!match.page_ids.empty() || !match.checkpoint_tail_pages.empty()) &&
             match.reused_tokens > 0 &&
             match.reused_tokens < static_cast<int>(target->all_tokens.size());
-        const KvMatchResult admit_match = use_l1_match ? match : KvMatchResult{};
+        const PrefixMatch admit_match = use_l1_match ? match : PrefixMatch{};
         const int32_t new_slot_id =
             kv_pool_.admit_slot(req->id, admit_match, 1, req->tenant_ns, old_slot_id);
         if (new_slot_id < 0) {
@@ -1384,7 +1386,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             continue;
         }
 
-        auto slot_guard = make_admit_scope(new_slot_id);
+        auto slot_scope = make_admit_scope(new_slot_id);
         if (new_slot_id != old_slot_id) invalidate_pending_batch_draft_slot(new_slot_id);
         const int start_pos_tokens = use_l1_match ? match.reused_tokens : 0;
         if (use_l1_match && match.checkpoint_slot >= 0) {
@@ -1402,7 +1404,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
         sync_slot_pages(new_slot_id);
         spec_gate_.bind_slot(new_slot_id, req->id);
-        slot_guard.spec_bound = true;
+        slot_scope.spec_bound = true;
         if (drafter_ != nullptr) {
             drafter_->reset_slot(new_slot_id, runtime_.stream());
             if (start_pos_tokens > 0) {
@@ -1414,11 +1416,11 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             }
         }
         const std::vector<int32_t> penalty_history =
-            plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
+            resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
 
         target->slot_id = new_slot_id;
-        slot_guard.commit(SlotState::Prefilling);
+        slot_scope.commit();
         target->target_prefill_tokens = static_cast<int>(target->all_tokens.size());
         target->prefill_pos = start_pos_tokens;
         target->seq_tokens = start_pos_tokens;

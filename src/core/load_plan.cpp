@@ -207,9 +207,9 @@ ReadOutcome read_window_into_buffer(const os::MappedFile* file, uint64_t start_o
 
 }  // namespace
 
-void LoadPlan::add_host(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
+void Plan::add_host(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
                         void* dst_host, ConvertFn conv_fn, const std::byte* host_src) {
-    items_.push_back(LoadItem{
+    items_.push_back(Item{
         .file = file,
         .file_offset = file_offset,
         .bytes = bytes,
@@ -222,10 +222,10 @@ void LoadPlan::add_host(const os::MappedFile* file, uint64_t file_offset, std::s
     });
 }
 
-void LoadPlan::add_device(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
+void Plan::add_device(const os::MappedFile* file, uint64_t file_offset, std::size_t bytes,
                           void* dst_dev, int device_id, ConvertFn conv_fn,
                           const std::byte* host_src) {
-    items_.push_back(LoadItem{
+    items_.push_back(Item{
         .file = file,
         .file_offset = file_offset,
         .bytes = bytes,
@@ -238,12 +238,12 @@ void LoadPlan::add_device(const os::MappedFile* file, uint64_t file_offset, std:
     });
 }
 
-void LoadPlan::append_reusing(LoadItem item) {
+void Plan::append_reusing(Item item) {
     item.allow_reuse = true;
     items_.push_back(std::move(item));
 }
 
-void LoadPlan::after_reads(HookFn hook) {
+void Plan::after_reads(HookFn hook) {
     if (hook) hooks_.push_back(std::move(hook));
 }
 
@@ -272,37 +272,37 @@ DirectWindow align_direct_window(uint64_t offset, uint64_t bytes, uint64_t file_
     return DirectWindow{aligned_offset, aligned_bytes, valid_bytes, head_pad};
 }
 
-CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t max_span_bytes,
+Compiled Plan::compile(std::size_t coalesce_gap_bytes, std::size_t max_span_bytes,
                                    std::size_t direct_align_bytes) const {
     if (direct_align_bytes == 0 || !math::is_pow2(direct_align_bytes)) {
-        throw std::invalid_argument("LoadPlan::compile: direct_align_bytes must be a power of two");
+        throw std::invalid_argument("Plan::compile: direct_align_bytes must be a power of two");
     }
     if (max_span_bytes < direct_align_bytes) {
         throw std::invalid_argument(
-            "LoadPlan::compile: max_span_bytes must be >= direct_align_bytes");
+            "Plan::compile: max_span_bytes must be >= direct_align_bytes");
     }
 
-    CompiledLoadPlan out{};
+    Compiled out{};
     out.after_reads_hooks = hooks_;
 
-    std::vector<LoadItem> file_items;
+    std::vector<Item> file_items;
     file_items.reserve(items_.size());
 
-    for (const LoadItem& item : items_) {
+    for (const Item& item : items_) {
         if (item.bytes == 0) continue;
         if (item.dst == nullptr) {
-            throw std::invalid_argument("LoadPlan::compile: null destination pointer");
+            throw std::invalid_argument("Plan::compile: null destination pointer");
         }
         if (item.file == nullptr && item.host_src == nullptr) {
-            throw std::invalid_argument("LoadPlan::compile: item requires file or host_src");
+            throw std::invalid_argument("Plan::compile: item requires file or host_src");
         }
         if (item.dst_kind == DstKind::device && item.device_id < 0) {
-            throw std::invalid_argument("LoadPlan::compile: negative device_id");
+            throw std::invalid_argument("Plan::compile: negative device_id");
         }
         if (item.file != nullptr) {
             const uint64_t fsz = static_cast<uint64_t>(item.file->size());
             if (item.file_offset > fsz || item.bytes > fsz - item.file_offset) {
-                throw std::out_of_range("LoadPlan::compile: file range exceeds mapped file size");
+                throw std::out_of_range("Plan::compile: file range exceeds mapped file size");
             }
             file_items.push_back(item);
         } else {
@@ -315,7 +315,7 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
     std::map<ReuseKey, std::vector<std::size_t>> reuse_groups;
     std::vector<bool> grouped(file_items.size(), false);
     for (std::size_t i = 0; i < file_items.size(); ++i) {
-        const LoadItem& it = file_items[i];
+        const Item& it = file_items[i];
         if (!it.allow_reuse) continue;
         reuse_groups[ReuseKey{it.file, it.file_offset, it.bytes}].push_back(i);
         grouped[i] = true;
@@ -329,7 +329,7 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
         (void)key;
         std::size_t chosen = indices.size();
         for (std::size_t k = 0; k < indices.size(); ++k) {
-            const LoadItem& it = file_items[indices[k]];
+            const Item& it = file_items[indices[k]];
             if (it.dst_kind == DstKind::host && !it.conv_fn) {
                 chosen = k;
                 break;
@@ -337,7 +337,7 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
         }
         if (chosen == indices.size()) {
             for (std::size_t k = 0; k < indices.size(); ++k) {
-                const LoadItem& it = file_items[indices[k]];
+                const Item& it = file_items[indices[k]];
                 if (!it.conv_fn) {
                     chosen = k;
                     break;
@@ -352,12 +352,12 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
             continue;
         }
 
-        const LoadItem& primary = file_items[indices[chosen]];
+        const Item& primary = file_items[indices[chosen]];
         out.primary_items.push_back(primary);
 
         for (std::size_t k = 0; k < indices.size(); ++k) {
             if (k == chosen) continue;
-            const LoadItem& cur = file_items[indices[k]];
+            const Item& cur = file_items[indices[k]];
 
             if (primary.dst_kind == DstKind::host) {
                 const CopyKind ck = (cur.dst_kind == DstKind::host) ? CopyKind::host_to_host
@@ -394,14 +394,14 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
     std::vector<std::size_t> order(out.primary_items.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        const LoadItem& la = out.primary_items[a];
-        const LoadItem& lb = out.primary_items[b];
+        const Item& la = out.primary_items[a];
+        const Item& lb = out.primary_items[b];
         return std::tie(la.file, la.file_offset, la.bytes) <
                std::tie(lb.file, lb.file_offset, lb.bytes);
     });
 
     for (const std::size_t idx : order) {
-        const LoadItem& it = out.primary_items[idx];
+        const Item& it = out.primary_items[idx];
         const uint64_t item_end = it.file_offset + static_cast<uint64_t>(it.bytes);
         const uint64_t fsz = static_cast<uint64_t>(it.file->size());
 
@@ -450,25 +450,25 @@ CompiledLoadPlan LoadPlan::compile(std::size_t coalesce_gap_bytes, std::size_t m
     return out;
 }
 
-HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool release_pages) {
-    for (const LoadItem& it : compiled.primary_items) {
+HostReadSummary read_host(const Compiled& compiled, int threads, bool release_pages) {
+    for (const Item& it : compiled.primary_items) {
         if (it.dst_kind != DstKind::host) {
-            throw std::invalid_argument("load::execute_host: plan contains device primary item");
+            throw std::invalid_argument("load::read_host: plan contains device primary item");
         }
     }
-    for (const LoadItem& it : compiled.host_src_items) {
+    for (const Item& it : compiled.host_src_items) {
         if (it.dst_kind != DstKind::host) {
-            throw std::invalid_argument("load::execute_host: plan contains device host_src item");
+            throw std::invalid_argument("load::read_host: plan contains device host_src item");
         }
     }
     for (const ReuseCopy& rc : compiled.reuse_copies) {
         if (rc.kind != CopyKind::host_to_host) {
-            throw std::invalid_argument("load::execute_host: plan contains non-H2H reuse copy");
+            throw std::invalid_argument("load::read_host: plan contains non-H2H reuse copy");
         }
     }
 
-    HostExecResult res{};
-    for (const LoadItem& it : compiled.host_src_items) {
+    HostReadSummary res{};
+    for (const Item& it : compiled.host_src_items) {
         if (it.bytes == 0) continue;
         if (it.conv_fn) {
             it.conv_fn(it.dst, it.host_src, it.bytes);
@@ -492,7 +492,7 @@ HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool 
         const uint64_t span_len = sp.end_offset - sp.start_offset;
 
         if (sp.item_indices.size() == 1) {
-            const LoadItem& item = compiled.primary_items[sp.item_indices[0]];
+            const Item& item = compiled.primary_items[sp.item_indices[0]];
             if (!item.conv_fn && item.bytes <= k_host_chunk_bytes) {
                 const bool cached =
                     file->is_cached(static_cast<std::size_t>(item.file_offset), item.bytes);
@@ -519,7 +519,7 @@ HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool 
         }
 
         if (sp.direct.aligned_bytes > k_host_chunk_bytes && sp.item_indices.size() == 1) {
-            const LoadItem& item = compiled.primary_items[sp.item_indices[0]];
+            const Item& item = compiled.primary_items[sp.item_indices[0]];
             if (!item.conv_fn) {
                 std::byte* bounce = get_bounce(k_host_chunk_bytes + 2 * k_direct_align_cap_bytes);
                 auto* dst = static_cast<std::byte*>(item.dst);
@@ -538,7 +538,7 @@ HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool 
             }
             const std::size_t need = static_cast<std::size_t>(sp.direct.aligned_bytes);
             if (!os::has_ram_headroom(need, k_conv_ram_headroom_bytes)) {
-                throw std::runtime_error("load::execute_host: insufficient host RAM for oversized "
+                throw std::runtime_error("load::read_host: insufficient host RAM for oversized "
                                          "conversion staging buffer");
             }
             AlignedScratch big(need, k_direct_align_cap_bytes);
@@ -560,7 +560,7 @@ HostExecResult execute_host(const CompiledLoadPlan& compiled, int threads, bool 
         if (ro.fell_back_buffered) res.fell_back_to_buffered = true;
 
         for (const std::size_t idx : sp.item_indices) {
-            const LoadItem& item = compiled.primary_items[idx];
+            const Item& item = compiled.primary_items[idx];
             const std::byte* src_ptr = bounce + (item.file_offset - ro.base_offset);
             if (item.conv_fn) {
                 item.conv_fn(item.dst, src_ptr, item.bytes);

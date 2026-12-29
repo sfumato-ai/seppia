@@ -215,16 +215,16 @@ switch (pick_linear_path(lin.w, phase, rows, facts)) {
 **Acyclic dependency graph in `src/`:**
 
 ```text
-core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/
-  |        ^                                              ^                    ^          ^
-  +-> mem/, weights/ -------------------------------------+--------------------+          |
-  +-> tier/ -------------------------------------------------------------------+          |
-  +-> text/, image/ ----------------------------------------------------------------------+
+core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/
+  |        ^                                                      ^                    ^          ^
+  +-> mem/, weights/ ---------------------------------------------+--------------------+          |
+  +-> tier/ ---------------------------------------------------------------------------+          |
+  +-> text/, vision/ -----------------------------------------------------------------------------+
 ```
 
 - **Strict layer boundaries:**
   1. `core/` — 100% pure-CPU foundation: OS abstraction (`os.h` + `os/{cpu,direct_io,fs,iommu,mapped,mem,net,proc,term,tls}.cpp`), `Bump`, `layout`, `math`, `parse`, `log`, `perf`, `dma_wave`. Zero CUDA, zero ML or model concepts.
-  2. `cuda/` — **ONE Layer-1 hardware runtime** (`seppia_cuda` + `seppia_nvml`): `check.h`, `error.h`, `stream.h`, `doorbell.h`, `l2_window.h`, `pinned_ring.h`, `arena.h`, `buffer.{h,cpp}`, `device.{h,cpp}`, `device_probe.cu`, `nvml.{h,cpp}`, `probe.{h,cpp}`, `heap.{h,cpp}`, `vmm.{h,cpp}`, `graph.{h,cpp}`, `dma.{h,cpp}`, `uploader.{h,cpp}`. Zero ML concepts. Future GPU backends (`rocm/`, `metal/`) live as ONE sibling directory at this exact layer — NEVER per-module `cuda/` subfolders or `*_host`/`*_cuda` twin files.
+  2. `cuda/` — **ONE Layer-1 hardware runtime** (`seppia_cuda` + `seppia_nvml`): `check.h`, `error.h`, `stream.h`, `doorbell.h`, `l2_window.h`, `pinned_ring.h`, `arena.h`, `buffer.{h,cpp}`, `device.cpp`, `device_probe.cu`, `nvml.{h,cpp}`, `probe.{h,cpp}`, `heap.{h,cpp}`, `vmm.{h,cpp}`, `graph.{h,cpp}`, `dma.{h,cpp}`, `uploader.{h,cpp}`. Zero ML concepts. Future GPU backends (`rocm/`, `metal/`) live as ONE sibling directory at this exact layer — NEVER per-module `cuda/` subfolders or `*_host`/`*_cuda` twin files.
   3. `mem/` — **ONE 100% pure-CPU memory owner** (`seppia_mem_core` + `seppia_mem_plan`): `admission.{h,cpp}` (`VramHeadroom`, `HostPinBudget`, `KvExtent`, `Account::headroom_bytes()`), `profile.{h,cpp}`, `solver.{h,cpp}` (`fit`, `placement`), and `plan.{h,cpp}` (`plan()`, `reconcile_pages()`, `format_layout()`). Zero CUDA includes, zero private byte margins outside `src/mem/`.
   4. `weights/` — **ONE Layer-2 weight/checkpoint/edit owner** (`seppia_weights_io` pure CPU + `seppia_weights_gpu` GPU uploaders, ONE `seppia::weights` namespace, strictly below `lora/` & `text/`): `io/{gguf,safetensors,checkpoint,pack_v3}.{h,cpp}`, `policy.{h,cpp}`, `probe_hf_prefix.{h,cpp}`, `weight_layout.h`, `tile_layout.h`, `exl3.{h,cpp}`, `exl3_upload.{h,cpp}`, `nvfp4_reorder.{h,cpp}`, `qcache.{h,cpp}`, `host_table.{h,cpp}`, `host_table_uva.{h,cpp}`, `repack_{moe,mxfp4}.{h,cpp}`, `edit.{h,cpp}`, `edit_upload.{h,cpp}`.
   5. `kernels/` — Hand-tuned CUDA/PTX primitives under `common/`, `attn/`, `blas/`, `control/`, `dense/`, `gdn/`, `head/`, `moe/`, `norm/`, and `rope/`. Never includes `lora/`, `nn/`, `models/`, `text/`, `engine/`, `serve/`, or `cli/`. All `.h` headers stay NVCC-free (`Stream`, zero `<cuda_runtime.h>`).
@@ -250,7 +250,7 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engin
        | `dspark.h` + `dspark/{load,forward}.cpp` | Uniform native DSpark drafter |
        | `<feature>.{h,cpp}` | Single-word family-unique block (`ple`, `engram_table` + `engram` — zero `*_host.*`) |
        | `kernels/` | **All** family-only `.cu`/`.cuh` kernels (`ops.cu`, `slots.cu`, `vision/`, `draft/`) |
-  9. `tier/`, `text/`, `image/` — Focused seam & utility libraries (`seppia_tier_{host,cuda}`, `seppia_text`, `seppia_image`). `text/` never includes model families or hardcodes family special token strings.
+  9. `spec/`, `tier/`, `text/`, `vision/` — Focused seam & utility libraries (`seppia_spec_{cpu,cuda}`, `seppia_tier_{host,cuda}`, `seppia_text`, `seppia_vision_{cpu,cuda}`). `text/` never includes model families or hardcodes family special token strings.
   10. `engine/`, `serve/`, `cli/` — Session scheduling, prefix reuse, OpenAI-compatible HTTP/SSE serving, and CLI commands (`seppia_cli_cpu` for pure-CPU CLI helpers — zero `*_core.cpp`). **Zero `argc`/`argv` parsing outside `src/cli/`.**
 - **Explicit CMake targets:** List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core`, `seppia_cuda`, `seppia_mem_{core,plan}`, `seppia_weights_{io,gpu}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn_dispatch`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}{_host,}`). Zero `GLOB` or `GLOB_RECURSE` on `src/weights/`, `src/nn/`, `src/lora/`, or `src/models/`.
 - **Rewrite, never wrap:** When `nn::Ctx`, `nn::Linear`, `nn::Mlp`, `cuda::Arena`, `cuda::Heap`, or `models/common/` replaces manual scratch structs or raw CUDA handles, delete the legacy allocator, buffers, and shims in the same change. Never pass a fake 0-byte `nn::Ctx::over(ptr, 0, stream)`.

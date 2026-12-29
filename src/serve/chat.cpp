@@ -170,7 +170,7 @@ ImageOptions effective_image_options(const ImageOptions& base, const Engine& eng
     ImageOptions opts = base;
     opts.enabled = opts.enabled && engine.has_vision();
     if (!opts.enabled) return opts;
-    const image::GridSpec grid = engine.vision_grid();
+    const vision::GridSpec grid = engine.vision_grid();
     opts.limits.grid = grid;
     if (!engine.supports_sliced_vision()) {
         const int chunk_cap = engine.live_stats().prefill_chunk_tokens;
@@ -183,8 +183,8 @@ ImageOptions effective_image_options(const ImageOptions& base, const Engine& eng
 
 namespace {
 
-void feed_job_batch(JobBatch& batch, std::size_t& tok_idx, std::size_t& lp_idx,
-                    std::size_t max_tokens, Job& job, text::StreamParser& parser, Metrics& metrics,
+void feed_job_batch(engine::JobBatch& batch, std::size_t& tok_idx, std::size_t& lp_idx,
+                    std::size_t max_tokens, engine::Job& job, text::StreamParser& parser, Metrics& metrics,
                     std::optional<Clock::time_point>& first_token_at,
                     std::optional<Clock::time_point>& last_token_at,
                     std::vector<TokenLogprob>& lp_rows, std::vector<text::Delta>& deltas,
@@ -197,7 +197,7 @@ void feed_job_batch(JobBatch& batch, std::size_t& tok_idx, std::size_t& lp_idx,
     const bool aborted = failure.has_value() || is_abort_cancel(job.cancel_reason());
     if (aborted) {
         if (batch.end) batch_ended = true;
-        batch = JobBatch{};
+        batch = engine::JobBatch{};
         tok_idx = 0;
         lp_idx = 0;
         return;
@@ -232,7 +232,7 @@ void feed_job_batch(JobBatch& batch, std::size_t& tok_idx, std::size_t& lp_idx,
 
     if (tok_idx >= batch.tokens.size()) {
         const bool end = batch.end;
-        batch = JobBatch{};
+        batch = engine::JobBatch{};
         tok_idx = 0;
         lp_idx = 0;
         if (end) batch_ended = true;
@@ -274,7 +274,7 @@ std::optional<std::string> parse_model_field(const Json& body, std::string& err)
     return m->get<std::string>();
 }
 
-void log_completion(const Job& job, int output_tokens, const std::optional<std::string>& finish,
+void log_completion(const engine::Job& job, int output_tokens, const std::optional<std::string>& finish,
                     const std::optional<Clock::time_point>& first_token_at, bool zdr) {
     if (zdr) return;
     const Clock::time_point now = Clock::now();
@@ -495,8 +495,8 @@ Chat::Chat(ModelRouter& router, Metrics& metrics, ServerOptions options,
         throw std::invalid_argument("thinking_answer_reserve_tokens must be >= 0");
     }
     if (thinking_loop_ngram_tokens_ != 0 &&
-        (thinking_loop_ngram_tokens_ < text::k_min_thinking_loop_ngram_tokens ||
-         thinking_loop_ngram_tokens_ > text::k_max_thinking_loop_ngram_tokens)) {
+        (thinking_loop_ngram_tokens_ < text::limits::k_min_thinking_loop_ngram_tokens ||
+         thinking_loop_ngram_tokens_ > text::limits::k_max_thinking_loop_ngram_tokens)) {
         throw std::invalid_argument("thinking_loop_ngram_tokens must be 0 or in [8, 128]");
     }
     for (const ModelSnapshot& snap : router_.list()) metrics_.register_model(snap.id);
@@ -592,18 +592,18 @@ void Chat::unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entr
                          pending_swaps_.end());
 }
 
-std::vector<JobSnapshot> Chat::pending_requests() const {
+std::vector<engine::JobSnapshot> Chat::pending_requests() const {
     std::vector<std::shared_ptr<PendingSwapEntry>> snap;
     {
         std::lock_guard lk(pending_mu_);
         snap = pending_swaps_;
     }
     const auto now = Clock::now();
-    std::vector<JobSnapshot> out;
+    std::vector<engine::JobSnapshot> out;
     out.reserve(snap.size());
     for (const auto& e : snap) {
         if (!e) continue;
-        JobSnapshot js{};
+        engine::JobSnapshot js{};
         js.job_id = e->request_id;
         js.request_id = e->request_id;
         js.trace_id = e->trace_id;
@@ -649,7 +649,7 @@ std::string Chat::protocol_for_job(std::string_view job_id) const {
     return {};
 }
 
-void Chat::record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
+void Chat::record_completed(const engine::Job& job, std::string_view model_id, ApiProtocol protocol,
                             const GenerateStats& stats, int output_tokens,
                             const std::optional<Clock::time_point>& first_token_at,
                             const std::optional<std::string>& finish_str) {
@@ -847,7 +847,7 @@ Json Chat::live_stats_json() const {
         }
     }
     if (!found) {
-        out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{}, nullptr,
+        out = stats_json(LiveStats{.model_id = default_model_id_}, engine::SchedulerStats{}, nullptr,
                          fallback_device < 0 ? 0 : fallback_device);
         out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
     }
@@ -1111,7 +1111,7 @@ bool Chat::parse_protocol_request(const ModelPin& pin, PendingCall& call, Cancel
             parsed.max_new_tokens, parsed.thinking_budget_tokens,
             thinking_answer_reserve_tokens_, has_tools, thinking_max_tokens_);
         if (parsed.enable_thinking && (budget > 0 || thinking_loop_ngram_tokens_ > 0)) {
-            const text::ThinkingGuardOptions guard{
+            const text::ThinkingBudget guard{
                 .budget_tokens = budget,
                 .loop_ngram_tokens = thinking_loop_ngram_tokens_,
                 .max_new_tokens = parsed.max_new_tokens,
@@ -1119,7 +1119,7 @@ bool Chat::parse_protocol_request(const ModelPin& pin, PendingCall& call, Cancel
                 .loop_note = thinking_loop_note_,
             };
             parsed.sampling.constraint =
-                pin->grammar.wrap_thinking_guard(guard, parsed.prefill_ids, std::move(inner));
+                pin->grammar.wrap_thinking_budget(guard, parsed.prefill_ids, std::move(inner));
         } else {
             parsed.sampling.constraint = std::move(inner);
         }
@@ -1137,8 +1137,8 @@ void Chat::run_request(PendingCall call, ModelPin pre_acquired_pin,
                        std::shared_ptr<std::atomic<uint8_t>> existing_cancel) {
     const std::string trace_id = call.count_tokens_only ? std::string{} : trace_id_hex(call.trace);
     const std::string span_id = call.count_tokens_only ? std::string{} : span_id_hex(call.trace);
-    log::ScopedContext lctx(
-        log::LogContext{call.request_id, trace_id, span_id, call.target_model});
+    log::Scope lctx(
+        log::Fields{call.request_id, trace_id, span_id, call.target_model});
 
     const auto error_headers = call.base_headers;
     try {
@@ -1241,14 +1241,14 @@ struct Chat::JobSession final : SseStream {
     Chat* chat = nullptr;
     const std::string model_id;
     ApiProtocol protocol = ApiProtocol::chat_completions;
-    std::shared_ptr<Job> job;
+    std::shared_ptr<engine::Job> job;
     text::StreamParser parser;
     AsyncResponseHandle handle;
     std::vector<std::pair<std::string, std::string>> base_headers;
     std::string echo_prefix;
     std::string suffix;
     std::optional<SseWriter> writer;
-    JobBatch pending_batch;
+    engine::JobBatch pending_batch;
     std::size_t pending_tok_idx = 0;
     std::size_t pending_lp_idx = 0;
     bool batch_ended = false;
@@ -1274,7 +1274,7 @@ struct Chat::JobSession final : SseStream {
     bool sync_pending = false;
 
     JobSession(DeliveryMode m, std::shared_ptr<JobKeepalive> keepalive_in, Chat* chat_in,
-               ApiProtocol p, std::shared_ptr<Job> j, text::StreamParser tp,
+               ApiProtocol p, std::shared_ptr<engine::Job> j, text::StreamParser tp,
                AsyncResponseHandle h, std::vector<std::pair<std::string, std::string>> headers)
         : mode(m),
           keepalive(std::move(keepalive_in)),
@@ -1295,7 +1295,7 @@ struct Chat::JobSession final : SseStream {
     }
 
     std::shared_ptr<JobKeepalive> clear_resources_locked() noexcept {
-        pending_batch = JobBatch{};
+        pending_batch = engine::JobBatch{};
         pending_tok_idx = 0;
         pending_lp_idx = 0;
         writer.reset();
@@ -1374,8 +1374,8 @@ struct Chat::JobSession final : SseStream {
         const bool is_abort =
             is_slow_loris_cancel() || is_abort_cancel(cancel_reason) || failure.has_value();
         const int output_tokens = is_abort ? effective_output_tokens() : parser.num_tokens();
-        log::ScopedContext lctx(
-            log::LogContext{job->request_id, job->trace_id, job->span_id, model_id});
+        log::Scope lctx(
+            log::Fields{job->request_id, job->trace_id, job->span_id, model_id});
         log_completion(*job, output_tokens, parser.finish_reason(), first_token_at, chat->is_zdr());
 
         auto record_cancel = [&] {
@@ -1416,7 +1416,7 @@ struct Chat::JobSession final : SseStream {
     }
 
     void abort_on_exception_locked(std::string* sse_out, std::string_view raw_message,
-                                   bool record_500, std::shared_ptr<Scheduler>& scheduler_out,
+                                   bool record_500, std::shared_ptr<engine::Scheduler>& scheduler_out,
                                    std::shared_ptr<JobKeepalive>& keepalive_out) {
         finished = true;
         job->cancel(CancelReason::client_disconnect);
@@ -1468,7 +1468,7 @@ struct Chat::JobSession final : SseStream {
     PumpStatus pump(std::string& out) override {
         wake_pending.store(false, std::memory_order_seq_cst);
         std::shared_ptr<JobKeepalive> released_keepalive;
-        std::shared_ptr<Scheduler> scheduler_to_withdraw;
+        std::shared_ptr<engine::Scheduler> scheduler_to_withdraw;
         PumpStatus result = PumpStatus::more;
         {
             std::lock_guard lock(session_mu);
@@ -1509,7 +1509,7 @@ struct Chat::JobSession final : SseStream {
     void drain_sync_once() {
         std::optional<HttpResponse> response_to_send;
         std::shared_ptr<JobKeepalive> released_keepalive;
-        std::shared_ptr<Scheduler> scheduler_to_withdraw;
+        std::shared_ptr<engine::Scheduler> scheduler_to_withdraw;
         {
             std::lock_guard lock(session_mu);
             if (finished) return;
@@ -1646,7 +1646,7 @@ struct Chat::JobSession final : SseStream {
     void on_disconnect() override {
         job->cancel(CancelReason::client_disconnect);
         std::shared_ptr<JobKeepalive> released_keepalive;
-        std::shared_ptr<Scheduler> scheduler_to_withdraw;
+        std::shared_ptr<engine::Scheduler> scheduler_to_withdraw;
         {
             std::lock_guard lock(session_mu);
             if (keepalive && keepalive->pin) scheduler_to_withdraw = keepalive->pin->scheduler;
@@ -1668,8 +1668,8 @@ struct Chat::JobSession final : SseStream {
                                        first_token_at, "cancelled");
             }
             if (!was_finished && !chat->is_zdr()) {
-                log::ScopedContext lctx(
-                    log::LogContext{job->request_id, job->trace_id, job->span_id, model_id});
+                log::Scope lctx(
+                    log::Fields{job->request_id, job->trace_id, job->span_id, model_id});
                 char fields[192];
                 std::snprintf(fields, sizeof(fields), "id=%s tokens=%d reason=client_disconnected",
                               job->id.c_str(), output_tokens);
@@ -1704,7 +1704,7 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
             ? pin->fmt.parser({}, std::move(stream_opts))
             : pin->fmt.parser(request.prefill_ids, std::move(stream_opts));
 
-    JobSpec spec{
+    engine::JobSpec spec{
         .prompt_ids = std::move(request.prompt_ids),
         .images = std::move(request.images),
         .checkpoint_splits = request.checkpoint_splits,
@@ -1720,7 +1720,7 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
         .model_id = pin->model_id,
         .cache_prompt = caches_.allow_prompt_cache(request.cache_prompt),
     };
-    auto job = std::make_shared<Job>(std::move(spec));
+    auto job = std::make_shared<engine::Job>(std::move(spec));
 
     const auto error_headers = base_headers;
     auto keepalive = std::make_shared<JobKeepalive>(
@@ -1759,7 +1759,7 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
         });
     }
 
-    std::shared_ptr<Scheduler> scheduler = keepalive->pin->scheduler;
+    std::shared_ptr<engine::Scheduler> scheduler = keepalive->pin->scheduler;
     if (!scheduler || !scheduler->submit(session->job)) {
         session->job->set_wake_callback(nullptr);
         job->release_completion_sentinel();
@@ -1775,7 +1775,7 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
         }
         return;
     }
-    const SchedulerStats queue_stats = scheduler->stats();
+    const engine::SchedulerStats queue_stats = scheduler->stats();
     metrics_.set_running(session->model_id, queue_stats.running);
     metrics_.set_waiting(session->model_id, queue_stats.waiting);
 

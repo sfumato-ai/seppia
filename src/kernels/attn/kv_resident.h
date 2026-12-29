@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kernels/common/slot_input.h"
-#include "seppia/memory_cost.h"
+#include "seppia/mem.h"
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -10,7 +10,7 @@
 
 namespace seppia::kernels::attn {
 
-inline constexpr int k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages;
+inline constexpr int k_kv_resident_slab_pages = mem::k_kv_resident_slab_pages;
 inline constexpr int k_kv_resident_page_tokens = 16;
 inline constexpr int32_t k_kv_resident_absent = -1;
 inline constexpr int32_t k_kv_resident_pending = -2;
@@ -62,7 +62,6 @@ struct KvResidentMap {
     int max_misses = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentMap>);
-static_assert(!std::is_polymorphic_v<KvResidentMap>);
 
 struct KvResidentResolve {
     KvResidentMap map{};
@@ -77,7 +76,6 @@ struct KvResidentResolve {
     bool read_only_verify = false;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentResolve>);
-static_assert(!std::is_polymorphic_v<KvResidentResolve>);
 
 struct KvResidentRun {
     void* vram_base = nullptr;
@@ -87,14 +85,12 @@ struct KvResidentRun {
     std::size_t copy_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentRun>);
-static_assert(!std::is_polymorphic_v<KvResidentRun>);
 
 template <int NRuns>
 struct FlatRuns {
     KvResidentRun run[NRuns]{};
 };
 static_assert(std::is_trivially_copyable_v<FlatRuns<k_kv_resident_max_runs>>);
-static_assert(!std::is_polymorphic_v<FlatRuns<k_kv_resident_max_runs>>);
 
 struct KvResidentCopy {
     KvResidentMap map{};
@@ -105,7 +101,6 @@ struct KvResidentCopy {
     int copy_ctas = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentCopy>);
-static_assert(!std::is_polymorphic_v<KvResidentCopy>);
 
 struct KvResidentStageRun {
     const void* vram_base = nullptr;
@@ -117,14 +112,12 @@ struct KvResidentStageRun {
     std::size_t copy_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentStageRun>);
-static_assert(!std::is_polymorphic_v<KvResidentStageRun>);
 
 template <int NRuns>
 struct FlatStageRuns {
     KvResidentStageRun run[NRuns]{};
 };
 static_assert(std::is_trivially_copyable_v<FlatStageRuns<k_kv_resident_max_runs>>);
-static_assert(!std::is_polymorphic_v<FlatStageRuns<k_kv_resident_max_runs>>);
 
 struct KvResidentStagePrefill {
     const int32_t* hpids = nullptr;
@@ -138,7 +131,6 @@ struct KvResidentStagePrefill {
     int stage_ctas = 0;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentStagePrefill>);
-static_assert(!std::is_polymorphic_v<KvResidentStagePrefill>);
 
 void kv_resident_reset(const KvResidentMap& map, Stream stream);
 void kv_resident_invalidate(const KvResidentMap& map, const int32_t* hpids_dev, int count,
@@ -160,7 +152,6 @@ struct KvResidentPlanSpans {
     int max_out_spans = k_kv_resident_max_plan_spans;
 };
 static_assert(std::is_trivially_copyable_v<KvResidentPlanSpans>);
-static_assert(!std::is_polymorphic_v<KvResidentPlanSpans>);
 
 void kv_resident_stage_prefill(const KvResidentStagePrefill& args, Stream stream);
 void kv_resident_plan_prefill_spans(const KvResidentPlanSpans& args, Stream stream);

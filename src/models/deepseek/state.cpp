@@ -8,7 +8,7 @@
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/dense/dense.h"
 #include "models/common/model.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -189,7 +189,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
                 .max_step_rows = step_rows_cap,
                 .prefill_stage_pages = stage_pages,
                 .planes = res_planes,
-                .headroom_bytes = vram::k_min_host_headroom_bytes,
+                .headroom_bytes = mem::k_min_host_headroom_bytes,
             },
             main_stream);
     }
@@ -613,7 +613,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
     if (kv_res && res.mapped_pages > prev_pages) {
         try {
             kv_resident->ensure_pages(res.mapped_pages, stream);
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             models::ElasticVmmContext rb = ctx;
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);

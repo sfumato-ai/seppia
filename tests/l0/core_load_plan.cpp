@@ -55,11 +55,11 @@ std::vector<std::byte> download_dev(const void* d_ptr, std::size_t bytes, Stream
 }
 
 void check_last_pin_page(std::size_t page) {
-    using namespace admission;
+    using namespace mem;
     constexpr int k_workers = 8;
     constexpr Resource k_pin{ResourceKind::pin};
     auto& ledger = cuda::memory_ledger();
-    const Ledger::Budget budget(ledger, {{k_pin, 0, page}});
+    const Budget budget(ledger, {{k_pin, 0, page}});
     std::barrier start(k_workers);
     std::array<std::optional<cuda::MappedHost>, k_workers> mapped;
     std::array<std::optional<cuda::PinnedHost>, k_workers> pinned;
@@ -88,12 +88,12 @@ void check_last_pin_page(std::size_t page) {
         if (pinned[i] || mapped[i]) ++granted;
     }
     SEPPIA_TEST_EQ(granted, 1);
-    SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.owned_bytes, page);
+    SEPPIA_TEST_EQ(ledger.probe(k_pin)->account.owned_bytes, page);
     SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), page);
 }
 
 void check_pin_lifetime() {
-    using namespace admission;
+    using namespace mem;
     constexpr Resource k_ram{ResourceKind::ram};
     constexpr Resource k_commit{ResourceKind::commit};
     constexpr Resource k_pin{ResourceKind::pin};
@@ -102,12 +102,12 @@ void check_pin_lifetime() {
     const auto page = os::page_size_bytes();
     const auto check = [&](std::size_t pages, std::size_t pinned_pages) {
         for (const auto resource : {k_ram, k_commit, k_pin}) {
-            const auto account = ledger.inspect(resource).value().account;
+            const auto account = ledger.probe(resource).value().account;
             SEPPIA_TEST_EQ(account.pending_bytes, 0u);
             SEPPIA_TEST_EQ(account.pending_owned_bytes, 0u);
             SEPPIA_TEST_EQ(account.owned_bytes, page * (resource == k_pin ? pinned_pages : pages));
         }
-        if (const auto group = ledger.inspect(k_cgroup)) {
+        if (const auto group = ledger.probe(k_cgroup)) {
             SEPPIA_TEST_EQ(group->account.owned_bytes, page * pages);
         }
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), page * pinned_pages);
@@ -117,7 +117,7 @@ void check_pin_lifetime() {
     check_last_pin_page(page);
     check(0, 0);
     {
-        const Ledger::Budget budget(ledger, {{k_ram, 0, 3 * page}, {k_commit, 0, 3 * page},
+        const Budget budget(ledger, {{k_ram, 0, 3 * page}, {k_commit, 0, 3 * page},
                                              {k_pin, 0, 2 * page}});
         auto source = cuda::PinnedHost::unpinned(2 * page + 1);
         check(3, 0);
@@ -231,25 +231,25 @@ void run_gpu_suite(bool fast_mode) {
             for (std::size_t i = 0; i < n; ++i) d[i] = static_cast<uint8_t>(s[i] ^ 0x3Cu);
         };
 
-        load::LoadPlan plan;
+        load::Plan plan;
         plan.append_reusing(
-            load::LoadItem{gf.mapped_file(), gti.file_offset, gti.bytes, load::DstKind::device, d_gg.data(), dev0});
+            load::Item{gf.mapped_file(), gti.file_offset, gti.bytes, load::DstKind::device, d_gg.data(), dev0});
         plan.append_reusing(
-            load::LoadItem{gf.mapped_file(), gti.file_offset, gti.bytes, load::DstKind::device, d_gg_reuse.data(), dev0});
+            load::Item{gf.mapped_file(), gti.file_offset, gti.bytes, load::DstKind::device, d_gg_reuse.data(), dev0});
         plan.add_device(sf.mapped_file(), sti.file_offset, sti.bytes, d_st_conv.data(), dev0, xor_conv);
         plan.add_device(psec0.mapped, psec0.offset, psec0.bytes, d_big.data(), dev0);
         plan.append_reusing(
-            load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::host, h_p1.data(), 0});
+            load::Item{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::host, h_p1.data(), 0});
         plan.append_reusing(
-            load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::host, h_p1_copy.data(), 0});
+            load::Item{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::host, h_p1_copy.data(), 0});
         plan.append_reusing(
-            load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d_p1_conv.data(), dev0, nullptr, xor_conv});
+            load::Item{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d_p1_conv.data(), dev0, nullptr, xor_conv});
         plan.after_reads([&] {
             SEPPIA_TEST_EQ(std::memcmp(h_p1.data(), psec1.data, psec1.bytes), 0);
             ++hook_ran;
         });
 
-        const auto res = uploader.execute(plan, stream.get(), dev0, true, false);
+        const auto res = uploader.upload(plan, stream.get(), dev0, true, false);
         SEPPIA_TEST_EQ(hook_ran, 1);
         SEPPIA_TEST_CHECK(res.upload.bytes > 0);
         SEPPIA_TEST_CHECK(cuda::PinnedHost::total_pinned_bytes() > pins0);
@@ -277,9 +277,9 @@ void run_gpu_suite(bool fast_mode) {
         uploader.release_gpu();
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pins0);
 
-        load::LoadPlan p_rel;
+        load::Plan p_rel;
         p_rel.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), dev0);
-        (void)uploader.execute(p_rel, stream.get(), dev0, false, true);
+        (void)uploader.upload(p_rel, stream.get(), dev0, false, true);
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pins0);
     }
 
@@ -303,9 +303,9 @@ void run_gpu_suite(bool fast_mode) {
         cuda::OwnedStream stream = cuda::OwnedStream::create();
         cuda::DeviceBuffer d_buf(direct_data.size());
         cuda::Uploader uploader(std::size_t{4} << 20, 4);
-        load::LoadPlan plan;
+        load::Plan plan;
         plan.add_device(&direct_mf, 0, direct_data.size(), d_buf.data(), dev0);
-        const auto res = uploader.execute(plan, stream.get(), dev0, true, true);
+        const auto res = uploader.upload(plan, stream.get(), dev0, true, true);
         if (is_cold && direct_mf.direct_align_bytes() > 0) {
             SEPPIA_TEST_CHECK(res.used_direct_io && !res.fell_back_to_buffered);
             SEPPIA_TEST_CHECK(perf::state().format_warnings().find("loader_buffered_io") ==
@@ -328,9 +328,9 @@ void run_gpu_suite(bool fast_mode) {
             cuda::OwnedStream stream = cuda::OwnedStream::create();
             cuda::DeviceBuffer d_buf(buf_data.size());
             cuda::Uploader uploader(std::size_t{2} << 20, 2);
-            load::LoadPlan plan;
+            load::Plan plan;
             plan.add_device(&buf_mf, 0, buf_data.size(), d_buf.data(), dev0);
-            const auto res = uploader.execute(plan, stream.get(), dev0, true, true);
+            const auto res = uploader.upload(plan, stream.get(), dev0, true, true);
             SEPPIA_TEST_CHECK(res.fell_back_to_buffered);
             SEPPIA_TEST_CHECK(perf::state().format_warnings().find("loader_buffered_io") !=
                               std::string::npos);
@@ -350,9 +350,9 @@ void run_gpu_suite(bool fast_mode) {
         const weights::gguf::TensorInfo& gti = gf.require("t.gg");
         cuda::DeviceBuffer d_gg(gti.bytes);
         cuda::Uploader uploader(std::size_t{2} << 20, 2);
-        load::LoadPlan plan;
+        load::Plan plan;
         plan.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), dev0);
-        (void)uploader.execute(plan, stream.get(), dev0, false, true);
+        (void)uploader.upload(plan, stream.get(), dev0, false, true);
         const auto got = download_dev(d_gg.data(), gti.bytes, stream.get());
         SEPPIA_TEST_EQ(std::memcmp(got.data(), gti.data, gti.bytes), 0);
         SEPPIA_TEST_CHECK(perf::state().format_warnings().find("uploader_unpinned") !=
@@ -369,24 +369,24 @@ void run_gpu_suite(bool fast_mode) {
         cuda::OwnedStream s1;
         cuda::DeviceBuffer d1;
         {
-            cuda::DeviceGuard g1(1);
+            cuda::DeviceScope g1(1);
             s1 = cuda::OwnedStream::create();
             d1 = cuda::DeviceBuffer(65536);
         }
         const weights::pack::Section& psec1 = pf.require_section("sec1");
-        load::LoadPlan plan;
+        load::Plan plan;
         plan.append_reusing(
-            load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d0.data(), 0});
+            load::Item{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d0.data(), 0});
         plan.append_reusing(
-            load::LoadItem{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d1.data(), 1});
+            load::Item{psec1.mapped, psec1.offset, psec1.bytes, load::DstKind::device, d1.data(), 1});
         const std::array<cuda::DeviceStream, 2> streams = {
             cuda::DeviceStream{0, s0.get()},
             cuda::DeviceStream{1, s1.get()},
         };
         cuda::Uploader uploader(std::size_t{2} << 20, 2);
-        (void)uploader.execute(plan.compile(), streams, false, true);
+        (void)uploader.upload(plan.compile(), streams, false, true);
         {
-            cuda::DeviceGuard g1(1);
+            cuda::DeviceScope g1(1);
             const auto got1 = download_dev(d1.data(), psec1.bytes, s1.get());
             SEPPIA_TEST_EQ(std::memcmp(got1.data(), psec1.data, psec1.bytes), 0);
         }
@@ -398,34 +398,34 @@ void run_gpu_suite(bool fast_mode) {
         cuda::DeviceBuffer d_gg(gti.bytes);
         cuda::Uploader uploader(std::size_t{2} << 20, 2);
 
-        load::LoadPlan p_bad_conv;
+        load::Plan p_bad_conv;
         p_bad_conv.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), dev0,
                               [](void*, const void*, std::size_t) {
                                   throw std::runtime_error("conv fail");
                               });
-        SEPPIA_TEST_THROWS((void)uploader.execute(p_bad_conv, stream.get(), dev0, false, true),
+        SEPPIA_TEST_THROWS((void)uploader.upload(p_bad_conv, stream.get(), dev0, false, true),
                            std::runtime_error);
 
-        load::LoadPlan p_bad_hook;
+        load::Plan p_bad_hook;
         p_bad_hook.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), dev0);
         p_bad_hook.after_reads([] { throw std::runtime_error("hook fail"); });
-        SEPPIA_TEST_THROWS((void)uploader.execute(p_bad_hook, stream.get(), dev0, false, true),
+        SEPPIA_TEST_THROWS((void)uploader.upload(p_bad_hook, stream.get(), dev0, false, true),
                            std::runtime_error);
 
-        load::LoadPlan p_bad_dev;
+        load::Plan p_bad_dev;
         p_bad_dev.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), 99);
         const cuda::DeviceStream ds0{dev0, stream.get()};
         SEPPIA_TEST_THROWS(
-            (void)uploader.execute(p_bad_dev.compile(), std::span<const cuda::DeviceStream>(&ds0, 1)),
+            (void)uploader.upload(p_bad_dev.compile(), std::span<const cuda::DeviceStream>(&ds0, 1)),
             std::invalid_argument);
 
         int dev_after = -1;
         CUDA_CHECK(cudaGetDevice(&dev_after));
         SEPPIA_TEST_EQ(dev_after, dev0);
 
-        load::LoadPlan p_ok;
+        load::Plan p_ok;
         p_ok.add_device(gf.mapped_file(), gti.file_offset, gti.bytes, d_gg.data(), dev0);
-        (void)uploader.execute(p_ok, stream.get(), dev0, false, true);
+        (void)uploader.upload(p_ok, stream.get(), dev0, false, true);
         const auto got = download_dev(d_gg.data(), gti.bytes, stream.get());
         SEPPIA_TEST_EQ(std::memcmp(got.data(), gti.data, gti.bytes), 0);
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pins0);

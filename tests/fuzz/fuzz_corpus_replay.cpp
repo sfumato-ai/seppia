@@ -376,7 +376,7 @@ void fuzz_cli_config_corpus(const fs::path& dir) {
         std::string raw = read_all_bytes(seed);
         while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) raw.pop_back();
         if (is_valid_seed(seed)) {
-            const url::ParsedUrl u = url::parse(raw, false);
+            const url::Parts u = url::parse(raw, false);
             SEPPIA_TEST_CHECK(u.scheme == "https" && !u.host.empty());
             ++valid;
         } else {

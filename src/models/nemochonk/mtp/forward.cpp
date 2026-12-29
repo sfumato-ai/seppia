@@ -22,7 +22,7 @@
 #include "spec/suffix_hybrid.h"
 #include "weights/layout.h"
 #include "models/nemochonk/kernels.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -292,7 +292,7 @@ class MtpBackend final : public spec::MtpBackend {
                 d.layout = weights::DenseLayout::row_major;
                 draft_head_q4_bytes = need_bytes;
             }
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             draft_head_q4_arena.resize(0, stream);
             draft_head_q4_bytes = 0;
             perf::state().note(

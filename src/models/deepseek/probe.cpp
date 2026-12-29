@@ -655,10 +655,10 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
 
     const std::size_t frame_bytes =
-        vram::sat_add(
-            vram::sat_add(2u * t * hc * hidden * sizeof(uint16_t),
+        mem::sat_add(
+            mem::sat_add(2u * t * hc * hidden * sizeof(uint16_t),
                           t * (3u * hc + hc * hc) * sizeof(float)),
-            vram::sat_add(3u * t * hidden * sizeof(uint16_t),
+            mem::sat_add(3u * t * hidden * sizeof(uint16_t),
                           num_kv_src * t * idx_topk * sizeof(int32_t)));
 
     constexpr std::size_t k_max_score_scratch_bytes = std::size_t{64} << 20;
@@ -679,7 +679,7 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         t * (group_in + o_lora) * sizeof(uint16_t) + o_lora * group_in * w_deq_elem_bytes +
         o_lora * sizeof(float) + seppia::kernels::blas::k_default_workspace_bytes;
     const std::size_t attn_branch =
-        vram::sat_add(attn_tensors, vram::sat_add(score_scratch, std::max(lin_qb_peak, wo_a_peak)));
+        mem::sat_add(attn_tensors, mem::sat_add(score_scratch, std::max(lin_qb_peak, wo_a_peak)));
 
     const std::size_t side_mlp_peak =
         t * (hidden + 2u * shared_inter) * sizeof(uint16_t) +
@@ -687,9 +687,9 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
     const std::size_t moe_peak =
         t * experts * sizeof(float) + t * top_k * (inter + hidden) * sizeof(uint16_t) +
         t * top_k * 24u + experts * 32u + seppia::kernels::blas::k_default_workspace_bytes;
-    const std::size_t moe_branch = vram::sat_add(side_mlp_peak, moe_peak);
+    const std::size_t moe_branch = mem::sat_add(side_mlp_peak, moe_peak);
 
-    out.scratch_bytes = vram::sat_add(frame_bytes, std::max(attn_branch, moe_branch));
+    out.scratch_bytes = mem::sat_add(frame_bytes, std::max(attn_branch, moe_branch));
     out.mask_bytes =
         t * static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
     const std::size_t engram_row_bytes =
@@ -705,16 +705,16 @@ WorkingSetEstimate estimate_working_set_bytes(const ModelConfig& cfg, const Sche
         std::size_t{8} * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +
         std::size_t{8} * (hc + 3u) * hidden * sizeof(uint16_t);
     out.expert_vmm_slack_bytes = offloaded_vmm_planes * vmm_granularity_bytes;
-    out.total_vram_bytes = vram::sat_add(
-        vram::sat_add(out.scratch_bytes, out.mask_bytes),
-        vram::sat_add(
-            vram::sat_add(out.engram_stage_bytes, out.prefill_io_bytes),
-            vram::sat_add(out.q8_workspace_bytes,
-                          vram::sat_add(out.state_misc_bytes, out.expert_vmm_slack_bytes))));
+    out.total_vram_bytes = mem::sat_add(
+        mem::sat_add(out.scratch_bytes, out.mask_bytes),
+        mem::sat_add(
+            mem::sat_add(out.engram_stage_bytes, out.prefill_io_bytes),
+            mem::sat_add(out.q8_workspace_bytes,
+                          mem::sat_add(out.state_misc_bytes, out.expert_vmm_slack_bytes))));
     return out;
 }
 
-gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     eff.use_pruned_unembed = false;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -729,7 +729,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         const auto layers = resolve_layers(source, cfg, sched);
         return open_adapters(gm, layers, cfg, sched, eff.loras);
     };
-    gpu::ModelFootprint fp =
+    mem::ModelFootprint fp =
         probe_standard_footprint(eff, k_deepseek_schema, &bundle, select, {}, adapters);
     if (!fp.moe_layers.empty()) {
         SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
@@ -744,7 +744,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     }
     fp.supports_cpu_miss_compute = false;
     fp.supports_nvme_experts = true;
-    fp.kv_backing = gpu::KvBacking::vmm;
+    fp.kv_backing = mem::KvBacking::vmm;
     fp.supports_tier_parking = true;
     fp.supports_embed_host = false;
     fp.aux_pinned_ram_bytes = std::max(fp.aux_pinned_ram_bytes, std::size_t{64} << 20);
@@ -799,7 +799,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
 
     const int idx_topk = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_indexer_topk;
     if (num_kv_sources > 0) {
-        fp.kv_resident = gpu::KvResidentCapability{
+        fp.kv_resident = mem::KvResidentCapability{
             .supported = true,
             .sparse_block_tokens = min_ratio,
             .max_selected_blocks_per_row = idx_topk,
@@ -822,14 +822,14 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     const bool use_fp8_deq = has_fp8 && !fp.has_gguf_quant_dense;
     const WorkingSetEstimate ws = estimate_working_set_bytes(
         cfg, sched, eff_prefill_chunk, probe_ctx, use_fp8_deq, offloaded_vmm_planes);
-    fp.prefill = gpu::WorkingSet{ws.total_vram_bytes};
+    fp.prefill = mem::WorkingSet{ws.total_vram_bytes};
     fp.aliases_prefill_decode_scratch = true;
     const std::size_t nvme_idx_pinned =
         2u * static_cast<std::size_t>(eff_prefill_chunk) *
         static_cast<std::size_t>(std::max(1, cfg.top_k)) * sizeof(int32_t);
     fp.aux_pinned_ram_bytes = std::max(
         fp.aux_pinned_ram_bytes,
-        vram::sat_add(std::size_t{64} << 20, vram::sat_add(ws.engram_stage_bytes, nvme_idx_pinned)));
+        mem::sat_add(std::size_t{64} << 20, mem::sat_add(ws.engram_stage_bytes, nvme_idx_pinned)));
     const std::size_t ckpt_logits_bytes =
         static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
     const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);

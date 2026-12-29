@@ -28,35 +28,35 @@ using Json = nlohmann::json;
 
 void test_parse_valid_and_adversarial() {
     {
-        const url::ParsedUrl u = url::parse("HTTPS://Example.COM/img/cat.png?w=64#frag");
+        const url::Parts u = url::parse("HTTPS://Example.COM/img/cat.png?w=64#frag");
         SEPPIA_TEST_EQ(u.scheme, std::string("https"));
         SEPPIA_TEST_EQ(u.host, std::string("example.com"));
         SEPPIA_TEST_EQ(u.port, uint16_t{443});
         SEPPIA_TEST_EQ(u.path_and_query, std::string("/img/cat.png?w=64"));
     }
     {
-        const url::ParsedUrl u = url::parse("https://cdn.example.org:8443");
+        const url::Parts u = url::parse("https://cdn.example.org:8443");
         SEPPIA_TEST_EQ(u.host, std::string("cdn.example.org"));
         SEPPIA_TEST_EQ(u.port, uint16_t{8443});
         SEPPIA_TEST_EQ(u.path_and_query, std::string("/"));
     }
     {
-        const url::ParsedUrl u = url::parse("https://example.org?a=1#x");
+        const url::Parts u = url::parse("https://example.org?a=1#x");
         SEPPIA_TEST_EQ(u.path_and_query, std::string("/?a=1"));
     }
     {
-        const url::ParsedUrl u = url::parse("https://[2606:2800:220:1:248:1893:25c8:1946]:8443/p");
+        const url::Parts u = url::parse("https://[2606:2800:220:1:248:1893:25c8:1946]:8443/p");
         SEPPIA_TEST_EQ(u.host, std::string("2606:2800:220:1:248:1893:25c8:1946"));
         SEPPIA_TEST_EQ(u.port, uint16_t{8443});
         SEPPIA_TEST_EQ(u.path_and_query, std::string("/p"));
     }
     {
-        const url::ParsedUrl u = url::parse("https://[::1]/test");
+        const url::Parts u = url::parse("https://[::1]/test");
         SEPPIA_TEST_EQ(u.host, std::string("::1"));
         SEPPIA_TEST_EQ(u.port, uint16_t{443});
     }
     {
-        const url::ParsedUrl u = url::parse("http://example.com/a", true);
+        const url::Parts u = url::parse("http://example.com/a", true);
         SEPPIA_TEST_EQ(u.scheme, std::string("http"));
         SEPPIA_TEST_EQ(u.port, uint16_t{80});
         SEPPIA_TEST_EQ(u.path_and_query, std::string("/a"));
@@ -360,23 +360,23 @@ void test_loopback_http_fetch_and_ssrf_redirects() {
     opts.timeout_ms = 5000;
 
     {
-        const url::FetchResult r = url::detail::fetch_with(base + "/ok", opts, resolver);
+        const url::Response r = url::detail::fetch_with(base + "/ok", opts, resolver);
         SEPPIA_TEST_EQ(body_str(r.body), std::string("PNG_OK_PAYLOAD"));
         SEPPIA_TEST_EQ(r.content_type, std::string("image/png"));
         SEPPIA_TEST_EQ(r.final_url, base + "/ok");
     }
     {
-        const url::FetchResult r = url::detail::fetch_with(base + "/chunked", opts, resolver);
+        const url::Response r = url::detail::fetch_with(base + "/chunked", opts, resolver);
         SEPPIA_TEST_EQ(body_str(r.body), std::string("HELLO_WORLD"));
         SEPPIA_TEST_EQ(r.content_type, std::string("image/webp"));
     }
     {
-        const url::FetchResult r = url::detail::fetch_with(base + "/eof", opts, resolver);
+        const url::Response r = url::detail::fetch_with(base + "/eof", opts, resolver);
         SEPPIA_TEST_EQ(body_str(r.body), std::string("EOF_BODY"));
         SEPPIA_TEST_EQ(r.content_type, std::string("image/jpeg"));
     }
     {
-        const url::FetchResult r = url::detail::fetch_with(base + "/redir-1", opts, resolver);
+        const url::Response r = url::detail::fetch_with(base + "/redir-1", opts, resolver);
         SEPPIA_TEST_EQ(body_str(r.body), std::string("PNG_OK_PAYLOAD"));
         SEPPIA_TEST_EQ(r.final_url, base + "/ok");
     }
@@ -507,7 +507,7 @@ void test_multithreaded_url_stress() {
             try {
                 gate.arrive_and_wait();
                 for (int i = 0; i < 200; ++i) {
-                    const url::ParsedUrl u =
+                    const url::Parts u =
                         url::parse("https://cdn.example.com:8443/img/" + std::to_string(t) + "/" +
                                    std::to_string(i) + ".png?q=1");
                     if (u.port != 8443 || u.host != "cdn.example.com") {
@@ -526,7 +526,7 @@ void test_multithreaded_url_stress() {
                     }
                 }
                 for (int i = 0; i < 4; ++i) {
-                    const url::FetchResult r = url::detail::fetch_with(ok_url, fetch_opts, resolver);
+                    const url::Response r = url::detail::fetch_with(ok_url, fetch_opts, resolver);
                     if (body_str(r.body) != "PNG_OK_PAYLOAD") {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -596,7 +596,7 @@ void test_offline_tls_fail_closed_no_downgrade() {
 }
 
 void test_rfc3986_redirect_target_resolution() {
-    const url::ParsedUrl base = url::parse("https://cdn.example.com/assets/v1/img.png?orig=1");
+    const url::Parts base = url::parse("https://cdn.example.com/assets/v1/img.png?orig=1");
     SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "?next=https://evil.example/"),
                    std::string("https://cdn.example.com/assets/v1/img.png?next=https://evil.example/"));
     SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "/cb?url=https://evil.example/a"),

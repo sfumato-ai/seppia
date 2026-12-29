@@ -229,7 +229,7 @@ static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
 class SpillMoe;
 
 std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
-    const gpu::MemoryPlan& plan, const weights::MoeShape& shape,
+    const mem::MemoryPlan& plan, const weights::MoeShape& shape,
     std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
     bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix);
 
@@ -317,6 +317,7 @@ class SpillMoe {
     int crossover_tokens() const noexcept;
     double measured_pcie_gbps() const noexcept;
     std::size_t lent_bytes() const noexcept;
+    std::size_t live_vram_bytes() const noexcept;
     bool is_fallback_vmm() const noexcept;
 
   private:

@@ -21,7 +21,6 @@ struct GroupedProjArgs {
 };
 
 static_assert(std::is_trivially_copyable_v<GroupedProjArgs>);
-static_assert(!std::is_polymorphic_v<GroupedProjArgs>);
 
 void grouped_proj(const GroupedProjArgs& args, Stream stream);
 

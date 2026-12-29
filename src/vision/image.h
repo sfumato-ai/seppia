@@ -13,11 +13,6 @@
 
 namespace seppia::vision {
 
-using image::AlphaBg;
-using image::GridDims;
-using image::GridSpec;
-using image::ResizePolicy;
-
 inline constexpr int k_max_tokens = 10609;
 
 struct Limits {

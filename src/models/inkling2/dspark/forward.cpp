@@ -37,7 +37,7 @@ void launch_or_recapture_dspark(cuda::Graph& g, bool use_graphs, Stream stream,
         try {
             g.capture(stream, emit);
             g.instantiate(stream);
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             g.reset();
             cuda::trim_device_mem_pools(stream);
             perf::state().note("dspark_graph_recapture_eager", reason);
@@ -47,7 +47,7 @@ void launch_or_recapture_dspark(cuda::Graph& g, bool use_graphs, Stream stream,
     }
     try {
         g.launch(stream);
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         const bool already_launched = g.has_replayed();
         g.reset();
         cuda::trim_device_mem_pools(stream);
@@ -354,11 +354,11 @@ void Dspark::clear_caches() {
         activity_armed_ = false;
     }
     cuda::release_graphs_and_trim(nullptr, [&] {
-        commit_graph_.destroy_handles();
+        commit_graph_.close();
         for (auto& bg : bucket_graphs_) {
-            bg.draft.destroy_handles();
-            bg.draft_tree.destroy_handles();
-            bg.advance.destroy_handles();
+            bg.draft.close();
+            bg.draft_tree.close();
+            bg.advance.close();
         }
     });
 }

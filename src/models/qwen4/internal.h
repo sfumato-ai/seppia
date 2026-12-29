@@ -104,8 +104,8 @@ class Qwen4L2SuspendScope {
         : main_aux_(main_stream, aux_stream), bg_(bg_stream, nullptr) {}
 
   private:
-    cuda::L2PersistSuspendGuard main_aux_;
-    cuda::L2PersistSuspendGuard bg_;
+    cuda::L2SuspendScope main_aux_;
+    cuda::L2SuspendScope bg_;
 };
 
 struct PrefillSlotSlice {
@@ -328,7 +328,7 @@ struct State {
     std::vector<float*> gdn_rec;
     float* gdn_rec_base = nullptr;
     int64_t gdn_rec_layer_stride = 0;
-    l2::Persist l2_persist;
+    cuda::L2Persist l2_persist;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -596,7 +596,7 @@ class Model final : public models::Model {
     bool wake_from_ram() override;
 
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(state_->decode_scratch, state_->prefill_scratch,
                               state_->fixed_io_arena);
     }
@@ -730,7 +730,8 @@ class Model final : public models::Model {
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
                                 int tokens) const noexcept;
 
-    void allocate_state(int ctx_tokens, int initial_ctx_tokens = 0);
+    void allocate_state(int ctx_tokens, int initial_ctx_tokens = 0,
+                        int reserved_pages_override = 0, int initial_pages_override = 0);
     void allocate_gdn_stash(int max_rows);
     void populate_gdn_commit_descs();
     void allocate_scratch();

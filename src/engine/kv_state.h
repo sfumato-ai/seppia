@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -16,49 +15,40 @@
 #include <utility>
 #include <vector>
 
-namespace seppia {
+namespace seppia::engine {
 
 class KvPool;
-struct KvCowResult;
+class LoopDevice;
+struct CowPlan;
 struct KvPreemptedSlot;
 enum class KvEvictMode : uint8_t;
-
-namespace engine {
 
 using tier::BlockState;
 using tier::k_block_state_count;
 
 enum class PageState : uint8_t {
-    Unmapped = 0,
-    Free = 1,
-    Staging = 2,
-    ActivePrivate = 3,
-    SealedShared = 4,
-    Evicting = 5,
-    Invalidating = 6,
-    Shrinking = 7,
-    Poisoned = 8,
+    unmapped = 0,
+    free = 1,
+    staging = 2,
+    active_private = 3,
+    sealed_shared = 4,
+    evicting = 5,
+    invalidating = 6,
+    shrinking = 7,
+    poisoned = 8,
 };
 
 inline constexpr std::size_t k_page_state_count = 9;
-static_assert(static_cast<uint8_t>(PageState::Unmapped) == 0);
-static_assert(static_cast<uint8_t>(PageState::Poisoned) + 1 == k_page_state_count);
+static_assert(static_cast<uint8_t>(PageState::unmapped) == 0);
+static_assert(static_cast<uint8_t>(PageState::poisoned) + 1 == k_page_state_count);
 static_assert(static_cast<uint8_t>(BlockState::empty) == 0);
 static_assert(static_cast<uint8_t>(BlockState::poisoned) + 1 == k_block_state_count);
 
-enum class SlotState : uint8_t {
-    Free = 0,
-    Admitting = 1,
-    Prefilling = 2,
-    Decoding = 3,
-    IdleWarm = 4,
-    Preempting = 5,
-    Releasing = 6,
+class KvReclaimer {
+  public:
+    virtual ~KvReclaimer() = default;
+    virtual void quiesce_reclaim() = 0;
 };
-
-inline constexpr std::size_t k_slot_state_count = 7;
-static_assert(static_cast<uint8_t>(SlotState::Free) == 0);
-static_assert(static_cast<uint8_t>(SlotState::Releasing) + 1 == k_slot_state_count);
 
 enum class TierLevel : uint8_t {
     none = 0,
@@ -185,36 +175,31 @@ struct WarmSlot {
 void invalidate_restored_host_pages(models::Model& runtime,
                                     std::span<const int32_t> page_ids);
 
-class KvState {
+class KvState final : public KvReclaimer {
   public:
     class AdmitScope {
       public:
-        AdmitScope(KvState& state, int32_t slot_id,
-                   std::function<void(int32_t, bool)> on_discard = {}) noexcept
-            : state_(&state), slot_id_(slot_id), on_discard_(std::move(on_discard)) {}
-        ~AdmitScope() noexcept { discard(); }
+        AdmitScope(KvState& state, int32_t slot_id) noexcept
+            : state_(&state), slot_id_(slot_id) {}
+        ~AdmitScope() noexcept { (void)discard(); }
 
         AdmitScope(const AdmitScope&) = delete;
         AdmitScope& operator=(const AdmitScope&) = delete;
         AdmitScope(AdmitScope&& other) noexcept
-            : spec_bound(std::exchange(other.spec_bound, false)),
-              restore_order(std::exchange(other.restore_order, 0)),
+            : restore_order(std::exchange(other.restore_order, 0)),
               state_(std::exchange(other.state_, nullptr)),
-              slot_id_(std::exchange(other.slot_id_, -1)),
-              on_discard_(std::move(other.on_discard_)) {}
+              slot_id_(std::exchange(other.slot_id_, -1)) {}
         AdmitScope& operator=(AdmitScope&&) = delete;
 
-        void commit(SlotState next_state = SlotState::Prefilling) noexcept;
-        void discard() noexcept;
+        void commit() noexcept;
+        bool discard() noexcept;
         int32_t slot_id() const noexcept { return slot_id_; }
 
-        bool spec_bound = false;
         uint64_t restore_order = 0;
 
       private:
         KvState* state_ = nullptr;
         int32_t slot_id_ = -1;
-        std::function<void(int32_t, bool)> on_discard_;
     };
 
     class CheckpointScope {
@@ -239,19 +224,19 @@ class KvState {
         int32_t ckpt_slot_ = -1;
     };
 
-    KvState(KvPool& pool, models::Model& runtime,
-            std::function<void()> fence_park_reads_fn = {});
+    KvState(KvPool& pool, models::Model& runtime, LoopDevice* device = nullptr);
+    ~KvState() noexcept override;
 
     KvState(const KvState&) = delete;
     KvState& operator=(const KvState&) = delete;
 
-    void quiesce_reclaim();
+    void quiesce_reclaim() override;
     void fence_park_reads() noexcept;
     void force_fence_park_reads();
     void fence_park_slot(models::SlotRef dst_slot) noexcept;
     void record_park_read(std::optional<models::SlotRef> state_slot) noexcept;
 
-    AdmitScope kv_admit(int32_t slot_id, std::function<void(int32_t, bool)> on_discard = {});
+    AdmitScope kv_admit(int32_t slot_id);
     CheckpointScope kv_checkpoint(int32_t ckpt_slot);
     int kv_shrink(int desired_pages, bool release_to_driver = false);
     void restore_expert_cache(int mapped_pages);
@@ -262,10 +247,7 @@ class KvState {
     void trim_tail_pages(int32_t slot_id, int32_t keep_pages);
     int evict_cached_above(int page_limit);
     int evict_unpinned_excluding(std::span<const int32_t> protected_pages);
-    KvCowResult cow_page(int32_t slot_id, int32_t logical_page_idx, KvEvictMode evict_policy);
-
-    SlotState slot_state(int32_t slot_id) const noexcept;
-    void set_slot_state(int32_t slot_id, SlotState state) noexcept;
+    CowPlan cow_page(int32_t slot_id, int32_t logical_page_idx, KvEvictMode evict_policy);
 
     bool has_idle_warm() const noexcept { return warm_slot_.active; }
     const WarmSlot& idle_warm() const noexcept { return warm_slot_; }
@@ -276,8 +258,7 @@ class KvState {
   private:
     KvPool& pool_;
     models::Model& runtime_;
-    std::function<void()> fence_park_reads_fn_;
-    std::vector<SlotState> slot_states_;
+    LoopDevice* device_ = nullptr;
     WarmSlot warm_slot_{};
     uint64_t park_read_active_mask_ = 0;
     uint64_t park_read_ckpt_mask_ = 0;
@@ -285,5 +266,4 @@ class KvState {
     bool park_read_overflow_ = false;
 };
 
-}  // namespace engine
-}  // namespace seppia
+}  // namespace seppia::engine

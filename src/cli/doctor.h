@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace seppia::cli {
+namespace seppia::cli::doctor {
 
 struct BuildInfo {
     std::string cuda_toolkit;
@@ -45,12 +45,12 @@ struct BuildInfo {
     }
 };
 
-struct DoctorCacheFile {
+struct CacheFile {
     std::string name;
     std::uint64_t bytes = 0;
 };
 
-struct DoctorCacheEntry {
+struct CacheEntry {
     std::string key;
     std::string label;
     std::filesystem::path dir;
@@ -58,10 +58,10 @@ struct DoctorCacheEntry {
     bool writable = false;
     std::uint64_t total_bytes = 0;
     std::uint64_t free_bytes = 0;
-    std::vector<DoctorCacheFile> files;
+    std::vector<CacheFile> files;
 };
 
-struct DoctorModelReport {
+struct ModelReport {
     bool requested = false;
     bool exists = false;
     bool ok = false;
@@ -81,7 +81,7 @@ struct DoctorModelReport {
     std::string ple_env;
 };
 
-struct DoctorHistoryReport {
+struct HistoryReport {
     std::filesystem::path opencode_dir;
     bool has_opencode_db = false;
     bool has_opencode_storage = false;
@@ -92,7 +92,7 @@ struct DoctorHistoryReport {
     bool has_suffix_corpus_env = false;
 };
 
-struct DoctorReport {
+struct Report {
     std::string version;
     BuildInfo build{};
     bool has_sm120a_build = false;
@@ -119,9 +119,9 @@ struct DoctorReport {
     std::uint64_t ram_total_bytes = 0;
     std::uint64_t ram_avail_bytes = 0;
 
-    DoctorModelReport model{};
-    std::vector<DoctorCacheEntry> caches;
-    DoctorHistoryReport history{};
+    ModelReport model{};
+    std::vector<CacheEntry> caches;
+    HistoryReport history{};
 
     bool is_healthy() const noexcept { return cuda_ok && (!model.requested || model.ok); }
 };
@@ -132,7 +132,7 @@ inline std::string fmt_gb_u64(std::uint64_t bytes) {
     return std::format("{:.1f} GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
-inline nlohmann::ordered_json gpu_report_json(const DoctorReport& r) {
+inline nlohmann::ordered_json gpu_report_json(const Report& r) {
     const std::string drv = gpu::format_cuda_version(r.driver_version);
     const std::string rt = gpu::format_cuda_version(r.runtime_version);
     nlohmann::ordered_json out = {
@@ -164,7 +164,7 @@ inline nlohmann::ordered_json gpu_report_json(const DoctorReport& r) {
     return out;
 }
 
-inline nlohmann::ordered_json model_report_json(const DoctorModelReport& m) {
+inline nlohmann::ordered_json model_report_json(const ModelReport& m) {
     nlohmann::ordered_json out = {
         {"ok", m.ok},
         {"exists", m.exists},
@@ -186,11 +186,11 @@ inline nlohmann::ordered_json model_report_json(const DoctorModelReport& m) {
     return out;
 }
 
-inline nlohmann::ordered_json caches_report_json(const std::vector<DoctorCacheEntry>& caches) {
+inline nlohmann::ordered_json caches_report_json(const std::vector<CacheEntry>& caches) {
     nlohmann::ordered_json out = nlohmann::ordered_json::object();
-    for (const DoctorCacheEntry& c : caches) {
+    for (const CacheEntry& c : caches) {
         nlohmann::ordered_json files = nlohmann::ordered_json::array();
-        for (const DoctorCacheFile& f : c.files) {
+        for (const CacheFile& f : c.files) {
             files.push_back({{"name", f.name}, {"bytes", f.bytes}});
         }
         out[c.key] = {
@@ -205,7 +205,7 @@ inline nlohmann::ordered_json caches_report_json(const std::vector<DoctorCacheEn
     return out;
 }
 
-inline nlohmann::ordered_json history_report_json(const DoctorHistoryReport& h) {
+inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
     nlohmann::ordered_json out = {
         {"opencode", {{"dir", os::path_utf8(h.opencode_dir)},
                       {"db", h.has_opencode_db},
@@ -222,7 +222,7 @@ inline nlohmann::ordered_json history_report_json(const DoctorHistoryReport& h) 
     return out;
 }
 
-inline std::string format_build_value(const DoctorReport& r, std::string_view sep) {
+inline std::string format_build_value(const Report& r, std::string_view sep) {
     const std::string cuda_str =
         r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.build.cuda_toolkit);
     const bool l2_on = r.build.l2_hints && (!r.cuda_ok || r.has_l2_evict_first);
@@ -242,7 +242,7 @@ inline std::string format_build_value(const DoctorReport& r, std::string_view se
     return out;
 }
 
-inline std::string format_model_value(const DoctorModelReport& m, std::string_view sep) {
+inline std::string format_model_value(const ModelReport& m, std::string_view sep) {
     const std::string path_str =
         os::path_utf8(m.exists && !m.resolved_path.empty() ? m.resolved_path : m.requested_path);
     if (!m.exists) return std::format("{} (not found)", path_str);
@@ -260,7 +260,7 @@ inline std::string format_model_value(const DoctorModelReport& m, std::string_vi
     return out;
 }
 
-inline std::string format_cache_value(const DoctorCacheEntry& c, std::string_view sep) {
+inline std::string format_cache_value(const CacheEntry& c, std::string_view sep) {
     std::string out = std::format("{}{}{}{}{} files ({})", os::path_utf8(c.dir), sep,
                                   c.writable ? "writable" : "read-only", sep, c.files.size(),
                                   fmt_gb_u64(c.total_bytes));
@@ -275,7 +275,7 @@ inline std::string format_cache_value(const DoctorCacheEntry& c, std::string_vie
     return out;
 }
 
-inline std::string format_history_value(const DoctorHistoryReport& h, std::string_view sep) {
+inline std::string format_history_value(const HistoryReport& h, std::string_view sep) {
     std::string oc = (h.has_opencode_db || h.has_opencode_storage) ? "ok" : "none";
     if (h.has_opencode_db || h.has_opencode_storage) {
         std::string tags;
@@ -294,7 +294,7 @@ inline std::string format_history_value(const DoctorHistoryReport& h, std::strin
 
 }
 
-inline nlohmann::ordered_json to_json(const DoctorReport& r) {
+inline nlohmann::ordered_json to_json(const Report& r) {
     nlohmann::ordered_json build_json = r.build.to_json();
     build_json["sm120a"] = r.has_sm120a_build;
     nlohmann::ordered_json out = {
@@ -313,8 +313,8 @@ inline nlohmann::ordered_json to_json(const DoctorReport& r) {
     return out;
 }
 
-inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
-    namespace pal = palette;
+inline std::string format_text(const Report& r, bool is_colour) {
+    namespace pal = cli::palette;
     const std::string_view sep = is_colour ? " \xc2\xb7 " : " | ";
     const std::string mark = is_colour ? std::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
     auto row = [&](int idx, std::string_view label, const std::string& value) {
@@ -347,14 +347,14 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
 
     int next_row = 4;
     if (r.model.requested) out += row(next_row++, "model", detail::format_model_value(r.model, sep));
-    for (const DoctorCacheEntry& c : r.caches) {
+    for (const CacheEntry& c : r.caches) {
         out += row(next_row++, c.label.empty() ? c.key : c.label, detail::format_cache_value(c, sep));
     }
     out += row(next_row++, "history", detail::format_history_value(r.history, sep));
     return out;
 }
 
-DoctorModelReport probe_doctor_model(const std::filesystem::path& path);
-DoctorReport collect_doctor_report(int device = 0, const std::filesystem::path& model_path = {});
+ModelReport probe_model(const std::filesystem::path& path);
+Report collect(int device = 0, const std::filesystem::path& model_path = {});
 
-}
+}  // namespace seppia::cli::doctor

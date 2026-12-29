@@ -243,7 +243,7 @@ class Model final : public models::Model {
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
-    image::GridSpec vision_grid() const noexcept override {
+    vision::GridSpec vision_grid() const noexcept override {
         return vision_ ? vision_->config().grid : vision::Config::standard_27l().grid;
     }
     std::size_t vision_encode_scratch_bytes(
@@ -259,7 +259,7 @@ class Model final : public models::Model {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(decode_scratch_, prefill_scratch_, fixed_arena_);
     }
     void init_batch_pool(const PoolConfig& cfg) override;
@@ -545,7 +545,7 @@ class Model final : public models::Model {
     cuda::DmaBatch dma_batch_;
     SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
     int pending_spill_settle_rows_ = 0;
-    l2::Persist l2_persist_;
+    cuda::L2Persist l2_persist_;
 
     std::vector<int> verify_widths_;
     std::vector<int> tap_slot_;

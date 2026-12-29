@@ -12,10 +12,10 @@
 namespace seppia::cli {
 namespace {
 
-nlohmann::ordered_json layout_record(const gpu::MemoryPlan& plan, std::string_view stage,
+nlohmann::ordered_json layout_record(const mem::MemoryPlan& plan, std::string_view stage,
                                      uint64_t generation) {
     using Json = nlohmann::ordered_json;
-    const gpu::PoolConfig& pool = plan.pool;
+    const mem::PoolConfig& pool = plan.pool;
     Json shape{{"ctx_tokens", pool.ctx_tokens},
                {"kv_format", kv::name_of(plan.resolved_kv_format)},
                {"prefill_chunk_tokens", pool.prefill_chunk_tokens},
@@ -31,7 +31,7 @@ nlohmann::ordered_json layout_record(const gpu::MemoryPlan& plan, std::string_vi
                {"layer_ids", Json::array()},
                {"vram_budget_bytes",
                 plan.vram_budget_bytes ? Json(*plan.vram_budget_bytes) : Json(nullptr)}};
-    for (const gpu::LayerExpertPlan& layer : plan.expert_layers) {
+    for (const mem::LayerExpertPlan& layer : plan.expert_layers) {
         shape["layer_ids"].push_back(layer.layer);
         shape["expert_slots"].push_back(layer.primary_vram_slots);
         shape["fetch_slots"].push_back(layer.fetch_scratch_slots);
@@ -48,10 +48,10 @@ nlohmann::ordered_json layout_record(const gpu::MemoryPlan& plan, std::string_vi
 
 }  // namespace
 
-std::string format_plan(const gpu::MemoryPlan& plan, bool as_json) {
-    using gpu::CardAllocation;
-    using gpu::LayerExpertPlan;
-    using gpu::SpecPlanSummary;
+std::string format_plan(const mem::MemoryPlan& plan, bool as_json) {
+    using mem::CardAllocation;
+    using mem::LayerExpertPlan;
+    using mem::SpecPlanSummary;
     using parse::format_gib;
     using parse::format_mib;
 
@@ -91,7 +91,7 @@ std::string format_plan(const gpu::MemoryPlan& plan, bool as_json) {
         json["expert_ram_bytes"] = plan.expert_ram_bytes;
         json["expert_mmap_bytes"] = plan.expert_mmap_bytes;
         json["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
-        json["expert_backing"] = gpu::name_of(plan.expert_backing);
+        json["expert_backing"] = mem::name_of(plan.expert_backing);
         json["lm_head_q6"] = plan.lm_head_q6;
         json["resolved_ple_io"] = seppia::name_of(plan.resolved_ple_io);
         json["ple_host_ram_bytes"] = plan.ple_host_ram_bytes;
@@ -99,12 +99,12 @@ std::string format_plan(const gpu::MemoryPlan& plan, bool as_json) {
         json["kv_initial_mapped_pages"] = plan.kv_initial_mapped_pages;
         json["kv_floor_pages"] = plan.kv_floor_pages;
         json["resident_pages"] = plan.resident_pages;
-        json["kv_resident_disable_reason"] = gpu::name_of(plan.kv_resident_disable_reason);
+        json["kv_resident_disable_reason"] = mem::name_of(plan.kv_resident_disable_reason);
         json["kv_elastic_reclaimable_bytes"] = plan.kv_elastic_reclaimable_bytes;
         json["checkpoint_slots"] = plan.pool.checkpoint_slots;
         json["recommended_max_slots"] = plan.recommended_max_slots;
         json["host_kv_budget_bytes"] = plan.host_kv_budget_bytes;
-        json["host_kv_disable_reason"] = gpu::name_of(plan.host_kv_disable_reason);
+        json["host_kv_disable_reason"] = mem::name_of(plan.host_kv_disable_reason);
         json["is_wddm"] = plan.is_wddm;
         json["vmm_ram_parking"] = plan.vmm_ram_parking;
         json["host_pin_limit_bytes"] = plan.host_pin_limit_bytes;
@@ -176,7 +176,7 @@ std::string format_plan(const gpu::MemoryPlan& plan, bool as_json) {
     if (plan.uses_kv_resident()) out += " kv_resident=" + std::to_string(plan.resident_pages) + "p";
     if (plan.has_spilled_experts) {
         out += " spill_mode=" + std::string(seppia::name_of(plan.resolved_spill_mode)) +
-               " expert_backing=" + std::string(gpu::name_of(plan.expert_backing));
+               " expert_backing=" + std::string(mem::name_of(plan.expert_backing));
         if (!plan.spill_mode_fallback_reason.empty()) {
             out += " (" + plan.spill_mode_fallback_reason + ")";
         }
@@ -214,7 +214,7 @@ std::string format_plan(const gpu::MemoryPlan& plan, bool as_json) {
                " GiB (disjoint_off_gpu=" + format_gib(plan.expert_disjoint_host_bytes) + " GiB)";
     }
     out += ", kv_budget=" + format_gib(plan.host_kv_budget_bytes) + " GiB";
-    const std::string_view host_disable = gpu::name_of(plan.host_kv_disable_reason);
+    const std::string_view host_disable = mem::name_of(plan.host_kv_disable_reason);
     if (plan.host_kv_budget_bytes == 0 && !host_disable.empty()) {
         out += " (";
         out += host_disable;

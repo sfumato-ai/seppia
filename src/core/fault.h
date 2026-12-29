@@ -16,8 +16,8 @@ namespace seppia::fault {
 inline constexpr bool k_enabled = (SEPPIA_ENABLE_FAULT_INJECTION != 0);
 
 enum class Kind : uint8_t {
-    Recoverable = 0,
-    Fatal = 1,
+    recoverable = 0,
+    fatal = 1,
 };
 
 enum class Point : uint8_t {
@@ -65,12 +65,12 @@ constexpr Kind kind_of(Point point) noexcept {
         case Point::http_midstream_rst:
         case Point::lora_load_oom:
         case Point::clock_jump:
-            return Kind::Recoverable;
+            return Kind::recoverable;
         case Point::cuda_device_lost:
         case Point::cuda_watchdog_timeout:
-            return Kind::Fatal;
+            return Kind::fatal;
     }
-    return Kind::Fatal;
+    return Kind::fatal;
 }
 
 constexpr std::string_view name_of(Point point) noexcept {

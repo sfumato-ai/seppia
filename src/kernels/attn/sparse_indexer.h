@@ -37,7 +37,6 @@ struct PackKArgs {
     mla::LatentKvFormat kv_format = mla::LatentKvFormat::fp8_fp4;
 };
 static_assert(std::is_trivially_copyable_v<PackKArgs>);
-static_assert(!std::is_polymorphic_v<PackKArgs>);
 
 struct SelectArgs {
     const void* iq_bf16 = nullptr;
@@ -70,7 +69,6 @@ struct SelectArgs {
     mla::LatentKvFormat kv_format = mla::LatentKvFormat::fp8_fp4;
 };
 static_assert(std::is_trivially_copyable_v<SelectArgs>);
-static_assert(!std::is_polymorphic_v<SelectArgs>);
 
 constexpr std::size_t row_bytes(mla::LatentKvFormat fmt) noexcept {
     return fmt == mla::LatentKvFormat::fp16 ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)

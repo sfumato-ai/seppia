@@ -115,7 +115,9 @@ class Event {
     }
 
     void sync_noexcept() const noexcept {
-        if (event_ != nullptr) (void)cudaEventSynchronize(event_);
+        if (event_ != nullptr && !is_fatal_error(cudaPeekAtLastError())) {
+            (void)cudaEventSynchronize(event_);
+        }
     }
 
     cudaEvent_t get() const noexcept { return event_; }

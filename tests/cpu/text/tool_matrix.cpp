@@ -195,7 +195,7 @@ ParsedPair parse_both_modes(const ChatFormat& fmt, std::span<const int32_t> ids,
     int acc_counter = 0;
     StreamOptions acc_opts = base_opts;
     acc_opts.accumulate = true;
-    acc_opts.id_factory = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
+    acc_opts.next_call_id = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
     StreamParser p_acc = fmt.parser(prefill_ids, std::move(acc_opts));
     std::vector<Delta> acc_deltas;
     for (const int32_t id : ids) {
@@ -207,7 +207,7 @@ ParsedPair parse_both_modes(const ChatFormat& fmt, std::span<const int32_t> ids,
     int str_counter = 0;
     StreamOptions str_opts = std::move(base_opts);
     str_opts.accumulate = false;
-    str_opts.id_factory = [&str_counter] { return "call_" + std::to_string(str_counter++); };
+    str_opts.next_call_id = [&str_counter] { return "call_" + std::to_string(str_counter++); };
     StreamParser p_str = fmt.parser(prefill_ids, std::move(str_opts));
     std::vector<Delta> str_deltas;
     for (const int32_t id : ids) {
@@ -2432,7 +2432,7 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
         int acc_counter = 0;
         StreamOptions acc_opts = opts;
         acc_opts.accumulate = true;
-        acc_opts.id_factory = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
+        acc_opts.next_call_id = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
         StreamParser p_acc = fmt.parser(prefill, std::move(acc_opts));
         std::vector<Delta> acc_deltas;
         for (const int32_t id : ids) {
@@ -2446,7 +2446,7 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
         int str_counter = 0;
         StreamOptions str_opts = opts;
         str_opts.accumulate = false;
-        str_opts.id_factory = [&str_counter] { return "call_" + std::to_string(str_counter++); };
+        str_opts.next_call_id = [&str_counter] { return "call_" + std::to_string(str_counter++); };
         StreamParser p_str = fmt.parser(prefill, std::move(str_opts));
         std::vector<Delta> str_deltas;
         for (const int32_t id : ids) {

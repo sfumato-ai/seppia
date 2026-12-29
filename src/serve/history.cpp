@@ -207,7 +207,7 @@ void MinMaxBucket::observe(const RequestRecord& r) noexcept {
     ++count;
 }
 
-Json stats_json(const LiveStats& s, const SchedulerStats& q,
+Json stats_json(const LiveStats& s, const engine::SchedulerStats& q,
                 const telemetry::Snapshot* tel_opt, int device_index) {
     const GenerateStats& lr = s.last_request;
     const telemetry::Snapshot tel = tel_opt ? *tel_opt : telemetry::sample(device_index);
@@ -242,8 +242,8 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
          {{"name", s.gpu_name},
           {"cc", s.gpu_cc},
           {"sms", s.gpu_sms},
-          {"vram_used_bytes", s.vram_used_bytes},
-          {"vram_total_bytes", s.vram_total_bytes},
+          {"vram_used_bytes", tel.gpu.vram_used_bytes.value_or(s.vram_used_bytes)},
+          {"vram_total_bytes", tel.gpu.vram_total_bytes.value_or(s.vram_total_bytes)},
           {"util_pct", opt_json(tel.gpu.util_pct)},
           {"mem_util_pct", opt_json(tel.gpu.mem_util_pct)},
           {"power_w", opt_json(tel.gpu.power_w)},
@@ -343,7 +343,7 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
     };
 }
 
-RequestRecord make_request_record(const Job& job, std::string_view model_id,
+RequestRecord make_request_record(const engine::Job& job, std::string_view model_id,
                                    std::string_view protocol, const GenerateStats& stats,
                                    int output_tokens, double e2e_s, double ttft_s,
                                    double spec_rate, const std::optional<std::string>& finish_str) {

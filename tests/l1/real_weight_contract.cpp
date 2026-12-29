@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
         return seppia::test::k_skip_code;
     }
     return seppia::test::run("real_weight_contract", [&] {
-        register_builtin_models();
+        engine::register_builtin_models();
         const models::DetectedModel det = models::detect_model(cli.model_path);
         SEPPIA_TEST_CHECK(models::has_runtime(det.family));
 

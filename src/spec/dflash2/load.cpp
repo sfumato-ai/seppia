@@ -16,7 +16,7 @@
 #include "kernels/dense/dense.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/layout.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime_api.h>
 

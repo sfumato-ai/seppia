@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::validate {
+namespace seppia::engine {
 namespace {
 
 constexpr int k_validate_batch_slots = 4;
@@ -27,29 +27,29 @@ constexpr int k_validate_batch_verify_rows = 20;
 
 LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
     : device_index_(options.device_index) {
-    cuda::DeviceGuard dev_guard(device_index_);
+    cuda::DeviceScope dev_guard(device_index_);
 
     Options plan_opts = options;
     plan_opts.use_pruned_unembed = false;
     if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
         plan_opts.max_batch_slots = k_validate_batch_slots;
     }
-    MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
+    PlannedMemory selection = plan_engine_memory(plan_opts, false);
     if (!selection.plan.is_feasible && enable_multi_shape &&
         plan_opts.max_batch_slots != options.max_batch_slots) {
         plan_opts.max_batch_slots = options.max_batch_slots;
         selection = plan_engine_memory(plan_opts, false);
     }
-    const gpu::MemoryPlan& plan = selection.plan;
+    const mem::MemoryPlan& plan = selection.plan;
     if (!plan.is_feasible) {
-        throw std::runtime_error("validate::LogitsSession: " + plan.reject_reason);
+        throw std::runtime_error("engine::LogitsSession: " + plan.reject_reason);
     }
 
 #ifdef NDEBUG
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
+    models::RuntimeConfig cfg = plan_runtime_config(selection, false, enable_multi_shape);
     weights::edit::Plan edit_plan = weights::edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
@@ -90,7 +90,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
 }
 
 LogitsSession::~LogitsSession() noexcept {
-    cuda::NothrowDeviceGuard dev_guard(device_index_);
+    cuda::NothrowDeviceScope dev_guard(device_index_);
     if (runtime_) {
         cuda::drain_teardown(runtime_->stream());
         runtime_.reset();
@@ -117,7 +117,7 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
         throw std::invalid_argument(
             "validate::LogitsSession::prefill_logits: prompt exceeds max_ctx_tokens");
     }
-    cuda::DeviceGuard dev_guard(device_index_);
+    cuda::DeviceScope dev_guard(device_index_);
     slot0_pages_.clear();
     runtime_->reset_state();
     models::PrefillRequest req{
@@ -153,7 +153,7 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
     if (pos < 0 || pos >= runtime_->max_ctx_tokens()) {
         throw std::invalid_argument("validate::LogitsSession::decode_logits: pos out of range");
     }
-    cuda::DeviceGuard dev_guard(device_index_);
+    cuda::DeviceScope dev_guard(device_index_);
     if (kv_resident_active_) {
         const int need_pages = std::max(1, (pos + 1 + page_tokens_ - 1) / page_tokens_);
         if (need_pages > static_cast<int>(slot0_pages_.size())) {
@@ -212,7 +212,7 @@ std::vector<std::vector<float>> LogitsSession::verify_width_logits(
         throw std::invalid_argument(
             "validate::LogitsSession::verify_width_logits: sequence exceeds max_ctx_tokens");
     }
-    cuda::DeviceGuard dev_guard(device_index_);
+    cuda::DeviceScope dev_guard(device_index_);
     slot0_pages_.clear();
     runtime_->reset_state();
     const models::PrefillRequest pre_req{
@@ -282,7 +282,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
         throw std::runtime_error(
             "validate::LogitsSession::verify_batch_rounds_logits: insufficient KV pages for batch");
     }
-    cuda::DeviceGuard dev_guard(device_index_);
+    cuda::DeviceScope dev_guard(device_index_);
     slot0_pages_.clear();
     if (runtime_->grow_kv_pages(total_pages) < total_pages) {
         throw std::runtime_error(
@@ -401,4 +401,4 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
     return out;
 }
 
-}  // namespace seppia::validate
+}  // namespace seppia::engine

@@ -7,7 +7,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 namespace seppia::cuda {
@@ -81,16 +80,19 @@ inline void sync_setup(Stream stream) {
     check(cudaStreamSynchronize(stream), "cudaStreamSynchronize", __FILE__, __LINE__);
 }
 
-inline void drain_teardown(Stream stream) noexcept { (void)cudaStreamSynchronize(stream); }
+inline void drain_teardown(Stream stream) noexcept {
+    if (is_fatal_error(cudaPeekAtLastError())) return;
+    (void)cudaStreamSynchronize(stream);
+}
 
 inline void bind_thread_device(int target_device) {
     if (target_device < 0) return;
     check(cudaSetDevice(target_device), "cudaSetDevice", __FILE__, __LINE__);
 }
 
-class [[nodiscard]] DeviceGuard {
+class [[nodiscard]] DeviceScope {
   public:
-    explicit DeviceGuard(int target_device) {
+    explicit DeviceScope(int target_device) {
         if (target_device < 0) return;
         check(cudaGetDevice(&prev_device_), "cudaGetDevice", __FILE__, __LINE__);
         active_device_ = target_device;
@@ -99,13 +101,13 @@ class [[nodiscard]] DeviceGuard {
             switched_ = true;
         }
     }
-    ~DeviceGuard() noexcept {
+    ~DeviceScope() noexcept {
         if (switched_ && cudaSetDevice(prev_device_) != cudaSuccess) {
             clear_nonfatal_error();
         }
     }
-    DeviceGuard(const DeviceGuard&) = delete;
-    DeviceGuard& operator=(const DeviceGuard&) = delete;
+    DeviceScope(const DeviceScope&) = delete;
+    DeviceScope& operator=(const DeviceScope&) = delete;
 
     int device() const noexcept { return active_device_; }
 
@@ -115,9 +117,9 @@ class [[nodiscard]] DeviceGuard {
     bool switched_ = false;
 };
 
-class [[nodiscard]] NothrowDeviceGuard {
+class [[nodiscard]] NothrowDeviceScope {
   public:
-    explicit NothrowDeviceGuard(int target_device) noexcept {
+    explicit NothrowDeviceScope(int target_device) noexcept {
         if (target_device < 0) {
             ok_ = true;
             return;
@@ -139,13 +141,13 @@ class [[nodiscard]] NothrowDeviceGuard {
             ok_ = true;
         }
     }
-    ~NothrowDeviceGuard() noexcept {
+    ~NothrowDeviceScope() noexcept {
         if (switched_ && cudaSetDevice(prev_device_) != cudaSuccess) {
             clear_nonfatal_error();
         }
     }
-    NothrowDeviceGuard(const NothrowDeviceGuard&) = delete;
-    NothrowDeviceGuard& operator=(const NothrowDeviceGuard&) = delete;
+    NothrowDeviceScope(const NothrowDeviceScope&) = delete;
+    NothrowDeviceScope& operator=(const NothrowDeviceScope&) = delete;
 
     bool ok() const noexcept { return ok_; }
     int device() const noexcept { return active_device_; }
@@ -185,8 +187,8 @@ class [[nodiscard]] StreamDrain {
     void drain_now() noexcept {
         if (!armed_) return;
         armed_ = false;
-        NothrowDeviceGuard guard(device_);
-        if (device_ >= 0 && !guard.ok()) return;
+        NothrowDeviceScope scope(device_);
+        if (device_ >= 0 && !scope.ok()) return;
         drain_teardown(stream_);
     }
 
@@ -196,16 +198,12 @@ class [[nodiscard]] StreamDrain {
     bool armed_ = false;
 };
 
-static_assert(!std::is_polymorphic_v<DeviceGuard>);
-static_assert(!std::is_polymorphic_v<NothrowDeviceGuard>);
-static_assert(!std::is_polymorphic_v<StreamDrain>);
-
 inline bool is_device_healthy_after_os_error(int device) noexcept {
     const cudaError_t sticky = cudaPeekAtLastError();
     if (is_fatal_error(sticky)) return false;
     if (sticky == cudaErrorOperatingSystem) (void)cudaGetLastError();
-    NothrowDeviceGuard guard(device);
-    if (device >= 0 && !guard.ok()) return false;
+    NothrowDeviceScope scope(device);
+    if (device >= 0 && !scope.ok()) return false;
     const cudaError_t q = cudaStreamQuery(nullptr);
     if (q != cudaSuccess && q != cudaErrorNotReady) {
         if (is_fatal_error(q)) return false;

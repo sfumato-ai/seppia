@@ -18,13 +18,13 @@ int resolve_worker_threads(int requested_threads) noexcept {
     return std::clamp(hw_threads / 4, 1, k_grammar_async_max_workers);
 }
 
-void ensure_bank_capacity(std::vector<uint32_t>& words, int stride_words) {
+void ensure_buffer_capacity(std::vector<uint32_t>& words, int stride_words) {
     const auto required = static_cast<std::size_t>(stride_words);
     if (words.size() < required) words.resize(required, 0xFFFFFFFFu);
 }
 
-bool fill_bank_bitmask(TokenConstraint* constraint, uint32_t* dst_words, int word_count,
-                       int stride_words) {
+bool fill_buffer_bitmask(TokenConstraint* constraint, uint32_t* dst_words, int word_count,
+                         int stride_words) {
     if (constraint == nullptr || dst_words == nullptr || word_count <= 0 ||
         !constraint->is_active()) {
         return false;
@@ -35,7 +35,7 @@ bool fill_bank_bitmask(TokenConstraint* constraint, uint32_t* dst_words, int wor
 
 }  // namespace
 
-GrammarAsyncWorker::GrammarAsyncWorker(int max_slots, int worker_threads)
+AsyncGrammar::AsyncGrammar(int max_slots, int worker_threads)
     : max_slots_(std::clamp(max_slots, 1, k_grammar_async_max_slots)),
       slots_(static_cast<std::size_t>(max_slots_)) {
     const int thread_count = resolve_worker_threads(worker_threads);
@@ -45,17 +45,17 @@ GrammarAsyncWorker::GrammarAsyncWorker(int max_slots, int worker_threads)
     }
 }
 
-GrammarAsyncWorker::~GrammarAsyncWorker() noexcept { shutdown(); }
+AsyncGrammar::~AsyncGrammar() noexcept { shutdown(); }
 
-void GrammarAsyncWorker::prefetch(int32_t slot_id, uint64_t request_id, int seq_tokens,
-                                  std::shared_ptr<TokenConstraint> constraint, int word_count,
-                                  int stride_words) {
+void AsyncGrammar::prefetch(int32_t slot_id, uint64_t request_id, int seq_tokens,
+                            std::shared_ptr<TokenConstraint> constraint, int word_count,
+                            int stride_words) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_,
-                 "GrammarAsyncWorker::prefetch: slot_id out of range");
+                 "AsyncGrammar::prefetch: slot_id out of range");
     SEPPIA_CHECK(word_count >= 0 && word_count <= k_grammar_async_max_bitmask_words &&
                      stride_words >= word_count &&
                      stride_words <= k_grammar_async_max_bitmask_words,
-                 "GrammarAsyncWorker::prefetch: invalid bitmask dimensions");
+                 "AsyncGrammar::prefetch: invalid bitmask dimensions");
     if (constraint == nullptr || word_count <= 0 || !constraint->is_active()) {
         cancel_slot(slot_id);
         return;
@@ -71,33 +71,33 @@ void GrammarAsyncWorker::prefetch(int32_t slot_id, uint64_t request_id, int seq_
 
         dropped_constraint = std::move(slot.job_constraint);
         ++slot.generation;
-        const uint8_t back_bank = static_cast<uint8_t>(slot.front_bank ^ 1u);
-        SlotBuf& bank = slot.banks[back_bank];
-        ensure_bank_capacity(bank.words, stride_words);
-        bank.is_valid = false;
-        bank.error = nullptr;
+        const uint8_t back_buffer = static_cast<uint8_t>(slot.front_buffer ^ 1u);
+        SlotBuf& buf = slot.buffers[back_buffer];
+        ensure_buffer_capacity(buf.words, stride_words);
+        buf.is_valid = false;
+        buf.error = nullptr;
 
         slot.job_request_id = request_id;
         slot.job_seq_tokens = seq_tokens;
         slot.job_constraint = std::move(constraint);
         slot.job_word_count = word_count;
         slot.job_stride_words = stride_words;
-        slot.job_bank = back_bank;
+        slot.job_buffer = back_buffer;
         slot.state = SlotJobState::queued;
         queue_.push_back(QueueItem{slot_id, slot.generation});
     }
     work_cv_.notify_one();
 }
 
-GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request_id,
-                                               int seq_tokens, TokenConstraint* constraint,
-                                               int word_count, int stride_words) {
+GrammarBitmaskView AsyncGrammar::acquire(int32_t slot_id, uint64_t request_id,
+                                         int seq_tokens, TokenConstraint* constraint,
+                                         int word_count, int stride_words) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_,
-                 "GrammarAsyncWorker::acquire: slot_id out of range");
+                 "AsyncGrammar::acquire: slot_id out of range");
     SEPPIA_CHECK(word_count >= 0 && word_count <= k_grammar_async_max_bitmask_words &&
                      stride_words >= word_count &&
                      stride_words <= k_grammar_async_max_bitmask_words,
-                 "GrammarAsyncWorker::acquire: invalid bitmask dimensions");
+                 "AsyncGrammar::acquire: invalid bitmask dimensions");
 
     std::shared_ptr<TokenConstraint> dropped_constraint;
     uint32_t* fallback_dst = nullptr;
@@ -113,19 +113,19 @@ GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request
         }
 
         if (slot.state == SlotJobState::ready) {
-            const uint8_t ready_bank = slot.job_bank;
-            SlotBuf& bank = slot.banks[ready_bank];
+            const uint8_t ready_buffer = slot.job_buffer;
+            SlotBuf& buf = slot.buffers[ready_buffer];
             slot.state = SlotJobState::idle;
             const bool is_match =
-                bank.is_valid && bank.request_id == request_id &&
-                bank.seq_tokens == seq_tokens && bank.constraint_ptr == constraint &&
-                bank.word_count == word_count && bank.stride_words == stride_words;
+                buf.is_valid && buf.request_id == request_id &&
+                buf.seq_tokens == seq_tokens && buf.constraint_ptr == constraint &&
+                buf.word_count == word_count && buf.stride_words == stride_words;
             if (is_match) {
-                slot.front_bank = ready_bank;
-                std::exception_ptr job_error = std::move(bank.error);
-                bank.error = nullptr;
-                const bool has_mask = bank.has_mask;
-                const uint32_t* words_ptr = bank.words.data();
+                slot.front_buffer = ready_buffer;
+                std::exception_ptr job_error = std::move(buf.error);
+                buf.error = nullptr;
+                const bool has_mask = buf.has_mask;
+                const uint32_t* words_ptr = buf.words.data();
                 lock.unlock();
                 if (job_error) std::rethrow_exception(job_error);
                 return GrammarBitmaskView{
@@ -136,23 +136,23 @@ GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request
                     .is_async_hit = true,
                 };
             }
-            bank.is_valid = false;
-            bank.error = nullptr;
+            buf.is_valid = false;
+            buf.error = nullptr;
         }
 
         if (constraint == nullptr || word_count <= 0) {
             return GrammarBitmaskView{};
         }
-        const uint8_t next_front = static_cast<uint8_t>(slot.front_bank ^ 1u);
-        slot.front_bank = next_front;
-        SlotBuf& bank = slot.banks[next_front];
-        ensure_bank_capacity(bank.words, stride_words);
-        bank.is_valid = false;
-        bank.error = nullptr;
-        fallback_dst = bank.words.data();
+        const uint8_t next_front = static_cast<uint8_t>(slot.front_buffer ^ 1u);
+        slot.front_buffer = next_front;
+        SlotBuf& buf = slot.buffers[next_front];
+        ensure_buffer_capacity(buf.words, stride_words);
+        buf.is_valid = false;
+        buf.error = nullptr;
+        fallback_dst = buf.words.data();
     }
 
-    const bool has_mask = fill_bank_bitmask(constraint, fallback_dst, word_count, stride_words);
+    const bool has_mask = fill_buffer_bitmask(constraint, fallback_dst, word_count, stride_words);
     return GrammarBitmaskView{
         .words = has_mask ? fallback_dst : nullptr,
         .word_count = word_count,
@@ -162,7 +162,7 @@ GrammarBitmaskView GrammarAsyncWorker::acquire(int32_t slot_id, uint64_t request
     };
 }
 
-void GrammarAsyncWorker::cancel_slot(int32_t slot_id) noexcept {
+void AsyncGrammar::cancel_slot(int32_t slot_id) noexcept {
     if (slot_id < 0 || slot_id >= max_slots_) return;
     std::shared_ptr<TokenConstraint> dropped_constraint;
     {
@@ -177,14 +177,14 @@ void GrammarAsyncWorker::cancel_slot(int32_t slot_id) noexcept {
         } else {
             slot.state = SlotJobState::idle;
         }
-        for (SlotBuf& bank : slot.banks) {
-            bank.is_valid = false;
-            bank.error = nullptr;
+        for (SlotBuf& buf : slot.buffers) {
+            buf.is_valid = false;
+            buf.error = nullptr;
         }
     }
 }
 
-void GrammarAsyncWorker::cancel_all() noexcept {
+void AsyncGrammar::cancel_all() noexcept {
     std::vector<std::shared_ptr<TokenConstraint>> dropped_constraints;
     {
         std::unique_lock lock(mu_);
@@ -199,9 +199,9 @@ void GrammarAsyncWorker::cancel_all() noexcept {
             } else if (slot.state == SlotJobState::ready) {
                 slot.state = SlotJobState::idle;
             }
-            for (SlotBuf& bank : slot.banks) {
-                bank.is_valid = false;
-                bank.error = nullptr;
+            for (SlotBuf& buf : slot.buffers) {
+                buf.is_valid = false;
+                buf.error = nullptr;
             }
         }
         done_cv_.wait(lock, [&] {
@@ -213,7 +213,7 @@ void GrammarAsyncWorker::cancel_all() noexcept {
     }
 }
 
-void GrammarAsyncWorker::shutdown() noexcept {
+void AsyncGrammar::shutdown() noexcept {
     std::vector<std::shared_ptr<TokenConstraint>> dropped_constraints;
     {
         std::unique_lock lock(mu_);
@@ -230,9 +230,9 @@ void GrammarAsyncWorker::shutdown() noexcept {
             } else if (slot.state == SlotJobState::ready) {
                 slot.state = SlotJobState::idle;
             }
-            for (SlotBuf& bank : slot.banks) {
-                bank.is_valid = false;
-                bank.error = nullptr;
+            for (SlotBuf& buf : slot.buffers) {
+                buf.is_valid = false;
+                buf.error = nullptr;
             }
         }
     }
@@ -243,7 +243,7 @@ void GrammarAsyncWorker::shutdown() noexcept {
     workers_.clear();
 }
 
-void GrammarAsyncWorker::worker_main() noexcept {
+void AsyncGrammar::worker_main() noexcept {
     for (;;) {
         int32_t slot_id = -1;
         uint64_t generation = 0;
@@ -253,7 +253,7 @@ void GrammarAsyncWorker::worker_main() noexcept {
         uint32_t* dst_words = nullptr;
         int word_count = 0;
         int stride_words = 0;
-        uint8_t bank_index = 0;
+        uint8_t buffer_index = 0;
 
         {
             std::unique_lock lock(mu_);
@@ -276,14 +276,14 @@ void GrammarAsyncWorker::worker_main() noexcept {
             constraint = std::move(slot.job_constraint);
             word_count = slot.job_word_count;
             stride_words = slot.job_stride_words;
-            bank_index = slot.job_bank;
-            dst_words = slot.banks[bank_index].words.data();
+            buffer_index = slot.job_buffer;
+            dst_words = slot.buffers[buffer_index].words.data();
         }
 
         bool has_mask = false;
         std::exception_ptr error;
         try {
-            has_mask = fill_bank_bitmask(constraint.get(), dst_words, word_count, stride_words);
+            has_mask = fill_buffer_bitmask(constraint.get(), dst_words, word_count, stride_words);
         } catch (...) {
             error = std::current_exception();
         }
@@ -292,20 +292,20 @@ void GrammarAsyncWorker::worker_main() noexcept {
         {
             std::lock_guard lock(mu_);
             SlotEntry& slot = slots_[static_cast<std::size_t>(slot_id)];
-            SlotBuf& bank = slot.banks[bank_index];
+            SlotBuf& buf = slot.buffers[buffer_index];
             if (slot.generation == generation && !is_stopping_) {
-                bank.request_id = request_id;
-                bank.seq_tokens = seq_tokens;
-                bank.constraint_ptr = constraint_ptr;
-                bank.word_count = word_count;
-                bank.stride_words = stride_words;
-                bank.has_mask = has_mask;
-                bank.error = std::move(error);
-                bank.is_valid = true;
+                buf.request_id = request_id;
+                buf.seq_tokens = seq_tokens;
+                buf.constraint_ptr = constraint_ptr;
+                buf.word_count = word_count;
+                buf.stride_words = stride_words;
+                buf.has_mask = has_mask;
+                buf.error = std::move(error);
+                buf.is_valid = true;
                 slot.state = SlotJobState::ready;
             } else {
-                bank.is_valid = false;
-                bank.error = nullptr;
+                buf.is_valid = false;
+                buf.error = nullptr;
                 slot.state = SlotJobState::idle;
             }
         }

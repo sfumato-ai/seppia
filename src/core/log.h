@@ -24,35 +24,33 @@ enum class Format : uint8_t {
     json,
 };
 
-struct LogContext {
+struct Fields {
     std::string_view request_id;
     std::string_view trace_id;
     std::string_view span_id;
     std::string_view model;
 };
 
-static_assert(!std::is_polymorphic_v<LogContext>);
-
-class ScopedContext {
+class Scope {
   public:
-    explicit ScopedContext(LogContext ctx);
-    ~ScopedContext() noexcept;
+    explicit Scope(Fields ctx);
+    ~Scope() noexcept;
 
-    ScopedContext(const ScopedContext&) = delete;
-    ScopedContext& operator=(const ScopedContext&) = delete;
-    ScopedContext(ScopedContext&&) = delete;
-    ScopedContext& operator=(ScopedContext&&) = delete;
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+    Scope(Scope&&) = delete;
+    Scope& operator=(Scope&&) = delete;
 
   private:
     std::string request_id_;
     std::string trace_id_;
     std::string span_id_;
     std::string model_;
-    LogContext ctx_{};
-    const LogContext* prev_ = nullptr;
+    Fields ctx_{};
+    const Fields* prev_ = nullptr;
 };
 
-const LogContext* current_context() noexcept;
+const Fields* fields() noexcept;
 
 struct Entry {
     uint64_t seq = 0;

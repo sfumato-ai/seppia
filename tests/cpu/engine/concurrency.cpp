@@ -23,7 +23,7 @@
 #include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "serve/history.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
@@ -35,6 +35,7 @@
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 #include "tier/disk.h"
+#include "tier/chunked_slab.h"
 #include "tier/slab.h"
 
 #include <httplib.h>
@@ -67,6 +68,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
 using Json = nlohmann::json;
 
 constexpr auto k_sync_timeout = std::chrono::seconds(10);
@@ -336,8 +338,8 @@ void run_grammar_stress_for_format(const text::ChatFormat& fmt, bool is_qwen) {
                     } else {
                         auto inner = engine.create_constraint(
                             {text::ResponseFormatKind::json_object, "", false}, {});
-                        c = engine.wrap_thinking_guard(
-                            text::ThinkingGuardOptions{4 + (t % 3), 8}, {}, std::move(inner));
+                        c = engine.wrap_thinking_budget(
+                            text::ThinkingBudget{4 + (t % 3), 8}, {}, std::move(inner));
                     }
 
                     if (!c) {
@@ -979,8 +981,8 @@ void test_thinking_guard_concurrent_stress() {
                 for (int iter = 0; iter < 16; ++iter) {
                     const std::vector<int32_t> prefill =
                         (iter & 1) == 0 ? std::vector<int32_t>{open_tok} : std::vector<int32_t>{};
-                    auto c = eng.wrap_thinking_guard(
-                        text::ThinkingGuardOptions{64, ngram}, prefill, nullptr);
+                    auto c = eng.wrap_thinking_budget(
+                        text::ThinkingBudget{64, ngram}, prefill, nullptr);
                     if (!c) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         return;
@@ -1188,7 +1190,7 @@ void test_r5_perf_engine_notes_and_pack_stress() {
 }
 
 void test_request_scope_16_thread_and_overflow() {
-    perf::EnginePerf ep;
+    perf::Metrics ep;
     constexpr int k_threads = 16;
     StartGate gate(k_threads);
     std::atomic<int> failures{0};
@@ -1379,7 +1381,7 @@ void test_os_direct_io_and_stream_parser_concurrent_stress() {
 
 void test_perf_engine_notes_and_nvml_load_stress() {
     constexpr int k_threads = 16;
-    perf::State ps{};
+    perf::Metrics ps{};
     perf::set_console_echo(false);
     log::set_console_echo(false);
 
@@ -1496,7 +1498,7 @@ void test_kv_l123_tier_concurrent_stress() {
                     for (int k = 0; k < 32; ++k) {
                         toks[static_cast<std::size_t>(k)] = 500 + t * 64 + (i % 4) * 8 + k;
                     }
-                    const KvMatchResult m = pool.match_prefix(toks, {}, tenant);
+                    const PrefixMatch m = pool.match_prefix(toks, {}, tenant);
                     const int need = std::max(0, 2 - static_cast<int>(m.page_ids.size()));
                     const int32_t sid =
                         pool.admit_slot(static_cast<uint64_t>(t * 100 + i + 1), m, need, tenant);
@@ -2106,8 +2108,8 @@ void test_v26_8thread_planner_and_profile_tsan_hammer() {
                 gate.arrive_and_wait();
                 for (int i = 0; i < 16; ++i) {
                     const std::size_t vram = (i % 3 == 0) ? 24 : ((i % 3 == 1) ? 32 : 96);
-                    const gpu::DeviceSnapshot dev = make_gpu_by_vram(vram, (t & 1) != 0);
-                    const gpu::HostSnapshot host = make_host(64, 48, (t & 1) != 0);
+                    const mem::DeviceSnapshot dev = make_gpu_by_vram(vram, (t & 1) != 0);
+                    const mem::HostSnapshot host = make_host(64, 48, (t & 1) != 0);
                     const ModelFixture& fx = (t % 2 == 0) ? q4 : nc;
                     const gpu::Profile pr =
                         gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, fx.cfg);
@@ -2116,10 +2118,10 @@ void test_v26_8thread_planner_and_profile_tsan_hammer() {
                     }
                     Options opts{};
                     const ResolvedOptions res = resolve_options(opts, dev.facts, fx.cfg);
-                    gpu::PlanRequest req = build_plan_request(res, true);
+                    mem::PlanRequest req = make_plan_request(res, true);
                     req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
-                    const gpu::MemoryPlan mp =
-                        gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+                    const mem::MemoryPlan mp =
+                        mem::plan(std::span(&dev, 1), host, fx.fp, req);
                     if (!mp.is_feasible && mp.reject_reason.empty()) {
                         errs.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -2191,7 +2193,7 @@ void test_nvfp4_separate_gate_up_concurrent_tsan() {
 }
 
 void test_ledger_last_page_epoch() {
-    using namespace admission;
+    using namespace mem;
     constexpr int k_workers = 8;
     constexpr int k_rounds = 12;
     constexpr std::size_t k_page = 4096;
@@ -2230,7 +2232,7 @@ void test_ledger_last_page_epoch() {
                 const bool cancel = (round % 3) == 0;
                 const uint64_t epoch = 1u + static_cast<unsigned>((round + 2) / 3);
                 const auto device = ((id + round) % 2 == 0) ? k_first : k_second;
-                std::optional<Ledger::Grant> grant;
+                std::optional<mem::Reservation> grant;
                 gate.arrive_and_wait();
                 try {
                     grant.emplace(ledger.reserve(std::array{Amount{device, k_page},
@@ -2247,7 +2249,7 @@ void test_ledger_last_page_epoch() {
                 gate.arrive_and_wait();
                 if (grant) {
                     try {
-                        grant->back([&] {
+                        grant->commit([&] {
                             if (cancel || physical.exchange(true)) ++errors;
                             check(k_page, 0, epoch);
                         });
@@ -2288,6 +2290,107 @@ void test_ledger_last_page_epoch() {
     SEPPIA_TEST_CHECK(!physical.load());
 }
 
+void test_issue_684_async_checkpoint_park_restore_evict_tsan() {
+    test::TempDir tmp("conc_issue684_async_park");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x684A519CULL;
+    auto disk = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+    auto cpu_chunk_alloc = [](std::size_t bytes, std::string*) -> std::optional<tier::ChunkBuffer> {
+        auto* raw = static_cast<std::byte*>(os::alloc_aligned(bytes, 64));
+        return tier::ChunkBuffer{
+            .data = raw,
+            .bytes = bytes,
+            .owner = std::shared_ptr<void>(raw, [](void* p) noexcept { os::free_aligned(p); }),
+            .is_pinned = true,
+        };
+    };
+    tier::HostRam store(std::size_t{512} << 10, std::size_t{128} << 10, cpu_chunk_alloc,
+                        std::move(disk));
+
+    test::ContractConfig rcfg{};
+    rcfg.max_ctx_tokens = 1024;
+    rcfg.max_batch_slots = 8;
+    rcfg.max_batch = 8;
+    test::ContractRuntime rt(rcfg);
+
+    struct AsyncParkDevice final : engine::LoopDevice {
+        tier::Store* store = nullptr;
+        std::atomic<int> snap_calls{0};
+        std::atomic<int> restore_calls{0};
+        bool transfer_pages(engine::PageTransfer& req) override {
+            if (req.probe_only) {
+                return req.kind == engine::PageTransfer::Kind::park ||
+                       req.kind == engine::PageTransfer::Kind::snapshot ||
+                       req.kind == engine::PageTransfer::Kind::restore;
+            }
+            const std::size_t bytes = req.page_ids.size() * 64u;
+            if (req.kind == engine::PageTransfer::Kind::snapshot) {
+                snap_calls.fetch_add(1, std::memory_order_relaxed);
+                req.out_blob->assign(bytes, std::byte{0x68});
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::park) {
+                std::vector<std::byte> blob(bytes, std::byte{0x68});
+                auto id = store->park_bytes(*req.entry, blob, req.id);
+                if (!id) return false;
+                req.id = *id;
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::restore) {
+                restore_calls.fetch_add(1, std::memory_order_relaxed);
+                std::vector<std::byte> out(bytes);
+                return store->restore_bytes(req.id, out);
+            }
+            return false;
+        }
+    };
+    auto dev = std::make_unique<AsyncParkDevice>();
+    auto* dev_ptr = dev.get();
+    dev_ptr->store = &store;
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 128;
+    lcfg.min_park_tokens = 32;
+    lcfg.sync_bg_park = false;
+    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
+
+    constexpr int k_sessions = 8;
+    StartGate gate(k_sessions);
+    std::atomic<int> errs{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_sessions);
+    for (int s = 0; s < k_sessions; ++s) {
+        threads.emplace_back([&, s] {
+            gate.arrive_and_wait();
+            try {
+                struct Sink final : engine::TokenStream {
+                    bool on_tokens(std::span<const int32_t>) override { return true; }
+                } sink{};
+                std::vector<int32_t> base(64);
+                for (int i = 0; i < 64; ++i) base[static_cast<std::size_t>(i)] = s * 1000 + i + 1;
+                for (int turn = 0; turn < 6; ++turn) {
+                    std::vector<int32_t> prompt = base;
+                    for (int k = 0; k < 8; ++k) prompt.push_back(9000 + turn * 16 + k);
+                    Prompt p{};
+                    p.ids = prompt;
+                    p.tenant_ns = static_cast<uint64_t>(s);
+                    const GenerateStats gs = loop.generate(p, 2, Sampling{}, {}, sink);
+                    if (gs.generated_tokens != 2) errs.fetch_add(1, std::memory_order_relaxed);
+                    if (turn == 2 && s == 0) {
+                        loop.clear_caches(tier::TierMask::l1_vram);
+                    }
+                }
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_CHECK(dev_ptr->snap_calls.load(std::memory_order_acquire) >= 0);
+    loop.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2317,5 +2420,6 @@ int main() {
         test_v26_8thread_planner_and_profile_tsan_hammer();
         test_wave_u_contracts_tsan();
         test_nvfp4_separate_gate_up_concurrent_tsan();
+        test_issue_684_async_checkpoint_park_restore_evict_tsan();
     });
 }

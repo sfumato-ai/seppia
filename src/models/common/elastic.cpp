@@ -88,7 +88,7 @@ struct ElasticDriverRefs {
     Model* model = nullptr;
     draft::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
-    std::unique_ptr<admission::Ledger::Budget>* budget = nullptr;
+    std::unique_ptr<mem::Budget>* budget = nullptr;
     std::size_t* floor_bytes = nullptr;
     Stream stream = nullptr;
     bool invalidate_before_remap = false;
@@ -104,7 +104,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
         }
     }
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource dev_res{admission::ResourceKind::device, req.device};
+    const mem::Resource dev_res{mem::ResourceKind::device, req.device};
     req.layers = cache.layers;
     req.live = cache.live;
     req.invalidate_before_remap = driver.invalidate_before_remap;
@@ -122,7 +122,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
     auto refresh_budget = [&]() {
         ledger.refresh(cuda::observe_memory, false, std::span(&dev_res, 1));
         auto snap = ledger.snapshot();
-        return gpu::Snapshot{std::move(snap.limits), snap.epoch};
+        return mem::Snapshot{std::move(snap.limits), snap.epoch};
     };
     auto invalidate_graphs = [&]() {
         if (driver.kv_generation != nullptr) ++(*driver.kv_generation);
@@ -199,9 +199,9 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
                     driver.floor_bytes != nullptr && *cmd.retry_floor_bytes < *driver.floor_bytes) {
                     *driver.floor_bytes = *cmd.retry_floor_bytes;
                     driver.budget->reset();
-                    *driver.budget = std::make_unique<admission::Ledger::Budget>(
+                    *driver.budget = std::make_unique<mem::Budget>(
                         ledger,
-                        std::vector<admission::Ledger::Ceiling>{{dev_res, *driver.floor_bytes, {}}});
+                        std::vector<mem::Ceiling>{{dev_res, *driver.floor_bytes, {}}});
                 }
                 if (cmd.reclaim_caches) {
                     if (!driver.invalidate_before_remap) invalidate_graphs();
@@ -223,7 +223,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
                 if (cmd.prepare_remap) invalidate_graphs();
                 try {
                     cuda::transfer_vmm(ordered, cmd.targets, pool);
-                } catch (const admission::Exhausted& e) {
+                } catch (const mem::Exhausted& e) {
                     if (!ledger.snapshot().healthy) {
                         throw std::logic_error("failed VMM backing cleanup");
                     }
@@ -396,9 +396,9 @@ int MoeCache::direct_experts() const noexcept {
     return total;
 }
 
-void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
+void MoeCache::report(std::span<mem::LayerExpertPlan> placement) const {
     const auto report_layer = [&](int id, int live, int fetch) {
-        auto layer = std::ranges::find(placement, id, &gpu::LayerExpertPlan::layer);
+        auto layer = std::ranges::find(placement, id, &mem::LayerExpertPlan::layer);
         if (layer == placement.end()) throw std::logic_error("unplanned expert layer");
         layer->primary_vram_slots = live;
         layer->fetch_scratch_slots = fetch;
@@ -415,7 +415,7 @@ void MoeCache::report(std::span<gpu::LayerExpertPlan> placement) const {
 }
 
 bool MoeCache::fill_prepare(int device, Stream stream) {
-    cuda::DeviceGuard guard(device);
+    cuda::DeviceScope guard(device);
     if (spill) {
         spill->fill(stream);
         return false;
@@ -424,23 +424,23 @@ bool MoeCache::fill_prepare(int device, Stream stream) {
 }
 
 void MoeCache::fill_verify_device(int device, Stream stream) {
-    cuda::DeviceGuard guard(device);
+    cuda::DeviceScope guard(device);
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource dev_res{admission::ResourceKind::device, device};
+    const mem::Resource dev_res{mem::ResourceKind::device, device};
     cuda::sync_setup(stream);
     ledger.refresh(cuda::observe_memory, false, std::span(&dev_res, 1));
     ledger.verify(std::span(&dev_res, 1));
 }
 
 MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_only) {
-    cuda::DeviceGuard guard(device);
+    cuda::DeviceScope guard(device);
     namespace cache = kernels::moe::cache;
     auto& ledger = cuda::memory_ledger();
     const auto verify = [&] { fill_verify_device(device, stream); };
 
     verify();
     const auto base = snapshot_moe_specs(*this);
-    const auto observe = [&]() -> gpu::Snapshot {
+    const auto observe = [&]() -> mem::Snapshot {
         verify();
         const auto snapshot = ledger.snapshot();
         return {snapshot.limits, snapshot.epoch};
@@ -513,7 +513,7 @@ MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_onl
 }
 
 void MoeCache::fill_rollback_direct(int device, Stream stream) {
-    cuda::DeviceGuard guard(device);
+    cuda::DeviceScope guard(device);
     namespace cache = kernels::moe::cache;
     cuda::sync_setup(stream);
     std::vector<int> floor_counts(layers.size());
@@ -644,7 +644,7 @@ void MoeCache::commit_slots(std::span<const int> counts, Stream stream) {
         if (all_direct && dispatch_owner_ != nullptr) {
             try {
                 dispatch_owner_->bind_expert_dispatch(true, false);
-            } catch (const admission::Exhausted&) {
+            } catch (const mem::Exhausted&) {
                 direct_dispatch_ready_ = false;
                 for (auto* table : tables) table->has_remapped = true;
                 dispatch_owner_->bind_expert_dispatch(false, true);
@@ -760,12 +760,12 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
         }
     }
     if (device < 0) CUDA_CHECK(cudaGetDevice(&device));
-    cuda::DeviceGuard guard(device);
+    cuda::DeviceScope guard(device);
     auto& ledger = cuda::memory_ledger();
-    const admission::Resource resource{gpu::ResourceKind::device, device};
+    const mem::Resource resource{mem::ResourceKind::device, device};
     std::size_t floor_bytes = ctx.vram_floor_bytes;
     if (!ctx.is_initial_map) {
-        if (const auto active = ledger.inspect(resource);
+        if (const auto active = ledger.probe(resource);
             active && active->account.floor_bytes > 0) {
             floor_bytes = std::min(floor_bytes, active->account.floor_bytes);
         }
@@ -773,8 +773,8 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
             floor_bytes = std::min(floor_bytes, *ctx.retry_vram_floor_bytes);
         }
     }
-    auto budget = std::make_unique<admission::Ledger::Budget>(
-        ledger, std::vector<admission::Ledger::Ceiling>{{resource, floor_bytes, {}}});
+    auto budget = std::make_unique<mem::Budget>(
+        ledger, std::vector<mem::Ceiling>{{resource, floor_bytes, {}}});
 
     const auto kv = snapshot_kv_specs(ctx.kv_planes);
     cuda::sync_setup(ctx.stream);
@@ -828,7 +828,7 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
 
     if (!applied.applied) {
         if (ctx.is_initial_map) {
-            throw admission::Exhausted(applied.plan.fit.resource, "initial VMM backing",
+            throw mem::Exhausted(applied.plan.fit.resource, "initial VMM backing",
                                        applied.shortfall_bytes, applied.plan.cold_bytes);
         }
         if (!shrink) {
@@ -924,6 +924,7 @@ ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
     ElasticCacheState out{};
     if (spill != nullptr) {
         out.spill_lent_bytes = spill->lent_bytes();
+        out.moe_vram_used_bytes = spill->live_vram_bytes();
         const int n = spill->layer_count();
         try {
             out.layer_residency.reserve(static_cast<std::size_t>(std::max(0, n)));
@@ -947,6 +948,7 @@ ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
     if (cache.has_planes()) {
         out.live_slots = cache.live_slots;
         out.max_slots = cache.max_slots;
+        out.moe_vram_used_bytes = cache.live_vram_bytes();
         out.partial = cache.is_degraded();
         try {
             out.layer_residency.reserve(cache.layers.size());
@@ -972,7 +974,7 @@ ElasticCacheState summarize_elastic_cache_state(const MoeCache& cache,
 }
 
 SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
-                                 const gpu::MemoryPlan& plan) noexcept {
+                                 const mem::MemoryPlan& plan) noexcept {
     std::size_t off_gpu_bytes = 0;
     for (const MoeCachePlane& plane : cache.planes) {
         const std::size_t idx = plane.layer_index;

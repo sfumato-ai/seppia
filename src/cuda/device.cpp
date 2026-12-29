@@ -1,11 +1,11 @@
-#include "cuda/device.h"
-
 #include "core/os.h"
 #include "cuda/buffer.h"
 #include "cuda/check.h"
 #include "cuda/heap.h"
 #include "cuda/probe.h"
-#include "seppia/vram.h"
+#include "mem/plan.h"
+#include "seppia/gpu.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -35,7 +35,7 @@ Facts read(int device_index) {
         throw std::invalid_argument("gpu::read: device index " + std::to_string(device_index) +
                                     " out of range [0, " + std::to_string(count) + ")");
     }
-    cuda::DeviceGuard guard(device_index);
+    cuda::DeviceScope guard(device_index);
 
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
@@ -187,20 +187,24 @@ std::vector<std::string> device_pci_bus_ids() {
     return out;
 }
 
+}  // namespace seppia::gpu
+
+namespace seppia::mem {
+
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_blas_prewarmed) {
     if (!cuda::has_driver()) {
-        throw std::runtime_error("gpu::snapshot_device: NVIDIA CUDA driver not found");
+        throw std::runtime_error("mem::snapshot_device: NVIDIA CUDA driver not found");
     }
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
-    if (count <= 0) throw std::runtime_error("gpu::snapshot_device: no CUDA devices available");
+    if (count <= 0) throw std::runtime_error("mem::snapshot_device: no CUDA devices available");
     if (device_id < 0 || device_id >= count) {
-        throw std::invalid_argument("gpu::snapshot_device: device_id " +
+        throw std::invalid_argument("mem::snapshot_device: device_id " +
                                     std::to_string(device_id) + " out of range [0, " +
                                     std::to_string(count) + ")");
     }
 
-    cuda::DeviceGuard guard(device_id);
+    cuda::DeviceScope guard(device_id);
     DeviceSnapshot snap{};
     snap.device_id = device_id;
     snap.facts = gpu::read(device_id);
@@ -234,4 +238,4 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     return snap;
 }
 
-}  // namespace seppia::gpu
+}  // namespace seppia::mem

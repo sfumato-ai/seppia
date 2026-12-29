@@ -368,7 +368,7 @@ void test_page_size_and_ram_budget() {
     SEPPIA_TEST_CHECK(capped_avail <= (std::size_t{10} << 20));
     SEPPIA_TEST_CHECK(capped_avail > 0);
     SEPPIA_TEST_CHECK(!os::has_ram_headroom(0, 0));
-    SEPPIA_TEST_CHECK(!vram::has_ram_headroom_bytes(0, capped_avail, 4096, 0));
+    SEPPIA_TEST_CHECK(!mem::has_ram_headroom_bytes(0, capped_avail, 4096, 0));
     SEPPIA_TEST_CHECK(os::has_ram_headroom(4096, 0));
     {
         const auto parsed = os::detail::parse_proc_meminfo(
@@ -594,29 +594,29 @@ void test_async_prefaulter_lifecycle() {
 
 void test_pin_quota_page_alignment() {
     constexpr std::size_t k_page_bytes = 4096;
-    SEPPIA_TEST_CHECK(!vram::align_pin_bytes(0, k_page_bytes).has_value());
-    SEPPIA_TEST_CHECK(!vram::align_pin_bytes(4096, 0).has_value());
+    SEPPIA_TEST_CHECK(!mem::align_pin_bytes(0, k_page_bytes).has_value());
+    SEPPIA_TEST_CHECK(!mem::align_pin_bytes(4096, 0).has_value());
     SEPPIA_TEST_CHECK(
-        !vram::align_pin_bytes(std::numeric_limits<std::size_t>::max(), k_page_bytes)
+        !mem::align_pin_bytes(std::numeric_limits<std::size_t>::max(), k_page_bytes)
              .has_value());
-    SEPPIA_TEST_EQ(vram::align_pin_bytes(1, k_page_bytes).value_or(0), k_page_bytes);
-    SEPPIA_TEST_EQ(vram::align_pin_bytes(k_page_bytes, k_page_bytes).value_or(0),
+    SEPPIA_TEST_EQ(mem::align_pin_bytes(1, k_page_bytes).value_or(0), k_page_bytes);
+    SEPPIA_TEST_EQ(mem::align_pin_bytes(k_page_bytes, k_page_bytes).value_or(0),
                    k_page_bytes);
-    SEPPIA_TEST_EQ(vram::align_pin_bytes(k_page_bytes + 2048, k_page_bytes).value_or(0),
+    SEPPIA_TEST_EQ(mem::align_pin_bytes(k_page_bytes + 2048, k_page_bytes).value_or(0),
                    2 * k_page_bytes);
 
     constexpr auto max = std::numeric_limits<std::size_t>::max();
     for (std::size_t page = 1; page <= 4096; ++page) {
         const auto last_page = (max / page) * page;
         for (auto bytes : {std::size_t{1}, page, page + 1, last_page - 1, last_page, max}) {
-            const auto quota = vram::align_pin_bytes(bytes, page);
+            const auto quota = mem::align_pin_bytes(bytes, page);
             const auto pages = (bytes - 1) / page + 1;
             const bool valid = pages <= max / page;
             SEPPIA_TEST_EQ(quota.has_value(), valid);
             if (!valid) continue;
             const auto expected = pages * page;
             SEPPIA_TEST_EQ(*quota, expected);
-            SEPPIA_TEST_EQ(vram::pin_charge(bytes, page), expected);
+            SEPPIA_TEST_EQ(mem::pin_charge(bytes, page), expected);
             SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(bytes, 0, expected - 1, page));
             SEPPIA_TEST_CHECK(cuda::detail::fits_pin_quota(bytes, 0, expected, page));
             SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(bytes, 1, expected, page));
@@ -1466,6 +1466,17 @@ void test_windows_live_and_plan_commit_parity() {
                    std::numeric_limits<std::size_t>::max());
 }
 
+void test_issue_684_buddyinfo_skips_dma_and_dma32() {
+    constexpr std::size_t k_page = 4096;
+    constexpr std::size_t k_huge = std::size_t{2} << 20;
+    const std::string_view buddy =
+        "Node 0, zone      DMA      0      0      0      0      0      0      0      0      0      4      2\n"
+        "Node 0, zone    DMA32      0      0      0      0      0      0      0      0      0     10      5\n"
+        "Node 0, zone   Normal      1      2      3      4      5      6      7      8      9      3      1\n";
+    const std::size_t got = os::detail::parse_proc_buddyinfo_huge_bytes(buddy, k_page, k_huge);
+    SEPPIA_TEST_EQ(got, std::size_t{10} << 20);
+}
+
 }  // namespace
 
 int main() {
@@ -1494,5 +1505,6 @@ int main() {
         test_cma_total_clamps_bogus_cma_free();
         test_cgroup_cma_pin_limit_scenarios();
         test_windows_live_and_plan_commit_parity();
+        test_issue_684_buddyinfo_skips_dma_and_dma32();
     });
 }

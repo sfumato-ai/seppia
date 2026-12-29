@@ -4,7 +4,7 @@
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/layout.h"
+#include "mem/plan.h"
 #include "seppia/model_config.h"
 
 #include <algorithm>
@@ -21,20 +21,20 @@ inline constexpr std::size_t k_gib = std::size_t{1} << 30;
 struct ModelFixture {
     const char* name = "";
     ModelConfig cfg{};
-    gpu::ModelFootprint fp{};
+    mem::ModelFootprint fp{};
     int dflash_block_size = 8;
     int expected_max_mtp_depth = 0;
     bool has_dflash2 = false;
     bool has_mtp = false;
 };
 
-inline gpu::DeviceSnapshot make_device(int device_id, std::size_t total_gib,
+inline mem::DeviceSnapshot make_device(int device_id, std::size_t total_gib,
                                        std::size_t free_mib, int cc_major, int cc_minor, int sms,
                                        int bw_gbps, bool is_wddm = false,
                                        bool is_uma = false, bool has_nvml = false,
                                        std::size_t nvml_free_mib = 0,
                                        bool supports_p2p = false) noexcept {
-    gpu::DeviceSnapshot d{};
+    mem::DeviceSnapshot d{};
     d.device_id = device_id;
     d.total_vram_bytes = total_gib * k_gib;
     d.cuda_free_bytes = std::min(free_mib * k_mib, d.total_vram_bytes);
@@ -64,7 +64,7 @@ inline gpu::DeviceSnapshot make_device(int device_id, std::size_t total_gib,
     return d;
 }
 
-inline gpu::DeviceSnapshot make_gpu_by_vram(std::size_t vram_gib, bool is_wddm = false,
+inline mem::DeviceSnapshot make_gpu_by_vram(std::size_t vram_gib, bool is_wddm = false,
                                             bool is_uma = false,
                                             std::size_t overhead_mib = 512) noexcept {
     const std::size_t free_mib =
@@ -81,11 +81,11 @@ inline gpu::DeviceSnapshot make_gpu_by_vram(std::size_t vram_gib, bool is_wddm =
     return make_device(0, vram_gib, free_mib, 8, 9, 128, 1008, is_wddm, is_uma);
 }
 
-inline gpu::HostSnapshot make_host(std::size_t total_gib = 64, std::size_t avail_gib = 48,
+inline mem::HostSnapshot make_host(std::size_t total_gib = 64, std::size_t avail_gib = 48,
                                    bool is_windows = false, std::size_t commit_avail_gib = 0,
                                    bool avx2 = true, int cores = 16,
                                    std::size_t pinned_bytes = 0) noexcept {
-    gpu::HostSnapshot h{};
+    mem::HostSnapshot h{};
     h.mem.total_bytes = total_gib * k_gib;
     h.mem.available_bytes = avail_gib * k_gib;
     h.mem.commit_available_bytes = (commit_avail_gib > 0 ? commit_avail_gib : avail_gib) * k_gib;
@@ -99,10 +99,10 @@ inline gpu::HostSnapshot make_host(std::size_t total_gib = 64, std::size_t avail
     return h;
 }
 
-inline gpu::DeviceSnapshot make_dev_gib(int id, std::size_t total_gib, std::size_t free_gib,
+inline mem::DeviceSnapshot make_dev_gib(int id, std::size_t total_gib, std::size_t free_gib,
                                         bool is_wddm = false, bool is_uma = false,
                                         bool is_blas_prewarmed = true) noexcept {
-    gpu::DeviceSnapshot d = make_device(id, total_gib, free_gib * 1024u, 8, 9, 128, 1008, is_wddm,
+    mem::DeviceSnapshot d = make_device(id, total_gib, free_gib * 1024u, 8, 9, 128, 1008, is_wddm,
                                         is_uma, false, 0, id != 0);
     d.is_blas_prewarmed = is_blas_prewarmed;
     d.facts.has_l2_evict_first = true;
@@ -119,11 +119,11 @@ inline ModelFixture make_qwen4_iq4xs() {
     f.fp.embed_bytes = 560 * k_mib;
     f.fp.lm_head_bytes = 420 * k_mib;
     f.fp.lm_head_q6_bytes = 280 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{520 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{520 * k_mib};
     f.fp.vision_bytes = 860 * k_mib;
     f.fp.vision_dynamic_peak_bytes = 1100 * k_mib;
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{320 * k_mib};
+    f.fp.prefill = mem::WorkingSet{320 * k_mib};
     f.fp.bytes_per_slot_state = 224 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 224 * k_mib;
@@ -133,7 +133,7 @@ inline ModelFixture make_qwen4_iq4xs() {
     f.fp.supports_nvme_experts = false;
     f.fp.max_position_embeddings = 1048576;
     for (int l = 0; l < 40; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 256,
             .top_k = 8,
@@ -156,17 +156,17 @@ inline ModelFixture make_qwen36_nvfp4() {
     f.fp.static_dense_bytes = 2100 * k_mib;
     f.fp.embed_bytes = 540 * k_mib;
     f.fp.lm_head_bytes = 420 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{500 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{500 * k_mib};
     f.fp.vision_bytes = 720 * k_mib;
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{288 * k_mib};
+    f.fp.prefill = mem::WorkingSet{288 * k_mib};
     f.fp.bytes_per_slot_state = 192 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 192 * k_mib;
     f.fp.supports_nvme_experts = false;
     f.fp.max_position_embeddings = 262144;
     for (int l = 0; l < 40; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 256,
             .top_k = 8,
@@ -201,10 +201,10 @@ inline ModelFixture make_nemochonk_q4kxl() {
     f.fp.static_dense_bytes = 3600 * k_mib;
     f.fp.embed_bytes = 700 * k_mib;
     f.fp.lm_head_bytes = 600 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{512 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{512 * k_mib};
     f.fp.vision_bytes = 900 * k_mib;
     f.fp.decode_scratch_bytes = 160 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{384 * k_mib};
+    f.fp.prefill = mem::WorkingSet{384 * k_mib};
     f.fp.bytes_per_slot_state = 256 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 256 * k_mib;
@@ -213,7 +213,7 @@ inline ModelFixture make_nemochonk_q4kxl() {
     f.fp.supports_nvme_experts = false;
     f.fp.max_position_embeddings = 1048576;
     for (int l = 0; l < 28; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l * 2,
             .experts = 128,
             .top_k = 6,
@@ -240,14 +240,14 @@ inline ModelFixture make_muse_glimmer_bf16() {
     f.fp.static_dense_bytes = 2800 * k_mib;
     f.fp.embed_bytes = 600 * k_mib;
     f.fp.lm_head_bytes = 600 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{1500 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{1500 * k_mib};
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{256 * k_mib};
+    f.fp.prefill = mem::WorkingSet{256 * k_mib};
     f.fp.bytes_per_slot_state = 128 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 128 * k_mib;
     for (int l = 0; l < 32; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 128,
             .top_k = 8,
@@ -281,15 +281,15 @@ inline ModelFixture make_deepseek_v41_flash() {
     f.fp.static_dense_bytes = 2600 * k_mib;
     f.fp.embed_bytes = 512 * k_mib;
     f.fp.lm_head_bytes = 512 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{384 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{384 * k_mib};
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{320 * k_mib};
+    f.fp.prefill = mem::WorkingSet{320 * k_mib};
     f.fp.bytes_per_slot_state = 96 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 96 * k_mib;
     f.fp.supports_nvme_experts = true;
     for (int l = 0; l < 32; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 64,
             .top_k = 6,
@@ -310,9 +310,9 @@ inline ModelFixture make_inkling2_mini() {
     f.fp.static_dense_bytes = 3200 * k_mib;
     f.fp.embed_bytes = 480 * k_mib;
     f.fp.lm_head_bytes = 480 * k_mib;
-    f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
+    f.fp.drafter.storage = mem::WorkingSet{320 * k_mib};
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{256 * k_mib};
+    f.fp.prefill = mem::WorkingSet{256 * k_mib};
     f.fp.bytes_per_slot_state = 128 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -340,7 +340,7 @@ inline ModelFixture make_tiny_4b_vision() {
     f.fp.vision_bytes = 700 * k_mib;
     f.fp.vision_dynamic_peak_bytes = 900 * k_mib;
     f.fp.decode_scratch_bytes = 64 * k_mib;
-    f.fp.prefill = gpu::WorkingSet{192 * k_mib};
+    f.fp.prefill = mem::WorkingSet{192 * k_mib};
     f.fp.bytes_per_slot_state = 32 * k_mib;
     f.fp.has_lowbit_gguf_dense = true;
     f.fp.dense_fp8_repack_delta_bytes = 512 * k_mib;
@@ -368,7 +368,7 @@ inline ModelFixture make_1024expert_outlier() {
     f.cfg.top_k = 10;
     f.fp.moe_layers.clear();
     for (int l = 0; l < 8; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+        f.fp.moe_layers.push_back(mem::LayerExpertFootprint{
             .layer = l,
             .experts = 1024,
             .top_k = 10,

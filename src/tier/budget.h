@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <bit>
@@ -48,16 +48,16 @@ struct AutoHostBudgetInput {
 
 constexpr std::size_t plan_auto_host_budget(const AutoHostBudgetInput& in) noexcept {
     if (in.planned_budget_bytes.has_value() && *in.planned_budget_bytes == 0) return 0;
-    const std::size_t pin_cap = vram::probe_host_budget(
+    const std::size_t pin_cap = mem::probe_host_budget(
         in.mem, in.currently_pinned_bytes, in.pin_limit_bytes, in.pin_headroom_bytes,
         in.has_pin_limit_override, in.is_windows, in.is_wddm_host || in.is_windows, false,
         in.platform_pin_budget_bytes);
     if (in.planned_budget_bytes.has_value()) {
         return align_down_pages(std::min(*in.planned_budget_bytes, pin_cap), in.page_bytes);
     }
-    const std::size_t avail_pin_bytes = vram::avail_pin_for_host_kv(pin_cap);
-    return vram::auto_host_kv_budget_bytes(in.mem.total_bytes, in.currently_pinned_bytes,
-                                           avail_pin_bytes, in.full_snapshot_bytes, in.page_bytes);
+    const std::size_t avail_pin_bytes = mem::avail_pin_for_host_kv(pin_cap);
+    return mem::auto_host_kv_budget_bytes(in.mem.total_bytes, in.currently_pinned_bytes,
+                                          avail_pin_bytes, in.full_snapshot_bytes, in.page_bytes);
 }
 
 }  // namespace seppia::tier::detail

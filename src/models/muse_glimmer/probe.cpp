@@ -130,7 +130,7 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
 
 constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema();
 
-gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};
     if (!in.model_path.empty()) {
         std::error_code ec;
@@ -169,7 +169,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(
+    mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_muse_glimmer_schema, nullptr, select, {.fold_policy = {.native_fp8 = true}},
         adapters);
     fp.supports_nvme_experts = false;
@@ -194,10 +194,10 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const std::size_t q8_ws_bytes = seppia::kernels::dense::q8_workspace_bytes();
     const std::size_t bound_arena_bytes =
         estimate_bound_arena_bytes(arch, eff_chunk, fp.drafter.tap_count);
-    const std::size_t prefill_extra_bytes = vram::sat_add(q8_ws_bytes, bound_arena_bytes);
-    fp.prefill.minimum_bytes = vram::sat_add(fp.prefill.minimum_bytes, prefill_extra_bytes);
-    fp.prefill.preferred_bytes = vram::sat_add(fp.prefill.preferred_bytes, prefill_extra_bytes);
-    fp.decode_scratch_bytes = vram::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
+    const std::size_t prefill_extra_bytes = mem::sat_add(q8_ws_bytes, bound_arena_bytes);
+    fp.prefill.minimum_bytes = mem::sat_add(fp.prefill.minimum_bytes, prefill_extra_bytes);
+    fp.prefill.preferred_bytes = mem::sat_add(fp.prefill.preferred_bytes, prefill_extra_bytes);
+    fp.decode_scratch_bytes = mem::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
 
     return fp;
 }

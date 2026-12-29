@@ -689,7 +689,7 @@ class Model final : public models::Model {
     seppia::kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(scratch_->arena, state_->batch_scratch_arena, state_->batch_spec_arena);
     }
     void init_batch_pool(const PoolConfig& cfg) override;

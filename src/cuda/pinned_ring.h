@@ -1,12 +1,12 @@
 #pragma once
 
-#include "mem/admission.h"
 #include "core/check.h"
 #include "core/checked.h"
-#include "cuda/check.h"
-#include "cuda/buffer.h"
 #include "core/os.h"
+#include "cuda/buffer.h"
+#include "cuda/check.h"
 #include "cuda/stream.h"
+#include "mem/admission.h"
 
 #include <cuda_runtime.h>
 
@@ -75,59 +75,58 @@ class [[nodiscard]] DmaSlot {
     std::size_t slot_index() const noexcept { return slot_; }
     explicit operator bool() const noexcept { return ring_ != nullptr; }
 
-    void enqueue_h2d_bytes(void* dst_dev, std::size_t nbytes, Stream stream,
-                           std::size_t src_offset_bytes = 0) {
-        enqueue_with("enqueue_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes, nbytes, stream,
-                     [=](std::byte* host_ptr) noexcept {
-                         return cudaMemcpyAsync(dst_dev, host_ptr, nbytes, cudaMemcpyHostToDevice,
-                                                stream);
-                     });
+    void copy_h2d_bytes(void* dst_dev, std::size_t nbytes, Stream stream,
+                        std::size_t src_offset_bytes = 0) {
+        copy_with("copy_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes, nbytes, stream,
+                  [=](std::byte* host_ptr) noexcept {
+                      return cudaMemcpyAsync(dst_dev, host_ptr, nbytes, cudaMemcpyHostToDevice,
+                                             stream);
+                  });
     }
 
-    void enqueue_h2d(void* dst_dev, std::size_t count_elems, Stream stream,
-                     std::size_t src_offset_elems = 0) {
-        enqueue_h2d_bytes(dst_dev, checked::mul(count_elems, sizeof(T)), stream,
-                          checked::mul(src_offset_elems, sizeof(T)));
+    void copy_h2d(void* dst_dev, std::size_t count_elems, Stream stream,
+                  std::size_t src_offset_elems = 0) {
+        copy_h2d_bytes(dst_dev, checked::mul(count_elems, sizeof(T)), stream,
+                       checked::mul(src_offset_elems, sizeof(T)));
     }
 
-    void enqueue_2d_h2d_bytes(void* dst_dev, std::size_t dst_pitch_bytes, std::size_t row_bytes,
-                              std::size_t rows, Stream stream, std::size_t src_offset_bytes = 0) {
-        enqueue_with("enqueue_2d_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes,
-                     checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
-                         return cudaMemcpy2DAsync(dst_dev, dst_pitch_bytes, host_ptr, row_bytes,
-                                                  row_bytes, rows, cudaMemcpyHostToDevice, stream);
-                     });
+    void copy_2d_h2d_bytes(void* dst_dev, std::size_t dst_pitch_bytes, std::size_t row_bytes,
+                           std::size_t rows, Stream stream, std::size_t src_offset_bytes = 0) {
+        copy_with("copy_2d_h2d_bytes", dst_dev, "dst_dev", src_offset_bytes,
+                  checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
+                      return cudaMemcpy2DAsync(dst_dev, dst_pitch_bytes, host_ptr, row_bytes,
+                                               row_bytes, rows, cudaMemcpyHostToDevice, stream);
+                  });
     }
 
-    void enqueue_d2h_bytes(const void* src_dev, std::size_t nbytes, Stream stream,
-                           std::size_t dst_offset_bytes = 0) {
-        enqueue_with("enqueue_d2h_bytes", src_dev, "src_dev", dst_offset_bytes, nbytes, stream,
-                     [=](std::byte* host_ptr) noexcept {
-                         return cudaMemcpyAsync(host_ptr, src_dev, nbytes, cudaMemcpyDeviceToHost,
-                                                stream);
-                     });
+    void copy_d2h_bytes(const void* src_dev, std::size_t nbytes, Stream stream,
+                        std::size_t dst_offset_bytes = 0) {
+        copy_with("copy_d2h_bytes", src_dev, "src_dev", dst_offset_bytes, nbytes, stream,
+                  [=](std::byte* host_ptr) noexcept {
+                      return cudaMemcpyAsync(host_ptr, src_dev, nbytes, cudaMemcpyDeviceToHost,
+                                             stream);
+                  });
     }
 
-    void enqueue_d2h(const void* src_dev, std::size_t count_elems, Stream stream,
-                     std::size_t dst_offset_elems = 0) {
-        enqueue_d2h_bytes(src_dev, checked::mul(count_elems, sizeof(T)), stream,
-                          checked::mul(dst_offset_elems, sizeof(T)));
+    void copy_d2h(const void* src_dev, std::size_t count_elems, Stream stream,
+                  std::size_t dst_offset_elems = 0) {
+        copy_d2h_bytes(src_dev, checked::mul(count_elems, sizeof(T)), stream,
+                       checked::mul(dst_offset_elems, sizeof(T)));
     }
 
-    void enqueue_2d_d2h_bytes(const void* src_dev, std::size_t src_pitch_bytes,
-                              std::size_t row_bytes, std::size_t rows, Stream stream,
-                              std::size_t dst_offset_bytes = 0) {
-        enqueue_with("enqueue_2d_d2h_bytes", src_dev, "src_dev", dst_offset_bytes,
-                     checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
-                         return cudaMemcpy2DAsync(host_ptr, row_bytes, src_dev, src_pitch_bytes,
-                                                  row_bytes, rows, cudaMemcpyDeviceToHost, stream);
-                     });
+    void copy_2d_d2h_bytes(const void* src_dev, std::size_t src_pitch_bytes, std::size_t row_bytes,
+                           std::size_t rows, Stream stream, std::size_t dst_offset_bytes = 0) {
+        copy_with("copy_2d_d2h_bytes", src_dev, "src_dev", dst_offset_bytes,
+                  checked::mul(row_bytes, rows), stream, [=](std::byte* host_ptr) noexcept {
+                      return cudaMemcpy2DAsync(host_ptr, row_bytes, src_dev, src_pitch_bytes,
+                                               row_bytes, rows, cudaMemcpyDeviceToHost, stream);
+                  });
     }
 
     void commit(Stream stream) {
         SEPPIA_CHECK(ring_ != nullptr, "cuda::DmaSlot::commit: empty slot");
         require_stream_affinity(stream, "commit");
-        DeviceGuard guard(ring_->device());
+        DeviceScope scope(ring_->device());
         require_uncaptured(stream, "commit");
         PinnedRing<T>* const owner = ring_;
         const std::size_t idx = slot_;
@@ -138,8 +137,8 @@ class [[nodiscard]] DmaSlot {
             stream_ = nullptr;
             state_ = State::committed;
         } catch (...) {
-            NothrowDeviceGuard drain_guard(owner->device());
-            if (owner->device() < 0 || drain_guard.ok()) {
+            NothrowDeviceScope drain_scope(owner->device());
+            if (owner->device() < 0 || drain_scope.ok()) {
                 drain_teardown(stream);
             }
             owner->clear_slot_armed(idx);
@@ -151,42 +150,6 @@ class [[nodiscard]] DmaSlot {
         }
     }
 
-    void copy_h2d_bytes_and_commit(void* dst_dev, std::size_t nbytes, Stream stream,
-                                   std::size_t src_offset_bytes = 0) {
-        enqueue_h2d_bytes(dst_dev, nbytes, stream, src_offset_bytes);
-        commit(stream);
-    }
-
-    void copy_h2d_and_commit(void* dst_dev, std::size_t count_elems, Stream stream,
-                             std::size_t src_offset_elems = 0) {
-        enqueue_h2d(dst_dev, count_elems, stream, src_offset_elems);
-        commit(stream);
-    }
-
-    void copy_2d_h2d_bytes_and_commit(void* dst_dev, std::size_t dst_pitch_bytes,
-                                      std::size_t row_bytes, std::size_t rows, Stream stream) {
-        enqueue_2d_h2d_bytes(dst_dev, dst_pitch_bytes, row_bytes, rows, stream);
-        commit(stream);
-    }
-
-    void copy_d2h_bytes_and_commit(const void* src_dev, std::size_t nbytes, Stream stream,
-                                   std::size_t dst_offset_bytes = 0) {
-        enqueue_d2h_bytes(src_dev, nbytes, stream, dst_offset_bytes);
-        commit(stream);
-    }
-
-    void copy_d2h_and_commit(const void* src_dev, std::size_t count_elems, Stream stream,
-                             std::size_t dst_offset_elems = 0) {
-        enqueue_d2h(src_dev, count_elems, stream, dst_offset_elems);
-        commit(stream);
-    }
-
-    void copy_2d_d2h_bytes_and_commit(const void* src_dev, std::size_t src_pitch_bytes,
-                                      std::size_t row_bytes, std::size_t rows, Stream stream) {
-        enqueue_2d_d2h_bytes(src_dev, src_pitch_bytes, row_bytes, rows, stream);
-        commit(stream);
-    }
-
     void release() noexcept {
         if (ring_ == nullptr) return;
         PinnedRing<T>* const owner = std::exchange(ring_, nullptr);
@@ -194,8 +157,8 @@ class [[nodiscard]] DmaSlot {
         const Stream pending_stream = std::exchange(stream_, nullptr);
         const State prev = std::exchange(state_, State::empty);
         if (prev == State::queued) {
-            NothrowDeviceGuard guard(owner->device());
-            if (owner->device() < 0 || guard.ok()) {
+            NothrowDeviceScope scope(owner->device());
+            if (owner->device() < 0 || scope.ok()) {
                 drain_teardown(pending_stream);
             }
             owner->clear_slot_armed(idx);
@@ -212,13 +175,13 @@ class [[nodiscard]] DmaSlot {
         : ring_(ring), slot_(slot), state_(State::acquired) {}
 
     template <class Fn>
-    void enqueue_with(const char* op, const void* dev_ptr, const char* ptr_name,
-                      std::size_t offset_bytes, std::size_t nbytes, Stream stream, Fn&& launch) {
+    void copy_with(const char* op, const void* dev_ptr, const char* ptr_name,
+                   std::size_t offset_bytes, std::size_t nbytes, Stream stream, Fn&& launch) {
         require_active(op, offset_bytes, nbytes);
         require_stream_affinity(stream, op);
         if (nbytes == 0) return;
         SEPPIA_CHECK(dev_ptr != nullptr, std::string("cuda::DmaSlot::") + op + ": null " + ptr_name);
-        DeviceGuard guard(ring_->device());
+        DeviceScope scope(ring_->device());
         require_uncaptured(stream, op);
         state_ = State::queued;
         stream_ = stream;
@@ -292,7 +255,7 @@ class PinnedRing {
         const std::size_t bytes = checked::mul(slot_elems, sizeof(T));
         int target_device = device_id;
         if (target_device < 0) CUDA_CHECK(cudaGetDevice(&target_device));
-        DeviceGuard guard(target_device);
+        DeviceScope scope(target_device);
 
         const std::size_t effective_headroom =
             headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
@@ -308,8 +271,8 @@ class PinnedRing {
             if (pinned.has_value() && pinned->is_pinned()) {
                 buf = std::move(*pinned);
             } else if (mode == PinMode::require_pinned) {
-                throw admission::Exhausted(admission::Resource{admission::ResourceKind::pin},
-                                           "cuda::PinnedRing::create");
+                throw mem::Exhausted(mem::Resource{mem::ResourceKind::pin},
+                                     "cuda::PinnedRing::create");
             } else if (mode == PinMode::allow_empty) {
                 ring.reset();
                 return {};
@@ -330,7 +293,7 @@ class PinnedRing {
         Slot& s = slots_[idx];
         SEPPIA_CHECK(!s.leased, "cuda::PinnedRing::acquire: slot already leased");
         if (s.armed) {
-            DeviceGuard guard(device_);
+            DeviceScope scope(device_);
             sync_stage(s.done);
             s.armed = false;
         }
@@ -344,7 +307,7 @@ class PinnedRing {
         Slot& s = slots_[idx];
         SEPPIA_CHECK(!s.leased, "cuda::PinnedRing::wait_slot_read: slot is leased");
         if (s.armed) {
-            DeviceGuard guard(device_);
+            DeviceScope scope(device_);
             sync_download(s.done);
             s.armed = false;
         }
@@ -353,8 +316,8 @@ class PinnedRing {
 
     std::size_t ready_count() const noexcept {
         if (slots_.empty()) return 0;
-        NothrowDeviceGuard guard(device_);
-        if (device_ >= 0 && !guard.ok()) return 0;
+        NothrowDeviceScope scope(device_);
+        if (device_ >= 0 && !scope.ok()) return 0;
         std::size_t ready = 0;
         for (std::size_t k = 0; k < slots_.size(); ++k) {
             const std::size_t idx = (cursor_ + k) % slots_.size();
@@ -375,8 +338,8 @@ class PinnedRing {
 
     void drain_all() noexcept {
         if (slots_.empty()) return;
-        NothrowDeviceGuard guard(device_);
-        if (device_ >= 0 && !guard.ok()) return;
+        NothrowDeviceScope scope(device_);
+        if (device_ >= 0 && !scope.ok()) return;
         const bool fatal = is_fatal_error(cudaPeekAtLastError());
         for (Slot& s : slots_) {
             if (s.armed && s.done) {
@@ -388,7 +351,7 @@ class PinnedRing {
 
     void reset() noexcept {
         drain_all();
-        NothrowDeviceGuard guard(device_);
+        NothrowDeviceScope scope(device_);
         slots_.clear();
         slot_elems_ = 0;
         cursor_ = 0;
@@ -431,8 +394,5 @@ class PinnedRing {
     std::vector<Slot> slots_;
     std::size_t cursor_ = 0;
 };
-
-static_assert(!std::is_polymorphic_v<DmaSlot<std::byte>>);
-static_assert(!std::is_polymorphic_v<PinnedRing<std::byte>>);
 
 }  // namespace seppia::cuda

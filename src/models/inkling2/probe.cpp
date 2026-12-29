@@ -258,7 +258,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     }
 }
 
-gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
@@ -299,7 +299,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         const auto& embed = require_tensor(bundle, TensorRole::embed, -1, resolved);
         return open_adapters(bundle, embedding_shape(embed, resolved).rows, eff.loras, resolved);
     };
-    gpu::ModelFootprint fp =
+    mem::ModelFootprint fp =
         probe_standard_footprint(eff, k_inkling2_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
     for (auto& layer : fp.moe_layers) layer.resident_only = true;
@@ -363,7 +363,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     };
     finalize_family_footprint(fp, spec, eff);
 
-    fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
+    fp.prefill = mem::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;
     const std::size_t decode_base_est =
         arch.is_prod()
@@ -372,7 +372,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
                decode_out_bytes);
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
-        vram::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
+        mem::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
     return fp;
 }
 

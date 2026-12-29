@@ -182,7 +182,7 @@ void test_nonpaged_pool_and_budget(cudaStream_t s) {
     bool refused = false;
     try {
         prepare(std::size_t{1} << 60);
-    } catch (const admission::Exhausted&) {
+    } catch (const mem::Exhausted&) {
         refused = true;
     }
     SEPPIA_CHECK(refused && cache.entries.empty(), "MTP graph pressure must reject before capture");

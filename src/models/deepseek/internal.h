@@ -80,8 +80,8 @@ class Model final : public models::Model {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
-        return state_ ? arena_backings(state_->scratch) : std::vector<gpu::Backing>{};
+    std::vector<mem::Backing> working_arenas() const override {
+        return state_ ? arena_backings(state_->scratch) : std::vector<mem::Backing>{};
     }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,

@@ -175,10 +175,10 @@ void test_check_and_log() {
     ConstDeviceSpan ro = rw;
     SEPPIA_TEST_CHECK(ro.effective_stride_bytes() == 64 && ro.packed_bytes() == 256);
 
-    perf::State ps{};
+    perf::Metrics ps{};
     ps.note(nullptr, nullptr);
-    ps.decode_graph.hit(true);
-    SEPPIA_TEST_CHECK(ps.decode_graph.seen && !ps.decode_graph.off);
+    ps.decode_graph().hit(true);
+    SEPPIA_TEST_CHECK(ps.decode_graph().seen && !ps.decode_graph().off);
 
     log::init(log::Level::warn);
     log::emit("test", "suite=core_parse_math ok=1");

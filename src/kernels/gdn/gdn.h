@@ -209,7 +209,6 @@ struct DeferredConvBufs {
     const SlotTreeCommit* prev_slot_commits = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<DeferredConvBufs>);
-static_assert(!std::is_polymorphic_v<DeferredConvBufs>);
 
 bool conv1d_recurrent_deferred_norm_gated_q8(
     const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
@@ -242,7 +241,6 @@ struct CommitLayerArgs {
     int64_t rec_slot_stride_elems = 0;
 };
 static_assert(std::is_trivially_copyable_v<CommitLayerArgs>);
-static_assert(!std::is_polymorphic_v<CommitLayerArgs>);
 
 void commit_conv_all_layers(const CommitLayerArgs* layers_dev, int num_layers, int channels,
                             int conv_k, const TreeCommit* commit_dev, int linear_count,
@@ -271,7 +269,6 @@ struct DeferredCommitInputs {
     int prev_ba_stride = 0;
 };
 static_assert(std::is_trivially_copyable_v<DeferredCommitInputs>);
-static_assert(!std::is_polymorphic_v<DeferredCommitInputs>);
 
 void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                                 const float* conv_state_base, int64_t conv_slot_stride_elems,
@@ -380,7 +377,6 @@ struct PrefillConvArgs {
     std::size_t workspace_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<PrefillConvArgs>);
-static_assert(!std::is_polymorphic_v<PrefillConvArgs>);
 
 [[nodiscard]] std::size_t prefill_conv_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

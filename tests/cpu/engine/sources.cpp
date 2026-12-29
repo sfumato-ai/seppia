@@ -14,6 +14,7 @@
 namespace {
 
 using namespace seppia;
+using namespace seppia::engine;
 namespace fs = std::filesystem;
 
 enum class Role { target, overlay, drafter };
@@ -76,14 +77,14 @@ void test_handoff() {
             const auto detected = models::detect_model(options.model_path);
             const auto selected = plan_model_memory(options, detected, hardware);
             SEPPIA_TEST_CHECK(selected.plan.is_feasible && selected.has_drafter());
-            const auto cfg = build_runtime_config(selected, false);
+            const auto cfg = plan_runtime_config(selected, false);
             SEPPIA_TEST_EQ(cfg.model_path, paths[0]);
             SEPPIA_TEST_EQ(cfg.extra_weights.at(0), paths[1]);
             SEPPIA_TEST_EQ(cfg.drafter_path.value(), paths[2]);
             const auto replacement = tmp.child("new" + paths[i].extension().string());
             write_tensor(replacement, k_roles[i], reshape, reshape ? 1.0f : 2.0f);
             replace_file(paths[i], replacement);
-            SEPPIA_TEST_THROWS((void)build_runtime_config(selected, false), std::runtime_error);
+            SEPPIA_TEST_THROWS((void)plan_runtime_config(selected, false), std::runtime_error);
         }
     }
 }

@@ -16,6 +16,7 @@
 namespace {
 
 using namespace seppia;
+namespace bench = seppia::cli::bench;
 using Json = nlohmann::json;
 
 void write_sample_suite(const std::filesystem::path& dir) {
@@ -129,7 +130,7 @@ void test_parsers_and_loader() {
 
     test::TempDir tmp("bench_load");
     write_sample_suite(tmp.path());
-    const bench::SuiteData data = bench::load_suite(tmp.path(), all);
+    const bench::SuiteCorpus data = bench::load_suite(tmp.path(), all);
     SEPPIA_TEST_EQ(data.short_prompts.size(), std::size_t{3});
     SEPPIA_TEST_EQ(data.code_prompts.size(), std::size_t{1});
     SEPPIA_TEST_EQ(data.agent_sessions.size(), std::size_t{1});
@@ -153,7 +154,7 @@ void test_runner_with_fake_engine() {
     test::TempDir tmp("bench_run");
     write_sample_suite(tmp.path());
     const bench::SuiteMask mask = bench::parse_suite("v3");
-    const bench::SuiteData data = bench::load_suite(tmp.path(), mask);
+    const bench::SuiteCorpus data = bench::load_suite(tmp.path(), mask);
     const text::ChatFormat fmt = test::make_inkling2_test_format();
 
     test::ContractConfig cfg;
@@ -178,19 +179,19 @@ void test_runner_with_fake_engine() {
 
     std::vector<bench::ShortPrompt> combined = data.short_prompts;
     combined.insert(combined.end(), data.code_prompts.begin(), data.code_prompts.end());
-    const bench::ShortResult sr = bench::run_short(engine, fmt, combined, rc);
+    const bench::ShortStats sr = bench::run_short(engine, fmt, combined, rc);
     SEPPIA_TEST_EQ(sr.categories.size(), std::size_t{3});
     SEPPIA_TEST_EQ(sr.total_prompts, 3);
     SEPPIA_TEST_CHECK(sr.decode_tok_s > 0.0);
 
-    const bench::AgentResult ar = bench::run_agent(engine, fmt, data.agent_sessions, rc);
+    const bench::AgentStats ar = bench::run_agent(engine, fmt, data.agent_sessions, rc);
     SEPPIA_TEST_EQ(ar.session_count, 1);
     SEPPIA_TEST_EQ(ar.turn_count, 2);
     SEPPIA_TEST_EQ(ar.followup_count, 1);
     SEPPIA_TEST_CHECK(ar.decode_tok_s > 0.0);
     SEPPIA_TEST_CHECK(ar.followup_reused_ratio > 0.0);
 
-    const bench::LongResult lr = bench::run_long(engine, fmt, data.long_items[0], rc);
+    const bench::LongStats lr = bench::run_long(engine, fmt, data.long_items[0], rc);
     SEPPIA_TEST_EQ(lr.windows.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(lr.windows[0].fitted);
     SEPPIA_TEST_EQ(lr.windows[0].runs, 2);
@@ -207,9 +208,9 @@ void test_runner_with_fake_engine() {
     report.gpu_name = engine.live_stats().gpu_name;
     report.max_ctx_tokens = engine.max_ctx_tokens();
     report.bench_dir = tmp.path();
-    report.short_result = sr;
-    report.agent_result = ar;
-    report.long_result = lr;
+    report.short_stats = sr;
+    report.agent_stats = ar;
+    report.long_stats = lr;
 
     const nlohmann::ordered_json j = bench::report_json(report);
     SEPPIA_TEST_EQ(j.at("short").at("total_prompts").get<int>(), 3);
@@ -230,7 +231,7 @@ void test_runner_with_fake_engine() {
     cap_rc.runs = 1;
     cap_rc.repeat_long = 1;
     cap_rc.windows = bench::parse_lengths("32768,65536");
-    const bench::LongResult cap_lr = bench::run_long(big_engine, fmt, data.long_items[0], cap_rc);
+    const bench::LongStats cap_lr = bench::run_long(big_engine, fmt, data.long_items[0], cap_rc);
     SEPPIA_TEST_EQ(cap_lr.windows.size(), std::size_t{2});
     SEPPIA_TEST_CHECK(cap_lr.windows[0].fitted);
     SEPPIA_TEST_CHECK(!cap_lr.windows[1].fitted);

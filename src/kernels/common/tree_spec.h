@@ -26,7 +26,6 @@ struct alignas(16) TreeSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<TreeSpec>);
-static_assert(!std::is_polymorphic_v<TreeSpec>);
 static_assert(sizeof(TreeSpec) == 1424);
 static_assert(alignof(TreeSpec) == 16);
 static_assert((sizeof(TreeSpec) % 16) == 0);
@@ -37,7 +36,6 @@ struct TreeCommit {
 };
 
 static_assert(std::is_trivially_copyable_v<TreeCommit>);
-static_assert(!std::is_polymorphic_v<TreeCommit>);
 
 struct alignas(4) SlotTreeCommit {
     int8_t count = 0;
@@ -46,7 +44,6 @@ struct alignas(4) SlotTreeCommit {
 };
 
 static_assert(std::is_trivially_copyable_v<SlotTreeCommit>);
-static_assert(!std::is_polymorphic_v<SlotTreeCommit>);
 static_assert(sizeof(SlotTreeCommit) == 68);
 
 #ifdef __CUDACC__

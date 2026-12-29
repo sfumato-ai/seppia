@@ -436,7 +436,7 @@ GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
                     "models::upload_gguf_nvfp4_separate_gate_up_experts: failed to pin host RAM "
                     "for " +
                     std::string(tag) + ": " + (err.empty() ? "unknown" : err);
-                throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {}, bytes);
+                throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {}, bytes);
             }
             moe_pinned->push_back(std::move(*pinned));
             auto& m = moe_pinned->back();

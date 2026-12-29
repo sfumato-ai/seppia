@@ -116,7 +116,7 @@ void erase_card_owners_locked(std::unordered_map<int, std::string>& card_owner,
 
 void close_handle_outside_lock(std::shared_ptr<ModelHandle>& handle) noexcept {
     if (!handle) return;
-    std::shared_ptr<Scheduler> sc = handle->scheduler;
+    std::shared_ptr<engine::Scheduler> sc = handle->scheduler;
     if (sc) {
         try {
             sc->close();
@@ -130,7 +130,7 @@ void close_handle_outside_lock(std::shared_ptr<ModelHandle>& handle) noexcept {
 }  // namespace
 
 SlotPin::SlotPin(std::shared_ptr<ModelSlot> slot, std::shared_ptr<ModelHandle> handle,
-                 std::shared_ptr<Scheduler> scheduler) noexcept
+                 std::shared_ptr<engine::Scheduler> scheduler) noexcept
     : slot_(std::move(slot)), handle_(std::move(handle)), scheduler_(std::move(scheduler)) {}
 
 SlotPin::~SlotPin() noexcept { release(); }
@@ -158,7 +158,7 @@ SlotPin SlotPin::pin_locked(const std::shared_ptr<ModelSlot>& slot, bool ready_o
         return {};
     }
     std::shared_ptr<ModelHandle> h = slot->handle;
-    std::shared_ptr<Scheduler> sc = h ? h->scheduler : nullptr;
+    std::shared_ptr<engine::Scheduler> sc = h ? h->scheduler : nullptr;
     {
         std::lock_guard slk(slot->mu);
         ++slot->read_refs;
@@ -201,7 +201,7 @@ ModelHandle::ModelHandle(std::string model_id_in, std::vector<int> devices_in, i
       engine(std::move(engine_in)),
       fmt(std::move(fmt_in)),
       grammar(fmt),
-      scheduler(std::make_shared<Scheduler>(*engine, fmt.stop_ids(), max_queue)) {}
+      scheduler(std::make_shared<engine::Scheduler>(*engine, fmt.stop_ids(), max_queue)) {}
 
 ModelHandle::~ModelHandle() {
     if (scheduler) scheduler->close();
@@ -939,13 +939,13 @@ ModelAcquire ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         }
 
         std::shared_ptr<ModelHandle> committed;
-        std::shared_ptr<Scheduler> woken_sched;
+        std::shared_ptr<engine::Scheduler> woken_sched;
         std::string load_err;
         try {
             if (was_parked && parked_handle && parked_handle->engine) {
                 if (parked_handle->engine->wake_from_ram()) {
                     apply_max_batch_override(*parked_handle->engine);
-                    woken_sched = std::make_shared<Scheduler>(
+                    woken_sched = std::make_shared<engine::Scheduler>(
                         *parked_handle->engine, parked_handle->fmt.stop_ids(),
                         max_queue_.load(std::memory_order_acquire));
                     committed = std::move(parked_handle);
@@ -975,7 +975,7 @@ ModelAcquire ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         }
 
         if (committed) {
-            std::shared_ptr<Scheduler> old_sched;
+            std::shared_ptr<engine::Scheduler> old_sched;
             bool drain_rejected = false;
             {
                 std::unique_lock lk(router_mu_);
@@ -1090,7 +1090,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         snapshot.has_vision = handle && handle->engine ? handle->engine->has_vision() : false;
         snapshot.is_healthy = handle && handle->engine ? handle->engine->is_healthy() : true;
         snapshot.vision_grid =
-            handle && handle->engine ? handle->engine->vision_grid() : image::GridSpec{};
+            handle && handle->engine ? handle->engine->vision_grid() : vision::GridSpec{};
         snapshot.parked_bytes = entry.parked_bytes;
         {
             std::lock_guard slot_lock(entry.slot->mu);
@@ -1252,14 +1252,14 @@ RouterStatus ModelRouter::sleep(std::string_view id, CancelToken cancel,
     }
 
     if (!slept) {
-        std::shared_ptr<Scheduler> new_sched;
+        std::shared_ptr<engine::Scheduler> new_sched;
         try {
-            new_sched = std::make_shared<Scheduler>(
+            new_sched = std::make_shared<engine::Scheduler>(
                 *handle->engine, handle->fmt.stop_ids(), max_queue_.load(std::memory_order_acquire));
         } catch (...) {
             new_sched.reset();
         }
-        std::shared_ptr<Scheduler> old_sched;
+        std::shared_ptr<engine::Scheduler> old_sched;
         bool was_draining = false;
         {
             std::lock_guard lk(router_mu_);
@@ -1597,7 +1597,7 @@ void ModelRouter::cancel_all_requests(CancelReason reason) noexcept {
     try {
         for (const auto& pin : pin_all_slots(false)) {
             if (!pin.scheduler()) continue;
-            for (const JobSnapshot& snapshot : pin.scheduler()->in_flight()) {
+            for (const engine::JobSnapshot& snapshot : pin.scheduler()->in_flight()) {
                 (void)pin.scheduler()->cancel_by_id(snapshot.job_id, reason);
             }
         }
@@ -1605,11 +1605,11 @@ void ModelRouter::cancel_all_requests(CancelReason reason) noexcept {
     }
 }
 
-std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
-    std::vector<JobSnapshot> out;
+std::vector<engine::JobSnapshot> ModelRouter::in_flight_requests() const {
+    std::vector<engine::JobSnapshot> out;
     for (const auto& pin : pin_all_slots(false)) {
         if (!pin.scheduler()) continue;
-        for (JobSnapshot& snapshot : pin.scheduler()->in_flight()) {
+        for (engine::JobSnapshot& snapshot : pin.scheduler()->in_flight()) {
             if (snapshot.model_id.empty()) snapshot.model_id = pin.handle()->model_id;
             out.push_back(std::move(snapshot));
         }
@@ -1786,7 +1786,7 @@ void ModelRouter::close() noexcept {
             slot->drain_cv.wait(slk, [&] { return slot->read_refs == 0; });
         }
         if (h) {
-            std::shared_ptr<Scheduler> sc = h->scheduler;
+            std::shared_ptr<engine::Scheduler> sc = h->scheduler;
             if (sc) {
                 try {
                     sc->close();

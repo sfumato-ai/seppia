@@ -372,15 +372,15 @@ def check_m2_static(repo_root: Path) -> list[str]:
     cmake_path = repo_root / "CMakeLists.txt"
     if cmake_path.is_file():
         tests = extract_cmake_tests(cmake_path.read_text(encoding="utf-8", errors="replace"))
-        host_t = tests.get("quant_host_contract")
+        host_t = tests.get("weights_quant_contract")
         if not host_t or "cpu" not in host_t["labels"]:
-            errors.append("M2: quant_host_contract (-L cpu) not registered via seppia_add_test")
+            errors.append("M2: weights_quant_contract (-L cpu) not registered via seppia_add_test")
         kern_t = tests.get("quant_kernel_contract")
         if not kern_t or "l0" not in kern_t["labels"]:
             errors.append("M2: quant_kernel_contract (-L l0) not registered via seppia_add_test")
 
-    if not (repo_root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp").is_file():
-        errors.append("M2: tests/cpu/weights/quant_host_contract.cpp missing")
+    if not (repo_root / "tests" / "cpu" / "weights" / "quant_contract.cpp").is_file():
+        errors.append("M2: tests/cpu/weights/quant_contract.cpp missing")
     if not (repo_root / "tests" / "l0" / "quant_kernel_contract.cpp").is_file():
         errors.append("M2: tests/l0/quant_kernel_contract.cpp missing")
 
@@ -396,9 +396,9 @@ def check_m6_draft_static(repo_root: Path) -> list[str]:
     for sym in ("enum class Kind", "k_kind_names", "k_kind_count"):
         if sym not in clean:
             errors.append(f"M6_draft: include/seppia/draft.h missing '{sym}'")
-    host_c = repo_root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp"
+    host_c = repo_root / "tests" / "cpu" / "weights" / "quant_contract.cpp"
     if not host_c.is_file() or "k_kind_count" not in host_c.read_text(encoding="utf-8", errors="replace"):
-        errors.append("M6_draft: tests/cpu/weights/quant_host_contract.cpp must exhaustively check draft::Kind")
+        errors.append("M6_draft: tests/cpu/weights/quant_contract.cpp must exhaustively check draft::Kind")
     return errors
 
 
@@ -619,8 +619,8 @@ def check_m3_static(repo_root: Path) -> list[str]:
     if cmake_path.is_file():
         cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
         cmake_clean = re.sub(r"#[^\n]*", "", cmake_raw)
-        if "seppia_static_library(seppia_cli_args_host" not in cmake_clean:
-            errors.append("M3: CMakeLists.txt missing pure-host seppia_cli_args_host library")
+        if "seppia_static_library(seppia_cli_cpu" not in cmake_clean:
+            errors.append("M3: CMakeLists.txt missing pure-CPU seppia_cli_cpu library")
         tests = extract_cmake_tests(cmake_raw)
         for req_test in ("serve_route_contract", "cli_flag_contract"):
             info = tests.get(req_test)
@@ -893,7 +893,7 @@ def check_m5_static(repo_root: Path) -> list[str]:
         errors.append("M5: src/engine/kv_state.h missing")
     else:
         kv_h = strip_cpp_comments_keep_strings(kv_state_h.read_text(encoding="utf-8", errors="replace"))
-        for sym in ("PageState", "BlockState", "SlotState", "ReuseMissReason"):
+        for sym in ("PageState", "BlockState", "ReuseMissReason"):
             if f"static_assert(static_cast<uint8_t>({sym}::" not in kv_h:
                 errors.append(f"M5: src/engine/kv_state.h missing contiguity static_assert for {sym}")
 
@@ -1080,7 +1080,7 @@ def check_m1_static(repo_root: Path) -> list[str]:
             )
 
     for req_test, req_label in (
-        ("family_host_contract", "cpu"),
+        ("family_cpu_contract", "cpu"),
         ("family_contract", "l0"),
         ("real_weight_contract", "l1"),
     ):
@@ -1088,13 +1088,13 @@ def check_m1_static(repo_root: Path) -> list[str]:
         if not info or req_label not in info["labels"]:
             errors.append(f"M1: test '{req_test}' must be registered via seppia_add_test with label '{req_label}'")
 
-    laws_host = repo_root / "tests" / "common" / "family_laws_host.cpp"
-    if not laws_host.is_file():
-        errors.append("M1: tests/common/family_laws_host.cpp missing")
+    laws_cpu = repo_root / "tests" / "common" / "family_laws_cpu.cpp"
+    if not laws_cpu.is_file():
+        errors.append("M1: tests/common/family_laws_cpu.cpp missing")
     else:
-        lh = laws_host.read_text(encoding="utf-8", errors="replace")
+        lh = laws_cpu.read_text(encoding="utf-8", errors="replace")
         if "run_sdk_wire_replay_golden" not in lh:
-            errors.append("M1: tests/common/family_laws_host.cpp missing run_sdk_wire_replay_golden")
+            errors.append("M1: tests/common/family_laws_cpu.cpp missing run_sdk_wire_replay_golden")
 
     laws_gpu = repo_root / "tests" / "common" / "family_laws.cpp"
     if not laws_gpu.is_file():
@@ -1110,6 +1110,7 @@ def check_m1_static(repo_root: Path) -> list[str]:
             "run_u6_sampling_logprobs_adversarial",
             "run_u7_vision_multimodal",
             "run_u8_lethal_intersection",
+            "run_u9_cancel_mid_generation",
         ):
             if sym not in lg:
                 errors.append(f"M1: tests/common/family_laws.cpp missing {sym}")

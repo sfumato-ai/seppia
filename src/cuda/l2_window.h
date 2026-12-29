@@ -37,9 +37,9 @@ struct L2PersistTable {
     std::array<L2PersistDeviceState, k_max_devices> devs{};
 };
 
-inline L2PersistTable& l2_persist_registry() noexcept {
-    static L2PersistTable reg{};
-    return reg;
+inline L2PersistTable& l2_persist_table() noexcept {
+    static L2PersistTable tbl{};
+    return tbl;
 }
 
 inline bool is_stream_capturing(Stream stream) noexcept {
@@ -83,101 +83,16 @@ inline bool clear_l2_access_window(Stream stream) noexcept {
     return apply_l2_access_window(stream, L2WindowSpec{});
 }
 
-class L2PersistPartition {
+class L2SuspendScope {
   public:
-    L2PersistPartition() noexcept = default;
-
-    explicit L2PersistPartition(std::size_t bytes, int device = -1) {
-        if (bytes == 0) return;
-        int target_dev = device;
-        if (target_dev < 0) {
-            CUDA_CHECK(cudaGetDevice(&target_dev));
-        }
-        SEPPIA_CHECK(target_dev >= 0 && target_dev < detail::L2PersistTable::k_max_devices,
-                     "cuda::L2PersistPartition: device index out of range");
-
-        auto& reg = detail::l2_persist_registry();
-        std::lock_guard<std::mutex> lock(reg.mu);
-        auto& st = reg.devs[static_cast<std::size_t>(target_dev)];
-        if (st.refcount == 0) {
-            DeviceGuard guard(target_dev);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes));
-            st.active_bytes = bytes;
-        }
-        ++st.refcount;
-        device_ = target_dev;
-        bytes_ = st.active_bytes;
-        active_ = true;
-    }
-
-    ~L2PersistPartition() noexcept { reset(); }
-
-    L2PersistPartition(const L2PersistPartition&) = delete;
-    L2PersistPartition& operator=(const L2PersistPartition&) = delete;
-
-    L2PersistPartition(L2PersistPartition&& other) noexcept
-        : device_(std::exchange(other.device_, -1)),
-          bytes_(std::exchange(other.bytes_, 0)),
-          active_(std::exchange(other.active_, false)) {}
-
-    L2PersistPartition& operator=(L2PersistPartition&& other) noexcept {
-        if (this != &other) {
-            reset();
-            device_ = std::exchange(other.device_, -1);
-            bytes_ = std::exchange(other.bytes_, 0);
-            active_ = std::exchange(other.active_, false);
-        }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (!active_) return;
-        const int target_dev = device_;
-        device_ = -1;
-        bytes_ = 0;
-        active_ = false;
-        if (target_dev < 0 || target_dev >= detail::L2PersistTable::k_max_devices) return;
-        auto& reg = detail::l2_persist_registry();
-        std::lock_guard<std::mutex> lock(reg.mu);
-        auto& st = reg.devs[static_cast<std::size_t>(target_dev)];
-        if (st.refcount <= 0) return;
-        --st.refcount;
-        if (st.refcount == 0) {
-            NothrowDeviceGuard guard(target_dev);
-            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) {
-                (void)cudaGetLastError();
-            }
-            st.active_bytes = 0;
-        }
-    }
-
-    [[nodiscard]] bool active() const noexcept { return active_; }
-    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
-    [[nodiscard]] int device() const noexcept { return device_; }
-
-    [[nodiscard]] static int refcount(int device) noexcept {
-        if (device < 0 || device >= detail::L2PersistTable::k_max_devices) return 0;
-        auto& reg = detail::l2_persist_registry();
-        std::lock_guard<std::mutex> lock(reg.mu);
-        return reg.devs[static_cast<std::size_t>(device)].refcount;
-    }
-
-  private:
-    int device_ = -1;
-    std::size_t bytes_ = 0;
-    bool active_ = false;
-};
-
-class L2PersistSuspendGuard {
-  public:
-    explicit L2PersistSuspendGuard(Stream primary, Stream aux = nullptr) noexcept {
+    explicit L2SuspendScope(Stream primary, Stream aux = nullptr) noexcept {
         suspend_stream(primary);
         if (aux != nullptr && aux != primary) {
             suspend_stream(aux);
         }
     }
 
-    ~L2PersistSuspendGuard() noexcept {
+    ~L2SuspendScope() noexcept {
         for (int i = count_ - 1; i >= 0; --i) {
             const Stream s = streams_[static_cast<std::size_t>(i)];
             if (s == nullptr || detail::is_stream_capturing(s)) continue;
@@ -188,10 +103,10 @@ class L2PersistSuspendGuard {
         }
     }
 
-    L2PersistSuspendGuard(const L2PersistSuspendGuard&) = delete;
-    L2PersistSuspendGuard& operator=(const L2PersistSuspendGuard&) = delete;
-    L2PersistSuspendGuard(L2PersistSuspendGuard&&) = delete;
-    L2PersistSuspendGuard& operator=(L2PersistSuspendGuard&&) = delete;
+    L2SuspendScope(const L2SuspendScope&) = delete;
+    L2SuspendScope& operator=(const L2SuspendScope&) = delete;
+    L2SuspendScope(L2SuspendScope&&) = delete;
+    L2SuspendScope& operator=(L2SuspendScope&&) = delete;
 
   private:
     void suspend_stream(Stream stream) noexcept {
@@ -222,28 +137,46 @@ class L2PersistSuspendGuard {
     int count_ = 0;
 };
 
-}  // namespace seppia::cuda
-
-namespace seppia::l2 {
-
-struct PersistBudget {
+struct L2PersistBudget {
     bool enabled = false;
     std::size_t l2_bytes = 0;
     std::size_t persisting_l2_max_bytes = 0;
     std::size_t access_policy_max_window_bytes = 0;
 };
 
-class Persist {
+class L2Persist {
   public:
-    Persist() noexcept = default;
-    ~Persist() noexcept { reset(); }
+    L2Persist() noexcept = default;
+    explicit L2Persist(std::size_t partition_bytes, int device = -1) {
+        acquire_partition(partition_bytes, device);
+    }
+    ~L2Persist() noexcept { reset(); }
 
-    Persist(const Persist&) = delete;
-    Persist& operator=(const Persist&) = delete;
-    Persist(Persist&&) noexcept = default;
-    Persist& operator=(Persist&&) noexcept = default;
+    L2Persist(const L2Persist&) = delete;
+    L2Persist& operator=(const L2Persist&) = delete;
 
-    void configure(const PersistBudget& budget, void* base_ptr, std::size_t rec_bytes,
+    L2Persist(L2Persist&& other) noexcept
+        : device_(std::exchange(other.device_, -1)),
+          partition_bytes_(std::exchange(other.partition_bytes_, 0)),
+          active_(std::exchange(other.active_, false)),
+          spec_(std::exchange(other.spec_, L2WindowSpec{})),
+          window_bytes_(std::exchange(other.window_bytes_, 0)),
+          suspended_(std::exchange(other.suspended_, false)) {}
+
+    L2Persist& operator=(L2Persist&& other) noexcept {
+        if (this != &other) {
+            reset();
+            device_ = std::exchange(other.device_, -1);
+            partition_bytes_ = std::exchange(other.partition_bytes_, 0);
+            active_ = std::exchange(other.active_, false);
+            spec_ = std::exchange(other.spec_, L2WindowSpec{});
+            window_bytes_ = std::exchange(other.window_bytes_, 0);
+            suspended_ = std::exchange(other.suspended_, false);
+        }
+        return *this;
+    }
+
+    void configure(const L2PersistBudget& budget, void* base_ptr, std::size_t rec_bytes,
                    std::size_t total_state_bytes, Stream primary, Stream aux = nullptr) {
         reset();
         if (budget.enabled && base_ptr != nullptr && rec_bytes > 0 &&
@@ -254,66 +187,112 @@ class Persist {
             const std::size_t win_bytes = std::min(rec_bytes, max_win);
             const std::size_t part_bytes = std::min(win_bytes, budget.persisting_l2_max_bytes);
             if (part_bytes > 0 && win_bytes > 0) {
-                partition_ = cuda::L2PersistPartition(part_bytes);
+                acquire_partition(part_bytes, -1);
                 const float hit_ratio =
                     std::min(1.0f, static_cast<float>(part_bytes) / static_cast<float>(win_bytes));
-                const cuda::L2WindowSpec spec{
+                const L2WindowSpec spec{
                     .base_ptr = base_ptr,
                     .num_bytes = win_bytes,
                     .hit_ratio = hit_ratio,
                     .hit_prop = cudaAccessPropertyPersisting,
                     .miss_prop = cudaAccessPropertyStreaming,
                 };
-                if (cuda::apply_l2_access_window(primary, spec)) {
-                    if (aux != nullptr) (void)cuda::apply_l2_access_window(aux, spec);
+                if (apply_l2_access_window(primary, spec)) {
+                    if (aux != nullptr) (void)apply_l2_access_window(aux, spec);
                     spec_ = spec;
                     window_bytes_ = win_bytes;
                     suspended_ = false;
-                    perf::state().l2_persist.hit(true);
+                    perf::state().l2_persist().hit(true);
                 } else {
-                    partition_.reset();
-                    perf::state().l2_persist.hit(false, "apply_failed", true);
+                    reset();
+                    perf::state().l2_persist().hit(false, "apply_failed", true);
                 }
             }
         } else if (!budget.enabled) {
-            perf::state().l2_persist.hit(false, "disabled by profile", false);
+            perf::state().l2_persist().hit(false, "disabled by profile", false);
         } else if (total_state_bytes * 10u > budget.l2_bytes * 9u) {
-            perf::state().l2_persist.hit(false, "state exceeds L2", false);
+            perf::state().l2_persist().hit(false, "state exceeds L2", false);
         } else {
-            perf::state().l2_persist.hit(false, "unavailable", false);
+            perf::state().l2_persist().hit(false, "unavailable", false);
         }
     }
 
     void set_suspended(bool suspend, Stream primary, Stream aux = nullptr) noexcept {
         if (window_bytes_ == 0 || suspended_ == suspend) return;
         if (suspend) {
-            cuda::clear_l2_access_window(primary);
-            if (aux != nullptr) cuda::clear_l2_access_window(aux);
+            clear_l2_access_window(primary);
+            if (aux != nullptr) clear_l2_access_window(aux);
         } else {
-            (void)cuda::apply_l2_access_window(primary, spec_);
-            if (aux != nullptr) (void)cuda::apply_l2_access_window(aux, spec_);
+            (void)apply_l2_access_window(primary, spec_);
+            if (aux != nullptr) (void)apply_l2_access_window(aux, spec_);
         }
         suspended_ = suspend;
     }
 
     void reset() noexcept {
-        partition_.reset();
+        if (active_) {
+            const int target_dev = device_;
+            device_ = -1;
+            partition_bytes_ = 0;
+            active_ = false;
+            if (target_dev >= 0 && target_dev < detail::L2PersistTable::k_max_devices) {
+                auto& tbl = detail::l2_persist_table();
+                std::lock_guard<std::mutex> lock(tbl.mu);
+                auto& st = tbl.devs[static_cast<std::size_t>(target_dev)];
+                if (st.refcount > 0 && --st.refcount == 0) {
+                    NothrowDeviceScope scope(target_dev);
+                    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    st.active_bytes = 0;
+                }
+            }
+        }
         spec_ = {};
         window_bytes_ = 0;
         suspended_ = false;
     }
 
-    [[nodiscard]] bool active() const noexcept { return partition_.active(); }
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return partition_bytes_; }
     [[nodiscard]] std::size_t window_bytes() const noexcept { return window_bytes_; }
+    [[nodiscard]] int device() const noexcept { return device_; }
+
     [[nodiscard]] static int refcount(int device) noexcept {
-        return cuda::L2PersistPartition::refcount(device);
+        if (device < 0 || device >= detail::L2PersistTable::k_max_devices) return 0;
+        auto& tbl = detail::l2_persist_table();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        return tbl.devs[static_cast<std::size_t>(device)].refcount;
     }
 
   private:
-    cuda::L2PersistPartition partition_;
-    cuda::L2WindowSpec spec_{};
+    void acquire_partition(std::size_t bytes, int device) {
+        if (bytes == 0) return;
+        int target_dev = device;
+        if (target_dev < 0) CUDA_CHECK(cudaGetDevice(&target_dev));
+        SEPPIA_CHECK(target_dev >= 0 && target_dev < detail::L2PersistTable::k_max_devices,
+                     "cuda::L2Persist: device index out of range");
+
+        auto& tbl = detail::l2_persist_table();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        auto& st = tbl.devs[static_cast<std::size_t>(target_dev)];
+        if (st.refcount == 0) {
+            DeviceScope scope(target_dev);
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes));
+            st.active_bytes = bytes;
+        }
+        ++st.refcount;
+        device_ = target_dev;
+        partition_bytes_ = st.active_bytes;
+        active_ = true;
+    }
+
+    int device_ = -1;
+    std::size_t partition_bytes_ = 0;
+    bool active_ = false;
+    L2WindowSpec spec_{};
     std::size_t window_bytes_ = 0;
     bool suspended_ = false;
 };
 
-}  // namespace seppia::l2
+}  // namespace seppia::cuda

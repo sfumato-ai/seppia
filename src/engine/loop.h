@@ -2,12 +2,12 @@
 
 #include "engine/grammar_async.h"
 #include "engine/kv_pool.h"
-#include "engine/plan.h"
+#include "engine/schedule.h"
 #include "models/common/model.h"
-#include "spec/gate.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"
+#include "spec/gate.h"
 
 #include <atomic>
 #include <chrono>
@@ -29,28 +29,44 @@ namespace seppia::engine {
 
 using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
-enum class WorkerRole { parking, serving };
+enum class WorkerRole : uint8_t { parking, serving };
+enum class WorkerEvent : uint8_t { start, stop, tick_end };
 
-struct LoopHostOps {
-    std::function<void(WorkerRole)> on_worker_start;
-    std::function<void()> on_worker_stop;
-    std::function<void()> drain_stream;
-    std::function<void()> fence_park_reads;
-    std::function<bool()> is_device_fatal;
-    std::function<std::pair<std::size_t, std::size_t>()> query_vram_bytes;
-    std::function<std::optional<std::size_t>()> query_vram_headroom_bytes;
-    std::function<bool(const tier::Entry& entry, std::span<const int32_t> page_ids,
-                       std::optional<models::SlotRef> state_slot, uint64_t protected_id,
-                       uint64_t& out_store_id)>
-        park_pages;
-    std::function<bool(std::span<const int32_t> page_ids,
-                       std::optional<models::SlotRef> state_slot,
-                       std::vector<std::byte>& out_blob)>
-        snapshot_pages_to_bytes;
-    std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
-                       std::optional<models::SlotRef> state_slot, CancelToken cancel)>
-        restore_pages;
-    std::function<void(uint64_t tick_id)> on_tick_end;
+struct PageTransfer {
+    enum class Kind : uint8_t { park, snapshot, restore };
+
+    Kind kind = Kind::park;
+    bool probe_only = false;
+    const tier::Entry* entry = nullptr;
+    std::span<const int32_t> page_ids{};
+    std::optional<models::SlotRef> state_slot{};
+    uint64_t id = 0;
+    std::vector<std::byte>* out_blob = nullptr;
+    CancelToken cancel{};
+};
+
+class LoopDevice {
+  public:
+    virtual ~LoopDevice() = default;
+    virtual void on_worker(WorkerRole /*role*/, WorkerEvent /*event*/, uint64_t /*tick_id*/ = 0) {}
+    virtual void sync(bool /*park_reads_only*/) {}
+    virtual bool is_device_fatal() const noexcept { return false; }
+    virtual std::optional<std::size_t> vram_headroom_bytes() const { return std::nullopt; }
+    virtual bool transfer_pages(PageTransfer& /*req*/) { return false; }
+
+    bool supports_transfer(PageTransfer::Kind kind) {
+        PageTransfer req{.kind = kind, .probe_only = true};
+        return transfer_pages(req);
+    }
+};
+
+class TokenStream {
+  public:
+    virtual ~TokenStream() = default;
+    virtual bool on_tokens(std::span<const int32_t> tokens) = 0;
+    virtual void on_prefill(int /*reused_tokens*/, int /*cache_created_tokens*/) {}
+    virtual void on_token_logprobs(std::span<const TokenLogprob> /*logprobs*/) {}
+    virtual void on_prefill_progress(int /*done*/, int /*total*/) {}
 };
 
 inline constexpr int k_idle_vmm_reclaim_disabled = -1;
@@ -67,9 +83,10 @@ struct LoopConfig {
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     bool sync_bg_park = false;
+    bool is_wddm = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     spec::SpecGateConfig spec_policy{};
-    gpu::KvFormatFootprint kv_layout{};
+    mem::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;
 };
 
@@ -83,6 +100,7 @@ struct LoopStats {
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
     int moe_cache_direct_experts = 0;
+    std::size_t moe_vram_used_bytes = 0;
     double live_prefill_tok_s = 0.0;
     double live_decode_tok_s = 0.0;
     std::size_t kv_vmm_committed_bytes = 0;
@@ -92,7 +110,7 @@ struct LoopStats {
 class Loop {
   public:
     Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
-         const LoopConfig& config, LoopHostOps ops = {}, ClockFn clock = {});
+         const LoopConfig& config, std::unique_ptr<LoopDevice> device = {}, ClockFn clock = {});
     ~Loop() noexcept;
 
     Loop(const Loop&) = delete;
@@ -100,13 +118,9 @@ class Loop {
 
     void stop() noexcept;
 
-    GenerateStats generate(
-        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
-        const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
-        const std::function<void(int done, int total)>& on_prefill_progress = {});
+    GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                           std::span<const int32_t> stop_ids, TokenStream& stream,
+                           CancelToken cancel = {});
 
     WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0,
                           CancelToken cancel = {});
@@ -145,11 +159,8 @@ class Loop {
         Sampling sampling{};
         std::vector<int32_t> forced_owned;
         std::vector<int32_t> stop_ids;
-        std::function<bool(std::span<const int32_t>)> on_tokens;
+        TokenStream* stream = nullptr;
         CancelToken cancel{};
-        std::function<void(int, int)> on_prefill;
-        std::function<void(std::span<const TokenLogprob>)> on_token_logprobs;
-        std::function<void(int, int)> on_prefill_progress;
 
         uint64_t resolved_seed = 0;
         uint64_t rng_counter = 0;
@@ -228,7 +239,42 @@ class Loop {
         uint64_t submit_generation = 0;
     };
 
-    KvState::AdmitScope make_admit_scope(int32_t slot_id);
+    struct SlotScope {
+        Loop* loop = nullptr;
+        KvState::AdmitScope admit;
+        bool spec_bound = false;
+
+        SlotScope(Loop& owner, int32_t slot_id)
+            : loop(&owner), admit(owner.kv_state_.kv_admit(slot_id)) {}
+        ~SlotScope() noexcept { discard(); }
+
+        SlotScope(const SlotScope&) = delete;
+        SlotScope& operator=(const SlotScope&) = delete;
+        SlotScope(SlotScope&& other) noexcept
+            : loop(std::exchange(other.loop, nullptr)),
+              admit(std::move(other.admit)),
+              spec_bound(std::exchange(other.spec_bound, false)) {}
+        SlotScope& operator=(SlotScope&&) = delete;
+
+        void commit() noexcept { admit.commit(); }
+        void discard() noexcept {
+            const int32_t sid = admit.slot_id();
+            if (sid < 0 || loop == nullptr) return;
+            if (admit.restore_order == 0) {
+                loop->invalidate_pending_batch_draft_slot(sid);
+                if (spec_bound) loop->spec_gate_.release_slot(sid);
+                loop->reset_slot_and_drafter(sid);
+                (void)admit.discard();
+            } else if (admit.discard()) {
+                loop->invalidate_pending_batch_draft_slot(sid);
+                if (spec_bound) loop->spec_gate_.release_slot(sid);
+                loop->reset_slot_and_drafter(sid);
+            }
+        }
+        int32_t slot_id() const noexcept { return admit.slot_id(); }
+    };
+
+    SlotScope make_admit_scope(int32_t slot_id);
 
     struct PendingBatchDraft {
         draft::BatchProposeHandle handle{};
@@ -261,7 +307,7 @@ class Loop {
 
     void discard_pending_batch_draft() noexcept;
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
-    GrammarAsyncWorker& ensure_grammar_worker();
+    AsyncGrammar& ensure_grammar_worker();
     void release_idle_warm() noexcept;
     int park_idle_warm_to_tier(uint64_t protected_id = 0, bool skip_live_checkpoint = false,
                                uint64_t* out_store_id = nullptr, bool force_sync = false);
@@ -435,7 +481,7 @@ class Loop {
     draft::Drafter* drafter_ = nullptr;
     tier::Store* store_ = nullptr;
     LoopConfig cfg_{};
-    LoopHostOps ops_{};
+    std::unique_ptr<LoopDevice> device_;
     ClockFn clock_{};
 
     models::BatchSpec batch_spec_{};
@@ -447,7 +493,7 @@ class Loop {
     KvState kv_state_;
     int init_mapped_pages_ = 0;
     PendingBatchDraft pending_batch_draft_{};
-    std::unique_ptr<GrammarAsyncWorker> grammar_worker_;
+    std::unique_ptr<AsyncGrammar> grammar_worker_;
     std::vector<uint32_t> packed_grammar_bitmasks_;
 
     std::mutex stop_mu_;

@@ -393,7 +393,7 @@ inline bool has_merger(const weights::checkpoint::Bundle& bundle, int hidden,
 }
 
 inline std::vector<PromptImage> filter_active_prompt_images(std::span<const PromptImage> images,
-                                                            const image::GridSpec& grid,
+                                                            const GridSpec& grid,
                                                             int start_pos, int end_pos) {
     std::vector<PromptImage> out;
     for (const PromptImage& img : images) {

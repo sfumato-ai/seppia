@@ -629,7 +629,7 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
                                   batch.has_stochastic,
                                   static_cast<uint16_t>(gp.flags & 0xFFFFu),
                                   gp.extra_bucket};
-            models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph,
+            models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
                                    "mtp_batch_graph_fallback",
                                    "spec::MtpDrafter: batch graph capture failed", run_pass);
         } else {
@@ -843,7 +843,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         models::SpillMoe* const spill = buf().spill_moe;
         SpillSettleScope spill_settle{spill};
         spill::Window spill_win(spill, stream);
-        models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph,
+        models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
                                "mtp_graph_fallback", "spec::MtpDrafter: solo propose graph failed",
                                [&] {
                                    nn::Ctx ctx = scratch_ctx(stream);
@@ -913,7 +913,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         SpillSettleScope spill_settle{spill};
         spill::Window spill_win(spill, stream);
         models::replay_or_emit(
-            draft_graphs_, key, stream, perf::state().spec_graph, "mtp_graph_fallback",
+            draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
             "spec::MtpDrafter: solo advance graph failed", [&] {
                 nn::Ctx ctx = scratch_ctx(stream);
                 if (commit_acc > 0) {

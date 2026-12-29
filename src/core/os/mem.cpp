@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "core/parse.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <algorithm>
 #include <array>
@@ -294,40 +294,13 @@ detail::ProcMemInfo read_proc_meminfo() noexcept {
 std::size_t free_huge_buddy_bytes() noexcept {
     const std::size_t pg = page_size_bytes();
     if (pg == 0 || pg > k_huge_page_bytes) return 0;
-    std::size_t huge_order = 0;
-    while ((pg << huge_order) < k_huge_page_bytes) ++huge_order;
-    std::size_t total = 0;
     try {
         std::ifstream in("/proc/buddyinfo");
-        for (std::string line; std::getline(in, line);) {
-            const std::size_t z = line.find("zone");
-            if (z == std::string::npos) continue;
-            const char* p = line.c_str() + z + 4;
-            while (*p == ' ' || *p == '\t') ++p;
-            if (std::strncmp(p, "DMA", 3) == 0 && (p[3] == ' ' || p[3] == '\t')) continue;
-            while (*p && *p != ' ' && *p != '\t') ++p;
-            for (std::size_t order = 0; *p; ++order) {
-                char* end = nullptr;
-                const unsigned long long cnt = std::strtoull(p, &end, 10);
-                if (end == p) break;
-                if (order >= huge_order && cnt > 0) {
-                    if (order >= sizeof(std::size_t) * 8 ||
-                        pg > (std::numeric_limits<std::size_t>::max() >> order)) {
-                        return std::numeric_limits<std::size_t>::max();
-                    }
-                    const std::size_t blk = pg << order;
-                    if (static_cast<std::size_t>(cnt) >
-                        (std::numeric_limits<std::size_t>::max() - total) / blk) {
-                        return std::numeric_limits<std::size_t>::max();
-                    }
-                    total += static_cast<std::size_t>(cnt) * blk;
-                }
-                p = end;
-            }
-        }
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return detail::parse_proc_buddyinfo_huge_bytes(content, pg, k_huge_page_bytes);
     } catch (...) {
+        return 0;
     }
-    return total;
 }
 #endif
 #endif
@@ -734,7 +707,7 @@ std::size_t pin_limit_bytes(std::size_t pin_base, bool host_total_known,
 std::size_t pin_headroom_bytes(std::size_t total, std::optional<std::size_t> override_bytes,
                                bool wddm_host) noexcept {
     if (override_bytes) return *override_bytes;
-    return vram::host_pin_headroom_bytes(total, 0, wddm_host);
+    return mem::pin_headroom_bytes(total, 0, wddm_host);
 }
 
 HostCapacity read_host_capacity(bool live) noexcept {
@@ -904,6 +877,61 @@ ProcMemInfo parse_proc_meminfo(std::string_view text) noexcept {
 CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
     const ProcMemInfo info = parse_proc_meminfo(meminfo);
     return CmaMemInfo{info.cma_total_bytes, info.cma_free_bytes, info.has_cma_total};
+}
+
+std::size_t parse_proc_buddyinfo_huge_bytes(std::string_view text, std::size_t page_bytes,
+                                            std::size_t huge_page_bytes) noexcept {
+    if (page_bytes == 0 || page_bytes > huge_page_bytes) return 0;
+    std::size_t huge_order = 0;
+    while ((page_bytes << huge_order) < huge_page_bytes) ++huge_order;
+    std::size_t total = 0;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        const std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+
+        const std::size_t z = line.find("zone");
+        if (z == std::string_view::npos) continue;
+        std::size_t cur = z + 4;
+        while (cur < line.size() && (line[cur] == ' ' || line[cur] == '\t')) ++cur;
+        const std::size_t zone_start = cur;
+        while (cur < line.size() && line[cur] != ' ' && line[cur] != '\t' && line[cur] != '\r') {
+            ++cur;
+        }
+        const std::string_view zone_name = line.substr(zone_start, cur - zone_start);
+        if (zone_name == "DMA" || zone_name == "DMA32") continue;
+
+        for (std::size_t order = 0; cur < line.size(); ++order) {
+            while (cur < line.size() && (line[cur] == ' ' || line[cur] == '\t')) ++cur;
+            if (cur >= line.size() || line[cur] < '0' || line[cur] > '9') break;
+            unsigned long long cnt = 0;
+            bool overflow = false;
+            while (cur < line.size() && line[cur] >= '0' && line[cur] <= '9') {
+                const unsigned digit = static_cast<unsigned>(line[cur] - '0');
+                if (cnt > (std::numeric_limits<unsigned long long>::max() - digit) / 10u) {
+                    overflow = true;
+                } else {
+                    cnt = cnt * 10u + digit;
+                }
+                ++cur;
+            }
+            if (order >= huge_order && (overflow || cnt > 0)) {
+                if (overflow || order >= sizeof(std::size_t) * 8 ||
+                    page_bytes > (std::numeric_limits<std::size_t>::max() >> order)) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                const std::size_t blk = page_bytes << order;
+                if (static_cast<std::size_t>(cnt) >
+                    (std::numeric_limits<std::size_t>::max() - total) / blk) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                total += static_cast<std::size_t>(cnt) * blk;
+            }
+        }
+    }
+    return total;
 }
 
 CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
@@ -1181,7 +1209,7 @@ bool within_pin_limit(std::size_t bytes) noexcept { return bytes <= host_pin_lim
 
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
     const HostMemInfo mem = host_mem_info();
-    return vram::has_ram_headroom_bytes(mem.total_bytes, mem.effective_available_bytes(), bytes,
+    return mem::has_ram_headroom_bytes(mem.total_bytes, mem.effective_available_bytes(), bytes,
                                         headroom_bytes);
 }
 

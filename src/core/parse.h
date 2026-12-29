@@ -287,6 +287,19 @@ inline std::size_t bytes(std::string_view key, std::string_view value) {
 
 inline std::size_t bytes(std::string_view value) { return bytes("bytes", value); }
 
+struct ByteLimits {
+    std::size_t min_bytes = 0;
+    std::size_t max_bytes = (std::numeric_limits<std::size_t>::max)();
+};
+
+inline std::size_t bytes(std::string_view key, std::string_view value, ByteLimits limits) {
+    const std::size_t parsed = bytes(key, value);
+    if (parsed < limits.min_bytes || parsed > limits.max_bytes) {
+        fail(key, value, "byte size out of allowed range");
+    }
+    return parsed;
+}
+
 inline std::string format_mib(std::size_t bytes_value) {
     char buf[32]{};
     const double mib = static_cast<double>(bytes_value) / static_cast<double>(std::size_t{1} << 20);

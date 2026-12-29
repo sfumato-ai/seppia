@@ -263,7 +263,7 @@ int run_concurrent_bench(Engine& engine, const text::ChatFormat& fmt, const Benc
 
 }
 
-int bench(int argc, char** argv) {
+int cmd_bench(int argc, char** argv) {
     BenchFlags f;
     ArgParser ap("seppia bench", "End-to-end llm-serving-bench v3.3 and throughput benchmark.");
     add_flags(ap, f);
@@ -292,10 +292,10 @@ int bench(int argc, char** argv) {
 
         const bool run_conc = !f.concurrency.empty() || f.par_test;
         std::filesystem::path resolved_dir;
-        bench::SuiteData suite_data;
+        bench::SuiteCorpus suite_corpus;
         if (!mask.smoke && !run_conc) {
             resolved_dir = bench::ensure_suite(f.bench_dir, mask);
-            suite_data = bench::load_suite(resolved_dir, mask);
+            suite_corpus = bench::load_suite(resolved_dir, mask);
         }
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -317,7 +317,7 @@ int bench(int argc, char** argv) {
                                                 : os::path_from_utf8(f.json_out));
         }
 
-        const bench::LongItem* warmup_long = suite_data.long_items.empty() ? nullptr : &suite_data.long_items[0];
+        const bench::LongItem* warmup_long = suite_corpus.long_items.empty() ? nullptr : &suite_corpus.long_items[0];
         warmup_engine(*engine, fmt, f.effort, mask.run_long ? warmup_long : nullptr);
 
         bench::RunConfig cfg;
@@ -337,16 +337,16 @@ int bench(int argc, char** argv) {
 
         if (mask.run_short || mask.run_code) {
             std::vector<bench::ShortPrompt> combined;
-            combined.reserve(suite_data.short_prompts.size() + suite_data.code_prompts.size());
-            combined.insert(combined.end(), suite_data.short_prompts.begin(), suite_data.short_prompts.end());
-            combined.insert(combined.end(), suite_data.code_prompts.begin(), suite_data.code_prompts.end());
-            report.short_result = bench::run_short(*engine, fmt, combined, cfg);
+            combined.reserve(suite_corpus.short_prompts.size() + suite_corpus.code_prompts.size());
+            combined.insert(combined.end(), suite_corpus.short_prompts.begin(), suite_corpus.short_prompts.end());
+            combined.insert(combined.end(), suite_corpus.code_prompts.begin(), suite_corpus.code_prompts.end());
+            report.short_stats = bench::run_short(*engine, fmt, combined, cfg);
         }
         if (mask.run_agent) {
-            report.agent_result = bench::run_agent(*engine, fmt, suite_data.agent_sessions, cfg);
+            report.agent_stats = bench::run_agent(*engine, fmt, suite_corpus.agent_sessions, cfg);
         }
-        if (mask.run_long && !suite_data.long_items.empty()) {
-            report.long_result = bench::run_long(*engine, fmt, suite_data.long_items[0], cfg);
+        if (mask.run_long && !suite_corpus.long_items.empty()) {
+            report.long_stats = bench::run_long(*engine, fmt, suite_corpus.long_items[0], cfg);
         }
 
         bench::print_report(report);

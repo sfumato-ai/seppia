@@ -314,18 +314,18 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
     return {};
 }
 
-gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
     FootprintProbeInput effective = in;
     if (effective.config.hidden == 0) effective.config = detected.config;
     return probe_footprint(detected, effective, resolve_vision(detected.family, effective));
 }
 
-gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
                                     const VisionSource& vision) {
     const Family* fam = find_family(detected.family);
     SEPPIA_CHECK(fam != nullptr && fam->probe_footprint != nullptr,
                  "no memory layout provider registered for model family");
-    gpu::ModelFootprint fp = fam->probe_footprint(in);
+    mem::ModelFootprint fp = fam->probe_footprint(in);
     fp.supports_tier_parking = fam->caps.supports_tier_parking;
     fp.vision_bytes = vision.layout.resident_bytes;
     fp.vision_dynamic_peak_bytes = vision.layout.stage_bytes;
@@ -351,11 +351,11 @@ void register_factory(ArchFamily family, MakeRuntimeFn factory) {
     st.factories[idx] = factory;
 }
 
-void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
+void validate_family_plan(ArchFamily family, const mem::MemoryPlan& plan) {
     const Family* fam = find_family(family);
     if (fam == nullptr) return;
     if (!fam->caps.supports_peer_vram_experts) {
-        for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
             if (lp.peer_vram_slots > 0) {
                 throw std::invalid_argument(
                     "models::validate_family_plan: family '" + std::string(fam->name) +
@@ -386,7 +386,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
     }
 }
 
-void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+void validate_family_plan(ArchFamily family, const mem::MemoryPlan& plan,
                           const weights::Policy& policy, weights::QuantFormat base_dense) {
     validate_family_plan(family, plan);
     const Family* fam = find_family(family);

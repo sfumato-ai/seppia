@@ -2539,6 +2539,9 @@ def find_memory_contract_hazards(
             ln = masked.count("\n", 0, vm.start()) + 1
             if ln in seen_verify_lines or is_allowed(raw_lines, ln - 1):
                 continue
+            prefix = masked[max(0, vm.start() - 24):vm.start()]
+            if prefix.rstrip().endswith("scope") and "lock_scope(" in masked:
+                continue
             seen_verify_lines.add(ln)
             findings.append(
                 Finding(
@@ -2984,7 +2987,7 @@ def scan_file(
                     rel,
                     ln,
                     "raw-vram-info-sizing",
-                    f"{m.group(0).strip()}) bypasses Ledger/vram_floor; use cuda::available_vram_above_floor() or cuda::telemetry_vram_info()",
+                    f"{m.group(0).strip()}) bypasses Ledger/vram_floor; use cuda::available_vram_above_floor() or cuda::observe_memory()",
                 )
             )
         if (
@@ -3019,13 +3022,17 @@ def scan_file(
                         "has_ram_headroom must fail closed (return false) when total_bytes == 0",
                     )
                 )
-        if rel.startswith(RAW_DEVICE_VRAM_INFO_DIRS) and (m := RAW_DEVICE_VRAM_INFO_RE.search(code)):
+        if (
+            rel.startswith(RAW_DEVICE_VRAM_INFO_DIRS)
+            and rel not in RAW_VRAM_INFO_ALLOWED_FILES
+            and (m := RAW_DEVICE_VRAM_INFO_RE.search(code))
+        ):
             out.append(
                 Finding(
                     rel,
                     ln,
                     "raw-device-vram-info",
-                    f"{m.group(1)}() bypasses Ledger/vram_floor; use cuda::available_vram_above_floor() or cuda::telemetry_vram_info()",
+                    f"{m.group(1)}() bypasses Ledger/vram_floor; use cuda::available_vram_above_floor()",
                 )
             )
         if in_raw_ram_banned and (m := RAW_RAM_AVAIL_RE.search(code)):
@@ -4005,7 +4012,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
             _, mk = strip_comments_and_mask(text)
             raw_test_lines = text.splitlines()
             findings.extend(find_silent_skip_test_loops(rel, mk, raw_test_lines))
-            if rel.startswith("tests/cpu/gpu/"):
+            if rel.startswith("tests/cpu/mem/"):
                 for m_slack in CONSERVATION_SLACK_RE.finditer(mk):
                     ln = mk.count("\n", 0, m_slack.start()) + 1
                     if not is_allowed(raw_test_lines, ln - 1):

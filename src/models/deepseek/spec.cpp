@@ -209,6 +209,9 @@ SpecStats Model::run_spec_decode(
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
         .taps_dev = state_ ? reinterpret_cast<const uint16_t*>(state_->taps_dev.data()) : nullptr,
+        .slot0_pages =
+            (state_ && !state_->slots.host_slot_pages.empty()) ? &state_->slots.host_slot_pages[0]
+                                                               : nullptr,
         .stream = stream_.get(),
         .vocab_size = weights_->cfg.vocab_size,
         .max_ctx_tokens = max_ctx_,

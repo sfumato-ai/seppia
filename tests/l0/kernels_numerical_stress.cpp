@@ -838,11 +838,11 @@ void test_c4a_sync_hash_l2_and_quant_table(const GpuContext& ctx) {
     {
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
-        SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+        SEPPIA_TEST_EQ(cuda::L2Persist::refcount(dev), 0);
         DeviceArray<uint8_t> d_state(4096);
         {
-            l2::Persist persist;
-            l2::PersistBudget budget{};
+            cuda::L2Persist persist;
+            cuda::L2PersistBudget budget{};
             budget.enabled = true;
             budget.l2_bytes = ctx.facts.l2_bytes;
             budget.persisting_l2_max_bytes = ctx.facts.persisting_l2_max_bytes;
@@ -851,15 +851,15 @@ void test_c4a_sync_hash_l2_and_quant_table(const GpuContext& ctx) {
                               ctx.stream.get());
             if (ctx.facts.persisting_l2_max_bytes > 0) {
                 SEPPIA_TEST_CHECK(persist.active());
-                SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 1);
+                SEPPIA_TEST_EQ(cuda::L2Persist::refcount(dev), 1);
                 persist.set_suspended(true, ctx.stream.get());
                 persist.set_suspended(false, ctx.stream.get());
             }
             persist.reset();
             SEPPIA_TEST_CHECK(!persist.active());
-            SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+            SEPPIA_TEST_EQ(cuda::L2Persist::refcount(dev), 0);
         }
-        SEPPIA_TEST_EQ(l2::Persist::refcount(dev), 0);
+        SEPPIA_TEST_EQ(cuda::L2Persist::refcount(dev), 0);
     }
 
     {

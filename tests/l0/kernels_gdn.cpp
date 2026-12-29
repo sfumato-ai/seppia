@@ -1746,22 +1746,22 @@ bool test_l2_persist_raii(const GpuContext& ctx) {
     CUDA_CHECK(cudaGetDevice(&dev));
     const std::size_t req_bytes = std::min<std::size_t>(4u << 20, ctx.facts.persisting_l2_max_bytes);
     {
-        cuda::L2PersistPartition p1(req_bytes, dev);
+        cuda::L2Persist p1(req_bytes, dev);
         if (req_bytes > 0) {
             ok &= p1.active();
-            ok &= (cuda::L2PersistPartition::refcount(dev) == 1);
+            ok &= (cuda::L2Persist::refcount(dev) == 1);
             std::size_t lim = 0;
             CUDA_CHECK(cudaDeviceGetLimit(&lim, cudaLimitPersistingL2CacheSize));
             ok &= (lim >= p1.bytes() && lim <= ctx.facts.persisting_l2_max_bytes);
             {
-                cuda::L2PersistPartition p2(req_bytes, dev);
+                cuda::L2Persist p2(req_bytes, dev);
                 ok &= p2.active();
-                ok &= (cuda::L2PersistPartition::refcount(dev) == 2);
-                cuda::L2PersistPartition p3 = std::move(p2);
+                ok &= (cuda::L2Persist::refcount(dev) == 2);
+                cuda::L2Persist p3 = std::move(p2);
                 ok &= (!p2.active() && p3.active());
-                ok &= (cuda::L2PersistPartition::refcount(dev) == 2);
+                ok &= (cuda::L2Persist::refcount(dev) == 2);
             }
-            ok &= (cuda::L2PersistPartition::refcount(dev) == 1);
+            ok &= (cuda::L2Persist::refcount(dev) == 1);
 
             DeviceArray<uint8_t> d_buf(1u << 20);
             cuda::L2WindowSpec spec{};
@@ -1781,7 +1781,7 @@ bool test_l2_persist_raii(const GpuContext& ctx) {
                 }
                 ok &= applied && (applied_bytes > 0);
                 {
-                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    cuda::L2SuspendScope guard(ctx.stream.get());
                     cudaStreamAttrValue susp{};
                     CUDA_CHECK(cudaStreamGetAttribute(
                         ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &susp));
@@ -1793,7 +1793,7 @@ bool test_l2_persist_raii(const GpuContext& ctx) {
                 ok &= (rest.accessPolicyWindow.num_bytes == applied_bytes);
 
                 try {
-                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    cuda::L2SuspendScope guard(ctx.stream.get());
                     throw 1;
                 } catch (int) {
                 }
@@ -1805,7 +1805,7 @@ bool test_l2_persist_raii(const GpuContext& ctx) {
                 CUDA_CHECK(
                     cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
                 {
-                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    cuda::L2SuspendScope guard(ctx.stream.get());
                 }
                 CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &g));
                 CUDA_CHECK(cudaGraphDestroy(g));
@@ -1818,7 +1818,7 @@ bool test_l2_persist_raii(const GpuContext& ctx) {
             ok &= !p1.active();
         }
     }
-    ok &= (cuda::L2PersistPartition::refcount(dev) == 0);
+    ok &= (cuda::L2Persist::refcount(dev) == 0);
     if (req_bytes > 0) {
         std::size_t lim_after = 1;
         CUDA_CHECK(cudaDeviceGetLimit(&lim_after, cudaLimitPersistingL2CacheSize));

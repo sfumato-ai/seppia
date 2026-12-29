@@ -7,7 +7,7 @@
 #include "models/qwen4/names.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/prompt.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "spec/dflash2/config.h"
 #include "spec/window.h"
 #include "vision/probe.h"
@@ -166,7 +166,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
-void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::ModelFootprint& fp) {
+void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, mem::ModelFootprint& fp) {
     if (cfg.ple_layer_idx < 0) return;
     const auto source = PleTableSource::find(bundle, cfg.ple_layer_idx);
     if (source.shards.empty()) return;
@@ -188,7 +188,7 @@ bool is_qwen4_excluded_fp8_repack(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
-gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
+mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
@@ -250,7 +250,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         .extra_bf16_projection = is_qwen4_bf16_projection,
         .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack,
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(
+    mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
         {.reload_tied_head = true,
          .native_host_only = true,
@@ -275,10 +275,10 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                   static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t)
             : std::size_t{0};
     const std::size_t full_prefill_bytes =
-        vram::sat_add(estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden),
+        mem::sat_add(estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden),
                       full_prefill_taps);
     const std::size_t minimum =
-        vram::sat_add(estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden),
+        mem::sat_add(estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden),
                       min_prefill_taps);
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
     fp.supports_nvme_experts = false;
@@ -287,7 +287,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         const int ratio =
             cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
         const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_budget;
-        fp.kv_resident = gpu::KvResidentCapability{
+        fp.kv_resident = mem::KvResidentCapability{
             .supported = true,
             .sparse_block_tokens = ratio,
             .max_selected_blocks_per_row = std::max(1, budget / std::max(1, ratio)),
@@ -368,7 +368,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         const std::size_t ram_headroom_bytes =
             in.host ? in.host->pin_headroom_bytes : std::size_t{0};
         const std::size_t pin_rem_bytes =
-            in.host ? vram::sat_sub(in.host->pin_limit_bytes, in.host->pinned_bytes)
+            in.host ? mem::sat_sub(in.host->pin_limit_bytes, in.host->pinned_bytes)
                     : std::size_t{0};
         const std::size_t slot_bytes = choose_ple_ring_bytes(PleRingBudget{
             .chunk_tokens = eff_prefill_chunk,
@@ -384,7 +384,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     }
     fp.aux_pinned_ram_bytes = std::max(
         fp.aux_pinned_ram_bytes,
-        vram::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
+        mem::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
     const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
     const std::size_t vocab_f32_bytes =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
@@ -392,9 +392,9 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         vocab_f32_bytes +
         (in.has_drafter ? static_cast<std::size_t>(k_max_decode_m + 1) * vocab_f32_bytes
                         : std::size_t{0});
-    const std::size_t non_prefill_extra = vram::sat_add(
-        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
-        vram::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
+    const std::size_t non_prefill_extra = mem::sat_add(
+        mem::sat_add(mem::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
+        mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     fp.expected_warm_graph_count = in.has_drafter ? 114 : 0;
     return fp;

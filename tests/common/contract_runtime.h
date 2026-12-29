@@ -25,7 +25,7 @@ struct ContractConfig {
     int max_batch_slots = 1;
     int device_index = 0;
     bool has_vision = true;
-    image::GridSpec vision_grid{};
+    vision::GridSpec vision_grid{};
     bool supports_sliced_vision = false;
     bool supports_prompt_logprobs = false;
     bool supports_ram_park = false;
@@ -43,7 +43,7 @@ struct ContractConfig {
     LiveStats initial_stats{};
 };
 
-class ContractRuntime final : public models::Model {
+class ContractRuntime : public models::Model {
   public:
     explicit ContractRuntime(const ContractConfig& cfg);
     ~ContractRuntime() override { stop_waits(); }
@@ -82,7 +82,7 @@ class ContractRuntime final : public models::Model {
     }
     kv::Format kv_format() const noexcept override { return kv::Format::k8v4; }
     bool has_vision() const noexcept override { return opt_.has_vision; }
-    image::GridSpec vision_grid() const noexcept override { return opt_.vision_grid; }
+    vision::GridSpec vision_grid() const noexcept override { return opt_.vision_grid; }
     bool supports_sliced_vision() const noexcept override { return opt_.supports_sliced_vision; }
     std::size_t vision_encode_scratch_bytes(std::span<const PromptImage>) const noexcept override { return 0; }
     bool has_drafter() const noexcept override { return false; }
@@ -151,14 +151,15 @@ class ContractEngine final : public Engine {
     };
 
     explicit ContractEngine(ContractConfig config = {}, tier::Store* store = nullptr,
-                            engine::LoopHostOps ops = {}, engine::ClockFn clock = {});
+                            std::unique_ptr<engine::LoopDevice> device = {},
+                            engine::ClockFn clock = {});
     ~ContractEngine() override;
 
     std::string_view model_id() const noexcept override { return config_.model_id; }
     int max_ctx_tokens() const noexcept override { return config_.max_ctx_tokens; }
     int max_batch_slots() const noexcept override { return std::max(1, config_.max_batch_slots); }
     bool has_vision() const noexcept override { return config_.has_vision; }
-    image::GridSpec vision_grid() const noexcept override { return config_.vision_grid; }
+    vision::GridSpec vision_grid() const noexcept override { return config_.vision_grid; }
     bool supports_sliced_vision() const noexcept override { return config_.supports_sliced_vision; }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     bool supports_prompt_logprobs() const noexcept override { return config_.supports_prompt_logprobs; }

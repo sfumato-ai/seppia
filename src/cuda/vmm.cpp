@@ -115,10 +115,10 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         }
     }
     pool.reserve(capacity);
-    std::vector<admission::Resource> cold_resources;
+    std::vector<mem::Resource> cold_resources;
     for (std::size_t i = 0; i < n; ++i) {
         if (targets[i].cold == 0 || !heaps[i]) continue;
-        const admission::Resource res{admission::ResourceKind::device, heaps[i]->device()};
+        const mem::Resource res{mem::ResourceKind::device, heaps[i]->device()};
         if (std::ranges::find(cold_resources, res) == cold_resources.end()) {
             cold_resources.push_back(res);
         }
@@ -213,7 +213,7 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
             }
             pool.resize(std::min(pool.size(), cached));
             std::erase_if(pool, [](const VmmChunk& c) { return !c; });
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             pool.resize(std::min(pool.size(), cached));
             std::erase_if(pool, [](const VmmChunk& c) { return !c; });
             throw std::logic_error("could not restore VMM donor backing");
@@ -221,81 +221,12 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         if (rollback_err) {
             try {
                 std::rethrow_exception(rollback_err);
-            } catch (const admission::Exhausted&) {
+            } catch (const mem::Exhausted&) {
                 throw std::logic_error("could not restore VMM donor backing");
             }
         }
         throw;
     }
-}
-
-void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reservoir,  // dead-wiring-ok: test-hook
-                      std::size_t chunk_bytes) {
-    const std::size_t prev_mapped = heap.mapped_bytes();
-    if (target_bytes <= prev_mapped) return;
-    if (reservoir != nullptr && !heap.is_fallback() && heap.base() != nullptr &&
-        heap.granularity_bytes() > 0 && target_bytes <= heap.reserved_bytes()) {
-        const std::size_t gran = heap.granularity_bytes();
-        const std::size_t aligned_target = math::align_up(target_bytes, gran);
-        if (aligned_target > heap.mapped_bytes()) {
-            const std::size_t need = aligned_target - heap.mapped_bytes();
-            std::vector<VmmChunk> warm = reservoir->acquire(heap.device(), need, gran);
-            if (!warm.empty()) {
-                try {
-                    heap.attach_tail_chunks(warm);
-                } catch (...) {
-                    reservoir->deposit(std::move(warm));
-                    throw;
-                }
-            }
-        }
-    }
-    if (target_bytes > heap.mapped_bytes()) {
-        try {
-            try {
-                heap.grow(target_bytes, chunk_bytes);
-            } catch (const admission::Exhausted&) {
-                if (reservoir == nullptr || reservoir->cached_bytes() == 0) throw;
-                reservoir->clear();
-                heap.grow(target_bytes, chunk_bytes);
-            }
-        } catch (...) {
-            if (!heap.is_fallback() && heap.mapped_bytes() > prev_mapped) {
-                try {
-                    if (reservoir) {
-                        reservoir->deposit(heap.detach_tail_chunks(
-                            prev_mapped, heap.mapped_bytes() - prev_mapped));
-                    } else {
-                        heap.shrink(prev_mapped);
-                    }
-                } catch (...) {
-                    try {
-                        if (heap.mapped_bytes() > prev_mapped) heap.shrink(prev_mapped);
-                    } catch (...) {
-                    }
-                }
-            }
-            throw;
-        }
-    }
-}
-
-std::size_t vmm_shrink_elastic(Heap& heap, std::size_t target_bytes, Stream drain_stream,  // dead-wiring-ok: test-hook
-                               VmmReservoir* reservoir) {
-    const std::size_t before = heap.mapped_bytes();
-    const std::size_t floor_bytes = std::max(target_bytes, heap.used_bytes());
-    if (heap.is_fallback() || before <= floor_bytes) return 0;
-
-    if (drain_stream != nullptr) cuda::sync_setup(drain_stream);
-    if (reservoir != nullptr && heap.base() != nullptr) {
-        std::vector<VmmChunk> detached = heap.detach_tail_chunks(floor_bytes, before - floor_bytes);
-        if (!detached.empty()) {
-            reservoir->deposit(std::move(detached));
-            return before - heap.mapped_bytes();
-        }
-    }
-    heap.shrink(floor_bytes);
-    return before - heap.mapped_bytes();
 }
 
 std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floor_bytes,

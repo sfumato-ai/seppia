@@ -95,7 +95,7 @@ bool ChunkedSlab::try_grow_backing_locked(std::unique_lock<std::mutex>& lock,
         std::optional<ChunkBuffer> got;
         try {
             got = alloc_chunk_(want_bytes, &fail_error);
-        } catch (const admission::Exhausted& err) {
+        } catch (const mem::Exhausted& err) {
             fail_error = err.what();
         }
         if (!got.has_value() || !(*got) || got->bytes < want_bytes) {

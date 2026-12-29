@@ -44,20 +44,20 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "set(_msvc_flags /W4 /we4062)\n"
         "set(_cxx_flags -Wall -Werror=switch)\n"
         "\"-Xcompiler=/utf-8,/we4062\"\n"
-        "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
+        "seppia_static_library(seppia_cli_cpu src/cli/args.cpp)\n"
         "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
         "target_compile_definitions(seppia_core PUBLIC SEPPIA_ENABLE_FAULT_INJECTION=1)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core MT)\n"
         "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
-        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_args_host MT)\n"
+        "seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_cpu MT)\n"
         "seppia_add_test(cpu seppia_vopr tests/cpu/engine/seppia_vopr.cpp seppia_core)\n"
         "seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp seppia_core MT)\n"
         "seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp seppia_core MT)\n"
         "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core MT)\n"
-        "seppia_add_test(cpu quant_host_contract tests/cpu/weights/quant_host_contract.cpp seppia_mem_plan MT)\n"
+        "seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem_plan MT)\n"
         "seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
-        "seppia_add_test(cpu family_host_contract tests/cpu/models/family_host_contract.cpp seppia_test_family_laws_host)\n"
+        "seppia_add_test(cpu family_cpu_contract tests/cpu/models/family_contract.cpp seppia_test_family_laws_cpu)\n"
         "seppia_add_test(l0 family_contract tests/l0/family_contract.cpp seppia_test_family_laws SANITIZER_LIFECYCLE)\n"
         "seppia_add_test(l1 real_weight_contract tests/l1/real_weight_contract.cpp seppia_test_family_laws)\n"
         "seppia_add_test(l0 core_cuda_memory tests/l0/core_cuda_memory.cpp seppia_cuda SANITIZER_LIFECYCLE)\n"
@@ -198,9 +198,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
     )
     (root / "src" / "engine").mkdir(parents=True, exist_ok=True)
     (root / "src" / "engine" / "kv_state.h").write_text(
-        "static_assert(static_cast<uint8_t>(PageState::Unmapped) == 0);\n"
+        "static_assert(static_cast<uint8_t>(PageState::unmapped) == 0);\n"
         "static_assert(static_cast<uint8_t>(BlockState::Empty) == 0);\n"
-        "static_assert(static_cast<uint8_t>(SlotState::Free) == 0);\n"
         "static_assert(static_cast<uint8_t>(ReuseMissReason::none_cold) == 0);\n",
         encoding="utf-8",
     )
@@ -236,7 +235,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
             (cdir / f"corrupt_{j}.bin").write_text("bad", encoding="utf-8")
     (root / "tests" / "fuzz" / "fuzz_registry.inc").write_text("".join(reg_lines), encoding="utf-8")
     (root / "tests" / "cpu" / "weights").mkdir(parents=True, exist_ok=True)
-    (root / "tests" / "cpu" / "weights" / "quant_host_contract.cpp").write_text(
+    (root / "tests" / "cpu" / "weights" / "quant_contract.cpp").write_text(
         "// uses draft::k_kind_count\n", encoding="utf-8"
     )
     (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
@@ -264,7 +263,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "tests" / "common" / "synthetic" / "alpha.cpp").write_text(
         "const SyntheticFamily f{.ready = true};\n", encoding="utf-8"
     )
-    (root / "tests" / "common" / "family_laws_host.cpp").write_text(
+    (root / "tests" / "common" / "family_laws_cpu.cpp").write_text(
         "void run_sdk_wire_replay_golden() {}\n", encoding="utf-8"
     )
     (root / "tests" / "common" / "family_laws.cpp").write_text(
@@ -275,7 +274,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "void run_u5_lora_tenant_isolation(){}\n"
         "void run_u6_sampling_logprobs_adversarial(){}\n"
         "void run_u7_vision_multimodal(){}\n"
-        "void run_u8_lethal_intersection(){}\n",
+        "void run_u8_lethal_intersection(){}\n"
+        "void run_u9_cancel_mid_generation(){}\n",
         encoding="utf-8",
     )
     (root / "tests" / "common").mkdir(parents=True, exist_ok=True)

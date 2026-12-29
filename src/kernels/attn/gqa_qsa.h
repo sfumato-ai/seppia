@@ -43,7 +43,6 @@ struct GqaShape {
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
 };
 static_assert(std::is_trivially_copyable_v<GqaShape>);
-static_assert(!std::is_polymorphic_v<GqaShape>);
 
 constexpr int gqa_seal_k_bits(kv::Format fmt) noexcept {
     switch (fmt) {
@@ -227,7 +226,6 @@ struct GqaPackKv {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKv>);
-static_assert(!std::is_polymorphic_v<GqaPackKv>);
 
 void gqa_pack_kv(const GqaPackKv& args, Stream stream);
 
@@ -246,7 +244,6 @@ struct GqaSealStep {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaSealStep>);
-static_assert(!std::is_polymorphic_v<GqaSealStep>);
 
 void gqa_seal_step(const GqaSealStep& args, Stream stream);
 
@@ -270,7 +267,6 @@ struct QsaIndexAppend {
     const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
-static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
 
 struct QsaIndexAppendBatch {
     int layers = 0;
@@ -292,7 +288,6 @@ struct QsaIndexAppendBatch {
     const float* k_norm_bias[kv::k_max_full_visits]{};
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
-static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
 
 void qsa_index_append(const QsaIndexAppend& args, Stream stream);
 void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream);
@@ -322,7 +317,6 @@ struct QsaIndexSelect {
     const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
-static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
 
 inline constexpr int k_qsa_u16_min_m = 64;
 inline constexpr int k_qsa_u16_max_q_heads = 4;
@@ -374,7 +368,6 @@ struct GqaDecode {
     const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
-static_assert(!std::is_polymorphic_v<GqaDecode>);
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
 bool gqa_decode(const GqaDecode& args, Stream stream);
@@ -396,7 +389,6 @@ struct GqaCompactKv {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaCompactKv>);
-static_assert(!std::is_polymorphic_v<GqaCompactKv>);
 
 void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stream stream);
 
@@ -414,7 +406,6 @@ struct GqaSealWinCopy {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaSealWinCopy>);
-static_assert(!std::is_polymorphic_v<GqaSealWinCopy>);
 
 void gqa_backup_seal_win(const GqaSealWinCopy& args, Stream stream);
 void gqa_restore_seal_win(const GqaSealWinCopy& args, Stream stream);
@@ -457,7 +448,6 @@ struct GqaPrefill {
     const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
-static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
 inline constexpr int k_gqa_prefill_unpack_max_kv = 16384;
 inline constexpr int k_gqa_sparse_u8_max_blocks = 0x00FFFFFE;
@@ -510,7 +500,6 @@ struct GqaPackKvPaged {
     int64_t host_aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKvPaged>);
-static_assert(!std::is_polymorphic_v<GqaPackKvPaged>);
 
 void gqa_pack_kv_paged(const GqaPackKvPaged& args, Stream stream);
 
@@ -549,7 +538,6 @@ struct GqaPackKvSlots {
     int64_t host_aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKvSlots>);
-static_assert(!std::is_polymorphic_v<GqaPackKvSlots>);
 
 void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream);
 
@@ -569,7 +557,6 @@ struct GqaSealCommitSlots {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaSealCommitSlots>);
-static_assert(!std::is_polymorphic_v<GqaSealCommitSlots>);
 
 void gqa_seal_commit_slots(const GqaSealCommitSlots& args, Stream stream);
 
@@ -590,7 +577,6 @@ struct GqaCompactKvSlots {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaCompactKvSlots>);
-static_assert(!std::is_polymorphic_v<GqaCompactKvSlots>);
 
 void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream);
 
@@ -614,7 +600,6 @@ struct GqaSealStepSlots {
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaSealStepSlots>);
-static_assert(!std::is_polymorphic_v<GqaSealStepSlots>);
 
 void gqa_seal_step_slots(const GqaSealStepSlots& args, Stream stream);
 
@@ -664,7 +649,6 @@ struct GqaDecodePaged {
     const TreeSpec* tree_spec = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
-static_assert(!std::is_polymorphic_v<GqaDecodePaged>);
 
 struct GqaDecodePagedPlan {
     int max_slot_m = 0;
@@ -708,7 +692,6 @@ struct QsaIndexAppendPaged {
     const float* k_norm_bias = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendPaged>);
-static_assert(!std::is_polymorphic_v<QsaIndexAppendPaged>);
 
 void qsa_index_append_paged(const QsaIndexAppendPaged& args, Stream stream);
 
@@ -733,7 +716,6 @@ struct QsaIndexAppendSlots {
     const float* k_norm_bias[kv::k_max_full_visits]{};
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendSlots>);
-static_assert(!std::is_polymorphic_v<QsaIndexAppendSlots>);
 
 void qsa_index_append_slots(const QsaIndexAppendSlots& args, Stream stream);
 
@@ -761,7 +743,6 @@ struct QsaIndexSelectSlots {
     const TreeSpec* slot_trees = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelectSlots>);
-static_assert(!std::is_polymorphic_v<QsaIndexSelectSlots>);
 
 std::size_t qsa_index_select_slots_scratch_bytes(int max_rows, int max_blocks) noexcept;
 void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream);

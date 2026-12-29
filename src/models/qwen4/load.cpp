@@ -23,7 +23,7 @@
 #include "weights/layout.h"
 #include "nn/moe.h"
 #include "seppia/kv.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 #include "weights/repack.h"
 
 #include <cuda_runtime.h>
@@ -99,15 +99,15 @@ HcWeights load_hc(models::Loader& ld, weights::QuantFormat target_dense,
     return hc;
 }
 
-gpu::LayerExpertPlan layer_expert_plan_for(const gpu::MemoryPlan& plan, int layer,
+mem::LayerExpertPlan layer_expert_plan_for(const mem::MemoryPlan& plan, int layer,
                                            int experts) noexcept {
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
         if (lp.layer == layer) return lp;
     }
-    return gpu::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
+    return mem::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
 }
 
-bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
+bool is_layer_host_backed(const mem::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
 }
 
@@ -143,7 +143,7 @@ bool try_build_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelCon
 }
 
 void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model, Stream stream) {
-    const gpu::MemoryPlan& mem_plan = cfg.memory_plan;
+    const mem::MemoryPlan& mem_plan = cfg.memory_plan;
     const int experts = model.experts;
     const int moe_inter = model.inter_size;
     const bool hybrid_active = try_build_hybrid_spill(w, cfg, model, stream);
@@ -158,7 +158,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     w.moe_cache.planes.reserve(w.layers.size() * 2);
     w.moe_cache.tables.reserve(w.layers.size());
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
-        const gpu::LayerExpertPlan lp =
+        const mem::LayerExpertPlan lp =
             layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
         if (!is_layer_host_backed(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
@@ -523,7 +523,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
             }
         }
 
-        const gpu::LayerExpertPlan layer_plan =
+        const mem::LayerExpertPlan layer_plan =
             layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
             is_layer_host_backed(layer_plan, experts) ? &w->moe_pinned : nullptr;
@@ -644,7 +644,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     os::host_pin_headroom_bytes(), &pin_err);
                 if (!uva) {
                     const std::string msg = "qwen4: cannot pin PLE table: " + pin_err;
-                    throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                    throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {},
                                                ple_bytes);
                 }
                 w->ple_uva = std::move(*uva);
@@ -676,7 +676,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     static_cast<double>(ple_bytes) / k_gib_bytes, w->ple_uva.slice_count());
                 log::info(msg);
             } else {
-                const std::size_t ple_headroom_bytes = vram::host_table_ram_headroom_bytes(
+                const std::size_t ple_headroom_bytes = mem::host_table_ram_headroom_bytes(
                     os::HostMemInfo{.total_bytes = os::ram_total_bytes()});
                 const std::size_t avail_ram_above_headroom =
                     cuda::available_ram_above_floor(ple_headroom_bytes);

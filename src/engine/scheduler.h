@@ -19,7 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace seppia {
+namespace seppia::engine {
 
 using Clock = std::chrono::steady_clock;
 
@@ -219,4 +219,4 @@ class Scheduler {
     std::vector<std::thread> workers_;
 };
 
-}  // namespace seppia
+}  // namespace seppia::engine

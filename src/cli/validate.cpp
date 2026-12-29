@@ -1,7 +1,7 @@
 #include "cli/args.h"
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
-#include "cli/validate_core.h"
+#include "cli/logits_eval.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "engine/validate.h"
@@ -30,23 +30,23 @@
 namespace seppia::cli {
 namespace {
 
-using validate_core::GoldenCase;
-using validate_core::GoldenDocument;
-using validate_core::LogitsFileFormat;
-using validate_core::StageMetrics;
-using validate_core::Thresholds;
-using validate_core::Totals;
-using validate_core::argmax_token;
-using validate_core::build_summary_json;
-using validate_core::compare_full_logits;
-using validate_core::compare_logits;
-using validate_core::has_json_extension;
-using validate_core::k_logits_magic;
-using validate_core::make_stage_fingerprint;
-using validate_core::parse_golden_document;
-using validate_core::resolve_thresholds;
-using validate_core::sniff_logits_format;
-using validate_core::verify_case_prompt_ids;
+using logits::GoldenCase;
+using logits::GoldenDocument;
+using logits::LogitsFileFormat;
+using logits::StageMetrics;
+using logits::Thresholds;
+using logits::Totals;
+using logits::argmax_token;
+using logits::format_summary_json;
+using logits::compare_full_logits;
+using logits::compare_logits;
+using logits::has_json_extension;
+using logits::k_logits_magic;
+using logits::make_stage_fingerprint;
+using logits::parse_golden_document;
+using logits::resolve_thresholds;
+using logits::sniff_logits_format;
+using logits::verify_case_prompt_ids;
 
 constexpr double k_gap_edges[5] = {0.1, 0.25, 0.5, 1.0, 2.0};
 
@@ -87,7 +87,7 @@ bool matches_filter(const std::string& name, const std::string& filter) {
 }
 
 void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, Totals& tot) {
-    validate::LogitsSession session(opt);
+    engine::LogitsSession session(opt);
     for (const auto& c : cases) {
         const std::string name = c.at("name").get<std::string>();
         const std::vector<int32_t> ids = c.at("prompt_ids").get<std::vector<int32_t>>();
@@ -143,17 +143,17 @@ void run_generate(const Options& opt, const std::vector<nlohmann::json>& cases, 
     }
 }
 
-struct PathGapResult {
+struct PathGap {
     std::size_t non_argmax = 0;
     std::size_t over_margin = 0;
     int first_diff = -1;
     double max_gap = 0.0;
 };
 
-PathGapResult check_token_gaps(validate::LogitsSession& session, std::span<const int32_t> prompt,
+PathGap check_token_gaps(engine::LogitsSession& session, std::span<const int32_t> prompt,
                                std::span<const int32_t> out, double tie_margin, Gaps& gaps) {
     std::vector<float> logits = session.prefill_logits(prompt);
-    PathGapResult r{};
+    PathGap r{};
     for (std::size_t k = 0; k < out.size(); ++k) {
         if (k > 0) {
             logits = session.decode_logits(out[k - 1], static_cast<int>(prompt.size() + k - 1));
@@ -181,7 +181,7 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
               double tie_margin, double max_gap_rate, Totals& tot, Gaps& gaps) {
     std::size_t longest = 0;
     for (const auto& c : cases) longest = std::max(longest, c.at("prompt_ids").size());
-    opt.overrides.ctx = compute_path_ctx(opt, longest, path_tokens);
+    opt.overrides.ctx = plan_path_ctx(opt, longest, path_tokens);
 
     std::vector<std::vector<int32_t>> emitted(cases.size());
     {
@@ -204,12 +204,12 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
     }
 
     opt = make_phase2_logits_options(opt);
-    validate::LogitsSession session(opt);
+    engine::LogitsSession session(opt);
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const std::string name = cases[i].at("name").get<std::string>();
         const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t>& out = emitted[i];
-        const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
+        const PathGap r = check_token_gaps(session, ids, out, tie_margin, gaps);
 
         StageMetrics s;
         const bool margin_ok = max_gap_rate >= 0.0 || r.max_gap <= (with_spec ? tie_margin : 0.0);
@@ -227,7 +227,7 @@ int run_record_logits(const Options& opt, const std::filesystem::path& prompts_p
                       const std::string& effort) {
     const nlohmann::json prompts = load_json(prompts_path);
     const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
-    validate::LogitsSession session(opt);
+    engine::LogitsSession session(opt);
 
     if (has_json_extension(out_path)) {
         const models::DetectedModel det = models::detect_model(opt.model_path);
@@ -390,7 +390,7 @@ int run_compare_logits_json(const Options& opt, const std::filesystem::path& ref
         chat_fmt.emplace(models::load_chat_format(opt.model_path));
     }
 
-    validate::LogitsSession session(opt, /*enable_multi_shape=*/any_verify_m8);
+    engine::LogitsSession session(opt, /*enable_multi_shape=*/any_verify_m8);
     const bool has_m8 = any_verify_m8 && session.supports_verify_width(8);
 
     Totals tot_m1;
@@ -472,7 +472,7 @@ int run_compare_logits_json(const Options& opt, const std::filesystem::path& ref
     if (!json_out.empty()) {
         bench::write_json(
             json_out,
-            build_summary_json(ok, tot_m1, prompt_ids_match, doc.reference_oracle,
+            format_summary_json(ok, tot_m1, prompt_ids_match, doc.reference_oracle,
                                std::move(shapes), std::move(case_reports)));
     }
     return ok ? 0 : 1;
@@ -500,7 +500,7 @@ int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path
     const LogitsBinaryHeader bin_hdr = read_logits_binary_header(in);
     const nlohmann::json& header = bin_hdr.doc;
     const std::size_t vocab_size = bin_hdr.vocab_size;
-    validate::LogitsSession session(opt, /*enable_multi_shape=*/true);
+    engine::LogitsSession session(opt, /*enable_multi_shape=*/true);
     const bool has_m8 = session.supports_verify_width(8);
     const bool has_r20 = session.supports_batch_verify(4, 20);
 
@@ -603,7 +603,7 @@ int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path
     if (!json_out.empty()) {
         bench::write_json(
             json_out,
-            build_summary_json(ok, tot_m1, true, "seplog1_binary", std::move(shapes),
+            format_summary_json(ok, tot_m1, true, "seplog1_binary", std::move(shapes),
                                std::move(case_reports)));
     }
     return ok ? 0 : 1;
@@ -670,7 +670,7 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
                     const std::filesystem::path& json_out) {
     const nlohmann::json gen_doc = load_json(gen_path);
     opt = make_phase2_logits_options(opt);
-    validate::LogitsSession session(opt);
+    engine::LogitsSession session(opt);
 
     Gaps gaps;
     nlohmann::ordered_json case_reports = nlohmann::ordered_json::array();
@@ -679,7 +679,7 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
         const std::vector<int32_t> ids = item.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t> out = item.at("token_ids").get<std::vector<int32_t>>();
 
-        const PathGapResult r = check_token_gaps(session, ids, out, tie_margin, gaps);
+        const PathGap r = check_token_gaps(session, ids, out, tie_margin, gaps);
         std::printf("%-22s verify: %zu tok, %zu non-argmax (%zu > %.2f), max_gap %.4f\n",
                     name.c_str(), out.size(), r.non_argmax, r.over_margin, tie_margin, r.max_gap);
         nlohmann::ordered_json cr;
@@ -715,7 +715,7 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
 
 }
 
-int validate(int argc, char** argv) {
+int cmd_validate(int argc, char** argv) {
     ValidateFlags f;
     ArgParser ap("seppia validate", "Verify logits, greedy generation, and speculative invariance.");
     add_flags(ap, f);
@@ -874,7 +874,7 @@ int validate(int argc, char** argv) {
                     tot.non_finite_stages);
         if (!f.json_out.empty()) {
             const std::string oracle = manifest.value("reference_oracle", std::string("golden_dir"));
-            bench::write_json(f.json_out, build_summary_json(ok, tot, true, oracle));
+            bench::write_json(f.json_out, format_summary_json(ok, tot, true, oracle));
         }
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
