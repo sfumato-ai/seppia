@@ -5077,6 +5077,20 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
                        plan_spilled.cards[0].scratch_and_graph_bytes,
                    expected_dual - expected_single);
 
+    {
+        mem::PlanRequest capped = req;
+        capped.vram_budget_bytes = 22 * k_gib + 512 * k_mib;
+        const mem::MemoryPlan plan_full_capped = mem::plan(devs, host, fp_full, capped);
+        const mem::MemoryPlan plan_spilled_capped = mem::plan(devs, host, fp_spilled, capped);
+        SEPPIA_TEST_CHECK(plan_full_capped.is_feasible && plan_spilled_capped.is_feasible);
+        SEPPIA_TEST_EQ(plan_full_capped.cards[0].expert_slots_total, 40 * 220);
+        SEPPIA_TEST_CHECK(plan_spilled_capped.cards[0].expert_slots_total < 40 * 280);
+        SEPPIA_TEST_EQ(plan_full_capped.cards[0].scratch_and_graph_bytes,
+                       plan_full.cards[0].scratch_and_graph_bytes + mem::k_dual_cap_safety_bytes);
+        SEPPIA_TEST_EQ(plan_spilled_capped.cards[0].scratch_and_graph_bytes,
+                       plan_spilled.cards[0].scratch_and_graph_bytes);
+    }
+
     const std::size_t measured_first_set = 900 * k_mib;
     const std::size_t dual_headroom = mem::elastic_fill_headroom_bytes(
         dual_b, measured_first_set, true, false, measured_first_set);
@@ -5677,8 +5691,9 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
                 mem::MemoryPlan cand = mem::plan(dev_tight, host, single_fp, single_req);
                 if (!cand.is_feasible) continue;
                 cand.selected.preference.profile_order = (vp == gpu::VisionPreference::off) ? 1u : 0u;
-                cand.selected.preference.working_set_order =
-                    di * 2u + (vp == gpu::VisionPreference::dynamic ? 1u : 0u);
+                cand.selected.preference.working_set_order = di;
+                cand.selected.preference.vision_order =
+                    (vp == gpu::VisionPreference::dynamic ? 1u : 0u);
                 if (!brute_best || mem::outranks(cand.selected, brute_best->selected)) {
                     brute_best = std::move(cand);
                 }
@@ -5690,6 +5705,94 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
         SEPPIA_TEST_EQ(full_plan.has_spilled_experts, brute_best->has_spilled_experts);
         SEPPIA_TEST_EQ(full_plan.drafter_placement->compact_tier,
                        brute_best->drafter_placement->compact_tier);
+        if (full_plan.has_spilled_experts) {
+            SEPPIA_TEST_EQ(full_plan.vision_mode, gpu::VisionMode::dynamic);
+        }
+    }
+
+    // Device-resident drafter codebooks outrank host_codebooks=true at equal context even when
+    // offloading codebooks would recover marginal MoE residency (prevents the B1/M5 23G -15% cliff).
+    {
+        mem::ModelFootprint fp =
+            make_moe_footprint(8, 64, 4, 2 * k_mib, 1200 * k_mib, 128 * k_mib);
+        fp.num_layers = 8;
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.choices = {
+            draft::Placement{.format = weights::QuantFormat::q4_0,
+                             .host_codebooks = false,
+                             .compact_tier = 1,
+                             .device_bytes = 340 * k_mib,
+                             .load_peak_bytes = 340 * k_mib,
+                             .max_neural_slots = 4},
+            draft::Placement{.format = weights::QuantFormat::q4_0,
+                             .host_codebooks = true,
+                             .compact_tier = 1,
+                             .device_bytes = 212 * k_mib,
+                             .load_peak_bytes = 212 * k_mib,
+                             .max_neural_slots = 4},
+        };
+        const std::array dev_tight{make_dev(0, 12, 3, false, false, true)};
+        mem::PlanRequest req{};
+        req.ctx = {gpu::CtxMode::auto_fit, 16384};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.kv_host_mode = tier::HostMode::disabled;
+        const mem::MemoryPlan p = mem::plan(dev_tight, host, fp, req);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_CHECK(p.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(!p.drafter_placement->host_codebooks);
+
+        // When only host_codebooks=true fits the requested context, planner still falls back to it.
+        mem::PlanRequest tight_req = req;
+        tight_req.ctx = {gpu::CtxMode::fixed, 16384};
+        fp.drafter.choices[0].device_bytes = 1500 * k_mib;
+        fp.drafter.choices[0].load_peak_bytes = 1500 * k_mib;
+        mem::ModelFootprint resident_only = fp;
+        resident_only.drafter.choices = {fp.drafter.choices[0]};
+        const mem::MemoryPlan p_res = mem::plan(dev_tight, host, resident_only, tight_req);
+        const mem::MemoryPlan p_host = mem::plan(dev_tight, host, fp, tight_req);
+        SEPPIA_TEST_CHECK(!p_res.is_feasible);
+        SEPPIA_TEST_CHECK(p_host.is_feasible);
+        SEPPIA_TEST_CHECK(p_host.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(p_host.drafter_placement->host_codebooks);
+    }
+
+    // Spilled MoE preserves DFlash2 compact_tier=1 over dropping to compact_tier=-1 for a few
+    // marginal spilled slots (while full residency still outranks compact_tier in subtest 3 above).
+    {
+        mem::ModelFootprint fp =
+            make_moe_footprint(8, 64, 4, 2 * k_mib, 1200 * k_mib, 128 * k_mib);
+        fp.num_layers = 8;
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.choices = {
+            draft::Placement{.format = weights::QuantFormat::q4_0,
+                             .host_codebooks = false,
+                             .compact_tier = 1,
+                             .device_bytes = 566 * k_mib,
+                             .load_peak_bytes = 566 * k_mib,
+                             .max_neural_slots = 4},
+            draft::Placement{.format = weights::QuantFormat::q4_0,
+                             .host_codebooks = false,
+                             .compact_tier = -1,
+                             .device_bytes = 339 * k_mib,
+                             .load_peak_bytes = 339 * k_mib,
+                             .max_neural_slots = 4},
+        };
+        const std::array dev_spilled{make_dev(0, 12, 3, false, false, true)};
+        mem::PlanRequest req{};
+        req.ctx = {gpu::CtxMode::auto_fit, 16384};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.kv_host_mode = tier::HostMode::disabled;
+        const mem::MemoryPlan p = mem::plan(dev_spilled, host, fp, req);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_CHECK(p.has_spilled_experts);
+        SEPPIA_TEST_CHECK(p.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(p.drafter_placement->compact_tier, 1);
     }
 }
 

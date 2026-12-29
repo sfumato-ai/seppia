@@ -218,6 +218,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
     const auto wb = kernels::moe::workspace_bytes(pol, 16, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
+    CUDA_CHECK(cudaMemsetAsync(cnt_buf.data(), 0, cnt_buf.bytes(), ctx.stream.get()));
     cuda::DeviceBuffer act_buf(static_cast<std::size_t>(16 * syn.top_k * syn.inter) *
                                sizeof(uint16_t));
     cuda::DeviceBuffer d_x(static_cast<std::size_t>(16 * syn.hidden) * sizeof(uint16_t));
@@ -358,6 +359,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
+    CUDA_CHECK(cudaMemsetAsync(cnt_buf.data(), 0, cnt_buf.bytes(), ctx.stream.get()));
     cuda::DeviceBuffer act_buf(static_cast<std::size_t>(4 * syn.top_k * syn.inter) * sizeof(uint16_t));
     cuda::DeviceBuffer d_x(static_cast<std::size_t>(4 * syn.hidden) * sizeof(uint16_t));
     cuda::DeviceBuffer d_ids(static_cast<std::size_t>(4 * syn.top_k) * sizeof(int32_t));
@@ -562,6 +564,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, syn.shape);
         cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
         cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
+        CUDA_CHECK(cudaMemsetAsync(cnt_b.data(), 0, cnt_b.bytes(), ctx.stream.get()));
         cuda::DeviceBuffer act_b(static_cast<std::size_t>(syn.top_k * syn.inter) * sizeof(uint16_t));
         cuda::DeviceBuffer d_ids_warm(static_cast<std::size_t>(syn.top_k) * sizeof(int32_t));
         cuda::DeviceBuffer d_slot_warm(static_cast<std::size_t>(syn.top_k) * sizeof(int32_t));
@@ -848,6 +851,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
+    CUDA_CHECK(cudaMemsetAsync(cnt_buf.data(), 0, cnt_buf.bytes(), ctx.stream.get()));
     cuda::DeviceBuffer act_buf(static_cast<std::size_t>(4 * syn.top_k * syn.inter) * sizeof(uint16_t));
     cuda::DeviceBuffer d_x(static_cast<std::size_t>(4 * syn.hidden) * sizeof(uint16_t));
     cuda::DeviceBuffer d_ids(static_cast<std::size_t>(4 * syn.top_k) * sizeof(int32_t));
@@ -1131,6 +1135,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, shape);
     cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
+    CUDA_CHECK(cudaMemsetAsync(cnt_b.data(), 0, cnt_b.bytes(), ctx.stream.get()));
     cuda::DeviceBuffer act_b(static_cast<std::size_t>(k_top_k * k_inter) * sizeof(uint16_t));
     cuda::DeviceBuffer d_ids_w(static_cast<std::size_t>(k_top_k) * sizeof(int32_t));
     cuda::DeviceBuffer d_slot_w(static_cast<std::size_t>(k_top_k) * sizeof(int32_t));

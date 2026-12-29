@@ -354,6 +354,7 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         .max_tree_nodes = pick_solo_tree_nodes(drafter),
         .has_taps = (num_taps_ > 0 && dev_taps_ != nullptr),
         .seal_wide_ready = !kv::is_sealed(kv_.format),
+        .use_spec_gate = true,
         .tree_temp_greedy = 1.0f,
         .tree_temp_sampled = 0.0f,
         .tree_depth_decay = 1.0f,

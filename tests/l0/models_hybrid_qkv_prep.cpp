@@ -674,6 +674,7 @@ void test_qsa_qkv_prep_solo_vs_slots_bit_exact(const GpuContext& ctx, Rng& rng) 
     DeviceArray<float> d_qw(h_qw), d_kw(h_kw);
     DeviceArray<uint16_t> d_q_s(sz(k_q_heads, k_head_dim));
     DeviceArray<uint16_t> d_q_b(sz(4, k_q_heads, k_head_dim));
+    d_q_b.zero(ctx.stream.get());
 
     const std::size_t k_pb =
         attn::gqa_k_bytes(kv::Format::fp8, attn::k_kv_page_tokens, k_kv_heads, k_head_dim);

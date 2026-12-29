@@ -877,7 +877,9 @@ struct PolicyVariant {
     bool is_embed_host = false;
     bool dense_repack = false;
     std::size_t profile_order = 0;
+    std::size_t profile_order_stride = 1;
     std::size_t working_set_order = 0;
+    std::size_t vision_order = 0;
     std::size_t tier_order = 0;
     std::size_t upgrade_order = 0;
     uint64_t policy_index = 0;
@@ -1182,11 +1184,19 @@ struct PlannerState {
                 total_moe_experts * k_direct_elastic_gpu_prefer_pct) {
             effective_tier_order = 1u;
         }
-        choice.preference = {ctx_tokens,
-                             add(mul(format_rank, kv::k_format_count), policy.profile_order),
-                             policy.working_set_order, effective_tier_order, policy.upgrade_order,
-                             {}, uses_kv_resident, has_pinned_host_table,
-                             downgraded_host_table_mmap};
+        choice.preference = {
+            .ctx_tokens = ctx_tokens,
+            .profile_order =
+                add(mul(format_rank, policy.profile_order_stride), policy.profile_order),
+            .working_set_order = policy.working_set_order,
+            .tier_order = effective_tier_order,
+            .upgrade_order = policy.upgrade_order,
+            .protected_work = {},
+            .uses_kv_resident = uses_kv_resident,
+            .has_pinned_host_table = has_pinned_host_table,
+            .downgraded_host_table_mmap = downgraded_host_table_mmap,
+            .vision_order = policy.vision_order,
+        };
 
         auto& prepare_costs = choice.prepare;
         charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
@@ -1302,6 +1312,11 @@ struct PlannerState {
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
                 footprint.expected_warm_graph_count, dual_dispatch_graphs);
+            const std::size_t dual_cap_safety_bytes =
+                (dual_dispatch_graphs && request.use_cuda_graphs &&
+                 request.vram_budget_bytes.has_value())
+                    ? k_dual_cap_safety_bytes
+                    : std::size_t{0};
             const KvCharge kv_charge =
                 charge_kv_pages(pool_candidate.reserved_kv_pages, pool_candidate.initial_kv_pages);
             const std::size_t kv_res_meta_bytes =
@@ -1319,7 +1334,7 @@ struct PlannerState {
             const std::size_t reserved_kv_bytes = add(initial_kv_bytes, kv_charge.grow_vram);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
-                 inventory.stage_bytes,
+                 dual_cap_safety_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, fmt_slot_state_bytes),
                  mul(pool_candidate.checkpoint_slots, fmt_checkpoint_bytes),
                  mul(verify_rows, fmt_verify_row_bytes),
@@ -1552,7 +1567,9 @@ struct PlannerState {
                  (spec.variant.tier_order == winner_pref.tier_order &&
                   (spec.variant.working_set_order > winner_pref.working_set_order ||
                    (spec.variant.working_set_order == winner_pref.working_set_order &&
-                    spec.variant.upgrade_order > winner_pref.upgrade_order))))))));
+                    (spec.variant.vision_order > winner_pref.vision_order ||
+                     (spec.variant.vision_order == winner_pref.vision_order &&
+                      spec.variant.upgrade_order > winner_pref.upgrade_order))))))))));
         if (dominated) return;
 
         int chosen_prefix = 0;
@@ -1625,7 +1642,7 @@ struct PlannerState {
             int& format_max_ctx = max_ctx_by_fmt[static_cast<std::size_t>(format)];
             const bool is_permitted = format_rank == 0 || !request.is_kv_format_explicit;
             const std::size_t profile_order =
-                add(mul(format_rank, kv::k_format_count), variant.profile_order);
+                add(mul(format_rank, variant.profile_order_stride), variant.profile_order);
             const auto check_competitive = [&](int cap_tokens) {
                 const Preference& winner_pref = best.selected.preference;
                 return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < cap_tokens ||
@@ -1932,13 +1949,35 @@ struct PlannerState {
                 base_placement.backing == ExpertBacking::none) {
                 placement_embed_modes = {false, true};
             }
+            const bool has_resident_vision = vision_modes.front() == VisionMode::resident;
+            const bool has_enabled_vision = vision_modes.front() != VisionMode::off;
+            std::vector<weights::QuantFormat> drafter_formats;
+            for (const draft::Placement* draft : drafter_choices) {
+                if (draft == nullptr) continue;
+                if (std::ranges::find(drafter_formats, draft->format) == drafter_formats.end()) {
+                    drafter_formats.push_back(draft->format);
+                }
+            }
+            const std::size_t drafter_format_stride =
+                std::max<std::size_t>(1, drafter_formats.size());
+            const std::size_t drafter_profile_stride = mul(drafter_format_stride, std::size_t{2});
+            const std::size_t profile_order_stride =
+                mul(has_enabled_vision ? std::size_t{2} : std::size_t{1}, drafter_profile_stride);
             const auto eval_policy = [&](bool repack, bool embed_host, PleIoPreference ple_mode,
                                          const draft::Placement* draft, VisionMode vision_mode,
                                          std::size_t profile_order, std::size_t working_set_order,
-                                         std::size_t& upgrade_idx) {
-                const PolicyVariant policy{draft,       vision_mode,       ple_mode,
-                                           embed_host,  repack,            profile_order,
-                                           working_set_order, tier_order,  upgrade_idx++,
+                                         std::size_t vision_order, std::size_t& upgrade_idx) {
+                const PolicyVariant policy{draft,
+                                           vision_mode,
+                                           ple_mode,
+                                           embed_host,
+                                           repack,
+                                           profile_order,
+                                           profile_order_stride,
+                                           working_set_order,
+                                           vision_order,
+                                           tier_order,
+                                           upgrade_idx++,
                                            next_policy_index++};
                 const std::size_t reserved_pin_bytes = non_expert_pin_bytes(policy);
                 const std::size_t base_expert_pin_bytes =
@@ -1957,41 +1996,35 @@ struct PlannerState {
                                    use_peers, promoted_layers);
                 }
             };
-            const bool has_resident_vision = vision_modes.front() == VisionMode::resident;
-            const bool has_enabled_vision = vision_modes.front() != VisionMode::off;
-            std::vector<weights::QuantFormat> drafter_formats;
-            for (const draft::Placement* draft : drafter_choices) {
-                if (draft == nullptr) continue;
-                if (std::ranges::find(drafter_formats, draft->format) == drafter_formats.end()) {
-                    drafter_formats.push_back(draft->format);
-                }
-            }
-            const std::size_t drafter_format_stride =
-                std::max<std::size_t>(1, drafter_formats.size());
             for (const VisionMode vision_mode : vision_modes) {
                 const std::size_t vision_profile_order =
                     (vision_mode == VisionMode::off && has_enabled_vision) ? 1u : 0u;
                 const std::size_t vision_ws_order =
                     (vision_mode == VisionMode::dynamic && has_resident_vision) ? 1u : 0u;
-                std::vector<std::size_t> format_ws_counts(drafter_format_stride, 0);
+                std::vector<std::size_t> format_ws_counts(drafter_profile_stride, 0);
                 for (const draft::Placement* draft : drafter_choices) {
                     std::size_t drafter_fmt_rank = 0;
+                    std::size_t host_cb_order = 0;
                     if (draft != nullptr) {
                         const auto it = std::ranges::find(drafter_formats, draft->format);
                         drafter_fmt_rank = static_cast<std::size_t>(it - drafter_formats.begin());
+                        host_cb_order = draft->host_codebooks ? 1u : 0u;
                     }
-                    const std::size_t drafter_ws_rank = format_ws_counts[drafter_fmt_rank]++;
+                    const std::size_t drafter_profile_rank =
+                        add(mul(host_cb_order, drafter_format_stride), drafter_fmt_rank);
+                    const std::size_t drafter_ws_rank = format_ws_counts[drafter_profile_rank]++;
                     const std::size_t profile_order =
-                        add(mul(vision_profile_order, drafter_format_stride), drafter_fmt_rank);
-                    const std::size_t working_set_order =
-                        add(mul(drafter_ws_rank, std::size_t{2}), vision_ws_order);
+                        add(mul(vision_profile_order, drafter_profile_stride),
+                            drafter_profile_rank);
+                    const std::size_t working_set_order = drafter_ws_rank;
                     std::size_t dispatch_idx = 0;
                     if (base_placement.backing == ExpertBacking::none) {
                         for (const PleIoPreference ple_mode : ple_modes) {
                             for (const bool embed_host : placement_embed_modes) {
                                 for (const bool repack : repack_modes) {
                                     eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
-                                                profile_order, working_set_order, dispatch_idx);
+                                                profile_order, working_set_order, vision_ws_order,
+                                                dispatch_idx);
                                 }
                             }
                         }
@@ -2000,7 +2033,8 @@ struct PlannerState {
                             for (const bool repack : repack_modes) {
                                 for (const bool embed_host : placement_embed_modes) {
                                     eval_policy(repack, embed_host, ple_mode, draft, vision_mode,
-                                                profile_order, working_set_order, dispatch_idx);
+                                                profile_order, working_set_order, vision_ws_order,
+                                                dispatch_idx);
                                 }
                             }
                         }
@@ -2018,6 +2052,7 @@ struct PlannerState {
                 best.fitted_ctx_tokens == target.tokens &&
                 best.selected.preference.profile_order == 0 &&
                 best.selected.preference.working_set_order == 0 &&
+                best.selected.preference.vision_order == 0 &&
                 best.selected.preference.tier_order == 0 &&
                 best.selected.preference.upgrade_order == 0 && !request.pool_limits &&
                 std::ranges::all_of(formats, [&](kv::Format format) {

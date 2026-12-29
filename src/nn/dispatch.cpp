@@ -211,45 +211,51 @@ bool supports_block_gemm_120a_dispatch(const weights::Dense& w, int m, const gpu
                                        const gpu::Paths& paths,
                                        bool allow_small_nvfp4 = false) noexcept {
     if constexpr (!k_dispatch_has_sm120a) {
+        (void)w;
+        (void)m;
+        (void)facts;
+        (void)paths;
+        (void)allow_small_nvfp4;
         return false;
-    }
-    if (!facts.has_block_scaled_mma || paths.dense_mma != gpu::DenseMmaPath::block_scaled_120a) {
-        return false;
-    }
-    if (m <= 0 || !is_block_gemm_120a_format(w.format)) return false;
-    if (w.layout != weights::DenseLayout::row_major || w.row_map != nullptr ||
-        (w.data != nullptr && w.scales == nullptr)) {
-        return false;
-    }
-    if (w.rows <= 0 || w.cols <= 0 || (w.cols % 128) != 0) return false;
-    if (w.data != nullptr && !is_aligned_16(w.data)) return false;
-    const int limit_bytes =
-        facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;
-    const int need_smem = (w.format == weights::QuantFormat::nvfp4) ? k_block_nvfp4_128_smem
-                                                                    : k_block_mxfp8_128_smem;
-    if (need_smem > limit_bytes) return false;
-    if (w.format == weights::QuantFormat::nvfp4) {
-        if (w.act.prefill == weights::ActMode::a16) return false;
-        if (!allow_small_nvfp4 && w.act.decode == weights::ActMode::a16 &&
-            m <= kernels::dense::k_mx_mma_max_m) {
+    } else {
+        if (!facts.has_block_scaled_mma || paths.dense_mma != gpu::DenseMmaPath::block_scaled_120a) {
             return false;
         }
-        if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
+        if (m <= 0 || !is_block_gemm_120a_format(w.format)) return false;
+        if (w.layout != weights::DenseLayout::row_major || w.row_map != nullptr ||
+            (w.data != nullptr && w.scales == nullptr)) {
             return false;
         }
-        return allow_small_nvfp4 || m > kernels::dense::k_max_batch_decode_m;
-    }
-    if (w.format == weights::QuantFormat::mxfp8 ||
-        w.format == weights::QuantFormat::mxfp8_block32) {
-        if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
-            return false;
+        if (w.rows <= 0 || w.cols <= 0 || (w.cols % 128) != 0) return false;
+        if (w.data != nullptr && !is_aligned_16(w.data)) return false;
+        const int limit_bytes =
+            facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;
+        const int need_smem = (w.format == weights::QuantFormat::nvfp4) ? k_block_nvfp4_128_smem
+                                                                        : k_block_mxfp8_128_smem;
+        if (need_smem > limit_bytes) return false;
+        if (w.format == weights::QuantFormat::nvfp4) {
+            if (w.act.prefill == weights::ActMode::a16) return false;
+            if (!allow_small_nvfp4 && w.act.decode == weights::ActMode::a16 &&
+                m <= kernels::dense::k_mx_mma_max_m) {
+                return false;
+            }
+            if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 7u) != 0u) {
+                return false;
+            }
+            return allow_small_nvfp4 || m > kernels::dense::k_max_batch_decode_m;
         }
-        if (m <= kernels::dense::k_max_batch_decode_m) return false;
-        if (kernels::dense::supports_mxfp8_cublaslt_shape(w, m, facts)) return false;
-    } else if (w.format == weights::QuantFormat::fp8_block) {
-        if (m <= kernels::dense::k_max_batch_decode_m) return false;
+        if (w.format == weights::QuantFormat::mxfp8 ||
+            w.format == weights::QuantFormat::mxfp8_block32) {
+            if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
+                return false;
+            }
+            if (m <= kernels::dense::k_max_batch_decode_m) return false;
+            if (kernels::dense::supports_mxfp8_cublaslt_shape(w, m, facts)) return false;
+        } else if (w.format == weights::QuantFormat::fp8_block) {
+            if (m <= kernels::dense::k_max_batch_decode_m) return false;
+        }
+        return true;
     }
-    return true;
 }
 
 bool supports_mx_mma_dispatch(const weights::Dense& w, int m, const gpu::Facts& facts,

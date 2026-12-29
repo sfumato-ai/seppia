@@ -290,10 +290,11 @@ bool outranks(const Choice& left, const Choice& right) noexcept {
                           cap.is_fully_resident,
                           ~pref.tier_order,
                           pref.has_pinned_host_table,
-                          cap.resident_experts,
-                          cap.min_cached_slots,
                           !pref.uses_kv_resident,
                           ~pref.working_set_order,
+                          cap.resident_experts,
+                          cap.min_cached_slots,
+                          ~pref.vision_order,
                           cap.active_slots,
                           ~pref.upgrade_order,
                           cap.checkpoint_slots};

@@ -120,6 +120,24 @@ void test_plan_batch_step_and_forced_match() {
     SEPPIA_TEST_EQ(host_toks[3], 20);
     SEPPIA_TEST_EQ(host_toks[4], 21);
 
+    // Mixed device + host/suffix batch: when use_device_drafts is true, slots with
+    // slot_src_idx[b] < 0 still receive host draft_token_ids (regression guard for C1 batch-3).
+    int32_t dummy_dev_tok = 0;
+    BatchRequest mixed_req = req;
+    mixed_req.dev_drafts.tokens_dev = &dummy_dev_tok;
+    mixed_req.dev_drafts.stride_tokens = 4;
+    mixed_req.dev_drafts.slot_src_idx.fill(-1);
+    mixed_req.dev_drafts.slot_src_idx[0] = 0;
+    const BatchStepPlan mixed_plan = plan_batch_step(mixed_req, 4, 32, true, true);
+    SEPPIA_TEST_CHECK(mixed_plan.use_device_drafts);
+    std::array<int32_t, 8> mixed_toks{};
+    SEPPIA_TEST_CHECK(!fill_batch_step_host_inputs(mixed_plan, mixed_toks.data(), nullptr, 8));
+    SEPPIA_TEST_EQ(mixed_toks[0], 10);
+    SEPPIA_TEST_EQ(mixed_toks[1], 0);
+    SEPPIA_TEST_EQ(mixed_toks[2], 0);
+    SEPPIA_TEST_EQ(mixed_toks[3], 20);
+    SEPPIA_TEST_EQ(mixed_toks[4], 21);
+
     const std::array<int32_t, 4> batch{10, 11, 12, 99};
     const std::array<int32_t, 5> forced{10, 11, 12, 13, 14};
     VerifyStepOutcome out{};

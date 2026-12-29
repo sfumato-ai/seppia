@@ -884,6 +884,7 @@ class Model final : public models::Model {
     bool wants_raw_hc_ = false;
     models::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     spec::DraftCostModel solo_draft_cost_{};
+    spec::DraftHostIo draft_host_io_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
     bool force_sparse_qsa_warmup_ = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
@@ -34,11 +35,11 @@ namespace seppia::spec {
 class DraftHostIo {
   public:
     DraftHostIo() noexcept = default;
-    ~DraftHostIo() noexcept = default;
+    ~DraftHostIo() noexcept;
     DraftHostIo(const DraftHostIo&) = delete;
     DraftHostIo& operator=(const DraftHostIo&) = delete;
-    DraftHostIo(DraftHostIo&&) noexcept = default;
-    DraftHostIo& operator=(DraftHostIo&&) noexcept = default;
+    DraftHostIo(DraftHostIo&& other) noexcept;
+    DraftHostIo& operator=(DraftHostIo&& other) noexcept;
 
     int download_draft(const draft::Proposal& prop, int max_tokens, std::span<int32_t> out_tokens,
                        Stream stream);
@@ -52,10 +53,13 @@ class DraftHostIo {
         draft::TreeDraftMeta tree_meta{};
     };
     void ensure_pinned();
+    void drain_tree_meta() noexcept;
     cuda::PinnedHost pinned_;
     Block* block_ = nullptr;
     const draft::TreeDraftMeta* last_tree_meta_dev_ = nullptr;
     bool tree_meta_queued_ = false;
+    cuda::Event tree_meta_done_{};
+    bool tree_meta_in_flight_ = false;
 };
 
 struct VerifyConfig {
@@ -80,6 +84,7 @@ struct VerifyConfig {
     bool seal_wide_ready = true;
     bool has_offloaded_experts = false;
     bool use_decode_logits_for_m1 = false;
+    bool use_spec_gate = false;
     float tree_temp_greedy = 1.25f;
     float tree_temp_sampled = 1.60f;
     float tree_depth_decay = 0.95f;

@@ -1210,6 +1210,9 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     SEPPIA_TEST_EQ(fp_sm89_none.moe_layers.size(), std::size_t{28});
     SEPPIA_TEST_CHECK(fp_sm89_none.supports_cpu_miss_compute);
     SEPPIA_TEST_CHECK(fp_sm89_none.supports_mmap_experts);
+    SEPPIA_TEST_EQ(fp_sm89_none.min_prefill_chunk_tokens,
+                   std::min(fp_sm89_none.max_prefill_chunk_tokens, 4096));
+    SEPPIA_TEST_CHECK(fp_sm89_none.min_prefill_chunk_tokens >= 2048);
 
     models::FootprintProbeInput in_sm89_mx = in_none;
     in_sm89_mx.profile.precision.dense = weights::QuantFormat::mxfp8;

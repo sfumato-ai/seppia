@@ -238,10 +238,13 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerSpec> la
                                                "ExpertTier: pin budget exceeded",
                                                ram_used_bytes - ram_budget_bytes, charge);
                 }
-                auto pinned = cuda::try_pin(payload);
+                std::string pin_err;
+                auto pinned = cuda::try_pin(payload, os::host_pin_headroom_bytes(), &pin_err);
                 if (!pinned) {
-                    throw mem::Exhausted({mem::ResourceKind::pin},
-                                               "ExpertTier: pin failed", {}, charge);
+                    const std::string msg =
+                        pin_err.empty() ? std::string("ExpertTier: pin failed")
+                                        : ("ExpertTier: pin failed (" + pin_err + ")");
+                    throw mem::Exhausted({mem::ResourceKind::pin}, msg.c_str(), {}, charge);
                 }
                 pr.ram_pinned = std::move(*pinned);
                 sources_ready = false;

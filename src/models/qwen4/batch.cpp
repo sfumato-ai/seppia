@@ -116,9 +116,13 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         *this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
             const bool warm_sparse_qsa = wants_sparse_qsa(state_->kv.max_ctx);
             const bool has_slot1 = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
-            if (has_slot1 && warm_sparse_qsa && !state_->kv.resident.is_active()) {
+            if (has_slot1 && warm_sparse_qsa) {
                 core::ScopedRestore<bool> sparse_scope(force_sparse_qsa_warmup_, true);
-                if (state_->slots.max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
+                if (state_->kv.resident.is_active()) {
+                    prepare_decode(*this, 1, fast, taps, 0, true);
+                } else if (state_->slots.max_slots > 1) {
+                    prepare_decode(*this, 1, fast, taps, 1, true);
+                }
                 for (int rows : verify_row_buckets) {
                     if (rows <= 1 || rows > k_max_decode_m ||
                         pick_step_row_bucket(rows) > state_->batch_logits_rows) {
@@ -156,8 +160,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     warm_short_prefill(rows);
                 }
-                if (warm_sparse_qsa && !state_->kv.resident.is_active() &&
-                    state_->batch_logits_rows >= 1 && state_->kv.max_ctx > 1) {
+                if (warm_sparse_qsa && state_->batch_logits_rows >= 1 && state_->kv.max_ctx > 1) {
                     core::ScopedRestore<bool> sparse_scope(force_sparse_qsa_warmup_, true);
                     warm_short_prefill(1);
                 }
@@ -228,7 +231,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 }
                 solo(1, models::StepKind::linear_decode, models::StepHeadKind::dense_logits, true);
             }
-            if (!drafter_) return;
+            if (!drafter_ || verify_row_buckets.empty()) return;
             const bool warm_ple_slot1 =
                 state_->has_ple && !weights_->ple_uva.active() && allow_staged_ple_graph();
             const auto warm_solo = [&](int rows, models::StepKind mode, models::StepHeadKind head,
@@ -251,9 +254,10 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                             warm_solo(rows, models::StepKind::solo_verify_only, head,
                                       warm_ple_slot1);
                         }
-                    }
-                    for (int rows = 2; rows <= linear_limit; ++rows) {
-                        warm_solo(rows, models::StepKind::solo_verify_only, head);
+                    } else {
+                        for (int rows = 2; rows <= linear_limit; ++rows) {
+                            warm_solo(rows, models::StepKind::solo_verify_only, head);
+                        }
                     }
                     for (int rows : k_step_row_buckets) {
                         if (rows > k_max_decode_m) {
@@ -267,10 +271,11 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     warm_solo(rows, models::StepKind::solo_verify_only,
                               models::StepHeadKind::dense_logits, warm_ple_slot1);
                 }
-            }
-            for (int rows = 2; rows <= linear_limit; ++rows) {
-                warm_solo(rows, models::StepKind::solo_verify_only,
-                          models::StepHeadKind::dense_logits);
+            } else {
+                for (int rows = 2; rows <= linear_limit; ++rows) {
+                    warm_solo(rows, models::StepKind::solo_verify_only,
+                              models::StepHeadKind::dense_logits);
+                }
             }
         });
 }

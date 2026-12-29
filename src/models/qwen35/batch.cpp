@@ -114,7 +114,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 : std::min({drafter_->max_tokens() + 1, k_max_decode_m, batch_logits_rows_});
         for (int rows = 2; rows <= linear_limit; ++rows) {
             if (std::ranges::find(verify_row_buckets, rows) == verify_row_buckets.end()) {
-                models::prepare_verify(*this, 1, rows, fast, taps, false);
+                models::prepare_verify(*this, 1, rows, fast, taps, false, true);
             }
         }
         if (weights_->embed_on_host || kv::is_sealed(kv_.format)) return;
@@ -165,13 +165,32 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     solo(rows, models::StepKind::solo_verify_only, head, true);
                 }
-            } else {
-                for (int rows = 2; rows <= linear_limit; ++rows) {
+            }
+            for (int rows = 2; rows <= linear_limit; ++rows) {
+                solo(rows, models::StepKind::solo_verify_only, head, false);
+            }
+            for (int rows : k_step_row_buckets) {
+                if (rows > k_max_decode_m) {
                     solo(rows, models::StepKind::solo_verify_only, head, false);
                 }
             }
-            for (int rows : {spec::DraftCostModel::k_cascade_bucket_rows, 32}) {
-                solo(rows, models::StepKind::solo_verify_only, head, false);
+        }
+        if (fast) {
+            if (drafter_->supports_tree_mode()) {
+                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                    solo(rows, models::StepKind::solo_verify_only,
+                         models::StepHeadKind::dense_logits, true);
+                }
+            }
+            for (int rows = 2; rows <= linear_limit; ++rows) {
+                solo(rows, models::StepKind::solo_verify_only, models::StepHeadKind::dense_logits,
+                     false);
+            }
+            for (int rows : k_step_row_buckets) {
+                if (rows > k_max_decode_m) {
+                    solo(rows, models::StepKind::solo_verify_only,
+                         models::StepHeadKind::dense_logits, false);
+                }
             }
         }
     });

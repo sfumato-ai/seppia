@@ -1,4 +1,6 @@
 #include "spec/verify.h"
+#include "spec/mtp.h"
+#include "spec/suffix_hybrid.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace seppia::spec {
@@ -148,15 +151,54 @@ int DraftHostIo::download_draft(const draft::Proposal& prop, int max_tokens,
     return k;
 }
 
+DraftHostIo::~DraftHostIo() noexcept {
+    drain_tree_meta();
+}
+
+DraftHostIo::DraftHostIo(DraftHostIo&& other) noexcept
+    : pinned_(std::move(other.pinned_)),
+      block_(std::exchange(other.block_, nullptr)),
+      last_tree_meta_dev_(std::exchange(other.last_tree_meta_dev_, nullptr)),
+      tree_meta_queued_(std::exchange(other.tree_meta_queued_, false)),
+      tree_meta_done_(std::move(other.tree_meta_done_)),
+      tree_meta_in_flight_(std::exchange(other.tree_meta_in_flight_, false)) {}
+
+DraftHostIo& DraftHostIo::operator=(DraftHostIo&& other) noexcept {
+    if (this == &other) return *this;
+    drain_tree_meta();
+    pinned_ = std::move(other.pinned_);
+    block_ = std::exchange(other.block_, nullptr);
+    last_tree_meta_dev_ = std::exchange(other.last_tree_meta_dev_, nullptr);
+    tree_meta_queued_ = std::exchange(other.tree_meta_queued_, false);
+    tree_meta_done_ = std::move(other.tree_meta_done_);
+    tree_meta_in_flight_ = std::exchange(other.tree_meta_in_flight_, false);
+    return *this;
+}
+
+void DraftHostIo::drain_tree_meta() noexcept {
+    if (tree_meta_in_flight_ && tree_meta_done_) {
+        cuda::drain_teardown(tree_meta_done_);
+    }
+    tree_meta_in_flight_ = false;
+}
+
 void DraftHostIo::queue_tree_meta(const draft::Proposal& prop, Stream stream) {
     tree_meta_queued_ = false;
     last_tree_meta_dev_ = prop.tree_meta_dev;
     if (prop.tree_meta_dev == nullptr) return;
     if (stream != nullptr) {
         ensure_pinned();
+        if (!tree_meta_done_) tree_meta_done_ = cuda::Event::create(cudaEventDisableTiming);
         CUDA_CHECK(cudaMemcpyAsync(&block_->tree_meta, prop.tree_meta_dev,
                                    sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
                                    static_cast<cudaStream_t>(stream)));
+        try {
+            tree_meta_done_.record(stream);
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            throw;
+        }
+        tree_meta_in_flight_ = true;
         tree_meta_queued_ = true;
         return;
     }
@@ -173,6 +215,7 @@ bool DraftHostIo::sync_and_read_tree_meta(draft::TreeDraftMeta& out, Stream stre
                                        static_cast<cudaStream_t>(stream)));
         }
         cuda::sync_download(stream);
+        tree_meta_in_flight_ = false;
         out = block_->tree_meta;
         tree_meta_queued_ = false;
         return true;
@@ -251,7 +294,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
     auto clock_now = [&]() {
         return sink != nullptr ? sink->now() : std::chrono::steady_clock::now();
     };
-    SpecGate* const spec_gate = sink != nullptr ? sink->gate() : nullptr;
+    SpecGate* const spec_gate = (cfg.use_spec_gate && sink != nullptr) ? sink->gate() : nullptr;
 
     const VerifyMode init_mode = vm.mode(sampling, has_modifiers, drafter, pos, 0);
     const VerifyCaps caps = init_mode.caps;
@@ -265,6 +308,22 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
     const float tree_temp = greedy_det ? cfg.tree_temp_greedy : cfg.tree_temp_sampled;
 
     const TreeModeScope tree_scope{drafter};
+    MtpDrafter* const mtp_drafter = [&]() noexcept -> MtpDrafter* {
+        if (auto* m = dynamic_cast<MtpDrafter*>(&drafter)) return m;
+        if (auto* h = dynamic_cast<SuffixHybridDrafter*>(&drafter)) {
+            return dynamic_cast<MtpDrafter*>(&h->inner());
+        }
+        return nullptr;
+    }();
+    struct ChainCostScope {
+        MtpDrafter* mtp = nullptr;
+        ChainCostScope(MtpDrafter* d, const DraftCostModel* cost, bool det) noexcept : mtp(d) {
+            if (mtp != nullptr) mtp->set_chain_cost_model(cost, det);
+        }
+        ~ChainCostScope() noexcept {
+            if (mtp != nullptr) mtp->set_chain_cost_model(nullptr, true);
+        }
+    } chain_cost_scope{mtp_drafter, cost_model, greedy_det};
     bool tree_mode_enabled = false;
     auto sync_tree_mode = [&](int next_pos) {
         bool want = supports_tree && !(constraint != nullptr && constraint->is_active());
@@ -328,10 +387,24 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
         const int round_pos = pos;
 
         if (!forced_mode && constraint != nullptr && !constraint->pending_forced_tokens().empty()) {
-            const int take = std::min({static_cast<int>(constraint->pending_forced_tokens().size()),
-                                       rem_gen, rem_ctx});
+            const std::span<const int32_t> forced_view = constraint->pending_forced_tokens();
+            const int raw_pending = static_cast<int>(forced_view.size());
+            const int take = std::min({raw_pending, rem_gen, rem_ctx});
             if (take > 0) {
-                if (sink != nullptr && !sink->before_round(round_pos, take)) {
+                int emit_force = 0;
+                bool force_hit_stop = false;
+                for (int i = 0; i < take; ++i) {
+                    ++emit_force;
+                    if (is_stop_token(forced_view[static_cast<std::size_t>(i)], stop_ids)) {
+                        force_hit_stop = true;
+                        break;
+                    }
+                }
+                const bool sample_post =
+                    !force_hit_stop && emit_force == raw_pending && rem_gen > emit_force &&
+                    rem_ctx > emit_force && !cancel.is_requested() && cfg.sampler != nullptr;
+                const int round_budget = sample_post ? (emit_force + 1) : emit_force;
+                if (sink != nullptr && !sink->before_round(round_pos, round_budget)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
@@ -344,16 +417,26 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                                  "spec::run_verify: model required for forced tokens");
                     const std::vector<int32_t> slot0_pages_copy =
                         cfg.slot0_pages != nullptr ? *cfg.slot0_pages : std::vector<int32_t>{};
+                    std::vector<int32_t> prefill_tokens;
+                    if (sample_post) {
+                        prefill_tokens.reserve(static_cast<std::size_t>(n_f + 1));
+                        prefill_tokens.push_back(anchor);
+                        prefill_tokens.insert(prefill_tokens.end(), pf.emitted.begin(),
+                                              pf.emitted.end());
+                    }
+                    const std::span<const int32_t> feed_span =
+                        sample_post ? std::span<const int32_t>(prefill_tokens)
+                                    : std::span<const int32_t>(pf.feed);
                     const models::PrefillResult pr = cfg.model->prefill(
                         models::PrefillRequest{
-                            .tokens = pf.feed,
+                            .tokens = feed_span,
                             .start_pos = round_pos,
                             .record_taps = cfg.has_taps,
                             .cancel = cancel,
                             .slot_id = 0,
                             .page_ids = slot0_pages_copy,
-                            .total_seq_tokens = round_pos + n_f,
-                            .wants_logits = false,
+                            .total_seq_tokens = round_pos + static_cast<int>(feed_span.size()),
+                            .wants_logits = sample_post,
                         },
                         &drafter);
                     if (pr.cancelled) {
@@ -361,26 +444,37 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                         stats.finish = FinishReason::cancelled;
                         break;
                     }
-                    cfg.model->sync_pending_draft_prompt();
                     commit_slot0_modifiers(cfg, pf.emitted);
-                    pos = round_pos + n_f;
+                    std::vector<int32_t> emitted_forced = pf.emitted;
+                    bool hit_stop = pf.hit_stop;
+                    int n_emitted = n_f;
+                    if (sample_post) {
+                        SEPPIA_CHECK(pr.last_logits_dev != nullptr,
+                                     "spec::run_verify: prefill returned null logits for sample_post");
+                        const int32_t post_tok = sample_single_slot0(
+                            cfg, pr.last_logits_dev, sp, rng, constraint, has_modifiers);
+                        validate_sampled_token(post_tok, cfg.vocab_size);
+                        constraint->accept(post_tok);
+                        constraint->commit();
+                        emitted_forced.push_back(post_tok);
+                        hit_stop = is_stop_token(post_tok, stop_ids);
+                        n_emitted = n_f + 1;
+                    }
+                    cfg.model->sync_pending_draft_prompt();
+                    pos = round_pos + n_emitted;
                     update_slot0_positions(cfg, pos);
-                    anchor = pf.emitted.back();
-                    stats.generated_tokens += n_f;
+                    anchor = emitted_forced.back();
+                    stats.generated_tokens += n_emitted;
                     ++stats.rounds;
                     const bool hit_len = stats.generated_tokens >= max_new_tokens;
                     const bool hit_ctx = pos >= query_max_ctx(cfg);
-                    const bool hit_cancel =
-                        cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
-                    if (pf.hit_stop || hit_len || hit_ctx || hit_cancel) {
+                    const bool pre_cancel = cancel.is_requested();
+                    if (pre_cancel || hit_stop || hit_len || hit_ctx) {
+                        const bool hit_cancel =
+                            pre_cancel || (on_tokens && !on_tokens(emitted_forced));
                         stats.drafter_synced = !hit_cancel;
                         stats.finish =
-                            models::finish_reason_of(hit_cancel, pf.hit_stop, hit_len, hit_ctx);
-                        break;
-                    }
-                    if (sink != nullptr && !sink->after_round(pos, pf.emitted)) {
-                        stats.drafter_synced = false;
-                        stats.finish = FinishReason::cancelled;
+                            models::finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                         break;
                     }
                     sync_tree_mode(pos);
@@ -388,6 +482,12 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                                            cfg.stream);
                     queue_proposal_sidecars(prop);
                     high_accept_streak = 0;
+                    if ((on_tokens && !on_tokens(emitted_forced)) ||
+                        (sink != nullptr && !sink->after_round(pos, emitted_forced))) {
+                        stats.drafter_synced = false;
+                        stats.finish = FinishReason::cancelled;
+                        break;
+                    }
                     continue;
                 }
             }
@@ -412,7 +512,8 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, full_tree_nodes, k_min_wide_draft_tokens, k_cascade_bucket);
         const bool constrain_round = pre_gate.constrain_round;
-        const bool gate_spec = (spec_gate == nullptr) || spec_gate->should_speculate();
+        const bool gate_spec =
+            !cfg.use_spec_gate || (spec_gate == nullptr) || spec_gate->should_speculate();
 
         int wide_k = 0;
         int wide_proposed = 0;
@@ -807,6 +908,15 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             }
         }
         if (is_wide) drafter.on_wide_round(wide_proposed, accepted);
+        if (mtp_drafter != nullptr && cost_model != nullptr && !is_wide && !is_tree &&
+            round_draft_tokens > 0) {
+            const std::span<const float> step_probs = mtp_drafter->last_step_probs();
+            if (!step_probs.empty()) {
+                const int chain_acc = std::min(accepted, static_cast<int>(step_probs.size()));
+                cost_model->observe_chain(step_probs, chain_acc,
+                                          mtp_drafter->last_draft_step_ms());
+            }
+        }
 
         pos = round_pos + keep_rows;
         update_slot0_positions(cfg, pos);

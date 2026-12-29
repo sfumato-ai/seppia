@@ -278,7 +278,9 @@ CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "M4_soak_smoke": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
     "M5_vram_budget_ladder": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
     "M6_1m_grow_shrink_direct_recovery": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
-    "M7_mixed_soak_vision_abort_diskfull": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M7_mixed_soak_vision_abort_diskfull": frozenset(
+        {"auto_embed_host", "ctx_reconciled_post_capture", "tier_bg_park_inflight_cap"}
+    ),
     "M8_wddm_wsl2_native_parity": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
     "M9_multigpu_isolation": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
 }
@@ -2151,6 +2153,35 @@ def compare_against_baseline(
     )
 
 
+_GRAPH_REPLAYS_RE = re.compile(r"\breplays=(\d+)\b")
+
+
+def _graph_replay_count(val: Any) -> int:
+    if not isinstance(val, str):
+        return 0
+    m = _GRAPH_REPLAYS_RE.search(val)
+    return int(m.group(1)) if m else 0
+
+
+def _verify_rate_exempt_plain_baseline(b: dict[str, Any], cur: dict[str, Any]) -> bool:
+    """True when baseline verify_rounds_s mixed >=20% plain M=1 decode steps that cur eliminated while beating decode_tok_s & accept_rate."""
+    b_rounds = _finite_num(b.get("spec_rounds"))
+    if b_rounds is None or b_rounds <= 0:
+        return False
+    b_plain = _graph_replay_count(b.get("decode_graph"))
+    if b_plain < 2 or (b_plain / b_rounds) < 0.20:
+        return False
+    cur_plain = _graph_replay_count(cur.get("decode_graph"))
+    if cur_plain >= b_plain:
+        return False
+    b_dec, c_dec = _finite_num(b.get("decode_tok_s")), _finite_num(cur.get("decode_tok_s"))
+    b_acc, c_acc = _finite_num(b.get("accept_rate")), _finite_num(cur.get("accept_rate"))
+    return (
+        b_dec is not None and c_dec is not None and c_dec >= b_dec
+        and b_acc is not None and c_acc is not None and c_acc > b_acc
+    )
+
+
 def _compare_row(
     cid: str, b: dict[str, Any], cur: dict[str, Any], pol: dict[str, float], *, require_rates: bool,
 ) -> list[str]:
@@ -2161,8 +2192,11 @@ def _compare_row(
     for key in WORKLOAD_KEYS:
         if key in b and cur.get(key) != b[key]:
             failures.append(f"{cid}: {key}={cur.get(key)!r} differs from baseline {b[key]!r}")
+    exempt_verify = _verify_rate_exempt_plain_baseline(b, cur)
     floors = {
-        key: b[key] * pol[ratio_key] for key, _, ratio_key in RATIO_METRICS if key in b
+        key: b[key] * pol[ratio_key]
+        for key, _, ratio_key in RATIO_METRICS
+        if key in b and not (key == "verify_rounds_s" and exempt_verify)
     }
     if "accept_rate" in b:
         floors["accept_rate"] = b["accept_rate"] + pol["min_accept_delta"]
@@ -2497,9 +2531,11 @@ def format_baseline_comparison_table(
                 prev_cell = f"{prev_v:.1f} ({prev_tag})" if prev_v is not None and prev_v > 0.0 else "-"
                 vs_prev = f"{((cur_v - prev_v) / prev_v) * 100.0:+.1f}%" if prev_v and prev_v > 0.0 else "-"
                 vs_hwm = f"{((cur_v - hwm_v) / hwm_v) * 100.0:+.1f}%" if hwm_v and hwm_v > 0.0 else "-"
-                prev_ok = (prev_v is None or prev_v <= 0.0) or cur_v >= prev_v * pol[ratio_key]
+                prev_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(b, cur))
+                hwm_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(h, cur))
+                prev_ok = prev_exempt or (prev_v is None or prev_v <= 0.0) or cur_v >= prev_v * pol[ratio_key]
                 hwm_ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
-                hwm_ok = (hwm_v is None or hwm_v <= 0.0) or cur_v >= hwm_v * hwm_ratio
+                hwm_ok = hwm_exempt or (hwm_v is None or hwm_v <= 0.0) or cur_v >= hwm_v * hwm_ratio
                 status = "PASS" if (prev_ok and hwm_ok) else "FAIL"
                 lines.append(
                     f"| `{cid}` | {label} | {hwm_cell} | {prev_cell} | {cur_v:.1f} | {vs_prev} | {vs_hwm} | {status} |"
@@ -2525,7 +2561,8 @@ def format_baseline_comparison_table(
                 continue
             cur_v = _finite_num(cur.get(key)) or 0.0
             delta_pct = ((cur_v - base_v) / base_v) * 100.0
-            status = "PASS" if cur_v >= base_v * pol[ratio_key] else "FAIL"
+            exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(b, cur))
+            status = "PASS" if (exempt or cur_v >= base_v * pol[ratio_key]) else "FAIL"
             lines.append(
                 f"| `{cid}` | {label} | {base_v:.1f} | {cur_v:.1f} | {delta_pct:+.1f}% | {status} |"
             )

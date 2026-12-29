@@ -1299,13 +1299,15 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 verify_row_buckets.empty()
                     ? drafter_cap
                     : std::max(drafter_cap, *std::ranges::max_element(verify_row_buckets)));
-            const auto solo = [&](int rows, bool tree, nn::HeadSamplePath head_path) {
+            const auto solo = [&](int rows, bool tree, nn::HeadSamplePath head_path,
+                                  bool device_handoff) {
                 if (rows > cap || (kv::is_sealed(kv_.format) && rows > k_max_decode_m)) return;
                 uint8_t flags = k_step_paged_kv;
                 if (edit_plan_.is_active()) flags |= k_step_has_edit;
                 if (rows > 1) flags |= static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged);
                 if (taps) flags |= k_step_record_taps;
                 if (tree) flags |= k_step_tree_verify;
+                if (device_handoff) flags |= k_step_device_handoff;
                 const models::StepKey key = make_step_key(
                     rows, 1, head_path,
                     rows > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode,
@@ -1319,6 +1321,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 };
                 prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
                     set_inputs(tokens, 0);
+                    if (device_handoff) stage_step_in(stream);
                     if (embed_on_host_) {
                         auto c = nn::Ctx::over(decode_scratch_.data(),
                                                decode_scratch_.capacity_bytes(), stream);
@@ -1332,7 +1335,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     const int32_t* const tok_dev =
                         tree ? dev_tree_spec_->tokens : step_in_dev_->tokens;
-                    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
+                    (void)run_or_replay_step(key, true, !device_handoff, [&](nn::Ctx& c) {
                         forward_step(c, flags, rows, 0, step_in_dev_->pos, tok_dev,
                                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false,
                                      rows > 1, slots_.dev_block_tables, slots_.max_pages_per_slot,
@@ -1344,11 +1347,18 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             };
             const nn::HeadSamplePath fast_path = fast ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
             for (int rows : verify_widths_) {
-                solo(rows, false, fast_path);
-                if (fast) solo(rows, false, nn::HeadSamplePath::dense_logits);
+                solo(rows, false, fast_path, false);
+                if (fast) {
+                    solo(rows, false, nn::HeadSamplePath::dense_logits, false);
+                    if (rows > 1 && rows <= k_max_decode_m && !embed_on_host_) {
+                        solo(rows, false, nn::HeadSamplePath::pruned_argmax, true);
+                    }
+                }
             }
             if (fast && taps && dev_tree_spec_ != nullptr && drafter_->supports_tree_mode()) {
-                for (int rows : {8, 12, 16}) solo(rows, true, nn::HeadSamplePath::pruned_argmax);
+                for (int rows : {8, 12, 16}) {
+                    solo(rows, true, nn::HeadSamplePath::pruned_argmax, false);
+                }
             }
         });
 }

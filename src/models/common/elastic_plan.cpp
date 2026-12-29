@@ -95,7 +95,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
         const std::size_t dual_fill_headroom = mem::elastic_fill_headroom_bytes(
             dual_planned_graph_bytes, in.spent_graph_bytes, true, true, out.second_graph_est_bytes);
         const std::size_t dual_cap_headroom =
-            mem::sat_add(dual_fill_headroom, mem::k_min_safety_bytes / 2u);
+            mem::sat_add(dual_fill_headroom, mem::k_dual_cap_safety_bytes);
         const ElasticFillCeilings dual_ceilings = compute_elastic_fill_ceilings(
             in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
             dual_fill_headroom);
@@ -127,7 +127,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
         second_graph_reserve);
     out.cap_headroom_bytes =
         out.expects_dual_dispatch
-            ? mem::sat_add(out.fill_headroom_bytes, mem::k_min_safety_bytes / 2u)
+            ? mem::sat_add(out.fill_headroom_bytes, mem::k_dual_cap_safety_bytes)
             : out.fill_headroom_bytes;
     out.should_fill = !in.budget_cap_bytes.has_value() || in.cur_owned_bytes < *in.budget_cap_bytes;
     out.fill_ceilings = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes, budget_cap,

@@ -52,6 +52,7 @@ struct Preference {
     bool uses_kv_resident = false;
     bool has_pinned_host_table = false;
     bool downgraded_host_table_mmap = false;
+    std::size_t vision_order = 0;
 };
 
 struct Capacity {

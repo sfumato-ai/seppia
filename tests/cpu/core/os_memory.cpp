@@ -761,6 +761,25 @@ void test_cgroup_mem_parsers_and_clamp() {
         SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
         SEPPIA_TEST_EQ(cap.available_bytes, 3 * k_gib);
     }
+    {
+        const auto cap = run_v2("v2_unmapped_file_reclaimable", "0::/clean_pagecache\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "clean_pagecache" / "memory.max",
+                                                          std::to_string(38 * k_gib) + "\n");
+                                    test::write_text_file(cg / "clean_pagecache" / "memory.current",
+                                                          std::to_string(30 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "clean_pagecache" / "memory.stat",
+                                        "file " + std::to_string(22 * k_gib) + "\ninactive_file " +
+                                            std::to_string(2 * k_gib) + "\nfile_mapped " +
+                                            std::to_string(4 * k_gib) + "\nshmem " +
+                                            std::to_string(1 * k_gib) + "\nunevictable " +
+                                            std::to_string(1 * k_gib) + "\nfile_dirty " +
+                                            std::to_string(1 * k_gib) + "\nfile_writeback 0\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 38 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 23 * k_gib);
+    }
 #ifndef _WIN32
     {
         const auto cap =

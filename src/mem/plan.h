@@ -597,6 +597,8 @@ PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefi
                      const std::function<bool(const PoolConfig&)>& accepts,
                      bool prepare_only = false);
 
+inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
+
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                 const PoolConfig& pool, int expected_warm_graph_count = 0,
                                 bool dual_dispatch_graphs = false);

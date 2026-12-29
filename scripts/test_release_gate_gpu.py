@@ -452,6 +452,53 @@ while True:
             del missing[key]
             self.assertIn(key, str(gate.compare_against_baseline({cid: missing}, baseline)))
 
+    def test_verify_rate_exempt_plain_baseline(self) -> None:
+        cid = "A2_kv_fp8_reuse"
+        base_s = 63 / 521.95
+        cur_s = 63 / 526.06
+        base_row = dict(
+            SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"],
+            generated_tokens=64,
+            decode_s=base_s,
+            decode_tok_s=521.95,
+            spec_rounds=19,
+            verify_rounds_s=19 / base_s,
+            accept_rate=2.26,
+            decode_graph="ON(replays=8)",
+            spec_graph="ON(replays=11)",
+        )
+        baseline = dict(SAMPLE_BASELINE, cases={cid: base_row})
+        cur_ok = dict(
+            base_row,
+            generated_tokens=64,
+            decode_s=cur_s,
+            decode_tok_s=526.06,
+            spec_rounds=16,
+            verify_rounds_s=16 / cur_s,
+            accept_rate=2.88,
+            decode_graph="ON",
+            spec_graph="ON(replays=15)",
+        )
+        self.assertEqual(gate.compare_against_baseline({cid: cur_ok}, baseline), [])
+        self.assertEqual(gate.format_baseline_comparison_table({cid: cur_ok}, baseline).count("FAIL"), 0)
+
+        # Must STILL fail if decode_tok_s did not improve, accept_rate did not improve,
+        # cur still had as many plain replays, or baseline was clean.
+        slow_s = 63 / 520.0
+        for label, b_mod, c_mod in (
+            ("slower_decode", {}, {"decode_s": slow_s, "decode_tok_s": 520.0, "verify_rounds_s": 16 / slow_s}),
+            ("no_accept_gain", {}, {"accept_rate": 2.26}),
+            ("same_plain_replays", {}, {"decode_graph": "ON(replays=8)"}),
+            ("clean_baseline", {"decode_graph": "ON"}, {}),
+            ("low_plain_ratio", {"decode_graph": "ON(replays=2)", "spec_rounds": 20, "verify_rounds_s": 20 / base_s}, {}),
+        ):
+            with self.subTest(case=label):
+                b = dict(baseline, cases={cid: dict(base_row, **b_mod)})
+                c = {cid: dict(cur_ok, **c_mod)}
+                failures = gate.compare_against_baseline(c, b)
+                self.assertTrue(any("verify_rounds_s" in f for f in failures), failures)
+                self.assertGreaterEqual(gate.format_baseline_comparison_table(c, b).count("FAIL"), 1)
+
     def test_ratchet_rejects_invalid_numbers_on_both_sides(self) -> None:
         cid = "A1_kv_8bit_reuse"
         row = dict(SAMPLE_BASELINE["cases"][cid], verify_rounds_s=100, fitted_ctx_tokens=512,

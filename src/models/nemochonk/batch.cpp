@@ -360,7 +360,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         }
 
         const auto warm_solo = [&](int rows, nn::HeadSamplePath head_path, bool sparse_dsa,
-                                   bool rec_taps) {
+                                   bool rec_taps, bool device_handoff) {
             if (rows < 1 || rows > kv_.max_ctx) return;
             const int pos = sparse_dsa ? model_.indexer_budget : 0;
             if (pos + rows > kv_.max_ctx) return;
@@ -371,6 +371,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             if (edit_plan_.is_active()) flags |= k_step_has_edit;
             if (rows > 1) flags |= k_step_defer_gdp;
             if (rec_taps) flags |= k_step_record_taps;
+            if (device_handoff) flags |= k_step_device_handoff;
             const models::StepKey key = make_step_key(
                 rows, 1, static_cast<uint8_t>(head_path),
                 static_cast<uint8_t>(rows > 1 ? models::StepKind::wide_verify
@@ -385,13 +386,14 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 set_slot_pages(0, pages);
                 const std::vector<int32_t> tokens(static_cast<std::size_t>(rows), 0);
                 set_inputs(tokens, pos);
+                if (device_handoff) stage_step_in(stream);
                 if (weights_->embed_on_host) {
                     auto c = nn::Ctx::over(state_->decode_scratch.data(),
                                            state_->decode_scratch.capacity_bytes(), stream);
                     nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
                         .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
                 }
-                run_or_replay_step(key, true, [&](nn::Ctx& c) {
+                run_or_replay_step(key, !device_handoff, [&](nn::Ctx& c) {
                     emit_step_body(c, key, rows, pos, state_->step_in_dev->pos,
                                    state_->step_in_dev->tokens,
                                    weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
@@ -408,8 +410,10 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         };
 
         const auto warm_solo_for_row = [&](int rows, bool rec_taps) {
-            warm_solo(rows, nn::HeadSamplePath::dense_logits, false, rec_taps);
-            if (warm_sparse_dsa) warm_solo(rows, nn::HeadSamplePath::dense_logits, true, rec_taps);
+            warm_solo(rows, nn::HeadSamplePath::dense_logits, false, rec_taps, false);
+            if (warm_sparse_dsa) {
+                warm_solo(rows, nn::HeadSamplePath::dense_logits, true, rec_taps, false);
+            }
             if (fast) {
                 const nn::HeadSamplePath hp = nn::pick_head_path(nn::HeadSampleQuery{
                     .m = rows,
@@ -419,19 +423,29 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     .has_pruned = true,
                 });
                 if (hp != nn::HeadSamplePath::dense_logits) {
-                    warm_solo(rows, hp, false, rec_taps);
-                    if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps);
+                    warm_solo(rows, hp, false, rec_taps, false);
+                    if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps, false);
+                    if (rows > 1 && rows <= k_max_decode_m && drafter_ &&
+                        !weights_->embed_on_host) {
+                        warm_solo(rows, hp, false, rec_taps, true);
+                        if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps, true);
+                    }
                 }
             }
         };
 
         warm_solo_for_row(1, false);
         if (taps) warm_solo_for_row(1, true);
-        if (!verify_row_buckets.empty()) {
-            const int cap =
-                std::min(kv_.max_ctx, *std::ranges::max_element(verify_row_buckets));
+        const int drafter_cap =
+            (drafter_ && drafter_->max_verify_nodes() > 0)
+                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
+                : 0;
+        const int bucket_cap =
+            verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);
+        const int solo_cap = std::min(kv_.max_ctx, std::max(drafter_cap, bucket_cap));
+        if (solo_cap > 1) {
             for (int rows : verify_widths_) {
-                if (rows <= 1 || rows > cap) continue;
+                if (rows <= 1 || rows > solo_cap) continue;
                 warm_solo_for_row(rows, false);
                 if (taps) warm_solo_for_row(rows, true);
             }

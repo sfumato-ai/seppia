@@ -3254,6 +3254,42 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     const models::StartupElasticFillPlan cap_plan = models::plan_startup_elastic_fill(at_cap);
     SEPPIA_TEST_CHECK(!cap_plan.should_fill);
 
+    models::StartupElasticFillInput zero_pool_direct{};
+    zero_pool_direct.use_cuda_graphs = true;
+    zero_pool_direct.can_become_direct = true;
+    zero_pool_direct.num_layers = 40;
+    zero_pool_direct.has_drafter = true;
+    zero_pool_direct.pool.max_slots = 2;
+    zero_pool_direct.pool.max_spec_verify_rows = 128;
+    zero_pool_direct.expected_warm_graph_count = 114;
+    zero_pool_direct.graph_pool_bytes = 0;
+    zero_pool_direct.spent_graph_bytes = 1518 * k_mib;
+    zero_pool_direct.extra_resident_verify_pairs = 1;
+    zero_pool_direct.bytes_to_full_direct = 1000 * k_mib;
+    zero_pool_direct.steady_primary_floor_bytes = 640 * k_mib;
+    zero_pool_direct.cur_free_bytes = 2500 * k_mib;
+    zero_pool_direct.cur_owned_bytes = 20 * k_gib;
+    const models::StartupElasticFillPlan zero_pool_plan =
+        models::plan_startup_elastic_fill(zero_pool_direct);
+    SEPPIA_TEST_CHECK(zero_pool_plan.second_graph_est_bytes < zero_pool_direct.spent_graph_bytes);
+    SEPPIA_TEST_CHECK(zero_pool_plan.allow_direct);
+    SEPPIA_TEST_CHECK(zero_pool_plan.expects_dual_dispatch);
+
+    models::StartupElasticFillInput tight_direct = zero_pool_direct;
+    tight_direct.cur_free_bytes = 2000 * k_mib;
+    const models::StartupElasticFillPlan tight_plan =
+        models::plan_startup_elastic_fill(tight_direct);
+    SEPPIA_TEST_CHECK(!tight_plan.allow_direct);
+    SEPPIA_TEST_CHECK(!tight_plan.expects_dual_dispatch);
+
+    models::StartupElasticFillInput large_pool_direct = zero_pool_direct;
+    large_pool_direct.graph_pool_bytes = 900 * k_mib;
+    const models::StartupElasticFillPlan large_pool_plan =
+        models::plan_startup_elastic_fill(large_pool_direct);
+    SEPPIA_TEST_CHECK(large_pool_plan.second_graph_est_bytes >= large_pool_direct.graph_pool_bytes);
+    SEPPIA_TEST_CHECK(!large_pool_plan.allow_direct);
+    SEPPIA_TEST_CHECK(!large_pool_plan.expects_dual_dispatch);
+
     std::vector<mem::CacheLayer> layers{
         mem::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
         mem::CacheLayer{.layer = 1, .floor_slots = 8, .max_slots = 256, .weight = 1},

@@ -1236,6 +1236,22 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         if (!hit && is_tier_match()) {
             hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens};
         }
+        if (hit && bg_park_is_active()) {
+            drain_bg_park();
+            if (is_stopping_requested()) return false;
+            match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
+            const int post_drain_min =
+                std::max(kv_pool_.config().min_prefix_align_tokens,
+                         is_tier_match() ? 1 : match.reused_tokens + 1);
+            hit = store_->find_prefix(full_tokens, post_drain_min, eff_tenant, req->image_digests);
+            if (hit && (hit->matched_tokens >= static_cast<int>(full_tokens.size()) ||
+                        hit->matched_tokens % page_tokens != 0)) {
+                hit.reset();
+            }
+            if (!hit && is_tier_match()) {
+                hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens};
+            }
+        }
         if (hit) {
             source = store_->meta(hit->id);
             if (!source || source->id != hit->id || source->entry.tenant_ns != eff_tenant ||

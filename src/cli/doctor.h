@@ -9,8 +9,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
-#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -129,7 +129,18 @@ struct Report {
 namespace detail {
 
 inline std::string fmt_gb_u64(std::uint64_t bytes) {
-    return std::format("{:.1f} GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    char buf[64];
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%.1f GB",
+        static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    if (n <= 0) return "0.0 GB";
+    return std::string(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1));
+}
+
+inline std::string pad_label(std::string_view label, std::size_t width) {
+    std::string out(label);
+    if (out.size() < width) out.append(width - out.size(), ' ');
+    return out;
 }
 
 inline nlohmann::ordered_json gpu_report_json(const Report& r) {
@@ -224,47 +235,86 @@ inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
 
 inline std::string format_build_value(const Report& r, std::string_view sep) {
     const std::string cuda_str =
-        r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.build.cuda_toolkit);
+        r.build.cuda_toolkit.empty() ? std::string("CUDA unknown") : "CUDA " + r.build.cuda_toolkit;
     const bool l2_on = r.build.l2_hints && (!r.cuda_ok || r.has_l2_evict_first);
     const bool l2_cs = !r.build.l2_hints && r.cuda_ok && r.has_l2_evict_first;
     std::string l2_reason = !r.build.l2_hints ? r.build.l2_hints_reason : r.l2_evict_first_reason;
     if (l2_reason.empty()) l2_reason = "needs CUDA 13.4+ toolkit";
     const std::string l2_str = l2_on   ? std::string("l2_hints=on")
-                               : l2_cs ? std::format("l2_hints=cs ({})", l2_reason)
-                                       : std::format("l2_hints=off ({})", l2_reason);
-    std::string out = std::format("{}{}{}", cuda_str, sep, l2_str);
+                               : l2_cs ? ("l2_hints=cs (" + l2_reason + ")")
+                                       : ("l2_hints=off (" + l2_reason + ")");
+    std::string out = cuda_str + std::string(sep) + l2_str;
     const std::string drv = gpu::format_cuda_version(r.driver_version);
     const std::string rt = gpu::format_cuda_version(r.runtime_version);
-    if (!drv.empty()) out += std::format("{}driver {}", sep, drv);
-    if (!rt.empty() && rt != r.build.cuda_toolkit) out += std::format("{}runtime {}", sep, rt);
-    if (r.has_sm120a_build || r.has_sm120a) out += std::format("{}sm120a", sep);
-    if (r.cuda_ok && r.has_pdl) out += std::format("{}pdl", sep);
+    if (!drv.empty()) {
+        out += sep;
+        out += "driver ";
+        out += drv;
+    }
+    if (!rt.empty() && rt != r.build.cuda_toolkit) {
+        out += sep;
+        out += "runtime ";
+        out += rt;
+    }
+    if (r.has_sm120a_build || r.has_sm120a) {
+        out += sep;
+        out += "sm120a";
+    }
+    if (r.cuda_ok && r.has_pdl) {
+        out += sep;
+        out += "pdl";
+    }
     return out;
 }
 
 inline std::string format_model_value(const ModelReport& m, std::string_view sep) {
     const std::string path_str =
         os::path_utf8(m.exists && !m.resolved_path.empty() ? m.resolved_path : m.requested_path);
-    if (!m.exists) return std::format("{} (not found)", path_str);
+    if (!m.exists) return path_str + " (not found)";
     if (!m.ok) {
-        return std::format("{} (invalid: {})", path_str,
-                           m.error.empty() ? std::string_view("unreadable") : std::string_view(m.error));
+        return path_str + " (invalid: " + (m.error.empty() ? std::string("unreadable") : m.error) +
+               ")";
     }
     const std::string fam = m.family.empty() ? std::string("unknown") : m.family;
-    std::string out = std::format("{} [{}{}{}]", path_str, fam, sep, m.is_gguf ? "gguf" : "safetensors");
-    if (!m.is_gguf && !m.chat_template.empty()) out += std::format("{}template={}", sep, m.chat_template);
-    if (m.has_mtp) out += std::format("{}mtp={}", sep, m.mtp);
-    if (!m.dflash2_path.empty()) out += std::format("{}dflash2={}", sep, os::path_utf8(m.dflash2_path.filename()));
-    if (!m.mmproj_path.empty()) out += std::format("{}mmproj={}", sep, os::path_utf8(m.mmproj_path.filename()));
-    if (!m.ple_env.empty()) out += std::format("{}ple={}", sep, m.ple_env);
+    std::string out =
+        path_str + " [" + fam + std::string(sep) + (m.is_gguf ? "gguf" : "safetensors") + "]";
+    if (!m.is_gguf && !m.chat_template.empty()) {
+        out += sep;
+        out += "template=";
+        out += m.chat_template;
+    }
+    if (m.has_mtp) {
+        out += sep;
+        out += "mtp=";
+        out += m.mtp;
+    }
+    if (!m.dflash2_path.empty()) {
+        out += sep;
+        out += "dflash2=";
+        out += os::path_utf8(m.dflash2_path.filename());
+    }
+    if (!m.mmproj_path.empty()) {
+        out += sep;
+        out += "mmproj=";
+        out += os::path_utf8(m.mmproj_path.filename());
+    }
+    if (!m.ple_env.empty()) {
+        out += sep;
+        out += "ple=";
+        out += m.ple_env;
+    }
     return out;
 }
 
 inline std::string format_cache_value(const CacheEntry& c, std::string_view sep) {
-    std::string out = std::format("{}{}{}{}{} files ({})", os::path_utf8(c.dir), sep,
-                                  c.writable ? "writable" : "read-only", sep, c.files.size(),
-                                  fmt_gb_u64(c.total_bytes));
-    if (c.free_bytes > 0) out += std::format("{}{} free", sep, fmt_gb_u64(c.free_bytes));
+    std::string out = os::path_utf8(c.dir) + std::string(sep) +
+                      (c.writable ? "writable" : "read-only") + std::string(sep) +
+                      std::to_string(c.files.size()) + " files (" + fmt_gb_u64(c.total_bytes) + ")";
+    if (c.free_bytes > 0) {
+        out += sep;
+        out += fmt_gb_u64(c.free_bytes);
+        out += " free";
+    }
     if (!c.files.empty()) {
         out += " [";
         const std::size_t show = std::min<std::size_t>(c.files.size(), 3);
@@ -284,10 +334,13 @@ inline std::string format_history_value(const HistoryReport& h, std::string_view
         if (h.has_opencode_db && !h.sqlite_ok) tags += ", no libsqlite3";
         oc += " (" + tags + ")";
     }
-    std::string out = std::format("opencode={}{}claude={}", oc, sep, h.has_claude ? "ok" : "none");
+    std::string out = "opencode=" + oc + std::string(sep) + "claude=" +
+                      (h.has_claude ? "ok" : "none");
     if (!h.suffix_corpus_env.empty()) {
-        out += std::format("{}corpus_env={} ({})", sep, os::path_utf8(h.suffix_corpus_env),
-                           h.has_suffix_corpus_env ? "ok" : "missing");
+        out += sep;
+        out += "corpus_env=";
+        out += os::path_utf8(h.suffix_corpus_env);
+        out += h.has_suffix_corpus_env ? " (ok)" : " (missing)";
     }
     return out;
 }
@@ -316,33 +369,48 @@ inline nlohmann::ordered_json to_json(const Report& r) {
 inline std::string format_text(const Report& r, bool is_colour) {
     namespace pal = cli::palette;
     const std::string_view sep = is_colour ? " \xc2\xb7 " : " | ";
-    const std::string mark = is_colour ? std::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
+    const std::string mark =
+        is_colour ? ("  " + std::string(pal::sfumato_mark) + "  ") : std::string("  .:=#  ");
     auto row = [&](int idx, std::string_view label, const std::string& value) {
         const std::string_view g = (idx < 4) ? std::string_view(mark) : std::string_view("        ");
-        return is_colour ? std::format("{}{}{:<10}{}  {}{}{}\n", g, pal::smoke500, label, pal::reset,
-                                       pal::bone100, value, pal::reset)
-                         : std::format("{}{:<10}  {}\n", g, label, value);
+        const std::string padded = detail::pad_label(label, 10);
+        if (is_colour) {
+            return std::string(g) + std::string(pal::smoke500) + padded + std::string(pal::reset) +
+                   "  " + std::string(pal::bone100) + value + std::string(pal::reset) + "\n";
+        }
+        return std::string(g) + padded + "  " + value + "\n";
     };
 
-    std::string out = is_colour ? std::format("{}{}sfumato \xc2\xb7 seppia doctor{}  {}v{}{}\n",
-                                              mark, pal::bone_bold, pal::reset, pal::smoke400, r.version, pal::reset)
-                                : std::format("{}sfumato - seppia doctor  v{}\n", mark, r.version);
+    std::string out =
+        is_colour
+            ? (mark + std::string(pal::bone_bold) + "sfumato \xc2\xb7 seppia doctor" +
+               std::string(pal::reset) + "  " + std::string(pal::smoke400) + "v" + r.version +
+               std::string(pal::reset) + "\n")
+            : (mark + "sfumato - seppia doctor  v" + r.version + "\n");
     const std::string cc_tag =
-        (r.has_sm120a && r.cc == 120) ? std::string("sm_120a") : std::format("sm_{}", r.cc);
+        (r.has_sm120a && r.cc == 120) ? std::string("sm_120a") : ("sm_" + std::to_string(r.cc));
     const std::string bw_str = gpu::format_bandwidth(static_cast<std::size_t>(r.mem_bw_gbps));
-    const std::string gpu_val =
-        r.cuda_ok ? std::format("{} ({}){}{} / {} free{}{}{}", r.gpu_name, cc_tag, sep,
-                                detail::fmt_gb_u64(r.vram_free_bytes), detail::fmt_gb_u64(r.vram_total_bytes),
-                                sep, r.support_status,
-                                bw_str.empty() ? std::string{} : std::format("{}{}", sep, bw_str))
-                  : (r.gpu_error.empty() ? std::string("not detected (CUDA device unavailable)")
-                                         : std::format("not detected ({})", r.gpu_error));
+    std::string gpu_val;
+    if (r.cuda_ok) {
+        gpu_val = r.gpu_name + " (" + cc_tag + ")" + std::string(sep) +
+                  detail::fmt_gb_u64(r.vram_free_bytes) + " / " +
+                  detail::fmt_gb_u64(r.vram_total_bytes) + " free" + std::string(sep) +
+                  r.support_status;
+        if (!bw_str.empty()) {
+            gpu_val += sep;
+            gpu_val += bw_str;
+        }
+    } else if (r.gpu_error.empty()) {
+        gpu_val = "not detected (CUDA device unavailable)";
+    } else {
+        gpu_val = "not detected (" + r.gpu_error + ")";
+    }
     out += row(1, "gpu", gpu_val);
     out += row(2, "build", detail::format_build_value(r, sep));
     out += row(3, "host",
                r.ram_total_bytes > 0
-                   ? std::format("{} / {} free RAM", detail::fmt_gb_u64(r.ram_avail_bytes),
-                                 detail::fmt_gb_u64(r.ram_total_bytes))
+                   ? (detail::fmt_gb_u64(r.ram_avail_bytes) + " / " +
+                      detail::fmt_gb_u64(r.ram_total_bytes) + " free RAM")
                    : std::string("unknown"));
 
     int next_row = 4;

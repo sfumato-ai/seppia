@@ -451,6 +451,7 @@ SpecStats Model::run_spec_decode(
         .seal_wide_ready = true,
         .has_offloaded_experts = (weights_->moe_host_layers > 0),
         .use_decode_logits_for_m1 = true,
+        .use_spec_gate = true,
     };
     NemochonkVerify vm(*this);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,

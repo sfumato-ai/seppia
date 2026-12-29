@@ -111,15 +111,24 @@ class MtpBackend final : public spec::MtpBackend {
     int shortlist_win_pos = 0;
     bool shortlist_escalated_128k = false;
 
+    bool max_tokens_explicit = false;
+    bool min_confidence_explicit = false;
+    float min_confidence = 0.0f;
+
     MtpBackend(Model& model, const draft::Settings& settings, int max_ctx_tokens)
         : rt(model),
           weights(load_mtp_weights(model, settings, model.stream())),
           max_ctx(std::max(max_ctx_tokens, 64)),
-          kv_fmt(resolve_mtp_kv_format(model.kv_format(), model.facts().has_fp8)) {
+          kv_fmt(resolve_mtp_kv_format(model.kv_format(), model.facts().has_fp8)),
+          max_tokens_explicit(settings.max_tokens_explicit),
+          min_confidence_explicit(settings.min_confidence_explicit),
+          min_confidence(settings.min_confidence) {
+        constexpr int k_mtp_calibrated_max_depth = 6;
         const int base_depth = weights->cfg.depth > 0 ? weights->cfg.depth : k_mtp_default_depth;
         const int req_depth =
-            settings.max_tokens_explicit && settings.max_tokens > 0 ? settings.max_tokens
-                                                                    : base_depth;
+            settings.max_tokens_explicit && settings.max_tokens > 0
+                ? settings.max_tokens
+                : std::max(base_depth, k_mtp_calibrated_max_depth);
         max_steps =
             std::clamp(req_depth, 1, std::min(k_max_decode_m - 1, spec::k_mtp_staging_max_steps));
         if (!settings.max_tokens_explicit && settings.max_verify_nodes >= 2) {
@@ -184,6 +193,10 @@ class MtpBackend final : public spec::MtpBackend {
             .embed_on_host = rt.weights().embed_on_host,
             .graphs_enabled = rt.graphs_enabled(),
             .has_taps = true,
+            .enable_calibrated_chain = true,
+            .max_tokens_explicit = max_tokens_explicit,
+            .min_confidence_explicit = min_confidence_explicit,
+            .min_confidence = min_confidence,
             .default_confidence = 0.75f,
             .display_name = "NemoChonk MTP drafter",
             .family_tag = "nemochonk::mtp",
@@ -209,6 +222,7 @@ class MtpBackend final : public spec::MtpBackend {
         buffers_.can_batch_observe =
             (weights->cfg.n_layers == 1) && (scratch_arena.capacity_bytes() > 0) &&
             (!weights->has_indexer || idx_d == seppia::kernels::attn::k_qsa_head_dim);
+        buffers_.has_pruned_head = rt.pruned_head().ready;
     }
 
     void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept {
@@ -400,7 +414,9 @@ class MtpBackend final : public spec::MtpBackend {
     void emit_head_select(nn::Ctx& c, int exec_slots, int step_idx,
                           nn::Tensor<const __nv_bfloat16> h_final, bool stochastic,
                           bool use_pruned_argmax, const weights::Dense* lm_head_override,
-                          int pruned_vocab_limit, bool batch_mode) const {
+                          int pruned_vocab_limit, bool batch_mode,
+                          int32_t* solo_tok_out_dev = nullptr,
+                          float* solo_prob_out_dev = nullptr) const {
         const weights::Dense& head_w =
             lm_head_override != nullptr ? *lm_head_override : rt.weights().lm_head;
         spec::emit_mtp_head(
@@ -422,6 +438,8 @@ class MtpBackend final : public spec::MtpBackend {
                    .paths = &rt.paths(),
                    .pruned = lm_head_override == nullptr ? &rt.pruned_head() : nullptr,
                    .solo_tokens_dev = dev_prop_tokens,
+                   .solo_tok_out_dev = solo_tok_out_dev,
+                   .solo_prob_out_dev = solo_prob_out_dev,
                    .solo_temp_dev = &dev_solo_sampling->temperature,
                    .solo_top_k_dev = &dev_solo_sampling->top_k,
                    .solo_top_p_dev = &dev_solo_sampling->top_p,
@@ -436,7 +454,9 @@ class MtpBackend final : public spec::MtpBackend {
                          const int64_t* solo_pos_dev, const seppia::kernels::SlotInput* slots_dev,
                          bool keys_only, bool is_prefill, bool sparse_dsa, int dsa_horizon_blocks,
                          __nv_bfloat16* h_out_dev, bool stochastic, bool use_pruned_argmax,
-                         const weights::Dense* lm_head_override) const {
+                         const weights::Dense* lm_head_override,
+                         int32_t* solo_tok_out_dev = nullptr,
+                         float* solo_prob_out_dev = nullptr) const {
         auto sc = c.scope();
         if (!c.is_measuring() && rt.state().q8_workspace.data() != nullptr &&
             c.q8_ws.data == nullptr) {
@@ -787,7 +807,8 @@ class MtpBackend final : public spec::MtpBackend {
                                   m.vocab_size))
                 : 0;
         emit_head_select(c, rows, step_idx, h_final, stochastic, use_pruned_argmax,
-                         lm_head_override, vocab_limit, batch_mode);
+                         lm_head_override, vocab_limit, batch_mode, solo_tok_out_dev,
+                         solo_prob_out_dev);
     }
 
     void on_pool_rebuilt(const spec::MtpSlotPool& rebuilt) {
@@ -887,11 +908,14 @@ class MtpBackend final : public spec::MtpBackend {
         bool step_pruned = false;
         const weights::Dense* step_head = head_for_step(args.step_idx, args.graph_flags,
                                                         step_pruned);
+        __nv_bfloat16* const h_out =
+            args.h_out_dev != nullptr ? reinterpret_cast<__nv_bfloat16*>(args.h_out_dev) : dev_h_cur;
         emit_layer_body(c, args.exec_slots, args.exec_slots, args.step_idx, args.tok_dev,
                         reinterpret_cast<const __nv_bfloat16*>(args.host_embed_dev),
                         reinterpret_cast<const __nv_bfloat16*>(args.h_in.data), 0, 0,
                         args.solo_pos_dev, args.slots_dev, false, false, sparse, dsa_horizon,
-                        dev_h_cur, args.stochastic, step_pruned, step_head);
+                        h_out, args.stochastic, step_pruned, step_head, args.solo_tok_out_dev,
+                        args.solo_prob_out_dev);
     }
 
     spec::MtpGraphPlan plan_graph(int steps, bool stochastic, int max_end_cell) override {

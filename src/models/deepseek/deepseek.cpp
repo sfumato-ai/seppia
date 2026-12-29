@@ -183,9 +183,6 @@ void Model::ensure_state() {
     };
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, sc, stream_.get());
     reserve_state_engram_stages();
-    (void)state_->pruned_head.try_init(cfg_.use_pruned_unembed, weights_->lm_head,
-                                       weights_->cfg.vocab_size, cfg_.facts, stream_.get(),
-                                       cfg_.vram_floor_bytes);
     mapped_kv_pages_ = state_->mapped_kv_pages;
 }
 

@@ -65,8 +65,10 @@ bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens
                 for (int j = 1; j < n_nodes && off + j < plan.exec_rows; ++j) {
                     host_tokens[off + j] = ts.tokens[j];
                 }
-            } else if (!plan.use_device_drafts && !req.draft_token_ids.empty() &&
-                       sl.draft_tokens > 0) {
+            } else if (!(plan.use_device_drafts &&
+                         static_cast<std::size_t>(b) < req.dev_drafts.slot_src_idx.size() &&
+                         req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)] >= 0) &&
+                       !req.draft_token_ids.empty() && sl.draft_tokens > 0) {
                 for (int d = 0; d < sl.draft_tokens; ++d) {
                     const int row = off + 1 + d;
                     const int src = draft_base + d;

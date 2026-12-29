@@ -82,6 +82,7 @@ class Uploader {
                    std::size_t size_bytes, const std::byte* host_src = nullptr);
     void read_host_batch(std::span<const HostReadSlice> copies);
     void drain() noexcept;
+    bool has_gpu_buffers() const noexcept { return ready_; }
     void release_gpu() noexcept;
 
   private:

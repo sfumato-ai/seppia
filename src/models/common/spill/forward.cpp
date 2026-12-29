@@ -1502,6 +1502,10 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     impl.prefill.miss_map_all_dev = cuda::DeviceBuffer(tab_bytes);
     impl.prefill.pe128_dev =
         cuda::DeviceBuffer(checked::mul(impl.prefill.pe128_total_elems, sizeof(int32_t)));
+    if (impl.prefill.pe128_dev.bytes() > 0) {
+        CUDA_CHECK(cudaMemsetAsync(impl.prefill.pe128_dev.data(), 0,
+                                   impl.prefill.pe128_dev.bytes(), setup_stream));
+    }
     impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
 

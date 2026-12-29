@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <format>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -15,6 +14,31 @@ namespace seppia::perf {
 namespace {
 
 constexpr double k_gib_bytes = 1024.0 * 1024.0 * 1024.0;
+
+std::string fmt_fixed(int precision, double value) {
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%.*f", precision, value);
+    if (n <= 0) return "0";
+    return std::string(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1));
+}
+
+std::string fmt_warn_off(std::string_view name, std::string_view reason) {
+    std::string out(name);
+    out += "=OFF(";
+    out += reason;
+    out += ')';
+    return out;
+}
+
+std::string fmt_warn_note(std::string_view tag, int count, std::string_view reason) {
+    std::string out(tag);
+    out += "(x";
+    out += std::to_string(count);
+    out += ": ";
+    out += reason.empty() ? std::string_view("fallback") : reason;
+    out += ')';
+    return out;
+}
 
 thread_local RequestScope* t_current_scope = nullptr;
 
@@ -39,10 +63,10 @@ std::string format_scoped_graph(const ScopedGraph& sg, const GraphStats* fallbac
     if (!sg.seen) return fallback ? fallback->format() : std::string("N/A");
     const std::string& r = sg.off_reason.empty() ? std::string("unknown") : sg.off_reason;
     if (sg.replays > 0) {
-        if (sg.off) return std::format("ON(replays={},partial={})", sg.replays, r);
-        return std::format("ON(replays={})", sg.replays);
+        if (sg.off) return "ON(replays=" + std::to_string(sg.replays) + ",partial=" + r + ")";
+        return "ON(replays=" + std::to_string(sg.replays) + ")";
     }
-    if (sg.off) return std::format("OFF({})", r);
+    if (sg.off) return "OFF(" + r + ")";
     return "ON";
 }
 
@@ -56,36 +80,74 @@ std::string format_summary_line(const Summary& s,
     const double total_s = s.prefill_s + s.decode_s;
     const int safe_prompt = std::max(0, s.prompt_tokens);
     const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
-    std::string line = std::format(
-        "[seppia:perf] decode_graph={} spec_graph={} mega_graph={} wide_suffix={} batch_tree={} "
-        "l2_hints={} l2_persist={} prefill_gemm_pin={} sliding_l2_split={} moe_mma={} kv_format={} "
-        "reuse={} reused={} prefilled={} generated={} accept={:.2f}/rnd prefill={:.3f}s "
-        "decode={:.3f}s ttft={:.3f}s total={:.3f}s",
-        graph_strs[static_cast<std::size_t>(GraphKind::decode)],
-        graph_strs[static_cast<std::size_t>(GraphKind::spec)],
-        graph_strs[static_cast<std::size_t>(GraphKind::mega)],
-        graph_strs[static_cast<std::size_t>(GraphKind::wide_suffix)],
-        graph_strs[static_cast<std::size_t>(GraphKind::batch_tree)],
-        gates[static_cast<std::size_t>(GateKind::l2_hints)].format(),
-        gates[static_cast<std::size_t>(GateKind::l2_persist)].format(),
-        gates[static_cast<std::size_t>(GateKind::prefill_gemm_pin)].format(),
-        gates[static_cast<std::size_t>(GateKind::sliding_l2_split)].format(),
-        gates[static_cast<std::size_t>(GateKind::moe_mma)].format(), s.kv_format, s.reuse_mode,
-        safe_reused, safe_prompt - safe_reused, s.generated_tokens, accept, s.prefill_s, s.decode_s,
-        s.ttft_s, total_s);
+    std::string line;
+    line.reserve(512);
+    line += "[seppia:perf] decode_graph=";
+    line += graph_strs[static_cast<std::size_t>(GraphKind::decode)];
+    line += " spec_graph=";
+    line += graph_strs[static_cast<std::size_t>(GraphKind::spec)];
+    line += " mega_graph=";
+    line += graph_strs[static_cast<std::size_t>(GraphKind::mega)];
+    line += " wide_suffix=";
+    line += graph_strs[static_cast<std::size_t>(GraphKind::wide_suffix)];
+    line += " batch_tree=";
+    line += graph_strs[static_cast<std::size_t>(GraphKind::batch_tree)];
+    line += " l2_hints=";
+    line += gates[static_cast<std::size_t>(GateKind::l2_hints)].format();
+    line += " l2_persist=";
+    line += gates[static_cast<std::size_t>(GateKind::l2_persist)].format();
+    line += " prefill_gemm_pin=";
+    line += gates[static_cast<std::size_t>(GateKind::prefill_gemm_pin)].format();
+    line += " sliding_l2_split=";
+    line += gates[static_cast<std::size_t>(GateKind::sliding_l2_split)].format();
+    line += " moe_mma=";
+    line += gates[static_cast<std::size_t>(GateKind::moe_mma)].format();
+    line += " kv_format=";
+    line += s.kv_format;
+    line += " reuse=";
+    line += s.reuse_mode;
+    line += " reused=";
+    line += std::to_string(safe_reused);
+    line += " prefilled=";
+    line += std::to_string(safe_prompt - safe_reused);
+    line += " generated=";
+    line += std::to_string(s.generated_tokens);
+    line += " accept=";
+    line += fmt_fixed(2, accept);
+    line += "/rnd prefill=";
+    line += fmt_fixed(3, s.prefill_s);
+    line += "s decode=";
+    line += fmt_fixed(3, s.decode_s);
+    line += "s ttft=";
+    line += fmt_fixed(3, s.ttft_s);
+    line += "s total=";
+    line += fmt_fixed(3, total_s);
+    line += 's';
     if (s.vram_total_bytes > 0) {
-        line += std::format(" vram={:.2f}/{:.2f}GiB",
-                            static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
-                            static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
+        line += " vram=";
+        line += fmt_fixed(2, static_cast<double>(s.vram_used_bytes) / k_gib_bytes);
+        line += '/';
+        line += fmt_fixed(2, static_cast<double>(s.vram_total_bytes) / k_gib_bytes);
+        line += "GiB";
     }
     if (s.has_spill) {
-        line += std::format(" spill_mode={} spill_hit={:.1f}% cpu_misses={} promotions={} m_cross={}",
-                            s.spill_mode, s.spill_hit_pct, s.spill_cpu_misses, s.spill_promotions,
-                            s.spill_crossover_tokens);
+        line += " spill_mode=";
+        line += s.spill_mode;
+        line += " spill_hit=";
+        line += fmt_fixed(1, s.spill_hit_pct);
+        line += "% cpu_misses=";
+        line += std::to_string(s.spill_cpu_misses);
+        line += " promotions=";
+        line += std::to_string(s.spill_promotions);
+        line += " m_cross=";
+        line += std::to_string(s.spill_crossover_tokens);
     }
     if (s.has_kv_resident) {
-        line += std::format(" kv_res=ON(W={},hit={:.1f}%)", s.kv_resident_pages,
-                            s.kv_resident_hit_pct);
+        line += " kv_res=ON(W=";
+        line += std::to_string(s.kv_resident_pages);
+        line += ",hit=";
+        line += fmt_fixed(1, s.kv_resident_hit_pct);
+        line += "%)";
     }
     return line;
 }
@@ -235,9 +297,9 @@ void Gate::hit(bool active, std::string_view off_reason, bool is_warn, std::stri
 
 std::string Gate::format() const {
     if (!seen.load(std::memory_order_acquire)) return "N/A";
-    if (off.load(std::memory_order_acquire)) return std::format("OFF({})", reason_str());
+    if (off.load(std::memory_order_acquire)) return "OFF(" + reason_str() + ")";
     std::lock_guard<std::mutex> lk(reason_mu);
-    return mode.empty() ? std::string("ON") : std::format("ON({})", mode);
+    return mode.empty() ? std::string("ON") : "ON(" + mode + ")";
 }
 
 void GraphStats::record_capture() noexcept {
@@ -294,10 +356,10 @@ std::string GraphStats::format() const {
     const int reps = replays.load(std::memory_order_relaxed);
     const bool is_off = off.load(std::memory_order_acquire);
     if (reps > 0) {
-        if (is_off) return std::format("ON(replays={},partial={})", reps, reason_str());
-        return std::format("ON(replays={})", reps);
+        if (is_off) return "ON(replays=" + std::to_string(reps) + ",partial=" + reason_str() + ")";
+        return "ON(replays=" + std::to_string(reps) + ")";
     }
-    if (is_off) return std::format("OFF({})", reason_str());
+    if (is_off) return "OFF(" + reason_str() + ")";
     return "ON";
 }
 
@@ -530,12 +592,12 @@ std::string Metrics::format_warnings() const {
     };
     for (std::size_t i = 0; i < k_graph_count; ++i) {
         if (graphs[i].warn_off.load(std::memory_order_acquire)) {
-            add_warn(std::format("{}=OFF({})", k_graph_names[i], graphs[i].reason_str()));
+            add_warn(fmt_warn_off(k_graph_names[i], graphs[i].reason_str()));
         }
     }
     for (std::size_t i = 0; i < k_gate_count; ++i) {
         if (gates[i].warn_off.load(std::memory_order_acquire)) {
-            add_warn(std::format("{}=OFF({})", k_gate_names[i], gates[i].reason_str()));
+            add_warn(fmt_warn_off(k_gate_names[i], gates[i].reason_str()));
         }
     }
     {
@@ -548,9 +610,7 @@ std::string Metrics::format_warnings() const {
         for (const auto* kv : entries) {
             const NoteEntry& info = kv->second;
             if (info.severity != NoteSeverity::warn) continue;
-            add_warn(std::format("{}(x{}: {})", kv->first, info.count,
-                                 info.reason.empty() ? std::string_view("fallback")
-                                                     : std::string_view(info.reason)));
+            add_warn(fmt_warn_note(kv->first, info.count, info.reason));
         }
     }
     return warns;
@@ -578,35 +638,31 @@ std::string format_warnings(const RequestScope& scope) {
     for (std::size_t i = 0; i < k_graph_count; ++i) {
         const ScopedGraph& sg = scope.graphs[i];
         if (sg.warn_off) {
-            add_warn(std::format("{}=OFF({})", k_graph_names[i],
-                                 sg.off_reason.empty() ? std::string("unknown") : sg.off_reason));
+            add_warn(fmt_warn_off(k_graph_names[i],
+                                  sg.off_reason.empty() ? std::string_view("unknown")
+                                                        : std::string_view(sg.off_reason)));
         }
     }
     if (scope.metrics != nullptr) {
         for (std::size_t i = 0; i < k_gate_count; ++i) {
             if (scope.metrics->gates[i].warn_off.load(std::memory_order_acquire)) {
-                add_warn(std::format("{}=OFF({})", k_gate_names[i],
-                                     scope.metrics->gates[i].reason_str()));
+                add_warn(fmt_warn_off(k_gate_names[i], scope.metrics->gates[i].reason_str()));
             }
         }
     }
     const Metrics& note_src = scope.metrics ? *scope.metrics : state();
     for (const NoteEntry& info : note_src.snapshot_engine_notes()) {
         if (!info.persist || info.severity != NoteSeverity::warn) continue;
-        add_warn(std::format("{}(x{}: {})", info.tag, info.count,
-                             info.reason.empty() ? std::string_view("fallback")
-                                                 : std::string_view(info.reason)));
+        add_warn(fmt_warn_note(info.tag, info.count, info.reason));
     }
     for (int i = 0; i < scope.note_count; ++i) {
         const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
         if (e.severity != NoteSeverity::warn) continue;
-        add_warn(std::format("{}(x{}: {})", e.tag, e.count,
-                             e.reason.empty() ? std::string_view("fallback")
-                                              : std::string_view(e.reason)));
+        add_warn(fmt_warn_note(e.tag, e.count, e.reason));
     }
     const int total_dropped = scope.dropped_notes + scope.dropped_counted_notes;
     if (total_dropped > 0) {
-        add_warn(std::format("notes_dropped(x{})", total_dropped));
+        add_warn("notes_dropped(x" + std::to_string(total_dropped) + ")");
     }
     return warns;
 }

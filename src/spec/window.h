@@ -35,6 +35,7 @@ enum class MtpGraphMode : uint8_t {
     tail_after_d1 = 4,
     commit_kv = 5,
     batch_propose = 6,
+    step_calibrated = 7,
 };
 
 struct MtpGraphKey {

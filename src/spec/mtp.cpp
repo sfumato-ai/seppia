@@ -12,6 +12,7 @@
 #include "kernels/head/topk_lm_head.h"
 #include "models/common/step_graph.h"
 #include "nn/head.h"
+#include "spec/gate.h"
 #include "spec/suffix.h"
 #include "weights/layout.h"
 
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -60,6 +62,7 @@ MtpDrafter::MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, 
     const std::size_t off_tok = weights::bump_offset(
         db, static_cast<std::size_t>(k_mtp_max_batch_observe_rows) * sizeof(int32_t),
         k_solo_align_bytes);
+    const std::size_t off_step_out = weights::bump_offset(db, sizeof(MtpStepOut), k_solo_align_bytes);
     const std::size_t off_ckpt = weights::bump_offset(db, ckpt_row_bytes_, k_solo_align_bytes);
     const std::size_t dev_bytes = db.used_bytes(k_solo_align_bytes);
     solo_dev_arena_.resize(dev_bytes, stream);
@@ -67,6 +70,7 @@ MtpDrafter::MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, 
     std::byte* const dbase = static_cast<std::byte*>(solo_dev_arena_.data());
     dev_solo_stage_ = reinterpret_cast<MtpSoloStage*>(dbase + off_stage);
     dev_tok_in_ = reinterpret_cast<int32_t*>(dbase + off_tok);
+    dev_step_out_ = reinterpret_cast<MtpStepOut*>(dbase + off_step_out);
     dev_ckpt_h_ = reinterpret_cast<uint16_t*>(dbase + off_ckpt);
 
     Bump hb = Bump::measure();
@@ -75,6 +79,8 @@ MtpDrafter::MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, 
         hb, static_cast<std::size_t>(k_mtp_max_batch_observe_rows) * sizeof(int32_t),
         k_solo_align_bytes);
     const std::size_t hoff_step = weights::bump_offset(hb, sizeof(int32_t), k_solo_align_bytes);
+    const std::size_t hoff_step_out =
+        weights::bump_offset(hb, sizeof(MtpStepOut), k_solo_align_bytes);
     const std::size_t host_bytes = hb.used_bytes(k_solo_align_bytes);
 
     auto pin = cuda::try_pin(host_bytes, os::host_pin_headroom_bytes(), nullptr, "unpinned_host");
@@ -89,6 +95,7 @@ MtpDrafter::MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, 
     host_solo_stage_ = reinterpret_cast<MtpSoloStage*>(hbase + hoff_stage);
     host_tok_stage_ = reinterpret_cast<int32_t*>(hbase + hoff_tok);
     host_step_tok_ = reinterpret_cast<int32_t*>(hbase + hoff_step);
+    host_step_out_ = reinterpret_cast<MtpStepOut*>(hbase + hoff_step_out);
     tok_stage_done_ = cuda::Event::create();
 
     batch_staging_.init(stream);
@@ -221,6 +228,8 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
 void MtpDrafter::reset(Stream stream) {
     batch_staging_.drain_in_flight();
     wait_tok_stage();
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     has_checkpoint_ = false;
     ckpt_h_pos_ = -1;
     ckpt_pos_base_ = 0;
@@ -810,9 +819,152 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
     return make_proposal(steps, stochastic, gp.draft_vocab);
 }
 
+bool MtpDrafter::should_run_calibrated_chain(bool stochastic, int steps) const noexcept {
+    const MtpConfig& c = cfg();
+    if (stochastic || c.embed_on_host || !c.enable_calibrated_chain || steps <= 1) return false;
+    const bool explicit_min_conf = c.min_confidence_explicit && c.min_confidence > 0.0f;
+    const bool calibrated =
+        !explicit_min_conf && chain_cost_model_ != nullptr && buf().has_pruned_head;
+    return explicit_min_conf || calibrated;
+}
+
+draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_pos0,
+                                                 nn::Tensor<const nn::TapScalar> first_h,
+                                                 int steps, Stream stream) {
+    const MtpConfig& c = cfg();
+    const MtpBuffers& b = buf();
+    const MtpSlotView& sv = slot_pool_.slot(0);
+    const int64_t delta = rope_delta_for(0);
+    const MtpGraphPlan gp =
+        backend_->plan_graph(steps, false, sv.window.cell_of(abs_pos0) + steps);
+    const bool explicit_min_conf = c.min_confidence_explicit && c.min_confidence > 0.0f;
+
+    auto s = static_cast<cudaStream_t>(stream);
+    nn::TapScalar* const h_buf[2] = {
+        b.dev_h_cur,
+        b.dev_h_cur + static_cast<std::size_t>(c.hidden_row_elems),
+    };
+    CUDA_CHECK(cudaMemcpyAsync(h_buf[1], first_h.data, ckpt_row_bytes_, cudaMemcpyDeviceToDevice, s));
+
+    int actual_steps = 0;
+    int timed_steps = 0;
+    double spent_draft_ms = 0.0;
+    double exp_tokens = 1.0;
+    double run_prob = 1.0;
+    float cum_p = 1.0f;
+    int32_t cur_tok = anchor_token;
+    std::array<int32_t, k_mtp_staging_max_steps> chain_toks{};
+    models::SpillMoe* const spill = b.spill_moe;
+
+    for (int d = 0; d < steps; ++d) {
+        wait_tok_stage();
+        host_solo_stage_->anchor_tok = maybe_sanitize(cur_tok, c);
+        host_solo_stage_->step_pos[0] = static_cast<int64_t>(sv.window.cell_of(abs_pos0 + d));
+        host_solo_stage_->step_pos[1] = static_cast<int64_t>(abs_pos0 + d) + delta;
+        CUDA_CHECK(cudaMemcpyAsync(&dev_solo_stage_->anchor_tok, &host_solo_stage_->anchor_tok,
+                                   sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(dev_solo_stage_->step_pos, host_solo_stage_->step_pos,
+                                   2u * sizeof(int64_t), cudaMemcpyHostToDevice, s));
+
+        const int step_slot = (d == 0) ? 0 : (1 + (d & 1));
+        const int step_idx = (d == 0) ? 0 : 1;
+        nn::TapScalar* const h_in_ptr = h_buf[(d + 1) & 1];
+        nn::TapScalar* const h_out_ptr = h_buf[d & 1];
+        auto emit_one = [&] {
+            nn::Ctx ctx = scratch_ctx(stream);
+            backend_->emit_step(
+                ctx, MtpStepArgs{
+                         .exec_slots = 1,
+                         .step_idx = step_idx,
+                         .tok_dev = &dev_solo_stage_->anchor_tok,
+                         .host_embed_dev = nullptr,
+                         .h_in = {h_in_ptr, 1, c.hidden_row_elems},
+                         .solo_pos_dev = dev_solo_stage_->step_pos,
+                         .slots_dev = nullptr,
+                         .rope_off_dev = nullptr,
+                         .draft_vocab = gp.draft_vocab,
+                         .stochastic = false,
+                         .graph_flags = gp.flags,
+                         .h_out_dev = h_out_ptr,
+                         .solo_tok_out_dev = &dev_step_out_->tok,
+                         .solo_prob_out_dev = &dev_step_out_->prob,
+                     });
+        };
+
+        const std::size_t cache_before = draft_graphs_.entries.size();
+        const auto step_t0 = std::chrono::steady_clock::now();
+        {
+            SpillSettleScope spill_settle{spill};
+            spill::Window spill_win(spill, stream);
+            if (c.graphs_enabled) {
+                const MtpGraphKey key{MtpGraphMode::step_calibrated,
+                                      step_slot,
+                                      1,
+                                      gp.draft_vocab,
+                                      nullptr,
+                                      1,
+                                      false,
+                                      static_cast<uint16_t>(gp.flags & 0xFFFFu),
+                                      gp.extra_bucket};
+                models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
+                                       "mtp_graph_fallback",
+                                       "spec::MtpDrafter: calibrated step graph failed", emit_one);
+            } else {
+                emit_one();
+            }
+            spill_win.commit(0);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(MtpStepOut),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(stream);
+        const auto step_t1 = std::chrono::steady_clock::now();
+        const double step_ms =
+            std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+        if (draft_graphs_.entries.size() == cache_before && step_ms > 0.0) {
+            spent_draft_ms += step_ms;
+            ++timed_steps;
+        }
+
+        cur_tok = host_step_out_->tok;
+        const float p_j = host_step_out_->prob;
+        chain_toks[static_cast<std::size_t>(actual_steps)] = cur_tok;
+        last_step_probs_[static_cast<std::size_t>(actual_steps)] = p_j;
+        ++actual_steps;
+
+        if (explicit_min_conf) {
+            cum_p *= p_j;
+            if (p_j < c.min_confidence || cum_p < c.min_confidence) break;
+        } else if (chain_cost_model_ != nullptr) {
+            const double q_j = chain_cost_model_->chain_chance_rate(d, p_j);
+            run_prob *= q_j;
+            exp_tokens += run_prob;
+            if (!chain_cost_model_->should_continue_chain(actual_steps, steps, actual_steps + 1,
+                                                          actual_steps + 2, exp_tokens, run_prob,
+                                                          spent_draft_ms, chain_deterministic_)) {
+                break;
+            }
+        }
+    }
+
+    last_step_prob_count_ = actual_steps;
+    last_draft_step_ms_ =
+        (timed_steps > 0) ? (spent_draft_ms / static_cast<double>(timed_steps)) : 0.0;
+    if (actual_steps > 0 && b.dev_draft_tokens != nullptr) {
+        std::copy_n(chain_toks.data(), actual_steps, host_solo_stage_->override_toks);
+        CUDA_CHECK(cudaMemcpyAsync(b.dev_draft_tokens, host_solo_stage_->override_toks,
+                                   static_cast<std::size_t>(actual_steps) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        tok_stage_done_.record(stream);
+        tok_stage_in_flight_ = true;
+    }
+    return make_proposal(actual_steps, false, gp.draft_vocab);
+}
+
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                     uint64_t seed, Stream stream) {
     backend_->observe_tokens(std::span<const int32_t>(&anchor_token, 1));
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     const MtpConfig& c = cfg();
     const int abs_pos0 = token_pos - 1;
     MtpSlotView& sv = slot_pool_.slot(0);
@@ -825,9 +977,13 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         reinterpret_cast<const nn::TapScalar*>(sv.pending_h_bf16), 1, c.hidden_row_elems};
     const bool stochastic = temperature > 0.0f;
 
+    const int steps = std::min(max_tokens(), sv.window.remaining_from(abs_pos0));
+    if (steps <= 0) return make_proposal(0, false, c.vocab_size);
+    if (should_run_calibrated_chain(stochastic, steps)) {
+        return run_calibrated_chain(anchor_token, abs_pos0, pending_h, steps, stream);
+    }
+
     if (!c.embed_on_host && c.graphs_enabled) {
-        const int steps = std::min(max_tokens(), sv.window.remaining_from(abs_pos0));
-        if (steps <= 0) return make_proposal(0, false, c.vocab_size);
         const MtpGraphPlan gp =
             backend_->plan_graph(steps, stochastic, sv.window.cell_of(abs_pos0) + steps);
         stage_solo_inputs(anchor_token, {}, abs_pos0, abs_pos0, steps, temperature, seed, stream);
@@ -863,6 +1019,8 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     SEPPIA_CHECK(!verified_tokens.empty() && verified_taps_bf16_dev != nullptr,
                  "spec::MtpDrafter::advance: missing verified tokens or taps");
     backend_->observe_tokens(verified_tokens);
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     const MtpConfig& c = cfg();
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
     const int abs_pos0 = first_verified_pos - 1;
@@ -884,8 +1042,51 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     const void* const stable_taps = buf().stable_taps_ptr;
     const bool stable_ptr = (stable_taps == nullptr || verified_taps_bf16_dev == stable_taps);
 
+    const int steps = std::min(max_tokens(), sv.window.remaining_from(chain_pos0));
+    if (should_run_calibrated_chain(stochastic, steps)) {
+        if (commit_acc > 0) {
+            if (c.graphs_enabled && commit_acc <= c.max_decode_m && stable_ptr) {
+                stage_solo_inputs(verified_tokens[static_cast<std::size_t>(accepted)],
+                                  verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
+                                  abs_pos0, chain_pos0, 1, 0.0f, 0, stream);
+                const MtpGraphKey key{MtpGraphMode::commit_kv, commit_acc, 0, 0, h_rows, 1, false,
+                                      0, 0, nullptr};
+                models::SpillMoe* const spill = buf().spill_moe;
+                SpillSettleScope spill_settle{spill};
+                spill::Window spill_win(spill, stream);
+                models::replay_or_emit(
+                    draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
+                    "spec::MtpDrafter: solo commit_kv graph failed", [&] {
+                        nn::Ctx ctx = scratch_ctx(stream);
+                        backend_->emit_kv_only(
+                            ctx, MtpKvArgs{
+                                     .slot_id = 0,
+                                     .tokens = commit_acc,
+                                     .bucket_slots = 1,
+                                     .tok_dev = dev_solo_stage_->kv_toks,
+                                     .host_tokens = {},
+                                     .h_in = {h_rows, commit_acc, c.hidden_row_elems},
+                                     .cell0 = 0,
+                                     .rope_pos0 = 0,
+                                     .pos_dev = dev_solo_stage_->kv_pos,
+                                     .slots_dev = nullptr,
+                                     .rope_off_dev = nullptr,
+                                 });
+                    });
+                spill_win.commit(0);
+            } else {
+                const int take = std::min(commit_acc, sv.window.remaining_from(abs_pos0));
+                if (take > 0) {
+                    run_kv_pairs_slot(0, verified_tokens.subspan(0, static_cast<std::size_t>(take)),
+                                      verified_taps_bf16_dev, abs_pos0, stream);
+                }
+            }
+        }
+        return run_calibrated_chain(verified_tokens[static_cast<std::size_t>(accepted)], chain_pos0,
+                                    anchor_h, steps, stream);
+    }
+
     if (!c.embed_on_host && c.graphs_enabled && commit_acc <= c.max_decode_m && stable_ptr) {
-        const int steps = std::min(max_tokens(), sv.window.remaining_from(chain_pos0));
         if (steps <= 0) {
             if (commit_acc > 0) {
                 commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
@@ -969,6 +1170,8 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> verified_tokens,
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    last_step_prob_count_ = 0;
+    last_draft_step_ms_ = 0.0;
     const int n = std::min<int>(static_cast<int>(tokens.size()), k_suffix_max_tokens);
     int32_t* const dst = buf().dev_draft_tokens;
     if (n <= 0 || dst == nullptr) return make_greedy_proposal(dst, 0);
@@ -1049,7 +1252,9 @@ void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args) {
         (!args.batched && args.stochastic) ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
 
     int32_t* const solo_out_tok =
-        args.solo_tokens_dev != nullptr ? (args.solo_tokens_dev + args.step_idx) : nullptr;
+        args.solo_tok_out_dev != nullptr
+            ? args.solo_tok_out_dev
+            : (args.solo_tokens_dev != nullptr ? (args.solo_tokens_dev + args.step_idx) : nullptr);
     int32_t* const cand_ids =
         args.batched ? batch_ids.data : (args.stochastic ? stoch_ids.data : solo_out_tok);
     float* const cand_vals =
@@ -1099,7 +1304,8 @@ void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args) {
         if (!c.is_measuring()) {
             if (!args.stochastic) {
                 args.pruned->argmax_rows(args.final_h.data, rows, cand_ids, c.stream, nullptr,
-                                         args.softcap, nullptr, args.pruned_vocab_limit);
+                                         args.softcap, args.solo_prob_out_dev,
+                                         args.pruned_vocab_limit);
                 if (args.batched) emit_commit();
             } else {
                 args.pruned->topk_rows(args.final_h.data, rows, top_k, cand_ids, cand_vals,

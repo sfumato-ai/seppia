@@ -754,7 +754,10 @@ void Loader::flush() {
 }
 
 void Loader::release_scratch() {
-    if (any_staging_allocated() && stream_ != nullptr) cuda::sync_setup(stream_);
+    if ((any_staging_allocated() || uploader_.has_gpu_buffers()) && stream_ != nullptr) {
+        cuda::sync_setup(stream_);
+    }
+    uploader_.release_gpu();
     quant_stage_.reset();
     s8tc_stage_.reset();
     exl3_stage_.reset();

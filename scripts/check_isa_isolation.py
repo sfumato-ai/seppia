@@ -102,6 +102,8 @@ def classify_x86_insn(hex_bytes: str, asm: str) -> str:
     asm_stripped = asm.strip()
     if not asm_stripped:
         return "cont"
+    if asm_stripped.startswith("."):
+        return "scalar"
     if BF16_VBMI_RE.search(asm_stripped):
         return "bf16_vbmi"
     bs = hex_bytes.strip().split()

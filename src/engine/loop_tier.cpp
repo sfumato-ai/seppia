@@ -554,6 +554,12 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
     bg_park_cv_.notify_one();
 }
 
+bool Loop::bg_park_is_active() const noexcept {
+    if (!bg_park_worker_.joinable()) return false;
+    std::lock_guard lock(bg_park_mu_);
+    return bg_park_busy_ || !bg_park_queue_.empty();
+}
+
 bool Loop::bg_park_has_matching_prefix(std::span<const int32_t> tokens,
                                        std::span<const tier::ImageDigest> image_digests,
                                        uint64_t eff_tenant, int min_tokens,

@@ -467,6 +467,7 @@ class Loop {
     std::size_t run_force_park_on_worker();
     void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id = 0,
                          uint64_t submit_generation = 0);
+    bool bg_park_is_active() const noexcept;
     bool bg_park_has_matching_prefix(std::span<const int32_t> tokens,
                                      std::span<const tier::ImageDigest> image_digests,
                                      uint64_t eff_tenant, int min_tokens = 1,

@@ -21,6 +21,8 @@ class TestCheckIsaIsolation(unittest.TestCase):
         self.assertEqual(isa.classify_x86_insn("62 f2 6e 48 52 e9", "vdpbf16ps %zmm1,%zmm2,%zmm5"), "bf16_vbmi")
         self.assertEqual(isa.classify_x86_insn("62 f2 7d 48 8d c1", "vpermb %zmm1,%zmm0,%zmm0"), "bf16_vbmi")
         self.assertEqual(isa.classify_x86_insn("c5 6d 34", ""), "cont")
+        self.assertEqual(isa.classify_x86_insn("c4", ".byte 0xc4"), "scalar")
+        self.assertEqual(isa.classify_x86_insn("62", ".byte 0x62"), "scalar")
 
     def test_nm_bans_weak_comdat_and_untagged_globals(self) -> None:
         clean_nm = "\n".join([

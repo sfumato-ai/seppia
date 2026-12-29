@@ -32,6 +32,7 @@ class SpillMoe;
 
 namespace seppia::spec {
 
+class DraftCostModel;
 class MtpDrafter;
 
 struct MtpConfig {
@@ -45,6 +46,10 @@ struct MtpConfig {
     bool embed_on_host = false;
     bool graphs_enabled = true;
     bool has_taps = true;
+    bool enable_calibrated_chain = false;
+    bool max_tokens_explicit = false;
+    bool min_confidence_explicit = false;
+    float min_confidence = 0.0f;
     float default_confidence = 0.75f;
     std::string_view display_name{};
     std::string_view family_tag{};
@@ -84,6 +89,9 @@ struct MtpStepArgs {
     int draft_vocab = 0;
     bool stochastic = false;
     uint64_t graph_flags = 0;
+    nn::TapScalar* h_out_dev = nullptr;
+    int32_t* solo_tok_out_dev = nullptr;
+    float* solo_prob_out_dev = nullptr;
 };
 
 struct MtpBuffers {
@@ -107,6 +115,7 @@ struct MtpBuffers {
     const uint16_t* prev_chunk_last_h = nullptr;
     std::span<const int> prev_chunk_last_pos{};
     bool can_batch_observe = true;
+    bool has_pruned_head = false;
 };
 
 class MtpBackend {
@@ -136,6 +145,12 @@ class MtpBackend {
     MtpBuffers buffers_{};
     const MtpDrafter* drafter_ = nullptr;
 };
+
+struct MtpStepOut {
+    int32_t tok = 0;
+    float prob = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<MtpStepOut>);
 
 struct MtpSoloStage {
     int32_t anchor_tok = 0;
@@ -223,6 +238,16 @@ class MtpDrafter final : public draft::Drafter {
     MtpBackend& backend() noexcept { return *backend_; }
     const MtpBackend& backend() const noexcept { return *backend_; }
 
+    void set_chain_cost_model(const DraftCostModel* cost, bool deterministic) noexcept {
+        chain_cost_model_ = cost;
+        chain_deterministic_ = deterministic;
+    }
+    std::span<const float> last_step_probs() const noexcept {
+        return std::span<const float>(last_step_probs_.data(),
+                                      static_cast<std::size_t>(last_step_prob_count_));
+    }
+    double last_draft_step_ms() const noexcept { return last_draft_step_ms_; }
+
   private:
     const MtpBuffers& buf() const noexcept { return backend_->buffers(); }
     const MtpConfig& cfg() const noexcept { return backend_->buffers().cfg; }
@@ -249,6 +274,10 @@ class MtpDrafter final : public draft::Drafter {
     draft::Proposal run_chain(int32_t anchor_token, int abs_pos0,
                               nn::Tensor<const nn::TapScalar> first_h, float temperature,
                               uint64_t seed, Stream stream);
+    draft::Proposal run_calibrated_chain(int32_t anchor_token, int abs_pos0,
+                                         nn::Tensor<const nn::TapScalar> first_h, int steps,
+                                         Stream stream);
+    bool should_run_calibrated_chain(bool stochastic, int steps) const noexcept;
     draft::Proposal make_proposal(int count, bool stochastic, int draft_vocab) const noexcept;
 
     std::unique_ptr<MtpBackend> backend_;
@@ -268,10 +297,18 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* host_tok_stage_ = nullptr;
     int32_t* dev_tok_in_ = nullptr;
     int32_t* host_step_tok_ = nullptr;
+    MtpStepOut* dev_step_out_ = nullptr;
+    MtpStepOut* host_step_out_ = nullptr;
     uint16_t* dev_ckpt_h_ = nullptr;
     std::size_t ckpt_row_bytes_ = 0;
     cuda::Event tok_stage_done_;
     bool tok_stage_in_flight_ = false;
+
+    const DraftCostModel* chain_cost_model_ = nullptr;
+    bool chain_deterministic_ = true;
+    std::array<float, k_mtp_staging_max_steps> last_step_probs_{};
+    int last_step_prob_count_ = 0;
+    double last_draft_step_ms_ = 0.0;
 
     int ckpt_h_pos_ = -1;
     int ckpt_pos_base_ = 0;
@@ -299,6 +336,8 @@ struct MtpHeadArgs {
     const models::PrunedHead* pruned = nullptr;
     const kernels::head::Workspace* argmax_ws = nullptr;
     int32_t* solo_tokens_dev = nullptr;
+    int32_t* solo_tok_out_dev = nullptr;
+    float* solo_prob_out_dev = nullptr;
     int32_t* solo_sparse_ids_dev = nullptr;
     float* solo_sparse_probs_dev = nullptr;
     const float* solo_temp_dev = nullptr;

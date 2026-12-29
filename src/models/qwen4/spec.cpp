@@ -966,7 +966,8 @@ SpecStats Model::run_spec_decode(
     cfg.has_offloaded_experts = has_live_offloaded_experts(*weights_);
 
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink);
+                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
+                            &draft_host_io_);
 }
 
 }  // namespace seppia::models::qwen4
