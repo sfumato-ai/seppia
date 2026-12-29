@@ -890,6 +890,154 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
     }
 }
 
+void test_combine_masked_add_f32_and_guards(GpuContext& ctx) {
+    auto bf16_round = [](float v) -> float { return bf16_to_f32(f32_to_bf16(v)); };
+
+    auto run_case = [&](int tokens, int experts, int top_k, int hidden,
+                        const std::vector<int32_t>& idx, const std::vector<float>& wts,
+                        const std::vector<int32_t>& slot_map, const std::vector<uint16_t>& down,
+                        int slot_begin, int slot_end, bool zero_init,
+                        const std::vector<float>& init_out) {
+        DeviceArray<uint16_t> d_down(down.size());
+        DeviceArray<float> d_wts(wts.size());
+        DeviceArray<int32_t> d_idx(idx.size());
+        DeviceArray<int32_t> d_map(slot_map.size());
+        DeviceArray<float> d_out(init_out.size());
+        CUDA_CHECK(cudaMemcpyAsync(d_down.get(), down.data(), down.size() * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_wts.get(), wts.data(), wts.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_idx.get(), idx.data(), idx.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_map.get(), slot_map.data(), slot_map.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(d_out.get(), init_out.data(), init_out.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx.stream.get()));
+        kmoe::Shape shape{};
+        shape.hidden = hidden;
+        shape.top_k = top_k;
+        shape.experts = experts;
+        kmoe::combine_masked_add_f32(d_down.get(), d_wts.get(), d_idx.get(), d_map.get(),
+                                     slot_begin, slot_end, tokens, d_out.get(), zero_init,
+                                     ctx.stream.get(), shape);
+        cuda::sync_download(ctx.stream.get());
+        std::vector<float> got(init_out.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.get(), got.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        std::vector<float> ref = zero_init ? std::vector<float>(init_out.size(), 0.0f) : init_out;
+        for (int t = 0; t < tokens; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                const int32_t e = idx[static_cast<std::size_t>(t) * top_k + k];
+                if (e < 0 || e >= experts) continue;
+                const int32_t slot = slot_map[static_cast<std::size_t>(e)];
+                if (slot < slot_begin || slot >= slot_end) continue;
+                const float wk = wts[static_cast<std::size_t>(t) * top_k + k];
+                const std::size_t base =
+                    (static_cast<std::size_t>(t) * top_k + k) * static_cast<std::size_t>(hidden);
+                for (int c = 0; c < hidden; ++c) {
+                    ref[static_cast<std::size_t>(t) * hidden + c] +=
+                        bf16_round(bf16_to_f32(down[base + c])) * wk;
+                }
+            }
+        }
+        double max_abs = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            max_abs = std::max(max_abs, std::abs(static_cast<double>(got[i]) - ref[i]));
+        }
+        SEPPIA_TEST_CHECK(max_abs <= 1e-5);
+        return got;
+    };
+
+    for (const int hidden : {16, 13}) {
+        const int tokens = 3;
+        const int experts = 6;
+        const int top_k = 4;
+        const std::vector<int32_t> slot_map = {0, 1, 2, 3, 4, 5};
+        const std::vector<int32_t> idx = {
+            0, 2, 5, -1,
+            1, 6, 3, 4,
+            0, 1, 2, 3,
+        };
+        const std::vector<float> wts = {
+            0.25f, 0.5f, 0.125f, 1.0f,
+            0.3f, 0.9f, 0.2f, 0.4f,
+            0.1f, 0.2f, 0.3f, 0.4f,
+        };
+        std::vector<uint16_t> down(static_cast<std::size_t>(tokens * top_k * hidden));
+        for (std::size_t i = 0; i < down.size(); ++i) {
+            down[i] = f32_to_bf16(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.25f);
+        }
+        const std::vector<float> sentinel(static_cast<std::size_t>(tokens * hidden), 7.5f);
+        const std::vector<float> pass0 =
+            run_case(tokens, experts, top_k, hidden, idx, wts, slot_map, down, 0, 2, true,
+                     sentinel);
+        const std::vector<float> pass1 =
+            run_case(tokens, experts, top_k, hidden, idx, wts, slot_map, down, 2, 4, false, pass0);
+        (void)run_case(tokens, experts, top_k, hidden, idx, wts, slot_map, down, 4, 6, false,
+                       pass1);
+        const std::vector<float> zeroed =
+            run_case(tokens, experts, top_k, hidden, idx, wts, slot_map, down, 5, 5, true,
+                     sentinel);
+        for (float v : zeroed) SEPPIA_TEST_CHECK(v == 0.0f);
+        const std::vector<float> untouched =
+            run_case(tokens, experts, top_k, hidden, idx, wts, slot_map, down, 5, 5, false,
+                     sentinel);
+        for (float v : untouched) SEPPIA_TEST_CHECK(v == 7.5f);
+    }
+
+    auto expect_throws = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    };
+    kmoe::Shape shape{};
+    shape.hidden = 16;
+    shape.top_k = 2;
+    shape.experts = 4;
+    DeviceArray<uint16_t> d_down(16);
+    DeviceArray<float> d_wts(4);
+    DeviceArray<int32_t> d_idx(4);
+    DeviceArray<int32_t> d_map(4);
+    DeviceArray<float> d_out(16);
+    expect_throws([&] {
+        kmoe::combine_masked_add_f32(d_down.get(), d_wts.get(), d_idx.get(), d_map.get(), 0, 2, -1,
+                                     d_out.get(), true, ctx.stream.get(), shape);
+    });
+    expect_throws([&] {
+        kmoe::combine_masked_add_f32(d_down.get(), d_wts.get(), d_idx.get(), d_map.get(), -1, 2, 1,
+                                     d_out.get(), true, ctx.stream.get(), shape);
+    });
+    expect_throws([&] {
+        kmoe::combine_masked_add_f32(d_down.get(), d_wts.get(), d_idx.get(), d_map.get(), 3, 2, 1,
+                                     d_out.get(), true, ctx.stream.get(), shape);
+    });
+
+    nn::MoE moe{};
+    moe.shape = shape;
+    nn::Ctx empty_ctx = nn::Ctx::over(d_out.get(), 16 * sizeof(float), ctx.stream.get());
+    weights::PrefillMissStage stage{};
+    stage.slot_table_dev = d_map.get();
+    stage.miss_slot_map_dev = d_map.get();
+    weights::Expert wave_experts{};
+    expect_throws([&] {
+        moe.prefill_staged_wave_chunk(empty_ctx, nn::Tensor<const Bf16>{nullptr, -1, 16},
+                                      d_idx.get(), d_wts.get(), wave_experts, d_map.get(), 0, 2,
+                                      true, d_out.get(), {}, stage);
+    });
+    kmoe::ExpertLora lora_stub{};
+    lora_stub.n_w1 = 1;
+    moe.lora = &lora_stub;
+    expect_throws([&] {
+        moe.prefill_staged_wave_chunk(empty_ctx, nn::Tensor<const Bf16>{nullptr, 1, 16},
+                                      d_idx.get(), d_wts.get(), wave_experts, d_map.get(), 0, 2,
+                                      true, d_out.get(), {}, stage);
+    });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -900,6 +1048,7 @@ int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_spill_parity", [&] {
         GpuContext ctx{};
+        test_combine_masked_add_f32_and_guards(ctx);
         test_all29_and_heterogeneous_gpu_vs_cpu(ctx, fast_mode);
         test_pinned_host_va_resolution_and_vram_rejection(ctx);
         test_multiplane_spill_moe_lifecycle(ctx);

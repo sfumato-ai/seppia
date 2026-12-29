@@ -697,4 +697,42 @@ class Model final : public models::Model {
     uint64_t step_graph_captures_ = 0;
 };
 
+constexpr seppia::kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
+                                                            const ModelConfig& model) noexcept {
+    return seppia::kernels::moe::Shape{
+        .hidden = arch.moe_latent_dim,
+        .inter = arch.moe_inter_size,
+        .experts = model.experts,
+        .top_k = model.top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = Activation::squared_relu_tanh,
+        .act_clamp = arch.act_clamp,
+    };
+}
+
+inline nn::MoE make_latent_moe(const LatentMoeWeights& moe_w,
+                               const seppia::kernels::moe::Shape& mshape,
+                               const gpu::Facts& facts, const gpu::Paths& paths,
+                               const ModelConfig& model, bool with_lora = false) noexcept {
+    return nn::MoE{
+        .experts = moe_w.experts,
+        .router_w = nullptr,
+        .router_bias = moe_w.router_bias,
+        .facts = &facts,
+        .paths = &paths,
+        .shape = mshape,
+        .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
+        .lora = (with_lora && !moe_w.expert_lora.empty()) ? &moe_w.expert_lora : nullptr,
+        .router_score = model.router_score,
+        .routed_scaling_factor = model.routed_scaling_factor,
+        .router_bias_alt = nullptr,
+    };
+}
+
+void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
+                    nn::Tensor<const __nv_bfloat16> x, const seppia::kernels::dense::Q8Scratch* x_q8,
+                    nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
+                    const gpu::Paths& paths);
+
 }  // namespace seppia::models::nemochonk

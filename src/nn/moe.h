@@ -91,6 +91,14 @@ struct MoE {
     void prefill_routed(Ctx& c, const MoePrefillArgs& args) const;
 
     void prefill(Ctx& c, const MoePrefillArgs& args) const;
+
+    void prefill_staged_wave_chunk(Ctx& c, Tensor<const Bf16> x,
+                                   const std::int32_t* idx_dev, const float* wts_dev,
+                                   const weights::Expert& wave_experts,
+                                   const std::int32_t* slot_map_dev, int slot_begin, int slot_end,
+                                   bool is_hit_pass, float* out_f32,
+                                   const kernels::moe::Workspace& ws,
+                                   const weights::PrefillMissStage& stage) const;
 };
 
 static_assert(std::is_trivially_copyable_v<MoE>);

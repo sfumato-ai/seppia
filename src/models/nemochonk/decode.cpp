@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -65,20 +66,6 @@ const int32_t* slot0_block_table_of(const State& st, const models::KvSlots& slot
         return nullptr;
     }
     return slots.dev_block_tables;
-}
-
-constexpr seppia::kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
-                                                    const ModelConfig& model) noexcept {
-    return seppia::kernels::moe::Shape{
-        .hidden = arch.moe_latent_dim,
-        .inter = arch.moe_inter_size,
-        .experts = model.experts,
-        .top_k = model.top_k,
-        .softcap_act = false,
-        .swiglu_limit = 0.0f,
-        .act = Activation::squared_relu_tanh,
-        .act_clamp = arch.act_clamp,
-    };
 }
 
 bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
@@ -141,6 +128,8 @@ void launch_latent_router_chunked(const __nv_bfloat16* x_bf16, int rows,
     }
 }
 
+}  // namespace
+
 void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
                     nn::Tensor<const __nv_bfloat16> x, const seppia::kernels::dense::Q8Scratch* x_q8,
                     nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
@@ -184,8 +173,6 @@ void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& 
     };
     mlp.forward(c, x, out);
 }
-
-}  // namespace
 
 void Model::stage_step_in(Stream s) {
     if (step_io_.is_mapped) {
@@ -1082,19 +1069,7 @@ void Model::run_latent_moe_exec(
         state_->moe_scratch, state_->moe_scratch_bytes,
         state_->moe_counters, state_->moe_counter_bytes};
 
-    nn::MoE moe{
-        .experts = moe_w.experts,
-        .router_w = nullptr,
-        .router_bias = moe_w.router_bias,
-        .facts = &facts(),
-        .paths = &paths(),
-        .shape = mshape,
-        .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
-        .lora = moe_w.expert_lora.empty() ? nullptr : &moe_w.expert_lora,
-        .router_score = model_.router_score,
-        .routed_scaling_factor = model_.routed_scaling_factor,
-        .router_bias_alt = nullptr,
-    };
+    nn::MoE moe = make_latent_moe(moe_w, mshape, facts(), paths(), model_, true);
 
     auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
 
