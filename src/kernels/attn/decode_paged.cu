@@ -809,7 +809,6 @@ decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
     }
     __syncthreads();
 
-    const int boundary = kv::seal_boundary(pos0);
     const int32_t* const bt =
         p.block_tables + static_cast<int64_t>(slot_id) * p.max_pages_per_slot;
     constexpr std::size_t k_kb = static_cast<std::size_t>(BK * 256 + 32);
@@ -817,6 +816,7 @@ decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
 
     for (int d = 0; d < n_rows; ++d) {
         const int pos = pos0 + d;
+        const int boundary = kv::seal_boundary(pos);
         const int row = row0 + d;
         const float* const proj_row = p.proj + static_cast<int64_t>(row) * k_proj_cols_full;
 

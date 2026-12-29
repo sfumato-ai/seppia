@@ -524,7 +524,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int dt = s_meta[3];
     const bool is_tree = (s_has_tree != 0);
     const int ctx_len = is_tree ? (pos0 + sm.s_anc_len) : (pos0 + dt + 1);
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(ctx_len - 1) : 0;
 
     const int n_pool_blocks = (args.read_only_verify ? pos0 : ctx_len) / args.compress_ratio;
     const bool is_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0 &&

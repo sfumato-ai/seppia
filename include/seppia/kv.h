@@ -58,7 +58,7 @@ inline constexpr int k_max_full_visits = 256;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
-inline constexpr int k_seal_distance_tokens = 208;
+inline constexpr int k_seal_distance_tokens = 192;
 inline constexpr int k_seal_block_tokens = 16;
 
 struct Spec {
@@ -213,6 +213,18 @@ constexpr int seal_pack_block_end(int tokens) noexcept {
     const int seal_hi = boundary > delta_hi ? boundary : delta_hi;
     return seal_hi > k_seal_sink_tokens ? (seal_hi / k_seal_block_tokens) : k_sink_blocks;
 }
+
+static_assert([]() constexpr noexcept {
+    for (int pos0 = 0; pos0 <= 1024; ++pos0) {
+        const int packed_end = seal_pack_block_end(pos0) * k_seal_block_tokens;
+        const int max_safe = pos0 < k_seal_sink_tokens ? k_seal_sink_tokens : pos0;
+        if (packed_end > max_safe) return false;
+        for (int dt = 0; dt <= 48; ++dt) {
+            if (packed_end < seal_boundary(pos0 + dt)) return false;
+        }
+    }
+    return true;
+}());
 
 constexpr std::size_t seal_sink_visit_bytes(const ModelConfig& cfg) noexcept {
     return static_cast<std::size_t>(cfg.kv_heads) * k_seal_sink_tokens *

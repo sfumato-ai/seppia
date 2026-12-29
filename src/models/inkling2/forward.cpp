@@ -1050,6 +1050,30 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const nn::BatchRequest& req,
 
     const nn::SlotInput* const slots_dev = sampler_.slot_inputs_dev();
     const int32_t* const accepted_dev = sampler_.slot_accepted_tokens_dev();
+    if (sealed && arch_.is_prod()) {
+        attn::SealStepSlots ss{};
+        ss.format = state_->kv.format;
+        ss.full_visits = k_full_visits;
+        ss.slots_dev = slots_dev;
+        ss.slot_accepted_dev = accepted_dev;
+        ss.bucket_slots = B;
+        ss.block_tables = state_->slots.dev_block_tables;
+        ss.max_pages_per_slot = state_->slots.max_pages_per_slot;
+        ss.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+        ss.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
+        ss.aux_page_stride_bytes = static_cast<int64_t>(state_->kv.aux_page_bytes);
+        ss.win_slot_stride_bytes =
+            state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+        for (int f = 0; f < k_full_visits; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            ss.k_cache[f] = state_->kv.k_ptrs[fi];
+            ss.v_cache[f] = state_->kv.v_ptrs[fi];
+            ss.aux_cache[f] = state_->kv.aux_ptrs[fi];
+            ss.k_win_base[f] = state_->k_win_at(f, 0);
+            ss.v_win_base[f] = state_->v_win_at(f, 0);
+        }
+        attn::seal_step_slots(ss, c.stream);
+    }
     if (is_spec) {
         for (int v = 0; v < arch_.visits; ++v) {
             const auto vu = static_cast<std::size_t>(v);
@@ -1151,30 +1175,6 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const nn::BatchRequest& req,
             cf.v_win_base[f] = state_->v_win_at(f, 0);
         }
         attn::commit_full_kv_slots(cf, c.stream);
-    }
-    if (sealed && arch_.is_prod()) {
-        attn::SealStepSlots ss{};
-        ss.format = state_->kv.format;
-        ss.full_visits = k_full_visits;
-        ss.slots_dev = slots_dev;
-        ss.slot_accepted_dev = accepted_dev;
-        ss.bucket_slots = B;
-        ss.block_tables = state_->slots.dev_block_tables;
-        ss.max_pages_per_slot = state_->slots.max_pages_per_slot;
-        ss.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
-        ss.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
-        ss.aux_page_stride_bytes = static_cast<int64_t>(state_->kv.aux_page_bytes);
-        ss.win_slot_stride_bytes =
-            state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
-        for (int f = 0; f < k_full_visits; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            ss.k_cache[f] = state_->kv.k_ptrs[fi];
-            ss.v_cache[f] = state_->kv.v_ptrs[fi];
-            ss.aux_cache[f] = state_->kv.aux_ptrs[fi];
-            ss.k_win_base[f] = state_->k_win_at(f, 0);
-            ss.v_win_base[f] = state_->v_win_at(f, 0);
-        }
-        attn::seal_step_slots(ss, c.stream);
     }
 }
 

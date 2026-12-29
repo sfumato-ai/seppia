@@ -51,7 +51,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int ctx_len = static_cast<int>(p0 + mi + 1);
-    const int boundary = Tag::k_is_seal ? kv::seal_boundary(static_cast<int>(p0)) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(ctx_len - 1) : 0;
 
     const int n_pool_blocks = ctx_len / compress_ratio;
     const bool is_sparse =

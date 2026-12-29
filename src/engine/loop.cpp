@@ -676,7 +676,7 @@ bool Loop::Impl::ensure_sealkv_private_page(ActiveReq& ar, int next_pos_tokens) 
     if (!kv::is_sealed(runtime_.kv_format())) return true;
     const int start_pos = ar.is_prefilling ? ar.prefill_pos : std::max(0, ar.seq_tokens - 1);
     const int next_pos = next_pos_tokens > 0 ? next_pos_tokens : (start_pos + 1);
-    if (next_pos <= kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens) return true;
+    if (kv::seal_pack_block_end(next_pos) <= kv::seal_pack_block_begin(start_pos)) return true;
     const int page_tokens = kv_pool_.config().page_tokens;
     const int first_sealed_pos = kv::seal_pack_block_begin(start_pos) * kv::k_seal_block_tokens;
     const int logical_page = first_sealed_pos / page_tokens;
