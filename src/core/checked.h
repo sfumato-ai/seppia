@@ -5,7 +5,10 @@
 #include <concepts>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace seppia::checked {
@@ -34,6 +37,16 @@ constexpr std::size_t mul(std::integral auto a, std::integral auto b) {
         throw std::overflow_error("product overflow");
     }
     return x * y;
+}
+
+constexpr std::optional<std::size_t> try_mul_bytes(std::size_t a, std::size_t b) noexcept {
+    if (a != 0 && b > (std::numeric_limits<std::size_t>::max)() / a) return std::nullopt;
+    return a * b;
+}
+
+inline std::size_t mul_bytes(std::size_t a, std::size_t b, std::string_view what) {
+    if (const auto out = try_mul_bytes(a, b); out.has_value()) return *out;
+    throw std::overflow_error("size overflow in " + std::string(what));
 }
 
 constexpr std::size_t ceil_div(std::integral auto value, std::integral auto divisor) {

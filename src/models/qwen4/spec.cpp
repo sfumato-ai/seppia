@@ -202,7 +202,7 @@ class Qwen4Verify final : public models::ModelVerify {
                                                                tree_top_k),
             .has_exl3_topk = (tree_top_k == 1) && exl3_greedy,
         };
-        const bool tree_kv_ok = is_supported_kv_format(st.kv.format);
+        const bool tree_kv_ok = kv::is_supported_format(st.kv.format);
         const bool tree_ple_ok =
             !st.has_ple || ple_uva ||
             (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());

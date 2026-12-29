@@ -175,8 +175,8 @@ struct SyntheticTwoLayerMoe {
         cuda::sync_setup(stream);
     }
 
-    SpillMoeConfig make_config(bool use_vmm = true) const {
-        SpillMoeConfig cfg{};
+    SpillConfig make_config(bool use_vmm = true) const {
+        SpillConfig cfg{};
         cfg.device_id = 0;
         cfg.max_decode_rows = 32;
         cfg.use_l2_prefetch = true;
@@ -212,7 +212,7 @@ void run_gpu_resident_decode(const GpuCtx& ctx, const weights::Expert& ex,
 
 void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
-    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
     SEPPIA_TEST_CHECK(spill->crossover_tokens() >= 32);
 
     const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
@@ -354,7 +354,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     auto cfg = syn.make_config();
     cfg.policy.admit_uses = 2;
     cfg.policy.admit_margin = 0;
-    auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(cfg, ctx.facts, ctx.stream.get());
 
     const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
@@ -431,7 +431,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
 
 void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
-    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
     {
         auto inert = spill->start_prefill(16, 0, ctx.stream.get());
@@ -601,7 +601,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         std::vector<cuda::DeviceBuffer> r4_w13(4);
         std::vector<cuda::DeviceBuffer> r4_w2(4);
         std::vector<weights::Expert> ref4(4);
-        SpillMoeConfig cfg4{};
+        SpillConfig cfg4{};
         cfg4.device_id = 0;
         cfg4.max_decode_rows = 32;
         const std::size_t w13_tot = static_cast<std::size_t>(syn.experts) * syn.w13_stride;
@@ -645,7 +645,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             ref4[l] = ex;
         }
         cuda::sync_setup(ctx.stream.get());
-        auto spill4 = SpillMoe::create(cfg4, ctx.facts, ctx.stream.get());
+        auto spill4 = Spill::create(cfg4, ctx.facts, ctx.stream.get());
         std::vector<cuda::DeviceBuffer> d_out4(4);
         for (int l = 0; l < 4; ++l) {
             d_out4[l] = cuda::DeviceBuffer(static_cast<std::size_t>(tokens * syn.hidden) *
@@ -707,8 +707,8 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     cfg.layers[1].initial_slots = syn.top_k + 1;
     cfg.layers[1].vram_slots = syn.vram_slots - 1;
     cfg.layers[1].is_host_unpinned = true;
-    auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
-    moe::MoeCache bank;
+    auto spill = Spill::create(cfg, ctx.facts, ctx.stream.get());
+    moe::Cache bank;
     bank.bind_spill(*spill);
     std::array<mem::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
@@ -773,7 +773,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
 void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get(), 1024, 512, 16, 4, 12);
     cuda::VmmReservoir reservoir(std::size_t{64} << 20);
-    auto spill = SpillMoe::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get(),
+    auto spill = Spill::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get(),
                                   &reservoir);
 
     if (!spill->is_fallback_vmm()) {
@@ -808,7 +808,7 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
         SEPPIA_TEST_CHECK(leak <= (std::size_t{2} << 20));
     }
 
-    auto fb_spill = SpillMoe::create(syn.make_config(/*use_vmm=*/false), ctx.facts,
+    auto fb_spill = Spill::create(syn.make_config(/*use_vmm=*/false), ctx.facts,
                                      ctx.stream.get(), nullptr);
     SEPPIA_TEST_CHECK(fb_spill->is_fallback_vmm());
     SEPPIA_TEST_EQ(fb_spill->set_kv_lend_bytes(std::size_t{8} << 20, ctx.stream.get()),
@@ -846,7 +846,7 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
 
 void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
-    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
     const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
@@ -913,7 +913,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(rel_l2_err(hyb_h, ref_h) < 1.5e-2);
 
     {
-        auto doomed = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+        auto doomed = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
         doomed->start_window(ctx.stream.get());
     }
 }
@@ -946,7 +946,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     std::vector<cuda::DeviceBuffer> r_w13(k_layers);
     std::vector<cuda::DeviceBuffer> r_w2(k_layers);
     std::vector<weights::Expert> ref_views(k_layers);
-    SpillMoeConfig cfg{};
+    SpillConfig cfg{};
     cfg.device_id = 0;
     cfg.max_decode_rows = 32;
     cfg.policy.admit_uses = 1;
@@ -994,7 +994,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     }
     cuda::sync_setup(ctx.stream.get());
 
-    auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(cfg, ctx.facts, ctx.stream.get());
 
     constexpr int k_chunk = 24;
     const std::array<std::pair<int, int>, 3> cases{{
@@ -1092,7 +1092,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
             }
             done += pass_toks;
         }
-        guard = SpillMoe::PrefillScope{};
+        guard = Spill::PrefillScope{};
 
         std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(total_tokens * k_hidden));
         std::vector<uint16_t> h_got_u16(static_cast<std::size_t>(total_tokens * k_hidden));
@@ -1169,7 +1169,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
 
 void test_spill_pcie_probe_4shot(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
-    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
     const SpillStats st = spill->stats();
     SEPPIA_TEST_CHECK(st.is_active);
     SEPPIA_TEST_CHECK(std::isfinite(st.measured_pcie_gbps));
@@ -1182,7 +1182,7 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     if (!cuda::vmm_supported()) return;
     SyntheticTwoLayerMoe syn(ctx.stream.get(), 1024, 512, 16, 4, 12);
     cuda::VmmReservoir reservoir(std::size_t{64} << 20);
-    auto spill = SpillMoe::create(syn.make_config(true), ctx.facts, ctx.stream.get(), &reservoir);
+    auto spill = Spill::create(syn.make_config(true), ctx.facts, ctx.stream.get(), &reservoir);
     SEPPIA_TEST_CHECK(spill != nullptr);
     if (spill->is_fallback_vmm()) return;
     const std::size_t initial_lent = spill->lent_bytes();
@@ -1223,7 +1223,7 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
 
 void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get(), 256, 128, 80, 4, 4);
-    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
     const int tokens = 64;
     auto h_x = make_random_bf16_matrix(tokens, syn.hidden, 8181u);
@@ -1342,7 +1342,7 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
 void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     if (!cuda::vmm_supported(0)) return;
     SyntheticTwoLayerMoe syn(ctx.stream.get(), 2048, 1024, 16, 4, 12);
-    auto spill = SpillMoe::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get());
+    auto spill = Spill::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get());
     if (spill->is_fallback_vmm()) return;
     spill->fill(ctx.stream.get());
     SEPPIA_TEST_EQ(spill->live_slots(0), 12);
@@ -1418,7 +1418,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
     const std::size_t owned_before = ledger.probe(dev_res).value().account.owned_bytes;
 
-    const auto verify_partition_and_parity = [&](SpillMoe::PrefillScope& guard, int layer_idx,
+    const auto verify_partition_and_parity = [&](Spill::PrefillScope& guard, int layer_idx,
                                                  const nn::MoE& moe_sp,
                                                  const std::vector<float>& f_ref) {
         CUDA_CHECK(cudaMemsetAsync(d_out_stg.data(), 0, d_out_stg.bytes(), ctx.stream.get()));

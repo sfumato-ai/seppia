@@ -1,5 +1,6 @@
 #include "seppia/weights.h"
 
+#include "core/checked.h"
 #include "core/convert.h"
 #include "weights/io/wire_type.h"
 
@@ -15,11 +16,6 @@
 namespace seppia::weights {
 namespace {
 
-constexpr std::optional<std::size_t> checked_mul_bytes(std::size_t a, std::size_t b) noexcept {
-    if (a != 0 && b > (std::numeric_limits<std::size_t>::max)() / a) return std::nullopt;
-    return a * b;
-}
-
 constexpr std::optional<std::size_t> dense_row_bytes(const Dense& w,
                                                      const FormatSpec& spec) noexcept {
     if (w.format == QuantFormat::q8_0 && w.scales != nullptr) {
@@ -31,7 +27,7 @@ constexpr std::optional<std::size_t> dense_row_bytes(const Dense& w,
         return static_cast<std::size_t>(w.cols);
     }
     if (spec.qk <= 0 || (w.cols % spec.qk) != 0) return std::nullopt;
-    return checked_mul_bytes(static_cast<std::size_t>(w.cols / spec.qk), spec.block_bytes);
+    return checked::try_mul_bytes(static_cast<std::size_t>(w.cols / spec.qk), spec.block_bytes);
 }
 
 constexpr std::optional<std::size_t> dense_scale_row_bytes(const Dense& w) noexcept {
@@ -69,11 +65,11 @@ std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
             (row_off % 16) != 0 || (rows % 16) != 0) {
             return std::nullopt;
         }
-        const auto row_tile_bytes = checked_mul_bytes(
+        const auto row_tile_bytes = checked::try_mul_bytes(
             static_cast<std::size_t>(w.cols / 32), spec.dense_s8tc_tile_bytes);
         if (!row_tile_bytes.has_value()) return std::nullopt;
         const auto data_off_bytes =
-            checked_mul_bytes(static_cast<std::size_t>(row_off / 16), *row_tile_bytes);
+            checked::try_mul_bytes(static_cast<std::size_t>(row_off / 16), *row_tile_bytes);
         if (!data_off_bytes.has_value()) return std::nullopt;
         if (w.data != nullptr) out.data = static_cast<const uint8_t*>(w.data) + *data_off_bytes;
         return out;
@@ -96,14 +92,14 @@ std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
     const auto row_bytes = dense_row_bytes(w, spec);
     if (!row_bytes.has_value()) return std::nullopt;
     const auto data_off_bytes =
-        checked_mul_bytes(static_cast<std::size_t>(row_off), *row_bytes);
+        checked::try_mul_bytes(static_cast<std::size_t>(row_off), *row_bytes);
     if (!data_off_bytes.has_value()) return std::nullopt;
     if (w.data != nullptr) out.data = static_cast<const uint8_t*>(w.data) + *data_off_bytes;
 
     if (w.scales != nullptr) {
         const auto scale_row_bytes = dense_scale_row_bytes(w);
         if (!scale_row_bytes.has_value()) return std::nullopt;
-        const auto scale_off_bytes = checked_mul_bytes(
+        const auto scale_off_bytes = checked::try_mul_bytes(
             static_cast<std::size_t>(row_off / spec.group_rows), *scale_row_bytes);
         if (!scale_off_bytes.has_value()) return std::nullopt;
         out.scales = static_cast<const uint8_t*>(w.scales) + *scale_off_bytes;
@@ -111,7 +107,7 @@ std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
     if (w.zeros != nullptr) {
         const std::size_t zero_row_bytes = (static_cast<std::size_t>(w.cols / 128) + 1u) / 2u;
         const auto zero_off_bytes =
-            checked_mul_bytes(static_cast<std::size_t>(row_off), zero_row_bytes);
+            checked::try_mul_bytes(static_cast<std::size_t>(row_off), zero_row_bytes);
         if (!zero_off_bytes.has_value()) return std::nullopt;
         out.zeros = static_cast<const uint8_t*>(w.zeros) + *zero_off_bytes;
     }
@@ -119,10 +115,10 @@ std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
         w.swizzled_scales != nullptr && (row_off % 128) == 0 && (rows % 128) == 0) {
         const std::size_t grp = (w.format == QuantFormat::nvfp4) ? 16u : 32u;
         const std::size_t sf_col_tiles = (static_cast<std::size_t>(w.cols) / grp + 3u) / 4u;
-        const auto tile_row_bytes = checked_mul_bytes(sf_col_tiles, std::size_t{512});
+        const auto tile_row_bytes = checked::try_mul_bytes(sf_col_tiles, std::size_t{512});
         if (!tile_row_bytes.has_value()) return std::nullopt;
         const auto swizzled_off_bytes =
-            checked_mul_bytes(static_cast<std::size_t>(row_off / 128), *tile_row_bytes);
+            checked::try_mul_bytes(static_cast<std::size_t>(row_off / 128), *tile_row_bytes);
         if (!swizzled_off_bytes.has_value()) return std::nullopt;
         out.swizzled_scales = static_cast<const uint8_t*>(w.swizzled_scales) + *swizzled_off_bytes;
     }

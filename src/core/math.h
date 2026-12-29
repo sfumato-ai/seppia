@@ -16,6 +16,20 @@ inline constexpr uint64_t k_checksum64_seed = 0x243f6a8885a308d3ULL;
 
 constexpr bool is_pow2(std::size_t x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
 
+constexpr bool is_prime_u64(uint64_t n) noexcept {
+    if (n < 2u) return false;
+    if ((n & 1u) == 0u) return n == 2u;
+    if (n % 3u == 0u) return n == 3u;
+    for (uint64_t i = 5u; i <= n / i; i += 6u) {
+        if (n % i == 0u || n % (i + 2u) == 0u) return false;
+    }
+    return true;
+}
+
+inline bool is_aligned_16(const void* ptr) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u;
+}
+
 inline bool overlaps(const void* a, std::size_t a_bytes, const void* b,
                      std::size_t b_bytes) noexcept {
     if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;

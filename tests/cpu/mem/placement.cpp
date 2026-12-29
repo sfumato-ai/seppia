@@ -1,4 +1,4 @@
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "test_support.h"
 
 #include <algorithm>

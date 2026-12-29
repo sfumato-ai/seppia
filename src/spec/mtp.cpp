@@ -31,7 +31,7 @@ namespace seppia::spec {
 namespace {
 
 template <class Fn>
-void run_in_spill_window(moe::SpillMoe* spill_moe, Stream stream, Fn&& body) {
+void run_in_spill_window(moe::Spill* spill_moe, Stream stream, Fn&& body) {
     if (spill_moe == nullptr) {
         body();
         return;

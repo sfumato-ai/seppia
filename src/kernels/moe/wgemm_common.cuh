@@ -105,12 +105,6 @@ __device__ __forceinline__ void flush_wgemm_smem_epilogue(const uint16_t* epi, i
     }
 }
 
-inline bool fast_smem_fits(const LaunchConfig& policy, int smem_bytes) noexcept {
-    const int limit_bytes =
-        policy.smem_block_optin_bytes > 0 ? policy.smem_block_optin_bytes : 101376;
-    return smem_bytes <= limit_bytes;
-}
-
 template <WgemmMode k_mode, bool k_allow_n_tail = false, bool k_allow_tr96 = false>
 inline int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag,
                            GateUpLayout layout = GateUpLayout::interleaved) {

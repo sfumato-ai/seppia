@@ -329,7 +329,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
         case KvResizeMode::grow: {
             ensure_state();
             const int mapped = state_->grow_kv_pages(
-                req.target, req.min_or_tail, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
+                req.target_pages, req.min_pages, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
                 cfg_.facts.is_wddm, this, drafter_, stream_.get());
             mapped_kv_pages_ = mapped;
             sync_model_info();
@@ -338,15 +338,15 @@ int Model::resize_kv(const KvResizeRequest& req) {
         case KvResizeMode::shrink: {
             if (!state_) return mapped_kv_pages_;
             const int mapped = state_->shrink_kv_pages(
-                req.target, req.release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
+                req.target_pages, req.release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
                 cfg_.facts.is_wddm, this, drafter_, stream_.get());
             mapped_kv_pages_ = mapped;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::clamp_ctx: {
-            const int new_max_ctx_tokens = req.target;
-            const int checkpoint_tail_pages = req.min_or_tail;
+            const int new_max_ctx_tokens = req.max_ctx_tokens;
+            const int checkpoint_tail_pages = req.tail_pages;
             if (new_max_ctx_tokens <= 0) return mapped_kv_pages_;
             const int pt = std::max(1, schedule_.page_tokens());
             const int clamped_ctx = std::min(max_ctx_, new_max_ctx_tokens);

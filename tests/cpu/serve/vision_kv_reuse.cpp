@@ -215,9 +215,9 @@ class SnapFakeRuntime final : public models::Model {
     int resize_kv(const models::KvResizeRequest& req) override {
         if (req.mode == models::KvResizeMode::grow) {
             spec_.mapped_kv_pages =
-                std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, req.target));
+                std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, req.target_pages));
         } else if (req.mode == models::KvResizeMode::shrink) {
-            spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, req.target));
+            spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, req.target_pages));
         }
         info_.batch_spec = spec_;
         return spec_.mapped_kv_pages;

@@ -123,7 +123,6 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
 
 ChoiceRank choice_rank(const Choice& choice) noexcept;
 bool outranks(const Choice& a, const Choice& b) noexcept;
-bool can_outrank(const ChoiceUpperBound& bound, const Choice& winner) noexcept;
 
 class Frontier {
   public:

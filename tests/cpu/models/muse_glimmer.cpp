@@ -170,18 +170,18 @@ void test_arch_defaults_and_validation() {
         SEPPIA_TEST_NEAR(arch.rope_theta_for(i), expected_sliding ? 500000.0f : 0.0f, 1e-6f);
     }
 
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::bf16));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::fp8));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::int8));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::seal4));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::seal42));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::seal3));
-    SEPPIA_TEST_CHECK(mg::is_supported_kv_format(kv::Format::seal2));
-    SEPPIA_TEST_CHECK(!mg::is_supported_kv_format(kv::Format::k8v4));
-    SEPPIA_TEST_CHECK(!mg::is_supported_kv_format(kv::Format::int4));
-    SEPPIA_TEST_CHECK(!mg::is_supported_kv_format(kv::Format::fp4));
-    SEPPIA_TEST_CHECK(!mg::is_supported_kv_format(kv::Format::tq4));
-    SEPPIA_TEST_CHECK(!mg::is_supported_kv_format(kv::Format::tq3));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::bf16));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::fp8));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::int8));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal4));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal42));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal3));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal2));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::k8v4));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::int4));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::fp4));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq4));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq3));
 
     auto expect_invalid = [](auto mutate) {
         mg::ArchParams bad = mg::default_arch_params();

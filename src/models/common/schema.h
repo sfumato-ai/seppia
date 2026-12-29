@@ -16,6 +16,10 @@ namespace seppia::models {
 bool parse_layer_index_prefix(std::string_view key, std::string_view prefix, int& out_idx,
                               std::string_view& out_rest) noexcept;
 
+inline std::string gguf_block_key(int block_idx, std::string_view suffix) {
+    return "blk." + std::to_string(block_idx) + "." + std::string(suffix);
+}
+
 struct WeightSuffixSplit {
     std::string_view stem;
     std::string_view suffix;

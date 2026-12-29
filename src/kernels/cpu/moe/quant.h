@@ -3,6 +3,7 @@
 #include "core/convert.h"
 #include "seppia/weights.h"
 #include "weights/iq_grids.h"
+#include "weights/quant_blocks.h"
 #include "weights/tile_layout.h"
 
 #include <algorithm>
@@ -13,7 +14,9 @@
 #include <cstring>
 #include <type_traits>
 
-#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
 #endif
 
@@ -293,23 +296,19 @@ inline uint32_t load_u32(const uint8_t* p) noexcept {
     return v;
 }
 
-inline void decode_k4_scale_min(int j, const uint8_t* scales, uint8_t& sc, uint8_t& m) noexcept {
-    if (j < 4) {
-        sc = static_cast<uint8_t>(scales[j] & 63u);
-        m = static_cast<uint8_t>(scales[j + 4] & 63u);
-    } else {
-        sc = static_cast<uint8_t>((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
-        m = static_cast<uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
-    }
-}
+using weights::decode_k4_scale_min;
+using weights::q3_k_scale_at;
 
-inline int q3_k_scale_at(const uint8_t* scales, int is) noexcept {
-    const int us = is < 4  ? ((scales[is] & 0x0F) | (((scales[is + 8] >> 0) & 3) << 4))
-                 : is < 8  ? ((scales[is] & 0x0F) | (((scales[is + 4] >> 2) & 3) << 4))
-                 : is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4))
-                           : ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
-    return us - 32;
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+inline float hsum_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+    return _mm_cvtss_f32(s);
 }
+#endif
 
 constexpr uint32_t fshr_u32(uint32_t lo, uint32_t hi, unsigned shift) noexcept {
     const unsigned s = shift & 31u;

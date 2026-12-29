@@ -261,7 +261,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                     const std::size_t deficit = mem::sat_sub(full_kv_bytes, free_boot);
                     if (deficit > 0) {
                         std::vector<std::vector<std::size_t>> chunk_storage;
-                        std::vector<moe::MoePlaneSpec> specs;
+                        std::vector<moe::PlaneSpec> specs;
                         std::vector<mem::CacheLayer> layers;
                         std::vector<int> live;
                         chunk_storage.reserve(static_cast<std::size_t>(el));
@@ -270,7 +270,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                                            2 * k_mib);
                         for (int i = 0; i < el; ++i) {
                             chunk_storage.emplace_back(mapped_per_layer / (2 * k_mib), 2 * k_mib);
-                            specs.push_back(moe::MoePlaneSpec{
+                            specs.push_back(moe::PlaneSpec{
                                 .mapped_bytes = mapped_per_layer,
                                 .stride_bytes = q4.fp.moe_layers[0].expert_slab_bytes,
                                 .granularity_bytes = 2 * k_mib,

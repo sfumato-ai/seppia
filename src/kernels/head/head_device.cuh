@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/head/head.h"
 
 #include <cuda_runtime.h>
@@ -59,18 +60,11 @@ __host__ __device__ __forceinline__ int fast_parts_for(int rows) {
     return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
 }
 
-__host__ __device__ __forceinline__ unsigned long long splitmix64_u64(unsigned long long x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
 __device__ __forceinline__ unsigned long long random64(unsigned long long seed,
                                                        unsigned long long counter, uint32_t row,
                                                        uint32_t index) {
-    const unsigned long long k = splitmix64_u64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
-    return splitmix64_u64(k ^ ((static_cast<unsigned long long>(row) << 32) | index));
+    const unsigned long long k = seppia::kernels::splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
+    return seppia::kernels::splitmix64(k ^ ((static_cast<unsigned long long>(row) << 32) | index));
 }
 
 __device__ __forceinline__ uint32_t random_bits(unsigned long long seed,

@@ -190,7 +190,7 @@ void test_hf_config_probe() {
     SEPPIA_TEST_EQ(fp_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
                    kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
-    SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint >= q35::gdn_state_bytes(det.config));
+    SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint >= det.config.gdn_state_bytes());
     SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page() > 0);
     SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
                    std::size_t{0});
@@ -252,14 +252,14 @@ void test_layer_layout_and_kv_sizing() {
     const std::size_t pg_seal2 = q35::layer_kv_bytes(kv::Format::seal2, 1024, cfg).total();
     SEPPIA_TEST_CHECK(pg_seal4 > 0 && pg_seal4 < pg_int8);
     SEPPIA_TEST_CHECK(pg_seal2 > 0 && pg_seal2 < pg_seal4);
-    SEPPIA_TEST_CHECK(q35::gdn_state_bytes(cfg) > 0);
+    SEPPIA_TEST_CHECK(cfg.gdn_state_bytes() > 0);
 
-    SEPPIA_TEST_CHECK(q35::supports_kv_format(kv::Format::bf16));
-    SEPPIA_TEST_CHECK(q35::supports_kv_format(kv::Format::fp8));
-    SEPPIA_TEST_CHECK(q35::supports_kv_format(kv::Format::int8));
-    SEPPIA_TEST_CHECK(q35::supports_kv_format(kv::Format::seal4));
-    SEPPIA_TEST_CHECK(q35::supports_kv_format(kv::Format::seal2));
-    SEPPIA_TEST_CHECK(!q35::supports_kv_format(kv::Format::tq4));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::bf16));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::fp8));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::int8));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal4));
+    SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal2));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq4));
 
     const text::ChatDialect& dialect = q35::chat_dialect();
     SEPPIA_TEST_CHECK(!dialect.probe_token.empty());

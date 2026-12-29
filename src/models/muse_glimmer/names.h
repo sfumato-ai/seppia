@@ -2,6 +2,7 @@
 
 #include "weights/io/checkpoint.h"
 #include "lora/lora.h"
+#include "models/common/schema.h"
 #include "models/muse_glimmer/arch.h"
 
 #include <cstdint>
@@ -83,7 +84,7 @@ std::optional<MappedKey> map_key(std::string_view key, const ArchParams& params,
 std::unordered_map<std::string, std::string> build_safetensors_key_map(
     std::span<const std::string_view> keys, const ArchParams& params);
 
-std::string gguf_block_key(int layer_idx, std::string_view suffix);
+using models::gguf_block_key;
 
 struct WeightNames {
     bool gguf = false;

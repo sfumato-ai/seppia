@@ -438,7 +438,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
             plan.effective_req, result, plan.capture_slots, plan.exec_rows, next_gdn_bank,
             plan.use_batch_tree, k_qwen35_max_tree_nodes, gdn_conv_[0], gdn_conv_[1],
             static_cast<std::size_t>(gdn_conv_slot_stride_elems_),
-            gdn_conv_elems(model_) * sizeof(float), stream);
+            model_.gdn_conv_layer_elems() * sizeof(float), stream);
     }
     moe_tier_.refresh_stats();
     return result;

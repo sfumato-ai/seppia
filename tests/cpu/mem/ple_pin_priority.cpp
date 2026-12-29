@@ -1,7 +1,7 @@
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
 #include "mem/plan.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "models/common/registry.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/probe.h"

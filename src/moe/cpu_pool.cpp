@@ -275,13 +275,13 @@ template <class ReadyFn, class BeforeSleepFn, class AfterSleepFn>
 void spin_then_sleep(ReadyFn&& is_ready, int spin_us, std::mutex& mu, std::condition_variable& cv,
                      BeforeSleepFn&& before_sleep, AfterSleepFn&& after_sleep) noexcept {
     if (is_ready()) return;
-    for (int sp = 0; sp < k_spin_check_stride; ++sp) {
+    for (int spin = 0; spin < k_spin_check_stride; ++spin) {
         os::cpu_relax();
         if (is_ready()) return;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
     while (!is_ready()) {
-        for (int sp = 0; sp < k_spin_check_stride; ++sp) {
+        for (int spin = 0; spin < k_spin_check_stride; ++spin) {
             os::cpu_relax();
             if (is_ready()) return;
         }
@@ -813,8 +813,8 @@ struct alignas(64) ExpertPool::Impl {
 
     void run_gate_up_task(int worker_idx, int exp_slot, int part_idx) {
         const EpochJob& job = job_line.job;
-        ExpertEpoch& st = expert_states[static_cast<std::size_t>(exp_slot)];
-        const int e = st.expert_id;
+        ExpertEpoch& epoch = expert_states[static_cast<std::size_t>(exp_slot)];
+        const int e = epoch.expert_id;
         SEPPIA_CHECK(e >= 0 && e < job.shape.experts, "ExpertPool: missed expert_id out of range");
         SEPPIA_CHECK(job.host_expert.w13 != nullptr, "ExpertPool: null host w13 pointer");
 
@@ -834,8 +834,8 @@ struct alignas(64) ExpertPool::Impl {
             const bool shared_suh = is_shared_exl3_w13_suh(job.host_expert);
             const int total_w13_rows = weights::w13_rows(job.host_expert.gate_up, job.shape.inter);
 
-            for (int p0 = 0; p0 < st.pair_count; p0 += kcpu::k_spill_tile_nt) {
-                const int nt = std::min(kcpu::k_spill_tile_nt, st.pair_count - p0);
+            for (int p0 = 0; p0 < epoch.pair_count; p0 += kcpu::k_spill_tile_nt) {
+                const int nt = std::min(kcpu::k_spill_tile_nt, epoch.pair_count - p0);
                 kcpu::QuantMatvecArgs margs{};
                 margs.format = job.host_expert.w13_format;
                 margs.w_data = w13_e;
@@ -846,7 +846,7 @@ struct alignas(64) ExpertPool::Impl {
                 margs.cols = job.shape.hidden;
                 margs.exl3_bits = job.host_expert.exl3_w13_bits;
                 margs.act = x_slab.gather_view(job.w13_act_kind, job.isa, job.x_host, ws.tile,
-                                               st.row_indices, p0, nt, job.shape.hidden,
+                                               epoch.row_indices, p0, nt, job.shape.hidden,
                                                job.x_q8_0_blocks, job.x_q8_k_blocks, w13_suh_e,
                                                shared_suh);
                 margs.nt = nt;
@@ -860,7 +860,7 @@ struct alignas(64) ExpertPool::Impl {
                     dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_slab.f32.as<float>() +
-                                     static_cast<std::size_t>(st.pair_indices[p0 + t]) *
+                                     static_cast<std::size_t>(epoch.pair_indices[p0 + t]) *
                                          job.shape.inter +
                                      c0;
                         apply_up_act_row(act_mode, gu_tmp + static_cast<std::size_t>(t) * chunk_cols,
@@ -875,7 +875,7 @@ struct alignas(64) ExpertPool::Impl {
                     dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_slab.f32.as<float>() +
-                                     static_cast<std::size_t>(st.pair_indices[p0 + t]) *
+                                     static_cast<std::size_t>(epoch.pair_indices[p0 + t]) *
                                          job.shape.inter +
                                      c0;
                         apply_up_act_row(act_mode, gu_tmp + static_cast<std::size_t>(t) * gu_rows,
@@ -896,7 +896,7 @@ struct alignas(64) ExpertPool::Impl {
                     dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_slab.f32.as<float>() +
-                                     static_cast<std::size_t>(st.pair_indices[p0 + t]) *
+                                     static_cast<std::size_t>(epoch.pair_indices[p0 + t]) *
                                          job.shape.inter +
                                      c0;
                         apply_up_act_row(act_mode, g_tmp + static_cast<std::size_t>(t) * chunk_cols,
@@ -907,24 +907,24 @@ struct alignas(64) ExpertPool::Impl {
             }
         }
 
-        if (st.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (epoch.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             const auto* w2_suh_e = reinterpret_cast<const uint16_t*>(
                 expert_plane_at(job.host_expert, job.plane_strides, 4u, e));
-            for (int p = 0; p < st.pair_count; ++p) {
-                const int pid = st.pair_indices[p];
+            for (int p = 0; p < epoch.pair_count; ++p) {
+                const int pid = epoch.pair_indices[p];
                 const float* src =
                     act_slab.f32.as<float>() + static_cast<std::size_t>(pid) * job.shape.inter;
                 act_slab.prepare_row(job.w2_act_kind, job.isa, pid, src, job.shape.inter,
                                      job.act_q8_0_blocks, job.act_q8_k_blocks, w2_suh_e);
             }
-            st.ready.store(1, std::memory_order_release);
+            epoch.ready.store(1, std::memory_order_release);
         }
     }
 
     void run_down_task(int worker_idx, int exp_slot, int part_idx) {
         const EpochJob& job = job_line.job;
-        const ExpertEpoch& st = expert_states[static_cast<std::size_t>(exp_slot)];
-        const int e = st.expert_id;
+        const ExpertEpoch& epoch = expert_states[static_cast<std::size_t>(exp_slot)];
+        const int e = epoch.expert_id;
         SEPPIA_CHECK(e >= 0 && e < job.shape.experts, "ExpertPool: missed expert_id out of range");
         SEPPIA_CHECK(job.host_expert.w2 != nullptr, "ExpertPool: null host w2 pointer");
 
@@ -951,15 +951,15 @@ struct alignas(64) ExpertPool::Impl {
         const std::size_t warm_bytes =
             std::min(static_cast<std::size_t>(chunk_rows) * w2_row_bytes, w2_stride - warm_off);
 
-        if (!warm_down_until_ready(w2_e + warm_off, warm_bytes, st.ready, done_line.epoch_abort)) {
+        if (!warm_down_until_ready(w2_e + warm_off, warm_bytes, epoch.ready, done_line.epoch_abort)) {
             return;
         }
 
         WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
         float* d_tmp = ws.temp_down_buf.as<float>();
 
-        for (int p0 = 0; p0 < st.pair_count; p0 += kcpu::k_spill_tile_nt) {
-            const int nt = std::min(kcpu::k_spill_tile_nt, st.pair_count - p0);
+        for (int p0 = 0; p0 < epoch.pair_count; p0 += kcpu::k_spill_tile_nt) {
+            const int nt = std::min(kcpu::k_spill_tile_nt, epoch.pair_count - p0);
             kcpu::QuantMatvecArgs margs{};
             margs.format = job.host_expert.w2_format;
             margs.w_data = w2_e;
@@ -972,14 +972,14 @@ struct alignas(64) ExpertPool::Impl {
             margs.cols = job.shape.inter;
             margs.exl3_bits = job.host_expert.exl3_w2_bits;
             margs.act = act_slab.gather_view(job.w2_act_kind, job.isa, act_slab.f32.as<float>(),
-                                             ws.tile, st.pair_indices, p0, nt, job.shape.inter,
+                                             ws.tile, epoch.pair_indices, p0, nt, job.shape.inter,
                                              job.act_q8_0_blocks, job.act_q8_k_blocks, nullptr,
                                              true);
             margs.nt = nt;
             margs.y_stride = chunk_rows;
 
             if (nt == 1) {
-                const int pid = st.pair_indices[p0];
+                const int pid = epoch.pair_indices[p0];
                 margs.y_out =
                     job.out_host + static_cast<std::size_t>(pid) * job.shape.hidden + r0;
                 dispatch_quant_matvec(job.isa, margs);
@@ -988,7 +988,7 @@ struct alignas(64) ExpertPool::Impl {
             margs.y_out = d_tmp;
             dispatch_quant_matvec(job.isa, margs);
             for (int t = 0; t < nt; ++t) {
-                const int pid = st.pair_indices[p0 + t];
+                const int pid = epoch.pair_indices[p0 + t];
                 std::memcpy(job.out_host + static_cast<std::size_t>(pid) * job.shape.hidden + r0,
                             d_tmp + static_cast<std::size_t>(t) * chunk_rows,
                             static_cast<std::size_t>(chunk_rows) * sizeof(float));
@@ -998,8 +998,8 @@ struct alignas(64) ExpertPool::Impl {
 
     void run_fused_col_g32_task(int worker_idx, int exp_slot, int part_idx) {
         const EpochJob& job = job_line.job;
-        ExpertEpoch& st = expert_states[static_cast<std::size_t>(exp_slot)];
-        const int e = st.expert_id;
+        ExpertEpoch& epoch = expert_states[static_cast<std::size_t>(exp_slot)];
+        const int e = epoch.expert_id;
         SEPPIA_CHECK(e >= 0 && e < job.shape.experts, "ExpertPool: missed expert_id out of range");
         SEPPIA_CHECK(job.host_expert.w13 != nullptr && job.host_expert.w2 != nullptr,
                      "ExpertPool: null host expert weight pointer");
@@ -1026,22 +1026,22 @@ struct alignas(64) ExpertPool::Impl {
         const std::size_t part_base_pairs =
             static_cast<std::size_t>(part_idx) * static_cast<std::size_t>(max_pairs);
 
-        for (int p0 = 0; p0 < st.pair_count; p0 += kcpu::k_spill_tile_nt) {
-            const int nt = std::min(kcpu::k_spill_tile_nt, st.pair_count - p0);
+        for (int p0 = 0; p0 < epoch.pair_count; p0 += kcpu::k_spill_tile_nt) {
+            const int nt = std::min(kcpu::k_spill_tile_nt, epoch.pair_count - p0);
             const uint16_t* x_bf16_ptr =
                 is_bf16_path
                     ? gather_indexed_tile(x_slab.bf16.as<uint16_t>(), ws.tile.bf16.as<uint16_t>(),
-                                          st.row_indices, p0, nt, job.shape.hidden)
+                                          epoch.row_indices, p0, nt, job.shape.hidden)
                     : nullptr;
             const float* x_f32_ptr =
                 is_bf16_path ? nullptr
                              : gather_indexed_tile(job.x_host, ws.tile.f32.as<float>(),
-                                                   st.row_indices, p0, nt, job.shape.hidden);
+                                                   epoch.row_indices, p0, nt, job.shape.hidden);
 
             const bool direct_out = (job.pf == 1 && nt == 1);
             float* const dst_tile =
                 direct_out ? (job.out_host +
-                              static_cast<std::size_t>(st.pair_indices[p0]) * job.shape.hidden)
+                              static_cast<std::size_t>(epoch.pair_indices[p0]) * job.shape.hidden)
                            : ws.temp_down_buf.as<float>();
 
             if (job.isa == CpuMoeIsa::avx512_bf16) {
@@ -1064,7 +1064,7 @@ struct alignas(64) ExpertPool::Impl {
 
             if (!direct_out) {
                 for (int t = 0; t < nt; ++t) {
-                    const int pid = st.pair_indices[p0 + t];
+                    const int pid = epoch.pair_indices[p0 + t];
                     const float* const src =
                         dst_tile + static_cast<std::size_t>(t) * job.shape.hidden;
                     float* const dst =
@@ -1079,11 +1079,11 @@ struct alignas(64) ExpertPool::Impl {
             }
         }
 
-        if (job.pf > 1 && st.parts_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (job.pf > 1 && epoch.parts_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             const float* const partials = fused_partial_buf.as<float>();
             const std::size_t hidden_u = static_cast<std::size_t>(job.shape.hidden);
-            for (int p = 0; p < st.pair_count; ++p) {
-                const int pid = st.pair_indices[p];
+            for (int p = 0; p < epoch.pair_count; ++p) {
+                const int pid = epoch.pair_indices[p];
                 float* const out = job.out_host + static_cast<std::size_t>(pid) * hidden_u;
                 std::memcpy(out, partials + static_cast<std::size_t>(pid) * hidden_u,
                             hidden_u * sizeof(float));
@@ -1229,16 +1229,16 @@ void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::Mo
             }
             if (found < 0) {
                 found = n_missed++;
-                ExpertEpoch& st = impl_->expert_states[static_cast<std::size_t>(found)];
-                st.expert_id = e;
-                st.pair_count = 0;
+                ExpertEpoch& epoch = impl_->expert_states[static_cast<std::size_t>(found)];
+                epoch.expert_id = e;
+                epoch.pair_count = 0;
             }
-            ExpertEpoch& st = impl_->expert_states[static_cast<std::size_t>(found)];
-            SEPPIA_CHECK(st.pair_count < k_spill_max_decode_rows,
+            ExpertEpoch& epoch = impl_->expert_states[static_cast<std::size_t>(found)];
+            SEPPIA_CHECK(epoch.pair_count < k_spill_max_decode_rows,
                          "ExpertPool::run_layer: expert pair count overflow");
-            st.pair_indices[st.pair_count] = pid;
-            st.row_indices[st.pair_count] = r;
-            ++st.pair_count;
+            epoch.pair_indices[epoch.pair_count] = pid;
+            epoch.row_indices[epoch.pair_count] = r;
+            ++epoch.pair_count;
         }
     }
     if (n_missed == 0) return;
@@ -1293,9 +1293,9 @@ void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::Mo
         pg = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1, max_pg);
         pd = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1, max_pd);
         for (int m = 0; m < n_missed; ++m) {
-            ExpertEpoch& st = impl_->expert_states[static_cast<std::size_t>(m)];
-            st.gu_left.store(pg, std::memory_order_relaxed);
-            st.ready.store(0, std::memory_order_relaxed);
+            ExpertEpoch& epoch = impl_->expert_states[static_cast<std::size_t>(m)];
+            epoch.gu_left.store(pg, std::memory_order_relaxed);
+            epoch.ready.store(0, std::memory_order_relaxed);
         }
         total_tasks = n_missed * (pg + pd);
     }

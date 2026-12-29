@@ -63,7 +63,7 @@ class DraftHostIo {
 struct VerifyConfig {
     nn::SlotSampler* sampler = nullptr;
     DraftCostModel* solo_draft_cost = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Spill* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     int* slot0_pos = nullptr;
     int* cur_pos = nullptr;

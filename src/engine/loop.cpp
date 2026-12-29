@@ -421,12 +421,12 @@ void Loop::Impl::clear_live_decode() noexcept {
 }
 
 void Loop::Impl::refresh_elastic_cache_gauges() noexcept {
-    const moe::CacheSummary ecs = runtime_.cache_summary();
-    const models::KvMemoryStats km = runtime_.kv_memory_stats();
+    const moe::CacheSummary cache = runtime_.cache_summary();
+    const models::KvMemoryStats kv_mem = runtime_.kv_memory_stats();
     {
         std::lock_guard lock(stats_mu_);
-        cache_state_ = ecs;
-        kv_memory_ = km;
+        cache_state_ = cache;
+        kv_memory_ = kv_mem;
     }
     publish_stats_snapshot();
 }

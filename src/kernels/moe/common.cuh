@@ -204,14 +204,8 @@ __device__ __forceinline__ uint16_t eval_up_act_bf16(float a, float b, float swi
     }
 }
 
-__host__ __device__ constexpr int expert_block_qk(QuantFormat fmt) noexcept {
-    return quant::expert_block_qk(fmt);
-}
-
-__host__ __device__ constexpr std::size_t expert_row_bytes(QuantFormat fmt,
-                                                           int cols) noexcept {
-    return quant::expert_row_bytes(fmt, cols);
-}
+using quant::expert_block_qk;
+using quant::expert_row_bytes;
 
 
 template <bool Softcap>

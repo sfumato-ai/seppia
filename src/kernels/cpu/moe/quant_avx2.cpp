@@ -13,15 +13,6 @@
 namespace seppia::kernels::cpu::moe {
 namespace {
 
-inline float hsum_ps(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
-    return _mm_cvtss_f32(s);
-}
-
 inline __m256 decode_e4m3_8_avx2(__m128i raw8) noexcept {
     const __m256i b = _mm256_cvtepu8_epi32(raw8);
     const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, _mm256_set1_epi32(0x80)), 24);

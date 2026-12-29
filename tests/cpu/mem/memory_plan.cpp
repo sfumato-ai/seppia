@@ -2050,7 +2050,7 @@ void test_linux_24g_qwen4_vram_budget_non_double_sub() {
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = kv::Format::fp8;
-        if (!models::qwen4::is_supported_kv_format(fmt)) continue;
+        if (!kv::is_supported_format(fmt)) continue;
         const auto lb = models::qwen4::single_layer_kv_bytes(fmt, 16, q4_cfg);
         fp.kv_by_format[i] = mem::KvFormatFootprint::layered(
             16, static_cast<std::size_t>(models::qwen4::num_full_layers(q4_cfg)), lb.k, lb.v,
@@ -5974,11 +5974,11 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
         }
 
         int resize_kv(const models::KvResizeRequest& req) override {
-            if (req.mode == models::KvResizeMode::clamp_ctx && req.target > 0) {
+            if (req.mode == models::KvResizeMode::clamp_ctx && req.max_ctx_tokens > 0) {
                 const int pt = std::max(1, spec.page_tokens);
                 const int new_max_pages =
-                    (req.target + pt - 1) / pt + std::max(0, req.min_or_tail);
-                max_ctx = std::min(max_ctx, req.target);
+                    (req.max_ctx_tokens + pt - 1) / pt + std::max(0, req.tail_pages);
+                max_ctx = std::min(max_ctx, req.max_ctx_tokens);
                 spec.max_kv_pages = std::min(spec.max_kv_pages, new_max_pages);
                 spec.mapped_kv_pages = std::min(spec.mapped_kv_pages, spec.max_kv_pages);
                 info_.max_ctx_tokens = max_ctx;

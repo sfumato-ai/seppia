@@ -96,9 +96,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_acc(float (&d)[4], const uint3
 #endif
 }
 
-__device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
-    return fp8x::e4m3_pos_to_f32(u);
-}
+using fp8x::e4m3_pos_to_f32;
 
 
 // m*r in [0, 120]: FFMA(m, r, 1.5*2^23) rounds-to-nearest-even into byte 0; prmt packs without XU F2I.

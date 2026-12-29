@@ -42,24 +42,13 @@ __device__ __forceinline__ float gdn_row_sums(const float (&partial)[4], int lan
     return sum;
 }
 
-__device__ __forceinline__ float gdn_2row_sums(float a0, float a1, int lane) {
-    const bool upper16 = (lane & 16) != 0;
-    float sum =
-        (upper16 ? a1 : a0) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? a0 : a1, 16);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 8);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
-    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
-    return sum;
-}
-
 template <class V>
 __device__ __forceinline__ void gdn_update_2rows(typename V::Vec& s0, typename V::Vec& s1,
                                                  typename V::Vec kv, float decay, float beta_t,
                                                  float v_owned, int lane) {
     s0 = V::scale(s0, decay);
     s1 = V::scale(s1, decay);
-    const float kv_mem = gdn_2row_sums(V::dot(s0, kv), V::dot(s1, kv), lane);
+    const float kv_mem = warp_sum2(V::dot(s0, kv), V::dot(s1, kv), lane);
     const float delta_owned = (v_owned - kv_mem) * beta_t;
     const float d0 = __shfl_sync(0xFFFFFFFFu, delta_owned, 0);
     const float d1 = __shfl_sync(0xFFFFFFFFu, delta_owned, 16);
@@ -73,7 +62,7 @@ __device__ __forceinline__ void gdn_step_2rows_out(typename V::Vec& s0, typename
                                                    float decay, float beta_t, float v_owned,
                                                    int lane, __nv_bfloat16* __restrict__ out_ptr) {
     gdn_update_2rows<V>(s0, s1, kv, decay, beta_t, v_owned, lane);
-    const float o_owned = gdn_2row_sums(V::dot(s0, qv), V::dot(s1, qv), lane);
+    const float o_owned = warp_sum2(V::dot(s0, qv), V::dot(s1, qv), lane);
     const float o0 = __shfl_sync(0xFFFFFFFFu, o_owned, 0);
     const float o1 = __shfl_sync(0xFFFFFFFFu, o_owned, 16);
     if (lane == 0) {

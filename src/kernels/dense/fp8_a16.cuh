@@ -24,19 +24,10 @@
 namespace seppia::kernels::dense::fp8_a16 {
 
 using namespace fp8_detail;
+using seppia::kernels::warp_sum2;
 
 __device__ __forceinline__ float2 e4m3x2_word_to_f32x2(uint32_t word, bool high) {
     return fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(high ? (word >> 16) : (word & 0xFFFFu)));
-}
-
-__device__ __forceinline__ float warp_sum2(float v0, float v1, int lane) {
-    const bool upper16 = (lane & 16) != 0;
-    float s = (upper16 ? v1 : v0) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? v0 : v1, 16);
-    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-    return s;
 }
 
 __device__ __forceinline__ float warp_sum4(float v0, float v1, float v2, float v3, int lane) {

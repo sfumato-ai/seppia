@@ -369,7 +369,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         },
         probe_in);
 
-    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+    const kv::Format probe_kv_fmt = kv::is_supported_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     if (has_mtp) {

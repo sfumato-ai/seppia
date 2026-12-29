@@ -150,8 +150,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<moe::SpillMoe> spill_moe;
-    moe::MoeCache moe_cache;
+    std::unique_ptr<moe::Spill> spill_moe;
+    moe::Cache moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -431,7 +431,7 @@ class Model final : public models::Model {
     std::array<Stream, 1> aux_sync_streams_{nullptr};
 
     cuda::DmaBatch dma_batch_;
-    moe::SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill_ = nullptr;
     int pending_spill_settle_rows_ = 0;
     cuda::L2Persist l2_persist_;
 

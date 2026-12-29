@@ -88,7 +88,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpo
     const auto planes = mtp_native_planes(d, ti.bytes);
     if (d.format != weights::QuantFormat::bf16) {
         if (d.format == weights::QuantFormat::q8_0) {
-            const std::size_t elems = checked_mul_bytes(
+            const std::size_t elems = checked::mul_bytes(
                 static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp q8_0 elems");
             const std::size_t n_blk = elems / 32u;
             SEPPIA_CHECK(ti.bytes == n_blk * 34u,
@@ -119,7 +119,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpo
     }
 
     const std::size_t n =
-        checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp");
+        checked::mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp");
     std::vector<uint16_t> bf16(n);
     if (ti.storage == weights::Storage::bf16) {
         SEPPIA_CHECK(ti.bytes == n * sizeof(uint16_t),

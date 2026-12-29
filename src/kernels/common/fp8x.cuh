@@ -156,9 +156,7 @@ __device__ __forceinline__ float dot_e4m3x4_bf16(uint32_t w, uint32_t xlo, uint3
 #endif
 }
 
-__device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
-    return seppia::e4m3_pos_to_f32(u);
-}
+using seppia::e4m3_pos_to_f32;
 
 __device__ __forceinline__ float e4m3_round(float x) {
     return e4m3x2_to_f32x2(static_cast<uint16_t>(f32_to_e4m3(x))).x;

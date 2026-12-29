@@ -28,16 +28,6 @@ __device__ __forceinline__ uint32_t load_dep_u32(const void* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint2 load_dep_u2(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    uint2 v;
-    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
-    return v;
-#else
-    return *static_cast<const uint2*>(ptr);
-#endif
-}
-
 __device__ __forceinline__ int64_t load_dep_i64(const int64_t* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     return seppia::kernels::pdl_load_dep_i64(ptr);
@@ -46,17 +36,7 @@ __device__ __forceinline__ int64_t load_dep_i64(const int64_t* ptr) {
 #endif
 }
 
-__device__ __forceinline__ float dot_wf8_bf16x8(const float (&wf)[8], uint4 xv, float acc) {
-    acc = fmaf(wf[0], seppia::kernels::bf16_lo_to_f32(xv.x), acc);
-    acc = fmaf(wf[1], seppia::kernels::bf16_hi_to_f32(xv.x), acc);
-    acc = fmaf(wf[2], seppia::kernels::bf16_lo_to_f32(xv.y), acc);
-    acc = fmaf(wf[3], seppia::kernels::bf16_hi_to_f32(xv.y), acc);
-    acc = fmaf(wf[4], seppia::kernels::bf16_lo_to_f32(xv.z), acc);
-    acc = fmaf(wf[5], seppia::kernels::bf16_hi_to_f32(xv.z), acc);
-    acc = fmaf(wf[6], seppia::kernels::bf16_lo_to_f32(xv.w), acc);
-    acc = fmaf(wf[7], seppia::kernels::bf16_hi_to_f32(xv.w), acc);
-    return acc;
-}
+using seppia::kernels::dot_wf8_bf16x8;
 
 __device__ __forceinline__ float dot_wf4_bf16x4(const float (&wf)[4], uint2 xv, float acc) {
     acc = fmaf(wf[0], seppia::kernels::bf16_lo_to_f32(xv.x), acc);

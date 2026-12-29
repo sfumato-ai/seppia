@@ -111,7 +111,7 @@ struct MtpBuffers {
     std::size_t q8_workspace_bytes = 0;
     const uint16_t* prev_chunk_last_h = nullptr;
     std::span<const int> prev_chunk_last_pos{};
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Spill* spill_moe = nullptr;
     bool can_batch_observe = true;
     bool has_pruned_head = false;
 };

@@ -2,7 +2,7 @@
 
 #include "mem/graph_cost.h"
 #include "mem/pool.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "seppia/function_ref.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
@@ -618,5 +618,17 @@ std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64
                           std::span<const Backing> arenas, const Account& account);
 
 std::string format_plan(const MemoryPlan& plan, bool as_json = false);
+
+inline LayerExpertPlan layer_expert_plan_for(const MemoryPlan& plan, int layer,
+                                             int experts) noexcept {
+    for (const LayerExpertPlan& entry : plan.expert_layers) {
+        if (entry.layer == layer) return entry;
+    }
+    return LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
+}
+
+constexpr bool is_layer_host_backed(const LayerExpertPlan& entry, int experts) noexcept {
+    return entry.peer_vram_slots == 0 && (entry.primary_vram_slots < experts || entry.ram_slots > 0);
+}
 
 }  // namespace seppia::mem

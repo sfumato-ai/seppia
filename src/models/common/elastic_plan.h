@@ -4,7 +4,7 @@
 #include "cuda/vmm_layout.h"
 #include "mem/admission.h"
 #include "mem/plan.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "moe/cache_plan.h"
 #include "seppia/engine.h"
 
@@ -105,7 +105,7 @@ struct ElasticState {
     mem::Snapshot budget{};
     std::span<const cuda::VmmExtent> pool{};
     std::span<const KvPlaneSpec> kv_planes{};
-    std::span<const moe::MoePlaneSpec> moe_planes{};
+    std::span<const moe::PlaneSpec> moe_planes{};
     bool vmm_commit_failed = false;
     mem::Resource failed_resource{};
     std::optional<std::size_t> failed_shortfall_bytes{};
@@ -173,10 +173,10 @@ std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
-                                  std::span<const moe::MoePlaneSpec> moe_planes);
+                                  std::span<const moe::PlaneSpec> moe_planes);
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticRequest& base, int min_pages, int max_pages,
-    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::MoePlaneSpec> moe_planes);
+    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::PlaneSpec> moe_planes);
 
 }  // namespace seppia::models

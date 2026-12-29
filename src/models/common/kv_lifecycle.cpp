@@ -259,8 +259,9 @@ void PagedKv::describe_kv_segments(std::span<const std::int32_t> page_ids,
 }
 
 void PagedKv::init_seal_buffers(int total_slots, int kv_heads, int head_dim, int stash_max_rows,
-                                cuda::Arena& seal_arena, cuda::Arena& seal_stash_arena,
-                                std::span<void*> seal_kv_stash, Stream stream) {
+                                cuda::Arena& seal_arena, Stream stream,
+                                cuda::Arena* seal_stash_arena,
+                                std::span<void*> seal_kv_stash) {
     const auto nf = static_cast<std::size_t>(std::max(0, num_layers));
     k_sink_ptrs.assign(nf, nullptr);
     v_sink_ptrs.assign(nf, nullptr);
@@ -272,7 +273,7 @@ void PagedKv::init_seal_buffers(int total_slots, int kv_heads, int head_dim, int
 
     if (!kv::is_sealed(format) || nf == 0) {
         seal_arena = cuda::Arena{};
-        seal_stash_arena = cuda::Arena{};
+        if (seal_stash_arena != nullptr) *seal_stash_arena = cuda::Arena{};
         return;
     }
 
@@ -303,22 +304,22 @@ void PagedKv::init_seal_buffers(int total_slots, int kv_heads, int head_dim, int
         v_win_ptrs[f] = base + vw_off[f];
     }
 
-    if (stash_max_rows > 0 && !seal_kv_stash.empty()) {
+    if (seal_stash_arena != nullptr && stash_max_rows > 0 && !seal_kv_stash.empty()) {
         const std::size_t row_b =
             std::size_t{2} * static_cast<std::size_t>(kv_heads) *
             static_cast<std::size_t>(head_dim) * sizeof(std::uint16_t);
         const std::size_t layer_b =
             math::align_up(static_cast<std::size_t>(stash_max_rows) * row_b, k_align);
-        seal_stash_arena.resize(nf * layer_b, stream);
-        CUDA_CHECK(
-            cudaMemsetAsync(seal_stash_arena.data(), 0, seal_stash_arena.capacity_bytes(), stream));
-        auto* sbase = static_cast<std::byte*>(seal_stash_arena.data());
+        seal_stash_arena->resize(nf * layer_b, stream);
+        CUDA_CHECK(cudaMemsetAsync(seal_stash_arena->data(), 0,
+                                   seal_stash_arena->capacity_bytes(), stream));
+        auto* sbase = static_cast<std::byte*>(seal_stash_arena->data());
         const std::size_t count = std::min(nf, seal_kv_stash.size());
         for (std::size_t f = 0; f < count; ++f) {
             seal_kv_stash[f] = sbase + f * layer_b;
         }
-    } else {
-        seal_stash_arena = cuda::Arena{};
+    } else if (seal_stash_arena != nullptr) {
+        *seal_stash_arena = cuda::Arena{};
     }
 }
 

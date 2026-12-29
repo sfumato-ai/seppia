@@ -224,8 +224,8 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<moe::SpillMoe> spill_moe;
-    moe::MoeCache moe_cache;
+    std::unique_ptr<moe::Spill> spill_moe;
+    moe::Cache moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -264,7 +264,7 @@ struct State {
     bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
-    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
 

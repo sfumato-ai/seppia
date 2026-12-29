@@ -31,8 +31,8 @@ static_assert(std::is_trivially_copyable_v<KvVmmPlane>);
 struct ElasticVmmContext {
     std::span<const KvVmmPlane> kv_planes;
     cuda::VmmReservoir* reservoir = nullptr;
-    moe::MoeCache* moe_cache = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Cache* moe_cache = nullptr;
+    moe::Spill* spill_moe = nullptr;
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;

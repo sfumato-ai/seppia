@@ -54,8 +54,8 @@ struct RoundSink;
 }  // namespace seppia::spec
 
 namespace seppia::moe {
-struct MoeCache;
-class SpillMoe;
+struct Cache;
+class Spill;
 }  // namespace seppia::moe
 
 namespace seppia::models {
@@ -260,8 +260,10 @@ enum class KvResizeMode : uint8_t {
 
 struct KvResizeRequest {
     KvResizeMode mode = KvResizeMode::grow;
-    int target = 0;
-    int min_or_tail = 0;
+    int target_pages = 0;
+    int min_pages = 0;
+    int tail_pages = 0;
+    int max_ctx_tokens = 0;
     bool release_to_driver = false;
 };
 
@@ -332,8 +334,8 @@ struct ModelInfo {
 };
 
 struct MoeTier {
-    moe::MoeCache* cache = nullptr;
-    moe::SpillMoe* spill = nullptr;
+    moe::Cache* cache = nullptr;
+    moe::Spill* spill = nullptr;
     const mem::MemoryPlan* plan = nullptr;
     cuda::GraphCache<nn::StepKey, std::monostate>* graphs = nullptr;
     Stream stream = nullptr;
@@ -366,22 +368,23 @@ struct MoeTier {
 
 inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
                             bool has_s8tc_moe, bool is_moe = true) {
-    auto& ps = perf::state();
-    ps.decode_graph().hit(graphs_enabled, "disabled by config", false);
+    auto& perf = perf::state();
+    perf.decode_graph().hit(graphs_enabled, "disabled by config", false);
     const bool l2_on = (paths.l2_evict_first) &&
                        facts.has_l2_evict_first && facts.has_l2_hints_compiled;
     const std::string_view l2_mode = l2_on ? std::string_view("cache_hint") : std::string_view{};
-    ps.l2_hints().hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false, l2_mode);
+    perf.l2_hints().hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false,
+                        l2_mode);
     if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin().hit(true);
+        perf.prefill_gemm_pin().hit(true);
     } else if (gpu::prefers_pinned_prefill_gemm(facts)) {
-        ps.prefill_gemm_pin().hit(false, "heuristic cuBLASLt", false);
+        perf.prefill_gemm_pin().hit(false, "heuristic cuBLASLt", false);
     }
     if (is_moe) {
-        ps.moe_mma().hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                         "bf16 dequant MMA", false);
+        perf.moe_mma().hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                           "bf16 dequant MMA", false);
     } else {
-        ps.moe_mma().hit(false, "dense model", false);
+        perf.moe_mma().hit(false, "dense model", false);
     }
 }
 
@@ -541,14 +544,25 @@ class Model {
     void reset_state() { reset_slot(k_all_slots); }
 
     int grow_kv_pages(int target_pages, int min_target_pages = 0) {
-        return resize_kv({KvResizeMode::grow, target_pages, min_target_pages, false});
+        return resize_kv({
+            .mode = KvResizeMode::grow,
+            .target_pages = target_pages,
+            .min_pages = min_target_pages,
+        });
     }
     int shrink_kv_pages(int target_pages, bool release_to_driver = false) {
-        return resize_kv({KvResizeMode::shrink, target_pages, 0, release_to_driver});
+        return resize_kv({
+            .mode = KvResizeMode::shrink,
+            .target_pages = target_pages,
+            .release_to_driver = release_to_driver,
+        });
     }
     void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) {
-        (void)resize_kv(
-            {KvResizeMode::clamp_ctx, new_max_ctx_tokens, checkpoint_tail_pages, false});
+        (void)resize_kv({
+            .mode = KvResizeMode::clamp_ctx,
+            .tail_pages = checkpoint_tail_pages,
+            .max_ctx_tokens = new_max_ctx_tokens,
+        });
     }
 
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
@@ -571,7 +585,7 @@ class Model {
     SpillStats spill_stats() const noexcept {
         return moe_ != nullptr ? moe_->spill_stats() : SpillStats{};
     }
-    moe::MoeCache* expert_cache() noexcept {
+    moe::Cache* expert_cache() noexcept {
         return moe_ != nullptr ? moe_->cache : nullptr;
     }
     moe::CacheSummary cache_summary() const noexcept {

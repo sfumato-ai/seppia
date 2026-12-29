@@ -103,15 +103,16 @@ void ContractRuntime::stop_waits() noexcept { stopping_.store(true, std::memory_
 int ContractRuntime::resize_kv(const models::KvResizeRequest& req) {
     auto& spec = info_.batch_spec;
     if (req.mode == models::KvResizeMode::grow) {
-        spec.mapped_kv_pages = std::min(spec.max_kv_pages, std::max(spec.mapped_kv_pages, req.target));
+        spec.mapped_kv_pages =
+            std::min(spec.max_kv_pages, std::max(spec.mapped_kv_pages, req.target_pages));
     } else if (req.mode == models::KvResizeMode::shrink) {
-        spec.mapped_kv_pages = std::max(0, std::min(spec.mapped_kv_pages, req.target));
+        spec.mapped_kv_pages = std::max(0, std::min(spec.mapped_kv_pages, req.target_pages));
     } else if (req.mode == models::KvResizeMode::clamp_ctx) {
-        opt_.max_ctx_tokens = std::max(1, std::min(opt_.max_ctx_tokens, req.target));
+        opt_.max_ctx_tokens = std::max(1, std::min(opt_.max_ctx_tokens, req.max_ctx_tokens));
         info_.max_ctx_tokens = opt_.max_ctx_tokens;
         const int pt = std::max(1, spec.page_tokens);
         const int new_max_pages =
-            std::max(1, (opt_.max_ctx_tokens + pt - 1) / pt + std::max(0, req.min_or_tail));
+            std::max(1, (opt_.max_ctx_tokens + pt - 1) / pt + std::max(0, req.tail_pages));
         if (spec.max_kv_pages > new_max_pages) spec.max_kv_pages = new_max_pages;
         if (spec.mapped_kv_pages > spec.max_kv_pages) spec.mapped_kv_pages = spec.max_kv_pages;
     }

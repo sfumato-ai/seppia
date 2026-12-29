@@ -39,15 +39,6 @@ std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::e
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
-void report_cache(const Weights& w, Stream stream) noexcept {
-    std::vector<const seppia::kernels::moe::cache::Stats*> stat_ptrs;
-    stat_ptrs.reserve(w.layers.size());
-    for (const LayerWeights& lw : w.layers) {
-        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
-    }
-    moe::report_moe_cache_stats("qwen4", stat_ptrs, stream);
-}
-
 template <class MeasureFn>
 std::size_t measure_prefill_peak_for_cap(int cap_m, MeasureFn&& measure_fn) {
     std::size_t peak = 0;
@@ -69,7 +60,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     models::validate_mlp_steer_only(edit_plan_, "qwen4");
-    state_->kv.format = require_kv_format(cfg_.profile.precision.kv);
+    state_->kv.format = kv::require_format(cfg_.profile.precision.kv, "qwen4");
     state_->kv.page_tokens = seppia::kernels::attn::k_kv_page_tokens;
     state_->kv.num_layers = num_full_layers(model_);
     state_->slots.max_slots = 1;
@@ -233,7 +224,7 @@ Model::~Model() noexcept {
         cuda::drain_teardown(state_->aux_stream.get());
     }
     if (stream_) cuda::drain_teardown(stream_.get());
-    if (weights_ != nullptr) report_cache(*weights_, stream_.get());
+    if (weights_ != nullptr) moe::report_cache_stats("qwen4", weights_->layers, stream_.get());
 }
 
 void Model::sync_model_info() noexcept {
@@ -387,19 +378,16 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
     const int total_slots = std::max(1, state_->slots.max_slots + state_->slots.checkpoint_slots);
     state_->qsa_tail_slot_stride = static_cast<int64_t>(qsa_tail_slot_stride_elems(model_));
     state_->gdn_conv_slot_stride =
-        static_cast<int64_t>(math::align_up(gdn_conv_layer_elems(model_), std::size_t{64}));
+        static_cast<int64_t>(math::align_up(model_.gdn_conv_layer_elems(), std::size_t{64}));
     state_->gdn_rec_layer_stride =
-        static_cast<int64_t>(math::align_up(gdn_rec_layer_elems(model_), std::size_t{64}));
+        static_cast<int64_t>(math::align_up(model_.gdn_rec_layer_elems(), std::size_t{64}));
     state_->gdn_rec_slot_stride =
         static_cast<int64_t>(state_->num_gdn) * state_->gdn_rec_layer_stride;
     state_->ple_conv_slot_stride =
         static_cast<int64_t>(ple_conv_slot_stride_elems(model_, state_->has_ple));
 
-    {
-        cuda::Arena unused_stash;
-        kv.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0,
-                             state_->kv_fixed_arena, unused_stash, {}, stream_.get());
-    }
+    kv.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0,
+                         state_->kv_fixed_arena, stream_.get());
 
     {
         const std::size_t tail_layer_b = static_cast<std::size_t>(total_slots) *

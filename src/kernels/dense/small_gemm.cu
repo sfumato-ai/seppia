@@ -2,6 +2,7 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "weights/tile_layout.h"
+#include "kernels/common/quant_decode.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -19,13 +20,6 @@ namespace {
 constexpr int k_gated_mix_max_m = k_small_gemm_max_m;
 constexpr int k_gated_mix_max_rows = 1024;
 constexpr int k_gated_mix_max_groups = 8;
-
-__device__ __forceinline__ int dp4a_u4_q8(uint4 a, uint4 b) {
-    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
-    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
-    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
-    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
-}
 
 template <bool NeedsSum>
 __global__ void __launch_bounds__(128)
@@ -76,7 +70,7 @@ small_gemm_q8_0_down_f32_kernel(const uint8_t* __restrict__ w_qs,
                 const uint4 xq0 = __ldg(reinterpret_cast<const uint4*>(in_qs + xb * 8u));
                 const uint4 xq1 = __ldg(reinterpret_cast<const uint4*>(in_qs + xb * 8u + 4u));
                 const float xd = __ldg(&in_ds[xb].x);
-                const int dp = dp4a_u4_q8(wq0, xq0) + dp4a_u4_q8(wq1, xq1);
+                const int dp = qdec::dp4a_u4(wq0, xq0) + qdec::dp4a_u4(wq1, xq1);
                 acc[mi] = fmaf(wd * xd, static_cast<float>(dp), acc[mi]);
             }
         }
@@ -174,7 +168,7 @@ small_gemm_q8_0_gated_mix_kernel(const uint8_t* __restrict__ w_qs,
                     const uint4 xq0 = __ldg(reinterpret_cast<const uint4*>(lo_qs + xb * 8u));
                     const uint4 xq1 = __ldg(reinterpret_cast<const uint4*>(lo_qs + xb * 8u + 4u));
                     const float xd = __ldg(&lo_ds[xb].x);
-                    const int dp = dp4a_u4_q8(wq0, xq0) + dp4a_u4_q8(wq1, xq1);
+                    const int dp = qdec::dp4a_u4(wq0, xq0) + qdec::dp4a_u4(wq1, xq1);
                     dot[mi] = fmaf(wd * xd, static_cast<float>(dp), dot[mi]);
                 }
             }

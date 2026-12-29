@@ -21,19 +21,9 @@ namespace {
 constexpr uint64_t k_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t k_prime_stride = 10007ULL;
 
-bool is_prime_u64(uint64_t v) noexcept {
-    if (v < 2) return false;
-    if ((v & 1ULL) == 0) return v == 2;
-    const uint64_t lim = static_cast<uint64_t>(std::sqrt(static_cast<double>(v)));
-    for (uint64_t d = 3; d <= lim; d += 2) {
-        if (v % d == 0) return false;
-    }
-    return true;
-}
-
 uint64_t next_prime_after(uint64_t v) noexcept {
     uint64_t p = v + 1;
-    while (!is_prime_u64(p)) ++p;
+    while (!math::is_prime_u64(p)) ++p;
     return p;
 }
 

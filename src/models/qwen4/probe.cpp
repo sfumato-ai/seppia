@@ -129,8 +129,8 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     constexpr std::size_t k_align = 256;
     const std::size_t gdn_b =
         static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg))) *
-        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t ple_b =
         has_ple ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
@@ -155,10 +155,6 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 }
 
 constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
-
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
-}
 
 void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, mem::ModelFootprint& fp) {
     if (cfg.ple_layer_idx < 0) return;
@@ -315,7 +311,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             .min_verify_rows = in.has_drafter ? k_tight_gdn_stash_rows : 0,
         },
         eff);
-    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+    const kv::Format probe_kv_fmt = kv::is_supported_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {
@@ -447,7 +443,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::dflash2_drafter_for_path,
         .probe_vision = &probe_vision_merger,
     };
     return k_family;

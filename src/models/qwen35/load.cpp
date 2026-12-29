@@ -30,17 +30,8 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-mem::LayerExpertPlan layer_expert_plan_for(const mem::MemoryPlan& plan, int layer,
-                                           int experts) noexcept {
-    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.layer == layer) return lp;
-    }
-    return mem::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
-}
-
-bool is_layer_host_backed(const mem::LayerExpertPlan& lp, int experts) noexcept {
-    return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
-}
+using mem::is_layer_host_backed;
+using mem::layer_expert_plan_for;
 
 weights::QuantFormat resolve_dense_format(const RuntimeConfig& cfg) {
     const weights::QuantFormat fmt = cfg.profile.precision.dense;

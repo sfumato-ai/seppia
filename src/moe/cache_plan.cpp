@@ -69,7 +69,7 @@ void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
     }
 }
 
-std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
+std::size_t plane_target_bytes(const PlaneSpec& plane, int slots) {
     if (plane.is_fallback) return plane.mapped_bytes;
     if (slots < 0 || plane.fetch_scratch_slots < 0 || plane.max_slots < 0) {
         throw std::invalid_argument("VMM: negative slot count");
@@ -91,10 +91,10 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
     return retained;
 }
 
-std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
+std::size_t bytes_to_full_direct(std::span<const PlaneSpec> planes) {
     std::size_t total = 0;
     for (const auto& plane : planes) {
-        const std::size_t target = moe_plane_target_bytes(plane, plane.max_slots);
+        const std::size_t target = plane_target_bytes(plane, plane.max_slots);
         if (target > plane.mapped_bytes) total = mem::sat_add(total, target - plane.mapped_bytes);
     }
     return total;
@@ -102,7 +102,7 @@ std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
 
 std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
                                   std::span<const mem::CacheLayer> layers,
-                                  std::span<const MoePlaneSpec> planes) {
+                                  std::span<const PlaneSpec> planes) {
     const mem::CacheSchedule schedule(layers);
     const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
     const auto fits_prefix = [&](int n) {
@@ -111,10 +111,10 @@ std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
         for (const auto& plane : planes) {
             const auto idx = plane.layer_index;
             if (idx >= layers.size() || plane.max_slots != layers[idx].max_slots ||
-                moe_plane_target_bytes(plane, layers[idx].floor_slots) > plane.mapped_bytes) {
+                plane_target_bytes(plane, layers[idx].floor_slots) > plane.mapped_bytes) {
                 throw std::logic_error("unbacked expert cache floor");
             }
-            const auto target = moe_plane_target_bytes(plane, counts[idx]);
+            const auto target = plane_target_bytes(plane, counts[idx]);
             if (target > plane.mapped_bytes) {
                 cost.acquire_bytes = checked::add(cost.acquire_bytes, target - plane.mapped_bytes);
             }
@@ -129,11 +129,11 @@ std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
     return schedule.prefix(static_cast<std::size_t>(*best));
 }
 
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
+BorrowPlan plan_borrow_counts(std::span<const mem::CacheLayer> layers,
                                      std::span<const int> live,
-                                     std::span<const MoePlaneSpec> planes,
+                                     std::span<const PlaneSpec> planes,
                                      std::size_t need_bytes) {
-    MoeBorrowPlan out{};
+    BorrowPlan out{};
     out.counts.assign(live.begin(), live.end());
     if (need_bytes == 0 || layers.empty() || planes.empty()) return out;
     if (layers.size() != live.size()) throw std::logic_error("incomplete cache counts");
@@ -152,7 +152,7 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
         std::size_t freed = 0;
         for (const auto& plane : planes) {
             if (plane.is_fallback) continue;
-            const std::size_t target = moe_plane_target_bytes(plane, counts[plane.layer_index]);
+            const std::size_t target = plane_target_bytes(plane, counts[plane.layer_index]);
             if (target < plane.mapped_bytes) freed = checked::add(freed, plane.mapped_bytes - target);
         }
         return freed;
@@ -168,10 +168,10 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
     return out;
 }
 
-std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
+std::vector<int> plan_restore_counts(std::span<const mem::CacheLayer> layers,
                                          std::span<const int> live,
                                          std::span<const int> desired,
-                                         std::span<const MoePlaneSpec> planes,
+                                         std::span<const PlaneSpec> planes,
                                          std::size_t initial_vmm_bytes,
                                          std::size_t target_lent_bytes) {
     if (layers.size() != live.size() || layers.size() != desired.size()) {
@@ -194,7 +194,7 @@ std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers
         std::size_t total = 0;
         for (const auto& plane : planes) {
             if (plane.is_fallback) continue;
-            total = checked::add(total, moe_plane_target_bytes(plane, counts[plane.layer_index]));
+            total = checked::add(total, plane_target_bytes(plane, counts[plane.layer_index]));
         }
         return total;
     };
@@ -208,7 +208,7 @@ std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers
     return out;
 }
 
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
+SpillStats summarize_spill_stats_plan(const CacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
                                       const mem::MemoryPlan& plan) noexcept {
     int elastic = 0;

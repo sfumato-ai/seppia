@@ -284,10 +284,6 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
     return out;
 }
 
-std::string gguf_block_key(int block_idx, std::string_view suffix) {
-    return "blk." + std::to_string(block_idx) + "." + std::string(suffix);
-}
-
 bool is_mtp_key(std::string_view key, int trunk_blocks) noexcept {
     if (key.starts_with("mtp_") || key.starts_with("mtp.")) return true;
     if (key.find(".nextn.") != std::string_view::npos) return true;
@@ -323,7 +319,7 @@ void reorder_updates_impl(const T* src, T* dst, int n_heads, int num_updates, in
         dst == nullptr) {
         throw std::invalid_argument("nemochonk: invalid reorder_updates dimensions");
     }
-    const std::size_t row_elems = checked_mul_bytes(static_cast<std::size_t>(head_dim),
+    const std::size_t row_elems = checked::mul_bytes(static_cast<std::size_t>(head_dim),
                                                     static_cast<std::size_t>(cols),
                                                     "reorder_updates row");
     for (int h = 0; h < n_heads; ++h) {
@@ -685,9 +681,9 @@ void concat_gdp_conv1d_f32(const float* q_conv, const float* k_conv, const float
         throw std::invalid_argument("nemochonk: invalid concat_gdp_conv1d_f32 arguments");
     }
     const std::size_t q_elems =
-        checked_mul_bytes(static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(qk_dim),
+        checked::mul_bytes(static_cast<std::size_t>(n_heads) * static_cast<std::size_t>(qk_dim),
                           static_cast<std::size_t>(conv_k), "conv1d q");
-    const std::size_t k_elems = checked_mul_bytes(
+    const std::size_t k_elems = checked::mul_bytes(
         static_cast<std::size_t>(num_updates) * static_cast<std::size_t>(n_heads) *
             static_cast<std::size_t>(qk_dim),
         static_cast<std::size_t>(conv_k), "conv1d k");
@@ -779,8 +775,8 @@ void quantize_bf16_mxfp8(const uint16_t* w_bf16, const float* qscale_f32_or_null
     }
     const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
     const std::size_t total_groups =
-        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "mxfp8 groups");
-    (void)checked_mul_bytes(total_groups, std::size_t{32}, "mxfp8 elements");
+        checked::mul_bytes(static_cast<std::size_t>(rows), n_groups, "mxfp8 groups");
+    (void)checked::mul_bytes(total_groups, std::size_t{32}, "mxfp8 elements");
 
     for (std::size_t g = 0; g < total_groups; ++g) {
         const uint16_t* const src = w_bf16 + g * 32u;
@@ -829,7 +825,7 @@ void pack_bf16_to_q8_0_host(const uint16_t* w_bf16, int8_t* dst_qs, uint16_t* ds
     }
     const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
     const std::size_t total_groups =
-        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "q8_0 groups");
+        checked::mul_bytes(static_cast<std::size_t>(rows), n_groups, "q8_0 groups");
     for (std::size_t g = 0; g < total_groups; ++g) {
         const uint16_t* const src = w_bf16 + g * 32u;
         int8_t* const dst = dst_qs + g * 32u;
@@ -860,8 +856,8 @@ void pack_f32_to_q6_k_host(const float* src, void* dst_blocks, int rows, int col
     }
     const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
     const std::size_t total_blocks =
-        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
-    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+        checked::mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+    (void)checked::mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
     auto* const out = static_cast<uint8_t*>(dst_blocks);
     for (std::size_t b = 0; b < total_blocks; ++b) {
         quantize_q6_k_block(src + b * static_cast<std::size_t>(k_q6_k_block_elems),
@@ -876,8 +872,8 @@ void pack_bf16_to_q6_k_host(const uint16_t* w_bf16, void* dst_blocks, int rows, 
     }
     const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
     const std::size_t total_blocks =
-        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
-    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+        checked::mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+    (void)checked::mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
     auto* const out = static_cast<uint8_t*>(dst_blocks);
     float vals[k_q6_k_block_elems];
     for (std::size_t b = 0; b < total_blocks; ++b) {
@@ -894,11 +890,11 @@ void pack_q8_0_to_q6_k_host(const void* src_q8_0, void* dst_blocks, int rows, in
     }
     const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_q6_k_block_elems);
     const std::size_t total_blocks =
-        checked_mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
+        checked::mul_bytes(static_cast<std::size_t>(rows), blocks_per_row, "q6_k blocks");
     constexpr std::size_t k_q8_0_per_q6_k_bytes =
         static_cast<std::size_t>(k_q8_0_blocks_per_q6_k) * k_q8_0_block_bytes;
-    (void)checked_mul_bytes(total_blocks, k_q8_0_per_q6_k_bytes, "q8_0 input bytes");
-    (void)checked_mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
+    (void)checked::mul_bytes(total_blocks, k_q8_0_per_q6_k_bytes, "q8_0 input bytes");
+    (void)checked::mul_bytes(total_blocks, k_q6_k_block_bytes, "q6_k output bytes");
     const auto* const in = static_cast<const uint8_t*>(src_q8_0);
     auto* const out = static_cast<uint8_t*>(dst_blocks);
     float vals[k_q6_k_block_elems];
@@ -926,8 +922,8 @@ void dequant_f8_e4m3_to_bf16(const uint8_t* w_fp8, const float* qscale_f32, uint
     }
     const std::size_t n_groups = static_cast<std::size_t>(cols / 32);
     const std::size_t total_groups =
-        checked_mul_bytes(static_cast<std::size_t>(rows), n_groups, "f8_e4m3 groups");
-    (void)checked_mul_bytes(total_groups, std::size_t{32}, "f8_e4m3 elements");
+        checked::mul_bytes(static_cast<std::size_t>(rows), n_groups, "f8_e4m3 groups");
+    (void)checked::mul_bytes(total_groups, std::size_t{32}, "f8_e4m3 elements");
 
     for (std::size_t g = 0; g < total_groups; ++g) {
         const float s = qscale_f32[g];

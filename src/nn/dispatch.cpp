@@ -1,5 +1,6 @@
 #include "nn/dispatch.h"
 
+#include "core/math.h"
 #include "kernels/dense/dense.h"
 
 #include <algorithm>
@@ -17,28 +18,15 @@ constexpr int k_fmt_nvfp4 = 0;
 constexpr int k_fmt_mxfp8 = 1;
 constexpr int k_fmt_fp8_block = 3;
 
+using kernels::dense::can_fast_mx_weight;
+using kernels::dense::is_block_gemm_120a_format;
+using kernels::dense::is_mx_decode_format;
+using kernels::dense::is_native_format;
+using kernels::moe::fast_smem_fits;
+using math::is_aligned_16;
+
 constexpr bool is_exl3_dense_bits(uint8_t bits) noexcept {
     return bits == 1 || bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8;
-}
-
-constexpr bool is_mx_decode_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
-           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4 ||
-           fmt == weights::QuantFormat::bf16;
-}
-
-constexpr bool is_block_gemm_120a_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
-           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4;
-}
-
-inline bool is_aligned_16(const void* p) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
-
-constexpr bool is_native_format(weights::QuantFormat fmt) noexcept {
-    return fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::fp8 ||
-           fmt == weights::QuantFormat::int8;
 }
 
 bool exl3_supports_gemv_cpu(const weights::Dense& w, int rows) noexcept {
@@ -103,16 +91,6 @@ bool supports_small_gemm_q8_cpu(const weights::Dense& w, int m) noexcept {
            weights::s8tc_supports_format(w.format);
 }
 
-bool can_fast_mx_weight(const weights::Dense& w) noexcept {
-    if (w.format == weights::QuantFormat::bf16 || (w.cols % 256) != 0) return false;
-    const std::uintptr_t scale_mask =
-        (w.format == weights::QuantFormat::fp8_block || w.format == weights::QuantFormat::nvfp4)
-            ? 3u
-            : 1u;
-    return is_aligned_16(w.data) &&
-           (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
-}
-
 bool can_native_fp8(const weights::Dense& w, int step, const gpu::Facts& facts) noexcept {
     return facts.has_fp8 && w.format == weights::QuantFormat::fp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
@@ -136,12 +114,6 @@ bool can_nvfp4_lt(const weights::Dense& w, int step, const gpu::Facts& facts,
            (w.cols % 32) == 0 && (w.data == nullptr || w.scales != nullptr) &&
            (w.data == nullptr || is_aligned_16(w.data)) &&
            (w.swizzled_scales == nullptr || is_aligned_16(w.swizzled_scales));
-}
-
-constexpr bool fast_smem_fits(const kernels::moe::LaunchConfig& policy, int smem_bytes) noexcept {
-    const int limit_bytes =
-        policy.smem_block_optin_bytes > 0 ? policy.smem_block_optin_bytes : 101376;
-    return smem_bytes <= limit_bytes;
 }
 
 constexpr int wgemm_fp8_smem_bytes(int fmt, int k, int tm, bool is_up) noexcept {

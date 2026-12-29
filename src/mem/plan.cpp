@@ -1065,28 +1065,28 @@ struct Planner {
         }
 
         if (best.is_feasible) {
-            ChoiceUpperBound ub{};
-            ub.max_ctx_tokens = *fitted_ctx;
-            ub.min_profile_order = spec.profile_order;
-            ub.can_beat_protected_work =
+            ChoiceUpperBound bound{};
+            bound.max_ctx_tokens = *fitted_ctx;
+            bound.min_profile_order = spec.profile_order;
+            bound.can_beat_protected_work =
                 request.pool_limits.has_value() || !best.selected.capacity.is_fully_resident;
-            ub.can_be_fully_resident =
+            bound.can_be_fully_resident =
                 spec.placement.backing == ExpertBacking::none ||
                 (spec.placement.is_elastic && spec.placement.mode == SpillMode::gpu &&
                  !spec.placement.uses_tier);
-            ub.min_tier_order = spec.variant.tier_order;
-            ub.can_promote_direct_elastic_gpu =
+            bound.min_tier_order = spec.variant.tier_order;
+            bound.can_promote_direct_elastic_gpu =
                 request.spill_mode == SpillMode::auto_pick &&
                 spec.placement.mode == SpillMode::gpu && spec.placement.is_elastic &&
                 !spec.placement.uses_tier && spec.placement.backing == ExpertBacking::pinned_ram;
-            ub.can_have_pinned_host_table =
+            bound.can_have_pinned_host_table =
                 footprint.aux_mmap_bytes > 0 && spec.variant.ple_io == PleIoPreference::ram;
-            ub.must_use_kv_resident = is_resident;
-            ub.min_working_set_order = spec.variant.working_set_order;
-            ub.max_resident_experts = total_moe_experts;
-            ub.min_vision_order = spec.variant.vision_order;
-            ub.min_upgrade_order = spec.variant.upgrade_order;
-            if (!can_outrank(ub, best.selected)) return;
+            bound.must_use_kv_resident = is_resident;
+            bound.min_working_set_order = spec.variant.working_set_order;
+            bound.max_resident_experts = total_moe_experts;
+            bound.min_vision_order = spec.variant.vision_order;
+            bound.min_upgrade_order = spec.variant.upgrade_order;
+            if (!can_outrank(bound, choice_rank(best.selected))) return;
         }
 
         int chosen_prefix = 0;

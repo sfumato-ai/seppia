@@ -22,7 +22,6 @@ namespace {
 
 using detail::apply_neox_rope_pair;
 using detail::load_dep_i64;
-using detail::load_dep_u2;
 using detail::load_dep_u32;
 using detail::load_dep_u4;
 using seppia::kernels::pdl_device_enabled;
@@ -32,6 +31,7 @@ using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::pdl_ldg_dep_f32;
 using seppia::kernels::pdl_ldg_dep_f32x2;
 using seppia::kernels::pdl_ldg_dep_f32x4;
+using seppia::kernels::pdl_load_gpu_relaxed_u2;
 using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_sum;
 
@@ -255,7 +255,7 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         pdl_launch_dependents();
         if constexpr (HeadDim == 128) {
             reinterpret_cast<uint2*>(v_dst)[lane] =
-                load_dep_u2(reinterpret_cast<const uint2*>(v_src) + lane);
+                pdl_load_gpu_relaxed_u2(reinterpret_cast<const uint2*>(v_src) + lane);
         } else {
             reinterpret_cast<uint32_t*>(v_dst)[lane] =
                 load_dep_u32(reinterpret_cast<const uint32_t*>(v_src) + lane);
@@ -396,7 +396,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         pdl_launch_dependents();
         if constexpr (HeadDim == 128) {
             reinterpret_cast<uint2*>(v_dst)[lane] =
-                load_dep_u2(reinterpret_cast<const uint2*>(v_src) + lane);
+                pdl_load_gpu_relaxed_u2(reinterpret_cast<const uint2*>(v_src) + lane);
         } else {
             reinterpret_cast<uint32_t*>(v_dst)[lane] =
                 load_dep_u32(reinterpret_cast<const uint32_t*>(v_src) + lane);

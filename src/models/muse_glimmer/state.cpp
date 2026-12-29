@@ -172,7 +172,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     kv_.mapped_ctx = std::min(kv_.max_ctx, kv_.mapped_pages * pt);
 
     kv_.init_seal_buffers(total_slots, arch_.kv_heads, arch_.head_dim, k_max_step_rows,
-                          kv_fixed_arena_, seal_stash_arena_, seal_kv_stash_, stream_.get());
+                          kv_fixed_arena_, stream_.get(), &seal_stash_arena_, seal_kv_stash_);
     if (kv::is_sealed(fmt) && num_full > 0) {
         SEPPIA_CHECK(seal_stash_arena_.capacity_bytes() ==
                          estimate_seal_stash_arena_bytes(arch_, kv_.format),
@@ -487,7 +487,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
         case KvResizeMode::grow: {
             const std::array<Stream, 1> aux{stream_.get()};
             const int mapped =
-                kv_.grow_pages(req.target, req.min_or_tail, make_elastic_kv_args(aux)).mapped_pages;
+                kv_.grow_pages(req.target_pages, req.min_pages, make_elastic_kv_args(aux)).mapped_pages;
             sync_model_info();
             return mapped;
         }
@@ -495,13 +495,13 @@ int Model::resize_kv(const KvResizeRequest& req) {
             flush_pending_swa_if_needed(stream_.get());
             const std::array<Stream, 1> aux{stream_.get()};
             const int mapped =
-                kv_.shrink_pages(req.target, req.release_to_driver, make_elastic_kv_args(aux))
+                kv_.shrink_pages(req.target_pages, req.release_to_driver, make_elastic_kv_args(aux))
                     .mapped_pages;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::clamp_ctx:
-            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            kv_.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
             sync_model_info();
             return kv_.mapped_pages;
     }

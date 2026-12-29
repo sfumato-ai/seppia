@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "mem/plan.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "models/common/model.h"
 #include "spec/gate.h"
 

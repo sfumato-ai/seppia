@@ -5,7 +5,7 @@
 #include "kernels/moe/cache.h"
 #include "mem/admission.h"
 #include "mem/plan.h"
-#include "mem/solver.h"
+#include "mem/fit.h"
 #include "seppia/engine.h"
 
 #include <algorithm>
@@ -21,7 +21,7 @@
 
 namespace seppia::moe {
 
-struct MoePlaneSpec {
+struct PlaneSpec {
     std::size_t mapped_bytes = 0;
     std::size_t stride_bytes = 0;
     std::size_t granularity_bytes = 0;
@@ -33,7 +33,7 @@ struct MoePlaneSpec {
     std::size_t reserved_bytes = std::numeric_limits<std::size_t>::max();
     std::size_t layer_index = 0;
 };
-static_assert(std::is_trivially_copyable_v<MoePlaneSpec>);
+static_assert(std::is_trivially_copyable_v<PlaneSpec>);
 
 struct CacheFill {
     std::vector<int> requested_counts;
@@ -44,12 +44,12 @@ struct CacheFill {
     int attempts = 0;
 };
 
-struct MoeBorrowPlan {
+struct BorrowPlan {
     std::vector<int> counts;
     std::size_t freed_bytes = 0;
 };
 
-struct MoeCacheSnapshot {
+struct CacheSnapshot {
     bool has_planes = false;
     bool is_degraded = false;
     int table_count = 0;
@@ -58,7 +58,7 @@ struct MoeCacheSnapshot {
     int direct_experts = 0;
     std::size_t off_gpu_expert_bytes = 0;
 };
-static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
+static_assert(std::is_trivially_copyable_v<CacheSnapshot>);
 
 struct CacheSummary {
     int live_slots = 0;
@@ -81,28 +81,28 @@ constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
 
 void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
                                      std::span<const int> committed_counts);
-std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
-std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes);
+std::size_t plane_target_bytes(const PlaneSpec& plane, int slots);
+std::size_t bytes_to_full_direct(std::span<const PlaneSpec> planes);
 std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
                                   std::span<const mem::CacheLayer> layers,
-                                  std::span<const MoePlaneSpec> planes);
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
+                                  std::span<const PlaneSpec> planes);
+BorrowPlan plan_borrow_counts(std::span<const mem::CacheLayer> layers,
                                      std::span<const int> live,
-                                     std::span<const MoePlaneSpec> planes,
+                                     std::span<const PlaneSpec> planes,
                                      std::size_t need_bytes);
-std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
+std::vector<int> plan_restore_counts(std::span<const mem::CacheLayer> layers,
                                          std::span<const int> live,
                                          std::span<const int> desired,
-                                         std::span<const MoePlaneSpec> planes,
+                                         std::span<const PlaneSpec> planes,
                                          std::size_t initial_vmm_bytes,
                                          std::size_t target_lent_bytes);
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
+SpillStats summarize_spill_stats_plan(const CacheSnapshot& cache,
                                       const SpillStats* spill_moe_stats,
                                       const mem::MemoryPlan& plan) noexcept;
 
 template <typename ObserveFn, typename ApplyFn, typename RollbackFn>
 CacheFill fill_cache(int device, std::span<const mem::CacheLayer> layers,
-                     std::span<const MoePlaneSpec> base_planes, ObserveFn&& observe_snapshot,
+                     std::span<const PlaneSpec> base_planes, ObserveFn&& observe_snapshot,
                      ApplyFn&& apply_prefix, RollbackFn&& rollback_to_prefix) {
     constexpr int k_max_backoff_probes = 8;
     const mem::CacheSchedule schedule(layers);

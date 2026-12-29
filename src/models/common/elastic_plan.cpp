@@ -33,7 +33,7 @@ std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size
 
 std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
     int target_pages, std::span<const KvPlaneSpec> kv_planes,
-    std::span<const moe::MoePlaneSpec> moe_planes) {
+    std::span<const moe::PlaneSpec> moe_planes) {
     std::vector<cuda::VmmTarget> targets;
     targets.reserve(kv_planes.size() + moe_planes.size());
     for (const auto& plane : kv_planes) {
@@ -151,7 +151,7 @@ std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
 
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
-                                  std::span<const moe::MoePlaneSpec> moe_planes) {
+                                  std::span<const moe::PlaneSpec> moe_planes) {
     ElasticStepPlan out;
     const auto cur = std::max(0, in.current_mapped_pages);
     const auto floor = std::min(cur, std::max(1, in.init_mapped_pages));
@@ -212,7 +212,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         inspect(plane.granularity_bytes);
         auto tail = plane.mapped_bytes;
         const auto base =
-            moe::moe_plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
+            moe::plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
         if (base > tail) throw std::logic_error("unbacked cache floor");
         for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend() && tail > base; ++it) {
             if (!*it || *it > tail - base) throw std::logic_error("invalid cache tail extent");
@@ -241,7 +241,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         };
         for (std::size_t i = 0; i < kv_planes.size(); ++i) append(kv_planes[i], kv_targets[i]);
         for (const auto& plane : moe_planes) {
-            append(plane, moe::moe_plane_target_bytes(plane, out.counts.at(plane.layer_index)));
+            append(plane, moe::plane_target_bytes(plane, out.counts.at(plane.layer_index)));
         }
 
         out.cold_bytes = 0;
@@ -363,7 +363,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticRequest& base, int min_pages, int max_pages,
-    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::MoePlaneSpec> moe_planes) {
+    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::PlaneSpec> moe_planes) {
     if (min_pages > max_pages) return std::nullopt;
     std::optional<ElasticStepPlan> best;
     int lo = min_pages;
@@ -430,7 +430,7 @@ ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& stat
         retry_in.layers = capped_layers;
         retry_in.budget = state.budget;
         retry_in.reservoir = state.pool;
-        std::vector<moe::MoePlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
+        std::vector<moe::PlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
         for (auto& mp : capped_moe) {
             mp.max_slots = capped_layers[mp.layer_index].max_slots;
         }

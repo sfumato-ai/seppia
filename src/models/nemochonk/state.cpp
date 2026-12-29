@@ -103,7 +103,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                                 int initial_kv_pages, int checkpoint_slots, int max_verify_rows) {
     State& st = *state_;
     const ArchConfig& arch = weights_->arch;
-    const kv::Format fmt = require_kv_format(cfg_.profile.precision.kv);
+    const kv::Format fmt = kv::require_format(cfg_.profile.precision.kv, "nemochonk");
     const int pt = seppia::kernels::attn::k_kv_page_tokens;
 
     st.num_dsa = arch.schedule.num_dsa;
@@ -224,11 +224,8 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             stream_.get());
     }
 
-    {
-        cuda::Arena unused_stash;
-        kv_.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0, st.kv_fixed_arena,
-                              unused_stash, {}, stream_.get());
-    }
+    kv_.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0, st.kv_fixed_arena,
+                          stream_.get());
 
     if (st.num_gdp > 0) {
         cuda::clear_l2_access_window(stream_.get());
@@ -642,7 +639,7 @@ models::ElasticKvArgs Model::make_elastic_kv_args() {
 int Model::resize_kv(const KvResizeRequest& req) {
     switch (req.mode) {
         case KvResizeMode::clamp_ctx:
-            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            kv_.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
             sync_model_info();
             return kv_.mapped_pages;
         case KvResizeMode::grow: {
@@ -650,7 +647,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
                                                     state_->shared_stream_.get()};
             models::ElasticKvArgs args = make_elastic_kv_args();
             args.aux_sync_streams = aux_streams;
-            const int mapped = kv_.grow_pages(req.target, req.min_or_tail, args).mapped_pages;
+            const int mapped = kv_.grow_pages(req.target_pages, req.min_pages, args).mapped_pages;
             sync_model_info();
             return mapped;
         }
@@ -661,7 +658,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
             models::ElasticKvArgs args = make_elastic_kv_args();
             args.aux_sync_streams = aux_streams;
             const int mapped =
-                kv_.shrink_pages(req.target, req.release_to_driver, args).mapped_pages;
+                kv_.shrink_pages(req.target_pages, req.release_to_driver, args).mapped_pages;
             sync_model_info();
             return mapped;
         }

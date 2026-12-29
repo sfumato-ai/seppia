@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/attn/gqa_common.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/numerics.cuh"
@@ -35,9 +36,7 @@ __device__ __forceinline__ Bf16x8 ld_dep_bf16x8(const Bf16x8* p) {
     return u4_to_bf16x8(seppia::kernels::pdl_ldg_dep_u4(p));
 }
 
-inline bool is_aligned_16(const void* p) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
-}
+using math::is_aligned_16;
 
 __device__ __forceinline__ int32_t pack_q8x4(int32_t q0, int32_t q1, int32_t q2, int32_t q3) {
     return static_cast<int32_t>((static_cast<uint32_t>(q0) & 0xFFu) |

@@ -18,15 +18,6 @@ namespace {
 
 constexpr std::size_t k_prefetch_ahead_bytes = 272;
 
-inline float hsum_ps(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
-    return _mm_cvtss_f32(s);
-}
-
 inline void hsum4_ps(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float* dst) noexcept {
     const __m256 s01 = _mm256_hadd_ps(a0, a1);
     const __m256 s23 = _mm256_hadd_ps(a2, a3);

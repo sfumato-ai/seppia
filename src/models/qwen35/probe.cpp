@@ -128,8 +128,8 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     constexpr std::size_t k_align = 256;
     const std::size_t gdn_b =
         static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
-        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t full_layers = static_cast<std::size_t>(std::max(0, full_layer_count(cfg)));
     const std::size_t seal_b =
@@ -142,10 +142,6 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 }
 
 constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
-
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
-}
 
 mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
@@ -186,8 +182,8 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const int full_layers = full_layer_count(cfg);
     const std::size_t gdn_ckpt_bytes =
         static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
-        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        (2u * math::align_up(cfg.gdn_conv_layer_elems(), std::size_t{64}) +
+         math::align_up(cfg.gdn_rec_layer_elems(), std::size_t{64})) *
         sizeof(float);
     const std::size_t seal_verify_extra =
         static_cast<std::size_t>(std::max(0, full_layers)) * 2u *
@@ -210,7 +206,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         },
         eff);
     const kv::Format probe_kv_fmt =
-        supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
+        kv::is_supported_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {
         const int page_toks = kernels::attn::k_kv_page_tokens;
         const KvPlaneBytes mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
@@ -314,7 +310,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::dflash2_drafter_for_path,
         .probe_vision = &probe_vision_merger,
     };
     return k_family;

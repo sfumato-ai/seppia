@@ -161,7 +161,7 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
         cache::seed(table, ctx.stream.get());
         ctx.sync();
 
-        moe::MoeCache moe_bank;
+        moe::Cache moe_bank;
         moe_bank.layers.push_back({0, 1, k_experts, 1});
         moe_bank.tables.push_back(&table);
         moe_bank.layer_live_slots.push_back(1);

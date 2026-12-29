@@ -143,7 +143,7 @@ __device__ __forceinline__ void pack_kv_token_res(
     const int page_in_slab = hpid - slab_idx * host_slab_pages;
     auto* const slab_base = reinterpret_cast<char*>(host_chunks[slab_idx]);
     if (slab_base == nullptr) return;
-    const int vslot = gqa_load_res_table(res_table, hpid);
+    const int vslot = pdl_load_res_table(res_table, hpid);
     if constexpr (Kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)aux_page_stride;

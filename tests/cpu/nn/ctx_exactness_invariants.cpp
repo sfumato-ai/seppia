@@ -1,5 +1,6 @@
 #include "nn/batch.h"
 #include "nn/ctx.h"
+#include "seppia/kv.h"
 #include "test_support.h"
 
 #ifdef SEPPIA_HAS_CUDA

@@ -83,6 +83,12 @@ struct LaunchConfig {
     bool split_down = true;
 };
 
+constexpr bool fast_smem_fits(const LaunchConfig& policy, int smem_bytes) noexcept {
+    const int limit_bytes =
+        policy.smem_block_optin_bytes > 0 ? policy.smem_block_optin_bytes : 101376;
+    return smem_bytes <= limit_bytes;
+}
+
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
     std::size_t counter_bytes = 0;

@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "lora/lora.h"
 #include "mem/plan.h"
+#include "models/common/schema.h"
 #include "models/nemochonk/arch.h"
 #include "seppia/mem.h"
 #include "seppia/weights.h"
@@ -43,7 +44,7 @@ std::optional<MappedKey> map_safetensors_key(std::string_view key, const Schedul
 std::unordered_map<std::string, std::string> build_safetensors_key_map(
     const std::vector<std::string_view>& keys, const Schedule& sched);
 
-std::string gguf_block_key(int block_idx, std::string_view suffix);
+using models::gguf_block_key;
 
 bool is_mtp_key(std::string_view key, int trunk_blocks = -1) noexcept;
 

@@ -545,7 +545,7 @@ int Model::resize_kv(const KvResizeRequest& req) {
             sync_pending_draft_prompt();
             std::array<Stream, 2> aux{};
             const int mapped =
-                state_->kv.grow_pages(req.target, req.min_or_tail, make_elastic_kv_args(aux))
+                state_->kv.grow_pages(req.target_pages, req.min_pages, make_elastic_kv_args(aux))
                     .mapped_pages;
             sync_model_info();
             return mapped;
@@ -555,14 +555,14 @@ int Model::resize_kv(const KvResizeRequest& req) {
             std::array<Stream, 2> aux{};
             const int mapped =
                 state_->kv
-                    .shrink_pages(req.target, req.release_to_driver, make_elastic_kv_args(aux))
+                    .shrink_pages(req.target_pages, req.release_to_driver, make_elastic_kv_args(aux))
                     .mapped_pages;
             sync_model_info();
             return mapped;
         }
         case KvResizeMode::clamp_ctx:
-            if (req.target > 0) {
-                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+            if (req.max_ctx_tokens > 0) {
+                state_->kv.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
                 const int ratio = model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio
                                                                     : k_idx_compress;
                 state_->max_qsa_blocks =

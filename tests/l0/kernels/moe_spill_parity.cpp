@@ -782,7 +782,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
         DualExpertSet ds{};
         ds.build(tc.f13, tc.f2, 256, 256, 6, 2, tc.b13, tc.b2, false, gen, ctx.stream.get());
 
-        SpillMoeConfig scfg{};
+        SpillConfig scfg{};
         scfg.device_id = 0;
         scfg.max_decode_rows = 8;
         scfg.use_vmm = true;
@@ -795,7 +795,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
         ld.is_host_unpinned = tc.unpinned;
         scfg.layers.push_back(ld);
 
-        auto spill = SpillMoe::create(scfg, ctx.facts, ctx.stream.get());
+        auto spill = Spill::create(scfg, ctx.facts, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill != nullptr);
         const weights::Expert gpu_view = spill->layer_gpu_view(0);
         SEPPIA_TEST_CHECK(gpu_view.w13 != nullptr && gpu_view.w2 != nullptr);

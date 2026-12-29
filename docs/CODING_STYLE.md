@@ -94,29 +94,23 @@ bool grow_kv_resident_host(KvState& s, int target_pages, const KvResidentSlabOps
 **How to unfuck it from zero (NO `_host` twins, NO callbacks):**
 1. Put pure math, planning, or state transitions in a **normal domain-named C++ file** (`input -> Plan` or `obs -> Cmd`) with **zero `<cuda_runtime.h>` and zero callbacks**. `cpu-tests` links and tests that normal file directly.
 2. The GPU file (in `src/cuda/` or the domain's execution file) **calls the pure function directly** and runs real CUDA on the returned plan/command. No `_host` / `_core` / `_cuda` suffixes, no `*_host` CMake targets, and no callbacks.
-3. All ML-free hardware primitives live in **ONE Layer-1 `src/cuda/`** (future ROCm/Metal = ONE sibling `src/rocm/` or `src/metal/`). Name each pair by its **domain role** (`kv_mirror` + `kv_resident`, `elastic_plan` + `elastic`, `dma_wave` + `dma`), or keep both in one clean file when `cpu-tests` only needs the header (`reclaim.{h,cpp}`).
+3. All ML-free hardware primitives live in **ONE Layer-1 `src/cuda/`** (future ROCm/Metal = ONE sibling `src/rocm/` or `src/metal/`). Name each pair by its **domain role** (`elastic_plan` + `elastic`, `cache_plan` + `cache`, `dma_wave` + `dma`), or keep both in one clean file when `cpu-tests` only needs the header (`reclaim.{h,cpp}`).
 
 ```cpp
-// GOOD — normal domain file (kv_mirror.{h,cpp}): 100% pure C++, zero CUDA, zero callbacks
-struct KvSlabPlan { int new_slabs = 0; std::size_t slab_bytes = 0; std::size_t total_pin_bytes = 0; };
-struct KvMirror {
-    KvSlabPlan begin_grow(int target_pages, std::size_t max_pin_bytes); // mutex-guarded pure state
-    void commit_grow(int added_slabs);
-    void abort_grow();
-};
+// GOOD — normal domain file (moe/cache_plan.{h,cpp}): 100% pure C++, zero CUDA, zero callbacks
+struct BorrowPlan { std::vector<int> counts; std::size_t freed_bytes = 0; };
+BorrowPlan plan_borrow_counts(std::span<const mem::CacheLayer> layers, std::span<const int> live,
+                              std::span<const PlaneSpec> planes, std::size_t need_bytes);
 
-// GOOD — GPU file (kv_resident.cpp): calls KvMirror directly, executes real RAII CUDA
-void KvResident::grow(int target_pages, std::size_t max_pin_bytes) {
-    KvSlabPlan plan = mirror_.begin_grow(target_pages, max_pin_bytes);
-    try {
-        for (int i = 0; i < plan.new_slabs; ++i) slabs_.emplace_back(cuda::MappedHost(plan.slab_bytes));
-        mirror_.commit_grow(plan.new_slabs);
-    } catch (...) {
-        mirror_.abort_grow();
-        throw;
-    }
+// GOOD — GPU file (moe/cache.cpp): calls plan_borrow_counts directly, executes real RAII CUDA
+std::size_t Cache::lend_vram(std::size_t target_lent_bytes, Stream stream,
+                             cuda::VmmReservoir* reservoir,
+                             FunctionRef<void(bool, bool)> bind_dispatch) {
+    const BorrowPlan plan = plan_borrow_counts(layers, layer_live_slots, specs, need_bytes);
+    commit_slots(plan.counts, stream, bind_dispatch);
+    return plan.freed_bytes;
 }
-// cpu-tests tests KvMirror::begin_grow/commit_grow/abort_grow directly — 0 CUDA, 0 mocks, 0 _host files!
+// cpu-tests tests plan_borrow_counts directly — 0 CUDA, 0 mocks, 0 _host files!
 ```
 
 #### Pattern 3 — Bool Soup & Parallel Dispatch Ladders (INSTANT BLOCK)
@@ -225,13 +219,13 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/
 - **Strict layer boundaries:**
   1. `core/` — 100% pure-CPU foundation: OS abstraction (`os.h` + `os/{cpu,direct_io,fs,iommu,mapped,mem,net,proc,term,tls}.cpp`), `Bump`, `layout`, `math`, `parse`, `log`, `perf`, `dma_wave`. Zero CUDA, zero ML or model concepts.
   2. `cuda/` — **ONE Layer-1 hardware runtime** (`seppia_cuda` + `seppia_nvml`): `check.h`, `error.h`, `stream.h`, `doorbell.h`, `l2_window.h`, `pinned_ring.h`, `arena.h`, `buffer.{h,cpp}`, `device.cpp`, `device_probe.cu`, `nvml.{h,cpp}`, `probe.{h,cpp}`, `heap.{h,cpp}`, `vmm.{h,cpp}`, `graph.{h,cpp}`, `dma.{h,cpp}`, `uploader.{h,cpp}`. Zero ML concepts. Future GPU backends (`rocm/`, `metal/`) live as ONE sibling directory at this exact layer — NEVER per-module `cuda/` subfolders or `*_host`/`*_cuda` twin files.
-  3. `mem/` — **ONE 100% pure-CPU memory owner** (`seppia_mem_core` + `seppia_mem_plan`): `admission.{h,cpp}` (`VramHeadroom`, `HostPinBudget`, `KvExtent`, `Account::headroom_bytes()`), `profile.{h,cpp}`, `solver.{h,cpp}` (`fit`, `placement`), and `plan.{h,cpp}` (`plan()`, `reconcile_pages()`, `format_layout()`). Zero CUDA includes, zero private byte margins outside `src/mem/`.
+  3. `mem/` — **ONE 100% pure-CPU memory owner** (`seppia_mem`): `admission.{h,cpp}` (`VramHeadroom`, `HostPinBudget`, `KvExtent`, `Account::headroom_bytes()`), `profile.{h,cpp}`, `fit.{h,cpp}` (`largest_fitting`, `Frontier`), `experts.{h,cpp}`, `graph_cost.{h,cpp}`, and `plan.{h,cpp}` (`plan()`, `reconcile_pages()`, `format_layout()`). Zero CUDA includes, zero private byte margins outside `src/mem/`.
   4. `weights/` — **ONE Layer-2 weight/checkpoint/edit owner** (`seppia_weights_io` pure CPU + `seppia_weights_gpu` GPU uploaders, ONE `seppia::weights` namespace, strictly below `lora/` & `text/`): `io/{gguf,safetensors,checkpoint,pack_v3}.{h,cpp}`, `policy.{h,cpp}`, `probe_hf_prefix.{h,cpp}`, `weight_layout.h`, `tile_layout.h`, `exl3.{h,cpp}`, `exl3_upload.{h,cpp}`, `nvfp4_reorder.{h,cpp}`, `qcache.{h,cpp}`, `host_table.{h,cpp}`, `host_table_uva.{h,cpp}`, `repack_{moe,mxfp4}.{h,cpp}`, `edit.{h,cpp}`, `edit_upload.{h,cpp}`.
   5. `kernels/` — Hand-tuned CUDA/PTX primitives under `common/`, `attn/`, `blas/`, `control/`, `dense/`, `gdn/`, `head/`, `moe/`, `norm/`, and `rope/`. Never includes `lora/`, `nn/`, `models/`, `text/`, `engine/`, `serve/`, or `cli/`. All `.h` headers stay NVCC-free (`Stream`, zero `<cuda_runtime.h>`).
   6. `lora/` — Model-agnostic LoRA/DoRA/Kronecker/LoHa key parsing, stacking, and GPU weight folding (`keys.cpp`, `stack.cpp`, `fold.cu`). Never includes `nn/` or `models/`.
   7. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair**: `dispatch.{h,cpp}` (`seppia_nn_dispatch`, pure CPU), `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`. Never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free, trivially copyable, and zero-`virtual`.
   8. `models/`:
-     - `models/common/` — Shared, 100% model-agnostic runtime with **zero `*_helpers.*`/`*_utils.*`/`*_misc.*`/`*_common.*`/`*_host.*`/`*_core.*`/`*_cuda.*` filenames**, **zero `.cu`/`.cuh` files at root**, **zero `#ifdef SEPPIA_HAS_CUDA` dual-mode headers**, and **zero family names in filenames or identifiers** (except `registry.cpp` & `model.h` `ArchFamily` enum). Name pure-CPU vs GPU-execution modules by domain role (`elastic_plan` + `elastic`, single-pair `reclaim`, `kv_mirror` + `kv_resident`, `exl3` + `exl3_upload`, `spec/verify` + `spec/commit`, `vision/encode.cpp`, `spill/cpu.{h,cpp}`). **Only `models/common/registry.cpp` includes `models/<family>/` headers.**
+     - `models/common/` — Shared, 100% model-agnostic runtime with **zero `*_helpers.*`/`*_utils.*`/`*_misc.*`/`*_common.*`/`*_host.*`/`*_core.*`/`*_cuda.*` filenames**, **zero `.cu`/`.cuh` files at root**, **zero `#ifdef SEPPIA_HAS_CUDA` dual-mode headers**, and **zero family names in filenames or identifiers** (except `registry.cpp` & `model.h` `ArchFamily` enum). Name pure-CPU vs GPU-execution modules by domain role (`elastic_plan` + `elastic`, single-pair `reclaim`, `kv_resident`, `exl3` + `exl3_upload`, `spec/verify` + `spec/commit`, `vision/encode.cpp`, `moe/cache_plan` + `moe/cache`, `moe/spill`). **Only `models/common/registry.cpp` includes `models/<family>/` headers.**
      - `models/<family>/` — One self-contained folder per LLM family, always initialized via `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]`. **All 6+ families share the EXACT same canonical filenames and canonical function names.** **All** family-only `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`; **only 3 subdirectories are permitted** inside `src/models/<family>/`: `kernels/`, `mtp/`, and `dspark/`:
 
        | Canonical File | Purpose & Canonical Functions |
@@ -252,7 +246,7 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/
        | `kernels/` | **All** family-only `.cu`/`.cuh` kernels (`ops.cu`, `slots.cu`, `vision/`, `draft/`) |
   9. `spec/`, `tier/`, `text/`, `vision/` — Focused seam & utility libraries (`seppia_spec_{cpu,cuda}`, `seppia_tier_{host,cuda}`, `seppia_text`, `seppia_vision_{cpu,cuda}`). `text/` never includes model families or hardcodes family special token strings.
   10. `engine/`, `serve/`, `cli/` — Session scheduling, prefix reuse, OpenAI-compatible HTTP/SSE serving, and CLI commands (`seppia_cli_cpu` for pure-CPU CLI helpers — zero `*_core.cpp`). **Zero `argc`/`argv` parsing outside `src/cli/`.**
-- **Explicit CMake targets:** List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core`, `seppia_cuda`, `seppia_mem_{core,plan}`, `seppia_weights_{io,gpu}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn_dispatch`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}{_host,}`). Zero `GLOB` or `GLOB_RECURSE` on `src/weights/`, `src/nn/`, `src/lora/`, or `src/models/`.
+- **Explicit CMake targets:** List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core`, `seppia_cuda`, `seppia_mem`, `seppia_moe_plan`, `seppia_moe`, `seppia_weights_{io,gpu}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn_dispatch`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}{_host,}`). Zero `GLOB` or `GLOB_RECURSE` on `src/weights/`, `src/nn/`, `src/lora/`, or `src/models/`.
 - **Rewrite, never wrap:** When `nn::Ctx`, `nn::Linear`, `nn::Mlp`, `cuda::Arena`, `cuda::Heap`, or `models/common/` replaces manual scratch structs or raw CUDA handles, delete the legacy allocator, buffers, and shims in the same change. Never pass a fake 0-byte `nn::Ctx::over(ptr, 0, stream)`.
 - **Single-source-of-truth scratch sizing:** Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` LIFO lifetimes.
 - **Complete cache keys:** Every topology, precision, pointer, stride, LoRA/edit hash, and device property that affects output MUST be a member of the owning cache key (`model::GraphCache`, `kernels::blas` plan cache, `tier::Fingerprint`, `weights::Policy::hash`) — zero `memcmp` on padded structs.
@@ -273,8 +267,9 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/
 
 ## 4. Naming, Types & Units (Zero Stutter)
 
-- **Folder = Namespace Law (`src/<dir>/` = `seppia::<dir>`):** Every folder owns ONE matching namespace (`src/mem/` → `seppia::mem`, `src/cuda/` → `seppia::cuda`, `src/weights/` → `seppia::weights`, `src/models/` → `seppia::models`, `src/spec/` → `seppia::spec`, `src/vision/` → `seppia::vision`). Never split singular vs plural (`seppia::model` vs `seppia::models`) or leave old folder namespaces (`gpu::` on `src/mem/` planning structs; `gpu::` is strictly for hardware `Facts`/`Paths`/`is_supported` in `include/seppia/gpu*.h`).
-- **Namespace = noun, function = 1–2 word canonical verb.** Never repeat the module or type name (`mem::plan()` not `mem::plan_memory()`; `gate.phase()` not `gate.current_phase()`), never name control flow instead of domain operations (`abort_if_stalled` → `check_stall`; ban `execute`, `attempt`, `do_work`, `process_result`), and never write opaque booleans (`fast_lagged`).
+- **Folder = Namespace Law (`src/<dir>/` = `seppia::<dir>`):** Every folder owns ONE matching namespace (`src/mem/` → `seppia::mem`, `src/moe/` → `seppia::moe`, `src/cuda/` → `seppia::cuda`, `src/weights/` → `seppia::weights`, `src/models/` → `seppia::models`, `src/spec/` → `seppia::spec`, `src/vision/` → `seppia::vision`). Never split singular vs plural (`seppia::model` vs `seppia::models`) or leave old folder namespaces (`gpu::` on `src/mem/` planning structs; `gpu::` is strictly for hardware `Facts`/`Paths`/`is_supported` in `include/seppia/gpu*.h`).
+- **Zero Namespace-Stutter Rule:** Never repeat the enclosing namespace inside a type or function name (`moe::Cache` not `moe::MoeCache`, `moe::Plane` not `moe::MoeCachePlane`, `moe::Spill` not `moe::SpillMoe`, `moe::SpillConfig` not `moe::SpillMoeConfig`, `moe::report_cache_stats` not `moe::report_moe_cache_stats`, `mem::plan()` not `mem::plan_memory()`, `mem::fit` not `mem::solver`, `gate.phase()` not `gate.current_phase()`).
+- **Namespace = noun, function = 1–2 word canonical verb.** Never repeat the module or type name, never name control flow instead of domain operations (`abort_if_stalled` → `check_stall`; ban `execute`, `attempt`, `do_work`, `process_result`), and never write opaque booleans (`fast_lagged`).
 - **Canonical Verb Table (One Locked Verb Per Operation — Zero Ad-Hoc Synonyms):**
 
   | Category | Canonical Verb | Use For | Banned Synonyms |
@@ -303,7 +298,7 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/
 - **Casing:** `PascalCase` types/enums/aliases, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_snake_case` for `constexpr` constants, `is_`/`has_` for booleans, `supports_*` for capability predicates.
 - **Single-Word Sibling Law:** Inside `src/models/<family>/`, the main entry carries the family name (`<family>.{h,cpp}`); every sibling file drops the prefix and stays a crisp single word (`load.cpp`, `state.cpp`, `batch.cpp`, `forward.cpp`, `prompt.cpp`, `names.cpp`; and `reactor.{h,cpp}`, `history.{h,cpp}` in `src/serve/`). **Never create `*_host`, `*_core`, or `*_cuda` split files.**
 - **Host Variable Discipline (Review Rule):**
-  - **Spell out host locals:** Outside tight `for` loop indices (`i, j, k`), `ctx` for `nn::Ctx`, and standard math/CUDA tensor+PTX coords inside `.cu`/`.cuh` (`m, n, k, q, v, d, b, t, h, r, c, l, s, p, x, y, w, pi, tid, wid, bid, lane, cta, warp`), ban truncated or vowel-stripped host identifiers (`hdrs`, `req`, `res`, `cfg`, `di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Spell them out (`headers`, `request`, `response`, `config`, `slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
+  - **Spell out host locals:** Outside tight `for` loop indices (`i, j, k`), `ctx` for `nn::Ctx`, and standard math/CUDA tensor+PTX coords inside `.cu`/`.cuh` (`m, n, k, q, v, d, b, t, h, r, c, l, s, p, x, y, w, pi, tid, wid, bid, lane, cta, warp`), ban both cryptic 2–3 letter host locals (`fargs`, `st`, `sp`, `ep`, `ub`, `bs`, `ecs`, `km`, `ps`, `ls`, `scfg`, `mp`) and truncated or vowel-stripped host identifiers (`hdrs`, `req`, `res`, `cfg`, `di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Spell them out in plain English (`args`, `state`, `spec`, `plan`, `bound`, `slots`, `cache`, `kv_mem`, `perf`, `stats`, `spill_config`, `plane`, `headers`, `request`, `response`, `config`, `slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
   - **No meaningless suffixes:** Never append `_result`, `_data`, or `_payload` when the domain noun is clear (`const auto plan = mem::plan(...)`, not `plan_result`; `const auto meta = checkpoint::read_meta(...)`, not `meta_data`).
   - **IDs vs objects & maps by key:** Suffix ID vectors with `_ids` (`slot_ids`, `token_ids`); name maps `<value>_by_<key>` (`model_by_id`, `slot_by_request_id`) so lookups never read like arrays.
 - **Java-Enterprise & Callback-Bag Ban (`java_slop_name` + `callback_bag_struct` enforced by `scripts/style_scan.py --strict`):** Never name types, files, or helpers with enterprise filler (`*Manager`, `*Controller`, `*Coercer`, `*Policy`, `*PolicyConfig`, `*Engine`, `*Base`, `*Desc`, `*Machine`, `*Tx`, `*Factory`, `*Service`, `*Provider`, `*Lease`, `*Registry`, `*Handler`, `*Strategy`, `*Tracker`, `*Subscriber`, `*Bank`, `*BankSnapshot`, `*Banks`; only ABI/core allowlist `Engine`, `LiveEngine`, `FakeEngine`, `Policy`, `ResizePolicy` are exempt). **Ban callback-bag structs (`>= 3` `std::function` fields OR `void* self` + function pointers, e.g., `*Ops`, `*Deps`)** — only `dlopen` C tables (`NvmlOps`) and device CRTP mixins (`BlockTileOps`) are exempt. Put the subsystem in the namespace and enforce **1 Clean Postfix = 1 Exact C++20 Category**:
@@ -316,7 +311,7 @@ core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> spec/ -> models/{common,<family>}/
 | Static memory / plane layout POD | `*Spec` / `*Offsets` | `ExpertPlaneSpec`, `ExpertLayerSpec`, `SpillLayerSpec`, `VisionLayerOffsets` |
 | Single callback alias (NOT a bag!) | `*Fn` | `ModelLoaderFn`, `MakeRuntimeFn`, `FastRouteFn`, `AsyncRouteFn` |
 | RAII refcount / buffer pin | `*Pin` | `ModelPin`, `SlotPin`, `LayerStreamer::Pin` |
-| Stateful class / container | bare noun | `MoeCache`, `SlotBuf`, `SpecGate`, `GrammarCache`, `ChatDispatcher`, `L2PersistTable`, `HudStats`, `SseClient`, `Admin`, `LoopHost`, `KvTransfer`, `ElasticStepper` |
+| Stateful class / container | bare noun | `moe::Cache`, `moe::Spill`, `SlotBuf`, `SpecGate`, `GrammarCache`, `ChatDispatcher`, `L2PersistTable`, `HudStats`, `SseClient`, `Admin`, `LoopHost`, `KvTransfer`, `ElasticStepper` |
 | 0-byte static-method-only class | delete type, use free functions | `mem::plan()`, `mem::reconcile_pages()`, `models::reclaim_vram()` |
 
 - **Symmetric Sibling Postfix Rule:** Sibling types representing the same role across formats or backends MUST share the same postfix (`GgufMeta` + `JsonMeta`, never `PrimaryGguf` + `JsonFile`). Prefer an illegal-state-free `std::variant<A, B>` over an optional-field bag:
@@ -351,7 +346,7 @@ std::optional<Meta> checkpoint::try_read_meta(const fs::path& path, std::span<co
 | `ModelRuntimeBase`, `WeightLoader` | `<family>::Model` (flat fields `weights`, `kv`, `graphs`, `scratch`, `head`, `sampler` — zero `RuntimeCore` wrapper), `models::Loader` (`loader.{h,cpp}`) |
 | `StateBundleDesc`, `KvStateMachine`, `TierCatalog`, `DiskTx` | `models::StateBundle`, `engine::KvState` (`kv_admit`/`kv_shrink`), `engine::TierIndex`, `tier::DiskWrite` |
 | `ZdrPolicy`, `CacheRegistry`, `SlotReadLease` | `serve::Zdr`, `serve::Caches`, `serve::SlotPin` |
-| `DmaLease`, `StreamDrainGuard`, `DoorbellHost`, `SpillWindowGuard` | `cuda::DmaSlot`, `cuda::StreamDrain`, `cuda::Doorbell`, `spill::Window` |
+| `DmaLease`, `StreamDrainGuard`, `DoorbellHost`, `SpillWindowGuard` | `cuda::DmaSlot`, `cuda::StreamDrain`, `cuda::Doorbell`, `moe::SpillWindow` |
 | `FaultOutcome`, `ScopedPlan` | `fault::Kind` (`Recoverable`, `Fatal`), `fault::Scope` |
 
 ```cpp

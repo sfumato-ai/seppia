@@ -16,6 +16,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
+#include "models/common/prefill_stage.h"
 #include "models/common/reclaim.h"
 #include "models/qwen4/kernels.h"
 #include "nn/dispatch.h"
@@ -3830,24 +3831,28 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
             const PrefillSlice& s = slices[0];
             state_->fork_event.record(c.stream);
             state_->fork_event.wait(state_->aux_stream.get());
-            if (paged_solo) {
-                active_drafter->observe_slot(0, s.kv.start_pos, s.safe_tokens, tap_for(s),
-                                             state_->aux_stream.get());
-            } else {
-                active_drafter->note_prompt(s.safe_tokens, tap_for(s), s.kv.start_pos,
-                                            state_->aux_stream.get());
-            }
+            models::notify_drafter_prefill({
+                .drafter = active_drafter,
+                .tokens = s.safe_tokens,
+                .taps_dev = tap_for(s),
+                .slot_id = 0,
+                .pos0 = s.kv.start_pos,
+                .force_slot_api = paged_solo,
+                .stream = state_->aux_stream.get(),
+            });
             state_->prefill_draft_event.record(state_->aux_stream.get());
             state_->prefill_draft_pending = true;
         } else {
             for (const PrefillSlice& s : slices) {
-                if (packed_slices || paged_solo || s.kv.slot_id > 0) {
-                    active_drafter->observe_slot(s.kv.slot_id, s.kv.start_pos, s.safe_tokens,
-                                                 tap_for(s), c.stream);
-                } else {
-                    active_drafter->note_prompt(s.safe_tokens, tap_for(s), s.kv.start_pos,
-                                                c.stream);
-                }
+                models::notify_drafter_prefill({
+                    .drafter = active_drafter,
+                    .tokens = s.safe_tokens,
+                    .taps_dev = tap_for(s),
+                    .slot_id = s.kv.slot_id,
+                    .pos0 = s.kv.start_pos,
+                    .force_slot_api = packed_slices || paged_solo,
+                    .stream = c.stream,
+                });
             }
         }
     }
@@ -4000,7 +4005,15 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
                                   ? state_->dev_batch_taps
                                   : nullptr))
                     : nullptr;
-            active_drafter->observe_slot(slot_id, req.start_pos, req.tokens, short_taps, stream);
+            models::notify_drafter_prefill({
+                .drafter = active_drafter,
+                .tokens = req.tokens,
+                .taps_dev = short_taps,
+                .slot_id = slot_id,
+                .pos0 = req.start_pos,
+                .force_slot_api = true,
+                .stream = stream,
+            });
         }
 
         if (slot_id == 0) state_->cur_pos = req.start_pos + total;
@@ -4067,7 +4080,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
         if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
     });
     VramLoan scratch_loan;
-    moe::SpillMoe::PrefillScope spill_guard;
+    moe::Spill::PrefillScope spill_guard;
     struct SpillPrefillBind {
         State* st = nullptr;
         ~SpillPrefillBind() noexcept {

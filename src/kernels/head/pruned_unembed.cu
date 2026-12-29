@@ -414,18 +414,6 @@ struct RowDecoder<Fmt, weights::DenseLayout::s8tc_16x32> {
     }
 };
 
-__device__ __forceinline__ float dot_wf8_bf16x8(const float (&wf)[8], uint4 xv, float acc) {
-    acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
-    acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
-    acc = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc);
-    acc = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc);
-    acc = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc);
-    acc = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc);
-    acc = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc);
-    acc = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc);
-    return acc;
-}
-
 template <weights::QuantFormat Fmt, weights::DenseLayout Layout, int k_stride>
 __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w, int row,
                                                         const __nv_bfloat16* __restrict__ x_bf16,

@@ -27,15 +27,6 @@ std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, weights::edi
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
-kv::Format require_kv_format(kv::Format fmt) {
-    if (!is_supported_kv_format(fmt)) {
-        throw std::invalid_argument(
-            "muse_glimmer: unsupported --kv format '" + std::string(kv::name_of(fmt)) +
-            "'; supported formats: " + std::string(k_supported_kv_formats));
-    }
-    return fmt;
-}
-
 }  // namespace
 
 void register_family() { models::register_factory(ArchFamily::muse_glimmer, &make_model); }
@@ -46,7 +37,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
       graphs_enabled_(cfg.use_cuda_graphs) {
-    (void)require_kv_format(cfg_.profile.precision.kv);
+    (void)kv::require_format(cfg_.profile.precision.kv, "muse_glimmer");
     cfg_.profile.precision.paths.pdl = false;
     CUDA_CHECK(cudaGetDevice(&device_index_));
     q8_workspace_ = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());

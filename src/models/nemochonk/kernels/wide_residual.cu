@@ -4,6 +4,7 @@
 #include "cuda/check.h"
 #include "cuda/buffer.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -45,14 +46,6 @@ __device__ __forceinline__ uint2 f4_to_bf16x4(float4 v) {
     const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(v.z, v.w));
     return make_uint2(*reinterpret_cast<const uint32_t*>(&lo),
                       *reinterpret_cast<const uint32_t*>(&hi));
-}
-
-__device__ __forceinline__ float wr_warp_sum(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        x += __shfl_xor_sync(0xFFFFFFFFu, x, off);
-    }
-    return x;
 }
 
 template <bool EmitQ8, bool NeedsSum>
@@ -207,23 +200,23 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
         }
     }
 
-    ss0 = wr_warp_sum(ss0);
+    ss0 = seppia::kernels::warp_reduce_sum(ss0);
     if (lane == 0) s_w[0][warp] = ss0;
     if constexpr (DualOut) {
-        ss1 = wr_warp_sum(ss1);
+        ss1 = seppia::kernels::warp_reduce_sum(ss1);
         if (lane == 0) s_w[1][warp] = ss1;
     }
     __syncthreads();
 
     if (warp == 0) {
         float tot0 = (lane < k_wr_nw) ? s_w[0][lane] : 0.0f;
-        tot0 = wr_warp_sum(tot0);
+        tot0 = seppia::kernels::warp_reduce_sum(tot0);
         if (lane == 0) s_w[0][0] = rsqrtf(fmaf(tot0, inv_dim, eps));
     }
     if constexpr (DualOut) {
         if (warp == 1) {
             float tot1 = (lane < k_wr_nw) ? s_w[1][lane] : 0.0f;
-            tot1 = wr_warp_sum(tot1);
+            tot1 = seppia::kernels::warp_reduce_sum(tot1);
             if (lane == 0) s_w[1][0] = rsqrtf(fmaf(tot1, inv_dim, eps));
         }
     }
@@ -346,7 +339,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
                                   fmaf(r02, h2.z, fmaf(r01, h1.z, r00 * h0.z)),
                                   fmaf(r02, h2.w, fmaf(r01, h1.w, r00 * h0.w)));
     float ss0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, a0.w * a0.w)));
-    ss0 = wr_warp_sum(ss0);
+    ss0 = seppia::kernels::warp_reduce_sum(ss0);
     if (lane == 0) s_w[0][warp] = ss0;
 
     float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -356,20 +349,20 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
                          fmaf(r12, h2.z, fmaf(r11, h1.z, r10 * h0.z)),
                          fmaf(r12, h2.w, fmaf(r11, h1.w, r10 * h0.w)));
         float ss1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, a1.w * a1.w)));
-        ss1 = wr_warp_sum(ss1);
+        ss1 = seppia::kernels::warp_reduce_sum(ss1);
         if (lane == 0) s_w[1][warp] = ss1;
     }
     __syncthreads();
 
     if (warp == 0) {
         float cta_ss0 = (lane < k_wr_c4_nw) ? s_w[0][lane] : 0.0f;
-        cta_ss0 = wr_warp_sum(cta_ss0);
+        cta_ss0 = seppia::kernels::warp_reduce_sum(cta_ss0);
         if (lane == 0) s_part[0] = cta_ss0;
     }
     if constexpr (DualOut) {
         if (warp == 1) {
             float cta_ss1 = (lane < k_wr_c4_nw) ? s_w[1][lane] : 0.0f;
-            cta_ss1 = wr_warp_sum(cta_ss1);
+            cta_ss1 = seppia::kernels::warp_reduce_sum(cta_ss1);
             if (lane == 0) s_part[1] = cta_ss1;
         }
     }
@@ -388,7 +381,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
                          : "r"(local_p0), "r"(lane));
             asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(val0) : "r"(remote_p0));
         }
-        val0 = wr_warp_sum(val0);
+        val0 = seppia::kernels::warp_reduce_sum(val0);
         if (lane == 0) s_w[0][0] = rsqrtf(fmaf(val0, inv_dim, eps));
     }
     if constexpr (DualOut) {
@@ -402,7 +395,7 @@ wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__
                              : "r"(local_p1), "r"(lane));
                 asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(val1) : "r"(remote_p1));
             }
-            val1 = wr_warp_sum(val1);
+            val1 = seppia::kernels::warp_reduce_sum(val1);
             if (lane == 0) s_w[1][0] = rsqrtf(fmaf(val1, inv_dim, eps));
         }
     }
@@ -479,12 +472,12 @@ wide_res_read_norm_2pass_kernel(const float4* __restrict__ streams,
         ss = fmaf(ax, ax, fmaf(ay, ay, fmaf(az, az, fmaf(aw, aw, ss))));
     }
 
-    ss = wr_warp_sum(ss);
+    ss = seppia::kernels::warp_reduce_sum(ss);
     if (lane == 0) s_w[warp] = ss;
     __syncthreads();
     if (warp == 0) {
         float tot = (lane < k_wr_nw) ? s_w[lane] : 0.0f;
-        tot = wr_warp_sum(tot);
+        tot = seppia::kernels::warp_reduce_sum(tot);
         if (lane == 0) s_w[0] = rsqrtf(fmaf(tot, inv_dim, eps));
     }
     __syncthreads();

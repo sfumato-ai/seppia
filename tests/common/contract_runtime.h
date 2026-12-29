@@ -63,6 +63,7 @@ class ContractRuntime : public models::Model {
     void stop_waits() noexcept;
     void set_supports_logprobs(bool v) noexcept {
         supports_logprobs_.store(v, std::memory_order_release);
+        info_.caps.supports_logprobs = v;
     }
     bool supports_logprobs() const noexcept {
         return supports_logprobs_.load(std::memory_order_acquire);

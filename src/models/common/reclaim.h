@@ -22,8 +22,8 @@ class Drafter;
 }
 
 namespace seppia::moe {
-struct MoeCache;
-class SpillMoe;
+struct Cache;
+class Spill;
 }
 
 namespace seppia::models {
@@ -98,8 +98,8 @@ struct ReclaimTargets {
     ReclaimMode mode = ReclaimMode::advisory;
     cuda::VmmReservoir* reservoir = nullptr;
     std::array<cuda::Arena*, 4> scratch_arenas{};
-    moe::MoeCache* moe_cache = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Cache* moe_cache = nullptr;
+    moe::Spill* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
@@ -124,8 +124,8 @@ class [[nodiscard]] VramLoan {
   private:
     friend VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes);
 
-    moe::MoeCache* moe_cache_ = nullptr;
-    moe::SpillMoe* spill_moe_ = nullptr;
+    moe::Cache* moe_cache_ = nullptr;
+    moe::Spill* spill_moe_ = nullptr;
     Model* model_ = nullptr;
     Stream stream_ = nullptr;
     std::size_t prev_lent_bytes_ = 0;

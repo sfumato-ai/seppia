@@ -21,36 +21,6 @@ using namespace seppia::kernels;
 constexpr int k_nt = 256;
 constexpr int k_nw = k_nt / 32;
 
-__device__ __forceinline__ float block_sum(float v, float* sm) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = v;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float x = (threadIdx.x < k_nw) ? sm[threadIdx.x] : 0.0f;
-        for (int off = 16; off > 0; off >>= 1) x += __shfl_down_sync(0xFFFFFFFFu, x, off);
-        if (threadIdx.x == 0) sm[0] = x;
-    }
-    __syncthreads();
-    const float out = sm[0];
-    __syncthreads();
-    return out;
-}
-
-__device__ __forceinline__ float block_max(float v, float* sm) {
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = v;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float x = (threadIdx.x < k_nw) ? sm[threadIdx.x] : -1e30f;
-        for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_down_sync(0xFFFFFFFFu, x, off));
-        if (threadIdx.x == 0) sm[0] = x;
-    }
-    __syncthreads();
-    const float out = sm[0];
-    __syncthreads();
-    return out;
-}
-
 __device__ __forceinline__ void apply_rope_head_warp(const float* src, const uint16_t* norm_w,
                                                      int head_dim, int pos, int lane, float* dst) {
     float ss = 0.0f;
@@ -92,7 +62,7 @@ mix_rmsnorm_kernel(const uint16_t* __restrict__ taps, const uint16_t* __restrict
                         bf16_bits_to_f32(tr[3 * hidden + c]) * a3;
         ss += v * v;
     }
-    const float rs = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+    const float rs = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
     uint16_t* dst = out + static_cast<std::size_t>(row) * hidden;
     for (int c = tid; c < hidden; c += k_nt) {
         const float v = bf16_bits_to_f32(tr[c]) * a0 + bf16_bits_to_f32(tr[hidden + c]) * a1 +
@@ -176,7 +146,7 @@ commit_mix_kernel(const Params* __restrict__ p, const uint16_t* __restrict__ alp
                             bf16_bits_to_f32(tr[3 * hidden + c]) * a3;
             ss += v * v;
         }
-        const float rs = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+        const float rs = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
         const uint16_t* w = layers.ctx_norm_bf16[part];
         for (int c = tid; c < hidden; c += k_nt) {
             const float v = bf16_bits_to_f32(tr[c]) * a0 + bf16_bits_to_f32(tr[hidden + c]) * a1 +
@@ -201,7 +171,7 @@ commit_mix_kernel(const Params* __restrict__ p, const uint16_t* __restrict__ alp
                         bf16_bits_to_f32(tr[3 * hidden + c]) * a3;
         ss += v * v;
     }
-    const float rs = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+    const float rs = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
     for (int c = tid; c < hidden; c += k_nt) {
         const float v = bf16_bits_to_f32(tr[c]) * a0 + bf16_bits_to_f32(tr[hidden + c]) * a1 +
                         bf16_bits_to_f32(tr[2 * hidden + c]) * a2 +
@@ -292,14 +262,14 @@ embed_block_kernel(const uint16_t* __restrict__ embed_bf16, const float* __restr
             const float v = bf16_bits_to_f32(er[c]);
             ss += v * v;
         }
-        const float rs_e = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+        const float rs_e = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
         float ss2 = 0.0f;
         for (int c = tid; c < hidden; c += k_nt) {
             const float v = bf16_bits_to_f32(er[c]) * rs_e * embed_norm[c];
             r_dst[c] = f32_to_bf16_bits(v);
             ss2 += v * v;
         }
-        const float rs_in = rsqrtf(block_sum(ss2, sm) / static_cast<float>(hidden) + k_eps);
+        const float rs_in = rsqrtf(block_reduce_sum<k_nt>(ss2, sm) / static_cast<float>(hidden) + k_eps);
         for (int c = tid; c < hidden; c += k_nt) {
             x_dst[c] = f32_to_bf16_bits(bf16_bits_to_f32(r_dst[c]) * rs_in *
                                         bf16_bits_to_f32(in_norm[c]));
@@ -311,7 +281,7 @@ embed_block_kernel(const uint16_t* __restrict__ embed_bf16, const float* __restr
             r_dst[c] = mask_embed[c];
             ss += v * v;
         }
-        const float rs_in = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+        const float rs_in = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
         for (int c = tid; c < hidden; c += k_nt) {
             x_dst[c] = f32_to_bf16_bits(bf16_bits_to_f32(mask_embed[c]) * rs_in *
                                         bf16_bits_to_f32(in_norm[c]));
@@ -511,7 +481,7 @@ add_rmsnorm_kernel(uint16_t* __restrict__ res, const float* __restrict__ delta,
         rr[c] = f32_to_bf16_bits(v);
         ss += v * v;
     }
-    const float rs = rsqrtf(block_sum(ss, sm) / static_cast<float>(hidden) + k_eps);
+    const float rs = rsqrtf(block_reduce_sum<k_nt>(ss, sm) / static_cast<float>(hidden) + k_eps);
     uint16_t* xd = xn + static_cast<std::size_t>(row) * hidden;
     for (int c = tid; c < hidden; c += k_nt) {
         xd[c] = f32_to_bf16_bits(bf16_bits_to_f32(rr[c]) * rs * bf16_bits_to_f32(weight[c]));
@@ -539,7 +509,7 @@ fold_head_kernel(const uint16_t* __restrict__ unembed_bf16, int rows,
     for (int d = tid; d < hidden; d += k_nt) {
         bsum += bf16_bits_to_f32(u[d]) * bf16_bits_to_f32(hb_bf16[d]);
     }
-    const float btot = block_sum(bsum, sm);
+    const float btot = block_reduce_sum<k_nt>(bsum, sm);
     if (tid == 0) fold_b_bf16[r] = f32_to_bf16_bits(btot);
 }
 
@@ -656,7 +626,7 @@ markov_decode_kernel(const uint16_t* __restrict__ rnn_w, const uint16_t* __restr
             if (tok >= 0 && tok < logits_stride) dl[tok] = lg;
             local_max = fmaxf(local_max, lg);
         }
-        const float max_lg = block_max(local_max, sm);
+        const float max_lg = block_reduce_max_256(local_max, sm, -1e30f);
 
         const float inv_t = s_temp > 0.0f ? (1.0f / s_temp) : 1.0f;
         float local_sum = 0.0f;
@@ -664,7 +634,7 @@ markov_decode_kernel(const uint16_t* __restrict__ rnn_w, const uint16_t* __restr
             const float lg = cl[c];
             local_sum += isfinite(lg) ? expf((lg - max_lg) * inv_t) : 0.0f;
         }
-        const float sum_exp = block_sum(local_sum, sm);
+        const float sum_exp = block_reduce_sum<k_nt>(local_sum, sm);
 
         if (tid == 0) {
             int best_c = 0;

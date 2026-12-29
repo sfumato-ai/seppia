@@ -296,6 +296,40 @@ constexpr std::optional<Format> parse(std::string_view s) noexcept {
     return lookup_value(k_format_names, s);
 }
 
+inline constexpr std::string_view k_supported_format_list =
+    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
+
+constexpr bool is_supported_format(Format fmt) noexcept {
+    switch (fmt) {
+        case Format::bf16:
+        case Format::fp8:
+        case Format::int8:
+        case Format::seal4:
+        case Format::seal42:
+        case Format::seal3:
+        case Format::seal2:
+            return true;
+        case Format::k8v4:
+        case Format::int4:
+        case Format::fp4:
+        case Format::tq4:
+        case Format::tq3:
+            return false;
+    }
+    return false;
+}
+
+constexpr std::optional<Format> match_format(Format requested) noexcept {
+    return is_supported_format(requested) ? std::optional<Format>(requested) : std::nullopt;
+}
+
+inline Format require_format(Format requested, std::string_view tag) {
+    if (is_supported_format(requested)) return requested;
+    throw std::invalid_argument(std::string(tag) + ": unsupported KV format '" +
+                                std::string(name_of(requested)) + "' (supported: " +
+                                std::string(k_supported_format_list) + ")");
+}
+
 constexpr int checkpoint_tail_pages(Format fmt, bool has_checkpoints, int page_tokens) noexcept {
     if (!is_sealed(fmt) || !has_checkpoints || page_tokens <= 0) return 0;
     return (k_seal_eff_tail_tokens + page_tokens - 1) / page_tokens;

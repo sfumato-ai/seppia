@@ -95,16 +95,6 @@ __device__ __forceinline__ uint8_t ceil_ue8m0_exp(float raw_scale) {
     return static_cast<uint8_t>(max(1, min(253, e)));
 }
 
-__device__ __forceinline__ int32_t load_res_table_coherent(const int32_t* res_table, int hpid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    return pdl_load_gpu_relaxed_i32(res_table + hpid);
-#else
-    int32_t v;
-    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
-    return v;
-#endif
-}
-
 template <bool HasResTable = false>
 __device__ __forceinline__ int64_t paged_row_offset(int row, std::size_t row_bytes,
                                                     const int32_t* block_table,
@@ -122,7 +112,7 @@ __device__ __forceinline__ int64_t paged_row_offset(int row, std::size_t row_byt
     int phys = hpid;
     if constexpr (HasResTable) {
         if (hpid >= res_table_pages) return -1;
-        phys = load_res_table_coherent(res_table, hpid);
+        phys = pdl_load_res_table(res_table, hpid);
         if (phys < 0) return -1;
     }
     return static_cast<int64_t>(
@@ -162,7 +152,7 @@ __device__ __forceinline__ ResidentRowPtrs resolve_pack_row_ptrs(
                        static_cast<std::size_t>(resident.host_page_stride_bytes) +
                    static_cast<std::size_t>(row_in_page) * row_bytes)
                 : nullptr;
-        const int vslot = load_res_table_coherent(resident.res_table, hpid);
+        const int vslot = pdl_load_res_table(resident.res_table, hpid);
         uint8_t* const vram_dst =
             (vslot >= 0 && cache_out != nullptr)
                 ? (cache_out + (static_cast<std::size_t>(vslot) *

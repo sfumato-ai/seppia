@@ -75,16 +75,6 @@ __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int
     return (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
 }
 
-__device__ __forceinline__ int32_t gqa_load_res_table(const int32_t* res_table, int hpid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    return pdl_load_gpu_relaxed_i32(res_table + hpid);
-#else
-    int32_t v;
-    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
-    return v;
-#endif
-}
-
 template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, int max_pages,
                                                const int32_t* __restrict__ res_table,
@@ -97,7 +87,7 @@ __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, i
         const int lp = tok >> 4;
         const int hpid = (bt != nullptr) ? ((lp >= 0 && lp < max_pages) ? bt[lp] : -1) : lp;
         if (hpid < 0 || hpid >= res_table_pages) return -1;
-        const int vslot = gqa_load_res_table(res_table, hpid);
+        const int vslot = pdl_load_res_table(res_table, hpid);
         if (vslot < 0) return -1;
         return (vslot << 4) | (tok & 15);
     }
@@ -114,7 +104,7 @@ __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, 
         return hpid >= 0 ? hpid : 0;
     } else {
         if (hpid < 0 || hpid >= res_table_pages) return -1;
-        return gqa_load_res_table(res_table, hpid);
+        return pdl_load_res_table(res_table, hpid);
     }
 }
 

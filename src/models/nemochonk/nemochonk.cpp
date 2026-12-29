@@ -25,15 +25,6 @@ std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::e
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
-void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
-    std::vector<const seppia::kernels::moe::cache::Stats*> stat_ptrs;
-    stat_ptrs.reserve(w.layers.size());
-    for (const LayerWeights& lw : w.layers) {
-        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
-    }
-    moe::report_moe_cache_stats("nemochonk", stat_ptrs, stream);
-}
-
 }  // namespace
 
 void register_family() { models::register_factory(ArchFamily::nemochonk, &make_runtime); }
@@ -45,7 +36,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
-    (void)require_kv_format(cfg_.profile.precision.kv);
+    (void)kv::require_format(cfg_.profile.precision.kv, "nemochonk");
     state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
     seppia::kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
                                               state_->q8_workspace.bytes(), stream_.get());
@@ -187,7 +178,7 @@ Model::~Model() noexcept {
     if (stream_.get() != nullptr) {
         step_graphs_.clear(stream_.get());
         if (weights_ != nullptr) {
-            report_moe_cache_stats(*weights_, stream_.get());
+            moe::report_cache_stats("nemochonk", weights_->layers, stream_.get());
         }
         cuda::drain_teardown(stream_.get());
     }

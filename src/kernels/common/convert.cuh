@@ -97,6 +97,18 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
     out[7] = bf16_hi_to_f32(v.w);
 }
 
+__device__ __forceinline__ float dot_wf8_bf16x8(const float (&wf)[8], uint4 xv, float acc) {
+    acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
+    acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
+    acc = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc);
+    acc = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc);
+    acc = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc);
+    acc = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc);
+    acc = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc);
+    acc = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc);
+    return acc;
+}
+
 __device__ __forceinline__ uint32_t pack_f16x2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -256,6 +268,16 @@ __device__ __forceinline__ float group_reduce_sum(float v) {
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     return group_reduce_sum<32>(v);
+}
+
+__device__ __forceinline__ float warp_sum2(float v0, float v1, int lane) {
+    const bool upper16 = (lane & 16) != 0;
+    float s = (upper16 ? v1 : v0) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? v0 : v1, 16);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+    s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+    return s;
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {

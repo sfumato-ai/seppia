@@ -643,10 +643,6 @@ bool try_apply_vision_config_json(const std::filesystem::path& path, VisionConfi
     return false;
 }
 
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
-}
-
 }  // namespace
 
 VisionConfig parse_vision_config(const weights::checkpoint::Bundle& bundle,
@@ -724,7 +720,7 @@ const Family& family() noexcept {
                 .batch = {.max_slots = 32, .recommended_max_slots = 32,
                           .checkpoint_slots = 16, .max_spec_verify_rows = 128},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::dflash2_drafter_for_path,
         .probe_vision = &probe_vision,
     };
     return k_family;

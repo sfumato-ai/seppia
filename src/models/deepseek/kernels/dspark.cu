@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,15 +16,8 @@
 namespace seppia::models::deepseek::kernels {
 namespace {
 
-__device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
 __device__ __forceinline__ float uniform_open01(uint64_t seed, uint64_t pos, uint64_t idx) {
-    const uint64_t h = splitmix64(seed ^ (pos * 0x9E3779B97F4A7C15ULL) ^ idx);
+    const uint64_t h = seppia::kernels::splitmix64(seed ^ (pos * 0x9E3779B97F4A7C15ULL) ^ idx);
     const uint32_t u24 = static_cast<uint32_t>((h >> 40) & 0xFFFFFFu);
     return (static_cast<float>(u24) + 0.5f) * (1.0f / 16777216.0f);
 }

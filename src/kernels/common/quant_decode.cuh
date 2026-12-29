@@ -11,6 +11,13 @@
 
 namespace seppia::kernels::qdec {
 
+__device__ __forceinline__ int dp4a_u4(uint4 a, uint4 b) {
+    int dp = __dp4a(static_cast<int32_t>(a.x), static_cast<int32_t>(b.x), 0);
+    dp = __dp4a(static_cast<int32_t>(a.y), static_cast<int32_t>(b.y), dp);
+    dp = __dp4a(static_cast<int32_t>(a.z), static_cast<int32_t>(b.z), dp);
+    return __dp4a(static_cast<int32_t>(a.w), static_cast<int32_t>(b.w), dp);
+}
+
 __device__ __forceinline__ uint32_t expand_4bits_to_b4(uint32_t nib4) {
     return ((nib4 & 0xFu) * 0x00204081u) & 0x01010101u;
 }

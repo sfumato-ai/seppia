@@ -130,9 +130,9 @@ struct MoeLayerArgs {
 
     kernels::dense::Workspace router_ws{};
     kernels::moe::Workspace moe_ws{};
-    const moe::MoeCache* moe_cache = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
-    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    const moe::Cache* moe_cache = nullptr;
+    moe::Spill* spill_moe = nullptr;
+    moe::Spill::PrefillScope* active_spill_prefill = nullptr;
     const void* next_prefetch_ptr = nullptr;
     std::size_t next_prefetch_bytes = 0;
 

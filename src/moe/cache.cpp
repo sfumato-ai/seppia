@@ -27,13 +27,6 @@
 namespace seppia::moe {
 namespace {
 
-std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCache& cache) {
-    std::vector<MoePlaneSpec> specs;
-    specs.reserve(cache.planes.size());
-    for (const MoeCachePlane& mp : cache.planes) specs.push_back(mp.spec());
-    return specs;
-}
-
 struct PoolReturnScope {
     cuda::VmmReservoir* reservoir = nullptr;
     std::vector<cuda::VmmChunk>* pool = nullptr;
@@ -55,7 +48,7 @@ struct PoolReturnScope {
 
 }  // namespace
 
-std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
+std::vector<int> restore_vmm(const CacheView& view, int device,
                                  cuda::VmmReservoir* reservoir, Stream stream) {
     if (view.layers.empty() || view.planes.empty() || view.heaps.empty()) return view.live;
     cuda::DeviceScope dev_guard(device);
@@ -78,7 +71,7 @@ std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
         return out;
     };
     const auto snapshot_planes = [&]() {
-        std::vector<MoePlaneSpec> out = view.planes;
+        std::vector<PlaneSpec> out = view.planes;
         for (std::size_t i = 0; i < out.size(); ++i) {
             const cuda::Heap* h = view.heaps[i];
             if (h == nullptr) continue;
@@ -99,7 +92,7 @@ std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
         targets.reserve(cur_planes.size());
         for (const auto& plane : cur_planes) {
             const std::size_t target_bytes =
-                moe_plane_target_bytes(plane, counts[plane.layer_index]);
+                plane_target_bytes(plane, counts[plane.layer_index]);
             const auto& t = targets.emplace_back(cuda::VmmTarget::for_plane(plane, target_bytes));
             for (const auto size : plane.chunks.last(t.donated)) {
                 pool_extents.push_back({size, device});
@@ -182,7 +175,7 @@ std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
     return committed;
 }
 
-std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
+std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
                                 weights::Expert& ex, kernels::moe::cache::Table& table,
                                 std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                                 Stream stream) {
@@ -220,7 +213,7 @@ std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int f
     const int live = std::ranges::any_of(stride, can_lend) ? floor : slots;
     table = cache::bind(storage.alloc(metadata, 256), experts, slots, fetch, live);
     auto backed = metadata;
-    std::vector<MoeCachePlane> added_planes;
+    std::vector<Plane> added_planes;
     added_planes.reserve(pointers.size());
     for (std::size_t i = 0; i < pointers.size(); ++i) {
         if (!pointers[i]) continue;
@@ -273,13 +266,13 @@ std::size_t MoeCache::add_layer(int id, int experts, int slots, int fetch, int f
     return backed;
 }
 
-std::size_t MoeCache::mapped_bytes() const noexcept {
+std::size_t Cache::mapped_bytes() const noexcept {
     std::size_t total = 0;
     for (const auto& plane : planes) total += plane.heap.mapped_bytes();
     return total;
 }
 
-std::size_t MoeCache::live_reclaimable_bytes() const noexcept {
+std::size_t Cache::live_reclaimable_bytes() const noexcept {
     if (spill != nullptr) return spill->live_reclaimable_bytes();
     std::size_t reclaimable = 0;
     for (const auto& plane : planes) {
@@ -297,7 +290,7 @@ std::size_t MoeCache::live_reclaimable_bytes() const noexcept {
     return reclaimable;
 }
 
-void MoeCache::sync_slot_summary() noexcept {
+void Cache::sync_slot_summary() noexcept {
     if (layer_live_slots.empty() || layer_live_slots.size() != layer_max_slots.size()) return;
     live_slots = *std::ranges::min_element(layer_live_slots);
     max_slots = *std::ranges::max_element(layer_max_slots);
@@ -314,12 +307,12 @@ void MoeCache::sync_slot_summary() noexcept {
     }
 }
 
-void MoeCache::bind_spill(SpillMoe& owner) {
+void Cache::bind_spill(Spill& owner) {
     if (spill || !layers.empty()) throw std::logic_error("duplicate expert cache owner");
     spill = &owner;
 }
 
-bool MoeCache::can_become_direct() const noexcept {
+bool Cache::can_become_direct() const noexcept {
     if (spill != nullptr || planes.empty() || layers.empty() || tables.size() != layers.size()) {
         return false;
     }
@@ -333,12 +326,12 @@ bool MoeCache::can_become_direct() const noexcept {
     return true;
 }
 
-std::size_t MoeCache::bytes_to_full_direct() const {
+std::size_t Cache::bytes_to_full_direct() const {
     if (!can_become_direct()) return std::numeric_limits<std::size_t>::max();
-    return moe_bytes_to_full_direct(snapshot_moe_specs(*this));
+    return moe::bytes_to_full_direct(plane_specs());
 }
 
-int MoeCache::direct_experts() const noexcept {
+int Cache::direct_experts() const noexcept {
     if (spill != nullptr) return 0;
     int total = 0;
     for (const kernels::moe::cache::Table* table : tables) {
@@ -347,7 +340,7 @@ int MoeCache::direct_experts() const noexcept {
     return total;
 }
 
-void MoeCache::report(std::span<mem::LayerExpertPlan> placement) const {
+void Cache::report(std::span<mem::LayerExpertPlan> placement) const {
     const auto report_layer = [&](int id, int live, int fetch) {
         auto layer = std::ranges::find(placement, id, &mem::LayerExpertPlan::layer);
         if (layer == placement.end()) throw std::logic_error("unplanned expert layer");
@@ -365,7 +358,7 @@ void MoeCache::report(std::span<mem::LayerExpertPlan> placement) const {
     }
 }
 
-bool MoeCache::fill_prepare(int device, Stream stream) {
+bool Cache::fill_prepare(int device, Stream stream) {
     cuda::DeviceScope guard(device);
     if (spill) {
         spill->fill(stream);
@@ -374,7 +367,7 @@ bool MoeCache::fill_prepare(int device, Stream stream) {
     return !planes.empty() && !layers.empty();
 }
 
-void MoeCache::fill_verify_device(int device, Stream stream) {
+void Cache::fill_verify_device(int device, Stream stream) {
     cuda::DeviceScope guard(device);
     auto& ledger = cuda::memory_ledger();
     const mem::Resource dev_res{mem::ResourceKind::device, device};
@@ -383,14 +376,14 @@ void MoeCache::fill_verify_device(int device, Stream stream) {
     ledger.verify(std::span(&dev_res, 1));
 }
 
-MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_only) {
+Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
     cuda::DeviceScope guard(device);
     namespace cache = kernels::moe::cache;
     auto& ledger = cuda::memory_ledger();
     const auto verify = [&] { fill_verify_device(device, stream); };
 
     verify();
-    const auto base = snapshot_moe_specs(*this);
+    const auto base = plane_specs();
     const auto observe = [&]() -> mem::Snapshot {
         verify();
         const auto snapshot = ledger.snapshot();
@@ -399,7 +392,7 @@ MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_onl
     const auto grow_to = [&](std::span<const int> target_counts) {
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& plane = planes[i];
-            const auto target = moe_plane_target_bytes(base[i], target_counts[plane.layer_index]);
+            const auto target = plane_target_bytes(base[i], target_counts[plane.layer_index]);
             if (target > plane.heap.mapped_bytes()) plane.heap.grow(target, plane.chunk_bytes);
         }
         verify();
@@ -410,7 +403,7 @@ MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_onl
             auto& heap = planes[i].heap;
             const auto target = std::max(
                 base[i].mapped_bytes,
-                moe_plane_target_bytes(base[i], target_counts[planes[i].layer_index]));
+                plane_target_bytes(base[i], target_counts[planes[i].layer_index]));
             if (heap.mapped_bytes() > target) heap.shrink(target);
             if (heap.mapped_bytes() != target) {
                 throw std::logic_error("failed to restore the protected cache");
@@ -456,7 +449,7 @@ MoeCache::FillPass MoeCache::fill_pass(int device, Stream stream, bool remap_onl
     };
 }
 
-void MoeCache::fill_rollback_direct(int device, Stream stream) {
+void Cache::fill_rollback_direct(int device, Stream stream) {
     cuda::DeviceScope guard(device);
     namespace cache = kernels::moe::cache;
     cuda::sync_setup(stream);
@@ -470,10 +463,10 @@ void MoeCache::fill_rollback_direct(int device, Stream stream) {
         }
     }
     cuda::sync_setup(stream);
-    const auto base = snapshot_moe_specs(*this);
+    const auto base = plane_specs();
     for (std::size_t i = 0; i < planes.size(); ++i) {
         auto& heap = planes[i].heap;
-        const auto target = moe_plane_target_bytes(base[i], floor_counts[planes[i].layer_index]);
+        const auto target = plane_target_bytes(base[i], floor_counts[planes[i].layer_index]);
         if (heap.mapped_bytes() > target) heap.shrink(target);
         if (heap.mapped_bytes() != target) {
             throw std::logic_error("failed to restore the protected cache");
@@ -487,7 +480,7 @@ void MoeCache::fill_rollback_direct(int device, Stream stream) {
                               "recalculated expert storage for the prepared graphs");
 }
 
-void MoeCache::fill_finalize_counts(std::span<const int> counts, bool partial_fill, int kept_min,
+void Cache::fill_finalize_counts(std::span<const int> counts, bool partial_fill, int kept_min,
                                     int req_min) {
     if (partial_fill) {
         const std::string msg = "retained partial expert cache (" + std::to_string(kept_min) + "/" +
@@ -508,7 +501,7 @@ void MoeCache::fill_finalize_counts(std::span<const int> counts, bool partial_fi
     }
 }
 
-void MoeCache::fill(int device, Stream stream, FunctionRef<void(bool, bool)> bind_dispatch,
+void Cache::fill(int device, Stream stream, FunctionRef<void(bool, bool)> bind_dispatch,
                     bool allow_direct) {
     if (!fill_prepare(device, stream)) return;
     std::vector<int> counts;
@@ -542,7 +535,7 @@ void MoeCache::fill(int device, Stream stream, FunctionRef<void(bool, bool)> bin
     fill_finalize_counts(counts, partial_fill, kept_min, req_min);
 }
 
-void MoeCache::finalize_floor_slots() {
+void Cache::finalize_floor_slots() {
     if (spill != nullptr) {
         spill->finalize_floor_slots();
         return;
@@ -562,16 +555,23 @@ void MoeCache::finalize_floor_slots() {
     sync_slot_summary();
 }
 
-MoeCacheView MoeCache::cache_view() {
-    MoeCacheView view;
+std::vector<PlaneSpec> Cache::plane_specs() const {
+    std::vector<PlaneSpec> specs;
+    specs.reserve(planes.size());
+    for (const Plane& plane : planes) specs.push_back(plane.spec());
+    return specs;
+}
+
+CacheView Cache::cache_view() {
+    CacheView view;
     view.layers = layers;
-    view.planes = snapshot_moe_specs(*this);
+    view.planes = plane_specs();
     for (const auto* table : tables) view.live.push_back(table->live_slots);
     for (auto& plane : planes) view.heaps.push_back(&plane.heap);
     return view;
 }
 
-void MoeCache::commit_slots(std::span<const int> counts, Stream stream,
+void Cache::commit_slots(std::span<const int> counts, Stream stream,
                             FunctionRef<void(bool, bool)> bind_dispatch) {
     namespace cache = kernels::moe::cache;
     if (layer_max_slots.size() != layers.size()) {
@@ -623,7 +623,7 @@ void MoeCache::commit_slots(std::span<const int> counts, Stream stream,
     sync_slot_summary();
 }
 
-std::size_t MoeCache::lend_vram(std::size_t target_lent_bytes, Stream stream,
+std::size_t Cache::lend_vram(std::size_t target_lent_bytes, Stream stream,
                                 cuda::VmmReservoir* reservoir,
                                 FunctionRef<void(bool, bool)> bind_dispatch) {
     if (spill) return spill->set_kv_lend_bytes(target_lent_bytes, stream);
@@ -636,14 +636,14 @@ std::size_t MoeCache::lend_vram(std::size_t target_lent_bytes, Stream stream,
     const auto view = cache_view();
     if (desired_live_slots_.empty()) desired_live_slots_ = view.live;
 
-    const MoeBorrowPlan plan =
-        plan_moe_borrow_counts(view.layers, view.live, view.planes, target_lent_bytes - cur_lent);
+    const BorrowPlan plan =
+        plan_borrow_counts(view.layers, view.live, view.planes, target_lent_bytes - cur_lent);
     if (plan.freed_bytes == 0 || plan.counts == view.live) return lent_bytes_;
 
     std::vector<cuda::VmmTarget> targets;
     targets.reserve(view.planes.size());
     for (const auto& plane : view.planes) {
-        const std::size_t bytes = moe_plane_target_bytes(plane, plan.counts[plane.layer_index]);
+        const std::size_t bytes = plane_target_bytes(plane, plan.counts[plane.layer_index]);
         if (bytes > plane.mapped_bytes) throw std::logic_error("invalid moe cache loan");
         targets.push_back(cuda::VmmTarget::for_plane(plane, bytes));
     }
@@ -656,7 +656,7 @@ std::size_t MoeCache::lend_vram(std::size_t target_lent_bytes, Stream stream,
     return lent_bytes_;
 }
 
-void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream,
+void Cache::restore_vram(std::size_t target_lent_bytes, Stream stream,
                             FunctionRef<void(bool, bool)> bind_dispatch) {
     if (spill) {
         if (spill->lent_bytes() > target_lent_bytes) {
@@ -668,7 +668,7 @@ void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream,
     if (target_lent_bytes >= lent_bytes_) return;
     if (stream != nullptr) cuda::sync_setup(stream);
     auto view = cache_view();
-    const std::vector<int> target_counts = plan_moe_restore_counts(
+    const std::vector<int> target_counts = plan_restore_counts(
         layers, view.live, desired_live_slots_, view.planes, initial_vmm_bytes_, target_lent_bytes);
     if (view.live == target_counts) {
         if (layer_live_slots == desired_live_slots_) desired_live_slots_.clear();
@@ -677,10 +677,10 @@ void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream,
     for (std::size_t i = 0; i < layers.size(); ++i) {
         view.layers[i].max_slots = std::min(layers[i].max_slots, target_counts[i]);
     }
-    for (auto& mp : view.planes) mp.max_slots = view.layers[mp.layer_index].max_slots;
+    for (auto& plane : view.planes) plane.max_slots = view.layers[plane.layer_index].max_slots;
     int device = -1;
     CUDA_CHECK(cudaGetDevice(&device));
-    const std::vector<int> committed = restore_moe_vmm(view, device, nullptr, stream);
+    const std::vector<int> committed = restore_vmm(view, device, nullptr, stream);
     if (committed != view.live) commit_slots(committed, stream, bind_dispatch);
     if (layer_live_slots == desired_live_slots_) {
         desired_live_slots_.clear();
@@ -690,7 +690,7 @@ void MoeCache::restore_vram(std::size_t target_lent_bytes, Stream stream,
     }
 }
 
-CacheSummary summarize_cache(const MoeCache& cache, const SpillMoe* spill) noexcept {
+CacheSummary summarize_cache(const Cache& cache, const Spill* spill) noexcept {
     CacheSummary out{};
     if (spill != nullptr) {
         out.spill_lent_bytes = spill->lent_bytes();
@@ -743,10 +743,10 @@ CacheSummary summarize_cache(const MoeCache& cache, const SpillMoe* spill) noexc
     return out;
 }
 
-SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
+SpillStats summarize_spill_stats(const Cache& cache, const Spill* spill,
                                  const mem::MemoryPlan& plan) noexcept {
     std::size_t off_gpu_bytes = 0;
-    for (const MoeCachePlane& plane : cache.planes) {
+    for (const Plane& plane : cache.planes) {
         const std::size_t idx = plane.layer_index;
         const int total =
             (idx < cache.tables.size() && cache.tables[idx] != nullptr &&
@@ -759,7 +759,7 @@ SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
             off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
         }
     }
-    const MoeCacheSnapshot snap{
+    const CacheSnapshot snap{
         .has_planes = cache.has_planes(),
         .is_degraded = cache.is_degraded(),
         .table_count = static_cast<int>(cache.tables.size()),
@@ -772,7 +772,7 @@ SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
     return summarize_spill_stats_plan(snap, spill != nullptr ? &spill_stats : nullptr, plan);
 }
 
-void report_moe_cache_stats(std::string_view tag,
+void report_cache_stats(std::string_view tag,
                             std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
                             Stream stream) noexcept {
     if (stream == nullptr || stat_ptrs.empty()) return;
@@ -1417,14 +1417,14 @@ void ExpertTier::resolve_and_fetch_nvme(std::size_t layer_index,
         int victim = -1;
         uint64_t best_stamp = std::numeric_limits<uint64_t>::max();
         for (int s = 0; s < avail_slots; ++s) {
-            const uint64_t st = lr.host_slot_stamp[static_cast<std::size_t>(s)];
-            if (st == step_stamp) continue;
+            const uint64_t stamp = lr.host_slot_stamp[static_cast<std::size_t>(s)];
+            if (stamp == step_stamp) continue;
             if (lr.host_slot_to_expert[static_cast<std::size_t>(s)] < 0) {
                 victim = s;
                 break;
             }
-            if (st < best_stamp) {
-                best_stamp = st;
+            if (stamp < best_stamp) {
+                best_stamp = stamp;
                 victim = s;
             }
         }
@@ -1517,8 +1517,8 @@ bool ExpertTier::start_async_swap(const ExpertSwapJob& job, Stream compute_strea
 }
 
 SwapState ExpertTier::step_async_swap(Stream compute_stream) {
-    const SwapState st = schedule_.swap_state();
-    if (st == SwapState::idle || !active_swap_.has_value()) return SwapState::idle;
+    const SwapState state = schedule_.swap_state();
+    if (state == SwapState::idle || !active_swap_.has_value()) return SwapState::idle;
 
     const ExpertSwapJob job = *active_swap_;
     LayerRuntime& lr = layers_[static_cast<std::size_t>(job.layer)];
@@ -1526,13 +1526,13 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
     cuda::DeviceScope guard(primary_device_id_);
 
     try {
-        if (st == SwapState::usage_in_flight) {
+        if (state == SwapState::usage_in_flight) {
             if (!schedule_.advance_swap(SwapState::usage_in_flight, SwapState::demote_copy)) {
                 return schedule_.swap_state();
             }
             return SwapState::demote_copy;
         }
-        if (st == SwapState::demote_copy) {
+        if (state == SwapState::demote_copy) {
             if (!schedule_.advance_swap(SwapState::demote_copy, SwapState::promote_copy)) {
                 return schedule_.swap_state();
             }
@@ -1580,13 +1580,13 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             copy_done_ev_.record(copy_stream_.get());
             return SwapState::promote_copy;
         }
-        if (st == SwapState::promote_copy) {
+        if (state == SwapState::promote_copy) {
             if (!schedule_.advance_swap(SwapState::promote_copy, SwapState::finalize)) {
                 return schedule_.swap_state();
             }
             return SwapState::finalize;
         }
-        if (st == SwapState::finalize) {
+        if (state == SwapState::finalize) {
             SEPPIA_CHECK(pr.gpu_dst_base() != nullptr && pr.stride_bytes > 0 &&
                              pr.stride_bytes <= swap_stage_dev_.bytes(),
                          "ExpertTier::step_async_swap: plane missing destination pool");

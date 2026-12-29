@@ -93,4 +93,20 @@ void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tenso
                     const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready = false,
                     int q8_slot = 0);
 
+inline std::size_t dense_l2_warm_bytes(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return 0;
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        return kernels::dense::s8tc_matrix_bytes(w.format, w.rows, w.cols);
+    }
+    if (w.layout != weights::DenseLayout::row_major) return 0;
+    const weights::FormatSpec spec = weights::format_spec(w.format);
+    if ((w.format == weights::QuantFormat::q8_0 && w.scales != nullptr) ||
+        weights::has_cap(spec.caps, weights::QuantCap::dense_tail_cols)) {
+        return static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols);
+    }
+    if (spec.qk <= 0 || spec.block_bytes == 0 || (w.cols % spec.qk) != 0) return 0;
+    return static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols / spec.qk) *
+           spec.block_bytes;
+}
+
 }  // namespace seppia::nn

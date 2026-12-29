@@ -56,22 +56,6 @@ bool layer_wants_input_q8(const LayerWeights& lw, int tokens) noexcept {
         tokens, {&lw.gdn.qkv_z, &lw.gdn.qkv, &lw.gdn.z, &lw.gdn.ba, &lw.gdn.b, &lw.gdn.a});
 }
 
-std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
-    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
-    if (d.layout == weights::DenseLayout::s8tc_16x32) {
-        return kernels::dense::s8tc_matrix_bytes(d.format, d.rows, d.cols);
-    }
-    if (d.layout != weights::DenseLayout::row_major) return 0;
-    const weights::FormatSpec spec = weights::format_spec(d.format);
-    if ((d.format == weights::QuantFormat::q8_0 && d.scales != nullptr) ||
-        weights::has_cap(spec.caps, weights::QuantCap::dense_tail_cols)) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
-    }
-    if (spec.qk <= 0 || spec.block_bytes == 0 || (d.cols % spec.qk) != 0) return 0;
-    return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols / spec.qk) *
-           spec.block_bytes;
-}
-
 std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& weights,
                                                               const MoeWeights& mw) noexcept {
     const std::size_t n_layers = weights.layers.size();
@@ -89,7 +73,7 @@ std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& wei
             target = &weights.lm_head;
         }
         if (target != nullptr) {
-            const std::size_t bytes = dense_l2_warm_bytes(*target);
+            const std::size_t bytes = nn::dense_l2_warm_bytes(*target);
             if (bytes > 0) return {target->data, bytes};
         }
         break;
@@ -126,7 +110,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
             .paths = &cfg_.profile.precision.paths,
             .shape = shape,
             .rms_norm_eps = model_.rms_norm_eps,
-            .conv_elems = gdn_conv_elems(model_),
+            .conv_elems = model_.gdn_conv_layer_elems(),
             .x_norm = x_norm,
             .h = h,
             .post_norm_w = lw.post_norm,

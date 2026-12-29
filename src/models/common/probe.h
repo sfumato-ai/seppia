@@ -1,7 +1,9 @@
 #pragma once
 
+#include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "models/common/registry.h"
+#include "spec/dflash2/config.h"
 #include "vision/probe.h"
 #include "weights/layout.h"
 
@@ -143,6 +145,23 @@ inline vision::Layout probe_vision_merger(const weights::checkpoint::Bundle& bun
                                           const FootprintProbeInput& in) {
     return vision::probe_merger(bundle, in.config.hidden, in.profile.precision.vision,
                                 in.facts.has_fp8);
+}
+
+inline spec::Kind dflash2_drafter_for_path(const std::filesystem::path& path) {
+    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
+}
+
+template <spec::Kind (*SidecarFn)(const weights::checkpoint::Bundle&)>
+inline spec::Kind sidecar_drafter_for_path(const std::filesystem::path& path) {
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
+    if (path.empty()) return spec::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
+    try {
+        return SidecarFn(weights::checkpoint::Bundle(path));
+    } catch (...) {
+        return spec::Kind::none;
+    }
 }
 
 }  // namespace seppia::models

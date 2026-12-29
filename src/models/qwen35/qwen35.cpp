@@ -69,12 +69,12 @@ const uint16_t* stage_encoded_images_for_chunk(std::span<const vision::EncodedIm
 }
 
 struct SpillPrefillSetup {
-    moe::SpillMoe::PrefillScope scope;
+    moe::Spill::PrefillScope scope;
     int effective_chunk_cap = 0;
 };
 
 SpillPrefillSetup start_spill_prefill(
-    moe::SpillMoe& spill_moe, int& pending_spill_settle_rows, int total_tokens, int start_pos,
+    moe::Spill& spill_moe, int& pending_spill_settle_rows, int total_tokens, int start_pos,
     int chunk_cap, int hidden, int top_k, std::size_t current_scratch_bytes,
     std::size_t inference_vram_floor_bytes, Stream stream,
     FunctionRef<std::size_t(int chunk_tokens, int kv_len)> measure_scratch) {
@@ -111,15 +111,6 @@ SpillPrefillSetup start_spill_prefill(
     return out;
 }
 
-void report_cache(const Weights& w, Stream stream) noexcept {
-    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
-    stat_ptrs.reserve(w.layers.size());
-    for (const LayerWeights& lw : w.layers) {
-        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
-    }
-    moe::report_moe_cache_stats("qwen35", stat_ptrs, stream);
-}
-
 uint64_t hash_edit_plan(const weights::edit::Plan& plan) noexcept {
     if (!plan.is_active()) return 0;
     uint64_t h = math::fnv1a64("seppia.qwen35.edit");
@@ -147,7 +138,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     CUDA_CHECK(cudaGetDevice(&device_index_));
     lora_hash_ = lora::hash_files(0, cfg_.loras);
     edit_plan_hash_ = hash_edit_plan(edit_plan_);
-    kv_.format = require_kv_format(cfg_.profile.precision.kv);
+    kv_.format = kv::require_format(cfg_.profile.precision.kv, "qwen35");
     aux_stream_ = cuda::OwnedStream::create(false);
     aux_sync_streams_[0] = aux_stream_.get();
     fork_event_ = cuda::Event::create();
@@ -256,7 +247,7 @@ Model::~Model() noexcept {
     if (draft_bg_stream_) cuda::drain_teardown(draft_bg_stream_.get());
     if (aux_stream_) cuda::drain_teardown(aux_stream_.get());
     if (stream_) cuda::drain_teardown(stream_.get());
-    if (weights_ != nullptr) report_cache(*weights_, stream_.get());
+    if (weights_ != nullptr) moe::report_cache_stats("qwen35", weights_->layers, stream_.get());
 }
 
 void Model::sync_model_info() noexcept {
@@ -613,7 +604,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
     const int chunk_cap = prefill_chunk_cap();
     SpillPrefillSetup spill_setup{};
     struct SpillPrefillBind {
-        moe::SpillMoe::PrefillScope** slot = nullptr;
+        moe::Spill::PrefillScope** slot = nullptr;
         ~SpillPrefillBind() noexcept {
             if (slot != nullptr) *slot = nullptr;
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 
@@ -7,9 +8,7 @@
 
 namespace seppia::kernels::dense::fp8_detail {
 
-inline bool is_aligned_16(const void* ptr) noexcept {
-    return (reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0u;
-}
+using math::is_aligned_16;
 
 template <class T>
 __device__ __forceinline__ T* pdl_coherent(T* ptr) {

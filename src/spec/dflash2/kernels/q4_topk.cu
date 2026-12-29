@@ -30,7 +30,6 @@ namespace {
 
 using detail::dot_wf4_bf16x4;
 using detail::dot_wf8_bf16x8;
-using detail::load_dep_u2;
 using detail::load_dep_u4;
 using seppia::kernels::pdl_device_enabled;
 using seppia::kernels::pdl_launch;
@@ -38,6 +37,7 @@ using seppia::kernels::pdl_launch_dependents;
 using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::pdl_ldg_dep_f32;
 using seppia::kernels::pdl_ldg_dep_i32;
+using seppia::kernels::pdl_load_gpu_relaxed_u2;
 using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_max;
 using seppia::kernels::warp_reduce_sum;
@@ -527,8 +527,8 @@ q4_hot_tail_s8tc_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                         const __nv_bfloat16* xm =
                             x + static_cast<std::size_t>(mi) * static_cast<std::size_t>(cols) +
                             col_lo;
-                        acc[mi] = dot_wf4_bf16x4(v_lo, load_dep_u2(xm), acc[mi]);
-                        acc[mi] = dot_wf4_bf16x4(v_hi, load_dep_u2(xm + 16), acc[mi]);
+                        acc[mi] = dot_wf4_bf16x4(v_lo, pdl_load_gpu_relaxed_u2(xm), acc[mi]);
+                        acc[mi] = dot_wf4_bf16x4(v_hi, pdl_load_gpu_relaxed_u2(xm + 16), acc[mi]);
                     }
                 }
             }

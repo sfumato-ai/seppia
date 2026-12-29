@@ -241,6 +241,27 @@ constexpr bool is_native_format(weights::QuantFormat fmt) noexcept {
            fmt == weights::QuantFormat::int8;
 }
 
+constexpr bool is_mx_decode_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
+           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4 ||
+           fmt == weights::QuantFormat::bf16;
+}
+
+constexpr bool is_block_gemm_120a_format(weights::QuantFormat fmt) noexcept {
+    return fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
+           fmt == weights::QuantFormat::fp8_block || fmt == weights::QuantFormat::nvfp4;
+}
+
+inline bool can_fast_mx_weight(const weights::Dense& w) noexcept {
+    if (w.format == weights::QuantFormat::bf16 || (w.cols % 256) != 0) return false;
+    const std::uintptr_t scale_mask =
+        (w.format == weights::QuantFormat::fp8_block || w.format == weights::QuantFormat::nvfp4)
+            ? 3u
+            : 1u;
+    return math::is_aligned_16(w.data) &&
+           (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
+}
+
 constexpr bool q8_1_needs_sum(weights::QuantFormat fmt) noexcept {
     return weights::format_spec(fmt).needs_q8_sum;
 }

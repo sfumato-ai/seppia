@@ -116,6 +116,28 @@ struct ModelConfig {
         return rotary_dim > 0 ? rotary_dim : head_dim;
     }
 
+    constexpr std::size_t gdn_conv_layer_elems() const noexcept {
+        const int kh = gdn_k_heads > 0 ? gdn_k_heads : 16;
+        const int vh = gdn_v_heads > 0 ? gdn_v_heads : 32;
+        const int hd = gdn_head_dim > 0 ? gdn_head_dim : 128;
+        const int ck = gdn_conv_k > 0 ? gdn_conv_k : 4;
+        return static_cast<std::size_t>(ck - 1) * static_cast<std::size_t>(2 * kh * hd + vh * hd);
+    }
+
+    constexpr std::size_t gdn_rec_layer_elems() const noexcept {
+        const int vh = gdn_v_heads > 0 ? gdn_v_heads : 32;
+        const int hd = gdn_head_dim > 0 ? gdn_head_dim : 128;
+        return static_cast<std::size_t>(vh) * static_cast<std::size_t>(hd) *
+               static_cast<std::size_t>(hd);
+    }
+
+    constexpr std::size_t gdn_state_bytes() const noexcept {
+        const int iv = full_attn_interval > 0 ? full_attn_interval : 4;
+        const int gdn_layers = num_layers - (num_layers / iv);
+        return static_cast<std::size_t>(gdn_layers) *
+               (gdn_conv_layer_elems() + gdn_rec_layer_elems()) * sizeof(float);
+    }
+
     static constexpr ModelConfig qwen35_35b_a3b() noexcept {
         return ModelConfig{
             .hidden = 2048,

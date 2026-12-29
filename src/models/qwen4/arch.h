@@ -164,40 +164,6 @@ constexpr int num_gdn_layers(const ModelConfig& cfg) noexcept {
     return cfg.num_layers - num_full_layers(cfg);
 }
 
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
-
-constexpr std::optional<kv::Format> resolve_kv_format(kv::Format requested) noexcept {
-    switch (requested) {
-        case kv::Format::bf16:
-        case kv::Format::fp8:
-        case kv::Format::int8:
-        case kv::Format::seal4:
-        case kv::Format::seal42:
-        case kv::Format::seal3:
-        case kv::Format::seal2:
-            return requested;
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return std::nullopt;
-    }
-    return std::nullopt;
-}
-
-constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return resolve_kv_format(fmt).has_value();
-}
-
-inline kv::Format require_kv_format(kv::Format requested) {
-    if (const auto ok = resolve_kv_format(requested); ok.has_value()) return *ok;
-    throw std::invalid_argument(
-        "qwen4: unsupported KV format '" + std::string(kv::name_of(requested)) +
-        "' (supported: " + std::string(k_supported_kv_formats) + ")");
-}
-
 struct KvLayerBytes {
     std::size_t k = 0;
     std::size_t v = 0;
@@ -217,7 +183,7 @@ constexpr std::size_t qsa_pool_bytes_per_token(const ModelConfig& cfg) noexcept 
 
 constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
                                              const ModelConfig& cfg) noexcept {
-    if (!is_supported_kv_format(fmt) || tokens <= 0) return {};
+    if (!kv::is_supported_format(fmt) || tokens <= 0) return {};
     const int ratio =
         cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
     const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
@@ -230,31 +196,10 @@ constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
 
 constexpr std::size_t kv_cache_bytes(kv::Format fmt, int max_ctx_tokens,
                                      const ModelConfig& cfg) noexcept {
-    if (!is_supported_kv_format(fmt) || max_ctx_tokens <= 0) return 0;
+    if (!kv::is_supported_format(fmt) || max_ctx_tokens <= 0) return 0;
     const KvLayerBytes lb = single_layer_kv_bytes(fmt, max_ctx_tokens, cfg);
     return static_cast<std::size_t>(num_full_layers(cfg)) * (lb.k + lb.v + lb.aux) +
            kv::fixed_bytes(fmt, cfg);
-}
-
-constexpr std::size_t gdn_conv_layer_elems(const ModelConfig& cfg) noexcept {
-    const int kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    const int ck = cfg.gdn_conv_k > 0 ? cfg.gdn_conv_k : k_gdn_conv_k;
-    const std::size_t qkv_dim = static_cast<std::size_t>(2 * kh * hd + vh * hd);
-    return static_cast<std::size_t>(ck - 1) * qkv_dim;
-}
-
-constexpr std::size_t gdn_rec_layer_elems(const ModelConfig& cfg) noexcept {
-    const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
-    const int hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
-    return static_cast<std::size_t>(vh) * static_cast<std::size_t>(hd) *
-           static_cast<std::size_t>(hd);
-}
-
-constexpr std::size_t gdn_state_bytes(const ModelConfig& cfg) noexcept {
-    const std::size_t layers = static_cast<std::size_t>(num_gdn_layers(cfg));
-    return layers * (gdn_conv_layer_elems(cfg) + gdn_rec_layer_elems(cfg)) * sizeof(float);
 }
 
 constexpr std::size_t qsa_index_bytes(int max_ctx_tokens, const ModelConfig& cfg) noexcept {

@@ -232,7 +232,7 @@ void test_ple_hash_parity() {
 
 void test_memory_math_and_profiles() {
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const std::size_t gdn_b = q4::gdn_state_bytes(cfg);
+    const std::size_t gdn_b = cfg.gdn_state_bytes();
     SEPPIA_TEST_EQ(gdn_b, std::size_t{30} * (3 * 8192 + 32 * 128 * 128) * sizeof(float));
 
     const std::size_t ple_conv_b = q4::ple_conv_state_bytes(cfg);
@@ -249,16 +249,16 @@ void test_memory_math_and_profiles() {
 
     for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
                            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
-        SEPPIA_TEST_CHECK(q4::is_supported_kv_format(fmt));
-        SEPPIA_TEST_CHECK(q4::resolve_kv_format(fmt) == fmt);
-        SEPPIA_TEST_CHECK(q4::require_kv_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(kv::is_supported_format(fmt));
+        SEPPIA_TEST_CHECK(kv::match_format(fmt) == fmt);
+        SEPPIA_TEST_CHECK(kv::require_format(fmt, "qwen4") == fmt);
         SEPPIA_TEST_CHECK(q4::kv_cache_bytes(fmt, 4096, cfg) > 0);
     }
     for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
                            kv::Format::tq3}) {
-        SEPPIA_TEST_CHECK(!q4::is_supported_kv_format(fmt));
-        SEPPIA_TEST_CHECK(!q4::resolve_kv_format(fmt).has_value());
-        SEPPIA_TEST_THROWS((void)q4::require_kv_format(fmt), std::invalid_argument);
+        SEPPIA_TEST_CHECK(!kv::is_supported_format(fmt));
+        SEPPIA_TEST_CHECK(!kv::match_format(fmt).has_value());
+        SEPPIA_TEST_THROWS((void)kv::require_format(fmt, "qwen4"), std::invalid_argument);
         SEPPIA_TEST_EQ(q4::kv_cache_bytes(fmt, 4096, cfg), std::size_t{0});
     }
 

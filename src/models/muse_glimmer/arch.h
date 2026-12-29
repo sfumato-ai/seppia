@@ -24,8 +24,6 @@
 namespace seppia::models::muse_glimmer {
 
 inline constexpr std::string_view k_family_name = "muse_glimmer";
-inline constexpr std::string_view k_supported_kv_formats =
-    "bf16, fp8, int8, seal4, seal42, seal3, seal2";
 
 inline constexpr int k_default_hidden = 6656;
 inline constexpr int k_default_layers = 52;
@@ -146,10 +144,6 @@ constexpr bool is_default_sliding_layer(int layer_idx,
                                         int full_interval = k_default_full_attn_interval) noexcept {
     if (layer_idx < 0) return false;
     return full_interval > 0 ? (((layer_idx + 1) % full_interval) != 0) : true;
-}
-
-constexpr bool is_supported_kv_format(kv::Format fmt) noexcept {
-    return seppia::kernels::attn::gqa_supports_kv_format(fmt);
 }
 
 constexpr kv::Format default_kv_format(bool has_fp8) noexcept {

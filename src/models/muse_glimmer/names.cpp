@@ -231,10 +231,6 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
     return out;
 }
 
-std::string gguf_block_key(int layer_idx, std::string_view suffix) {
-    return "blk." + std::to_string(layer_idx) + "." + std::string(suffix);
-}
-
 WeightNames::WeightNames(const weights::checkpoint::Bundle& bundle, const ArchParams& arch)
     : gguf(bundle.container() == weights::Container::gguf) {
     if (!gguf) {

@@ -248,18 +248,6 @@ constexpr TensorNamingSchema k_inkling2_schema{
     .sidecar_drafter = sidecar_drafter,
 };
 
-spec::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
-    if (path.empty()) return spec::Kind::none;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
-    try {
-        return sidecar_drafter(weights::checkpoint::Bundle(path));
-    } catch (...) {
-        return spec::Kind::none;
-    }
-}
-
 mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -430,7 +418,7 @@ const Family& family() noexcept {
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = nn::k_max_spec_verify_rows},
             },
-        .drafter_for_path = &drafter_for_path,
+        .drafter_for_path = &models::sidecar_drafter_for_path<&sidecar_drafter>,
         .probe_vision = &probe_vision,
     };
     return k_family;

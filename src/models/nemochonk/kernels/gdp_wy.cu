@@ -127,14 +127,6 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t par
 #endif
 }
 
-__device__ __forceinline__ float warp_sum(float x) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        x += __shfl_xor_sync(0xFFFFFFFFu, x, off);
-    }
-    return x;
-}
-
 __device__ __forceinline__ float softplus_20(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
@@ -295,7 +287,7 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                 __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
             const float2 hi2 =
                 __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-            const float nsq = warp_sum(
+            const float nsq = seppia::kernels::warp_reduce_sum(
                 fmaf(lo.x, lo.x, fmaf(lo.y, lo.y, fmaf(hi2.x, hi2.x, hi2.y * hi2.y))));
             inv_q_val = seppia::kernels::safe_rmsnorm_inv(nsq, k_l2_eps) * k_q_scale;
         }
@@ -442,31 +434,14 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-__device__ __forceinline__ float2 wy_fma_f32x2(float2 a, float2 b, float2 c) {
-    float2 out;
-    asm("{\n\t"
-        ".reg .b64 ra, rb, rc, rd;\n\t"
-        "mov.b64 ra, {%2, %3};\n\t"
-        "mov.b64 rb, {%4, %5};\n\t"
-        "mov.b64 rc, {%6, %7};\n\t"
-        "fma.rn.f32x2 rd, ra, rb, rc;\n\t"
-        "mov.b64 {%0, %1}, rd;\n\t"
-        "}"
-        : "=f"(out.x), "=f"(out.y)
-        : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y), "f"(c.x), "f"(c.y));
-    return out;
-}
-#endif
-
 __device__ __forceinline__ void state_decay_add4(float (&s)[4], float ch_dec,
                                                  const float (&upd)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const float2 dv = make_float2(ch_dec, ch_dec);
     const float2 lo =
-        wy_fma_f32x2(make_float2(s[0], s[1]), dv, make_float2(upd[0], upd[1]));
+        seppia::kernels::fma_f32x2(make_float2(s[0], s[1]), dv, make_float2(upd[0], upd[1]));
     const float2 hi =
-        wy_fma_f32x2(make_float2(s[2], s[3]), dv, make_float2(upd[2], upd[3]));
+        seppia::kernels::fma_f32x2(make_float2(s[2], s[3]), dv, make_float2(upd[2], upd[3]));
     s[0] = lo.x;
     s[1] = lo.y;
     s[2] = hi.x;

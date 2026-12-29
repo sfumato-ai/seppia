@@ -249,7 +249,7 @@ struct StepLaunch {
     weights::Q8WorkspaceView q8_ws{};
 
     StepIoRef step_io{};
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Spill* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     int next_spill_settle_rows = 0;
 
@@ -277,7 +277,7 @@ struct StepRunConfig {
     void* q8_workspace = nullptr;
     std::size_t q8_workspace_bytes = 0;
     KvResident* kv_resident = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Spill* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     int next_spill_settle_rows = 0;
     const char* fallback_note_tag = "decode_graph_fallback";

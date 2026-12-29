@@ -284,7 +284,7 @@ seppia_static_library(seppia_mem
   src/mem/graph_cost.cpp
   src/mem/plan.cpp
   src/mem/profile.cpp
-  src/mem/solver.cpp
+  src/mem/fit.cpp
 )
 seppia_link(seppia_mem PUBLIC seppia_core seppia_weights_io)
 seppia_link(seppia_mem PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)

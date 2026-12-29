@@ -807,11 +807,6 @@ void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
     }
 }
 
-bool is_block_gemm_120a_format(QuantFormat fmt) noexcept {
-    return fmt == QuantFormat::mxfp8 || fmt == QuantFormat::mxfp8_block32 ||
-           fmt == QuantFormat::fp8_block || fmt == QuantFormat::nvfp4;
-}
-
 }  // namespace
 
 BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, const gpu::Facts& facts,

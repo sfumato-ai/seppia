@@ -42,7 +42,7 @@ BatchSlotFlags record_batch_slot_pages(models::KvSlots& slots, const nn::BatchRe
     return out;
 }
 
-void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, moe::SpillMoe* spill,
+void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, moe::Spill* spill,
                                     const nn::BatchRequest& req, const nn::BatchOut& res,
                                     int capture_slots, int exec_rows, bool defer_gdp) {
     if (spill != nullptr && st.pending_spill_settle_rows > 0) {

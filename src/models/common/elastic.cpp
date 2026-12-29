@@ -43,13 +43,6 @@ std::vector<KvPlaneSpec> snapshot_kv_specs(std::span<const KvVmmPlane> planes) {
     return specs;
 }
 
-std::vector<moe::MoePlaneSpec> snapshot_moe_specs(const moe::MoeCache& cache) {
-    std::vector<moe::MoePlaneSpec> specs;
-    specs.reserve(cache.planes.size());
-    for (const moe::MoeCachePlane& mp : cache.planes) specs.push_back(mp.spec());
-    return specs;
-}
-
 struct PoolReturnScope {
     cuda::VmmReservoir* reservoir = nullptr;
     std::vector<cuda::VmmChunk>* pool = nullptr;
@@ -75,8 +68,8 @@ struct PoolReturnScope {
 
 struct ElasticDriverRefs {
     std::span<const KvVmmPlane> kv_planes{};
-    moe::MoeCache* moe_cache = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Cache* moe_cache = nullptr;
+    moe::Spill* spill_moe = nullptr;
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
@@ -86,7 +79,7 @@ struct ElasticDriverRefs {
     bool invalidate_before_remap = false;
 };
 
-ElasticOutcome apply_elastic(ElasticRequest req, const moe::MoeCacheView& cache,
+ElasticOutcome apply_elastic(ElasticRequest req, const moe::CacheView& cache,
                              std::span<const KvPlaneSpec> initial_kv,
                              std::span<cuda::Heap* const> ordered, cuda::VmmReservoir* reservoir,
                              ElasticDriverRefs& driver) {
@@ -124,12 +117,12 @@ ElasticOutcome apply_elastic(ElasticRequest req, const moe::MoeCacheView& cache,
         if (!driver.kv_planes.empty()) return snapshot_kv_specs(driver.kv_planes);
         return std::vector<KvPlaneSpec>(initial_kv.begin(), initial_kv.end());
     };
-    auto snapshot_moe = [&]() -> std::vector<moe::MoePlaneSpec> {
-        std::vector<moe::MoePlaneSpec> specs;
+    auto snapshot_moe = [&]() -> std::vector<moe::PlaneSpec> {
+        std::vector<moe::PlaneSpec> specs;
         if (driver.spill_moe != nullptr && !driver.spill_moe->is_fallback_vmm()) {
             specs = driver.spill_moe->cache_view().planes;
         } else if (driver.moe_cache != nullptr && driver.moe_cache->has_planes()) {
-            specs = snapshot_moe_specs(*driver.moe_cache);
+            specs = driver.moe_cache->plane_specs();
         } else {
             return cache.planes;
         }
@@ -142,7 +135,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const moe::MoeCacheView& cache,
     };
 
     std::vector<KvPlaneSpec> kv_specs(initial_kv.begin(), initial_kv.end());
-    std::vector<moe::MoePlaneSpec> moe_specs = cache.planes;
+    std::vector<moe::PlaneSpec> moe_specs = cache.planes;
     std::vector<cuda::VmmExtent> pool_extents = extents_of();
 
     ElasticState state{};
@@ -242,7 +235,7 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
     const int prior = cache_ptr ? cache_ptr->live_slots : 0;
     ElasticVmmOutcome result{cur, prior, prior};
 
-    moe::MoeCacheView cache;
+    moe::CacheView cache;
     if (!ctx.is_initial_map) {
         if (spill && !spill->is_fallback_vmm()) cache = spill->cache_view();
         else if (cache_ptr && cache_ptr->has_planes()) cache = cache_ptr->cache_view();

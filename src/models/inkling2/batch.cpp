@@ -278,19 +278,19 @@ int Model::resize_kv(const KvResizeRequest& req) {
     switch (req.mode) {
         case KvResizeMode::grow: {
             const models::ElasticVmmOutcome res =
-                state_->kv.grow_pages(req.target, req.min_or_tail, elastic_kv_args());
+                state_->kv.grow_pages(req.target_pages, req.min_pages, elastic_kv_args());
             sync_model_info();
             return res.mapped_pages;
         }
         case KvResizeMode::shrink: {
             const models::ElasticVmmOutcome res =
-                state_->kv.shrink_pages(req.target, req.release_to_driver, elastic_kv_args());
+                state_->kv.shrink_pages(req.target_pages, req.release_to_driver, elastic_kv_args());
             sync_model_info();
             return res.mapped_pages;
         }
         case KvResizeMode::clamp_ctx:
-            if (req.target > 0) {
-                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+            if (req.max_ctx_tokens > 0) {
+                state_->kv.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);
                 cfg_.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, state_->kv.max_ctx);
                 sync_model_info();
             }

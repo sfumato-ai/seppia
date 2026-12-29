@@ -53,7 +53,7 @@ struct PinnedSpillLayerBinding {
 };
 static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
 
-struct SpillMoeConfig {
+struct SpillConfig {
     int device_id = 0;
     int max_decode_rows = 32;
     bool use_l2_prefetch = true;
@@ -72,7 +72,7 @@ struct SpillLayerInfo {
 };
 static_assert(std::is_trivially_copyable_v<SpillLayerInfo>);
 
-class SpillMoe {
+class Spill {
   public:
     class PrefillScope {
       public:
@@ -91,23 +91,23 @@ class SpillMoe {
                           Stream compute_stream);
 
       private:
-        friend class SpillMoe;
-        PrefillScope(SpillMoe* owner, Stream stream, bool is_staged,
+        friend class Spill;
+        PrefillScope(Spill* owner, Stream stream, bool is_staged,
                      PrefillSpanPlan span_plan = {}) noexcept
             : owner_(owner), stream_(stream), is_staged_(is_staged), span_plan_(span_plan) {}
 
-        SpillMoe* owner_ = nullptr;
+        Spill* owner_ = nullptr;
         Stream stream_ = nullptr;
         bool is_staged_ = false;
         PrefillSpanPlan span_plan_{};
     };
 
-    SpillMoe() noexcept;
-    ~SpillMoe() noexcept;
-    SpillMoe(const SpillMoe&) = delete;
-    SpillMoe& operator=(const SpillMoe&) = delete;
+    Spill() noexcept;
+    ~Spill() noexcept;
+    Spill(const Spill&) = delete;
+    Spill& operator=(const Spill&) = delete;
 
-    static std::unique_ptr<SpillMoe> create(const SpillMoeConfig& cfg, const gpu::Facts& facts,
+    static std::unique_ptr<Spill> create(const SpillConfig& cfg, const gpu::Facts& facts,
                                             Stream setup_stream,
                                             cuda::VmmReservoir* reservoir = nullptr);
 
@@ -129,7 +129,7 @@ class SpillMoe {
     void recover(Stream compute_stream);
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
-    MoeCacheView cache_view(bool startup = false);
+    CacheView cache_view(bool startup = false);
     void fill(Stream stream);
     void finalize_floor_slots();
     void fence_lending(Stream stream = nullptr);
@@ -168,7 +168,7 @@ class SpillMoe {
   private:
     void sync_summary() noexcept;
     void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
-    void lend_slots(const MoeCacheView& view, std::span<const int> counts, Stream stream,
+    void lend_slots(const CacheView& view, std::span<const int> counts, Stream stream,
                     cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -182,7 +182,7 @@ class SpillMoe {
 
 class SpillWindow {
   public:
-    SpillWindow(SpillMoe* spill, Stream stream, int* pending_settle_rows = nullptr);
+    SpillWindow(Spill* spill, Stream stream, int* pending_settle_rows = nullptr);
     ~SpillWindow() noexcept;
     SpillWindow(const SpillWindow&) = delete;
     SpillWindow& operator=(const SpillWindow&) = delete;
@@ -190,7 +190,7 @@ class SpillWindow {
     void commit(int next_pending_settle_rows = 0);
 
   private:
-    SpillMoe* spill_ = nullptr;
+    Spill* spill_ = nullptr;
     Stream stream_ = nullptr;
     int* pending_settle_rows_ = nullptr;
     int uncaught_on_enter_ = 0;
@@ -202,7 +202,7 @@ bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
                                  weights::Expert& host_expert_out,
                                  std::array<std::size_t, k_spill_planes>& plane_strides_out);
 
-std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
+std::unique_ptr<Spill> try_create_pinned_hybrid_spill(
     const mem::MemoryPlan& plan, const weights::MoeShape& shape,
     std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
     bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix);

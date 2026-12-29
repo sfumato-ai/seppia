@@ -159,6 +159,16 @@ __device__ __forceinline__ uint2 pdl_load_gpu_relaxed_u2(const void* ptr) {
 #endif
 }
 
+__device__ __forceinline__ int32_t pdl_load_res_table(const int32_t* res_table, int hpid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(res_table + hpid);
+#else
+    int32_t v;
+    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
+    return v;
+#endif
+}
+
 __device__ __forceinline__ int2 pdl_load_gpu_relaxed_i32x2(const int2* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     int2 v;

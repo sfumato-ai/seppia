@@ -595,6 +595,86 @@ void test_perf_gates_multithreaded_tsan() {
     SEPPIA_TEST_EQ(ep_relaxed.engine_note_count("auto_embed_host"), std::size_t{0});
 }
 
+void test_loop_startup_exposes_moe_cache_stats_before_first_step() {
+    class StartupMoeRuntime final : public seppia::test::ContractRuntime {
+      public:
+        explicit StartupMoeRuntime(const seppia::test::ContractConfig& config)
+            : seppia::test::ContractRuntime(config) {
+            moe_ = &moe_tier_;
+        }
+
+      private:
+        models::MoeTier moe_tier_{};
+    };
+
+    class StartupFillDevice final : public engine::LoopDevice {
+      public:
+        explicit StartupFillDevice(StartupMoeRuntime& runtime) : runtime_(runtime) {}
+
+        void on_worker(engine::WorkerRole role, engine::WorkerEvent event,
+                       uint64_t /*tick_id*/) override {
+            if (role != engine::WorkerRole::serving || event != engine::WorkerEvent::start) return;
+            const moe::CacheSummary summary{
+                .live_slots = 48,
+                .max_slots = 64,
+                .moe_vram_used_bytes = std::size_t{3} << 30,
+                .spill_lent_bytes = std::size_t{256} << 20,
+                .partial = true,
+                .layer_residency = {LayerResidency{.layer_idx = 0, .gpu_slots = 48, .total_slots = 64}},
+                .direct_experts = 16,
+            };
+            const SpillStats spill{
+                .is_active = true,
+                .mode = SpillMode::gpu,
+                .off_gpu_expert_bytes = std::size_t{1} << 30,
+                .elastic_layers = 1,
+                .spilled_layers = 1,
+                .min_layer_live_slots = 48,
+                .max_layer_slots = 64,
+                .direct_experts = 16,
+            };
+            runtime_.moe()->set_cached_stats(summary, spill);
+        }
+
+      private:
+        StartupMoeRuntime& runtime_;
+    };
+
+    seppia::test::ContractConfig config{};
+    config.max_ctx_tokens = 4096;
+    config.max_batch_slots = 2;
+    StartupMoeRuntime runtime(config);
+
+    SEPPIA_TEST_EQ(runtime.cache_summary().live_slots, 0);
+    SEPPIA_TEST_CHECK(!runtime.spill_stats().is_active);
+
+    engine::LoopConfig loop_config{};
+    loop_config.prefill_chunk_tokens = 512;
+    loop_config.idle_vmm_reclaim_ms = 0;
+
+    engine::Loop loop(runtime, nullptr, nullptr, loop_config,
+                      std::make_unique<StartupFillDevice>(runtime));
+
+    const engine::LoopStats startup_stats = loop.stats();
+    SEPPIA_TEST_EQ(startup_stats.moe_cache_live_slots, 48);
+    SEPPIA_TEST_EQ(startup_stats.moe_cache_max_slots, 64);
+    SEPPIA_TEST_EQ(startup_stats.moe_cache_direct_experts, 16);
+    SEPPIA_TEST_EQ(startup_stats.moe_vram_used_bytes, std::size_t{3} << 30);
+
+    const auto residency = loop.layer_residency();
+    SEPPIA_TEST_EQ(residency.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(residency[0].layer_idx, uint16_t{0});
+    SEPPIA_TEST_EQ(residency[0].gpu_slots, uint16_t{48});
+    SEPPIA_TEST_EQ(residency[0].total_slots, uint16_t{64});
+
+    const SpillStats spill = runtime.spill_stats();
+    SEPPIA_TEST_CHECK(spill.is_active);
+    SEPPIA_TEST_EQ(spill.min_layer_live_slots, 48);
+    SEPPIA_TEST_EQ(spill.max_layer_slots, 64);
+    SEPPIA_TEST_EQ(spill.direct_experts, 16);
+    SEPPIA_TEST_EQ(spill.off_gpu_expert_bytes, std::size_t{1} << 30);
+}
+
 }  // namespace
 
 int main() {
@@ -603,5 +683,6 @@ int main() {
     test_l2_persist_telemetry_strict_flag_and_http_exposure();
     test_batch_spec_contract_invariants();
     test_perf_gates_multithreaded_tsan();
+    test_loop_startup_exposes_moe_cache_stats_before_first_step();
     return 0;
 }

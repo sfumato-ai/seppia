@@ -1,6 +1,7 @@
 #include "models/deepseek/engram_table.h"
 
 #include "core/check.h"
+#include "core/math.h"
 #include "weights/layout.h"
 #include "text/unicode.h"
 
@@ -14,16 +15,6 @@
 
 namespace seppia::models::deepseek {
 namespace {
-
-bool is_prime_u64(uint64_t n) noexcept {
-    if (n < 2u) return false;
-    if ((n & 1u) == 0u) return n == 2u;
-    if (n % 3u == 0u) return n == 3u;
-    for (uint64_t i = 5u; i <= n / i; i += 6u) {
-        if (n % i == 0u || n % (i + 2u) == 0u) return false;
-    }
-    return true;
-}
 
 struct U128 {
     uint64_t lo = 0;
@@ -151,7 +142,7 @@ std::vector<uint64_t> compute_engram_primes(int vocab_base, int count) {
     uint64_t cand = static_cast<uint64_t>(vocab_base) + 1u;
     if ((cand & 1u) == 0u) ++cand;
     while (static_cast<int>(primes.size()) < count) {
-        if (is_prime_u64(cand)) primes.push_back(cand);
+        if (math::is_prime_u64(cand)) primes.push_back(cand);
         cand += 2u;
     }
     return primes;

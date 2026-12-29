@@ -32,8 +32,8 @@ class Drafter;
 namespace seppia::models {
 
 struct ElasticKvArgs {
-    moe::MoeCache* moe_cache = nullptr;
-    moe::SpillMoe* spill_moe = nullptr;
+    moe::Cache* moe_cache = nullptr;
+    moe::Spill* spill_moe = nullptr;
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
     Stream stream = nullptr;
@@ -95,8 +95,9 @@ struct PagedKv {
     void describe_kv_segments(std::span<const std::int32_t> page_ids,
                               std::optional<int> phys_seal_slot, core::PackPlan& plan) const;
     void init_seal_buffers(int total_slots, int kv_heads, int head_dim, int stash_max_rows,
-                           cuda::Arena& seal_arena, cuda::Arena& seal_stash_arena,
-                           std::span<void*> seal_kv_stash, Stream stream);
+                           cuda::Arena& seal_arena, Stream stream,
+                           cuda::Arena* seal_stash_arena = nullptr,
+                           std::span<void*> seal_kv_stash = {});
     spec::GqaCommitTarget gqa_commit_target(std::span<void* const> seal_stash,
                                             kernels::attn::GqaShape shape) const noexcept;
     void reset_seal_slot(int phys_slot_id, Stream stream) const;

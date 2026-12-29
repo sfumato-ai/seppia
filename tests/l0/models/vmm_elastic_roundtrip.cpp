@@ -58,7 +58,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
     for (int target = 1; target <= experts; ++target) {
         cuda::Arena arena(cache::bytes(experts, experts, 0));
         auto table = cache::bind(arena.data(), experts, experts, 0, 1);
-        moe::MoeCache bank;
+        moe::Cache bank;
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(1);
@@ -142,7 +142,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
     std::vector<cuda::Arena> table_arenas;
     std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
-    moe::MoeCache bank{};
+    moe::Cache bank{};
     bank.max_slots = k_moe_max_slots;
     bank.live_slots = k_moe_max_slots;
     bank.floor_slots = 8;
@@ -158,7 +158,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
         bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
         bank.layers.push_back({l, bank.floor_slots, k_moe_max_slots, 1});
         for (int p = 0; p < 2; ++p) {
-            moe::MoeCachePlane mp{};
+            moe::Plane mp{};
             mp.layer_index = static_cast<std::size_t>(l);
             mp.stride_bytes = k_moe_slot_stride;
             mp.fetch_scratch_slots = 0;
@@ -616,7 +616,7 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
     const std::size_t table_bytes = kernels::moe::cache::bytes(k_moe_experts, k_moe_max_slots, 0);
     std::vector<cuda::Arena> table_arenas;
     std::vector<kernels::moe::cache::Table> tables(k_moe_layers);
-    moe::MoeCache bank{};
+    moe::Cache bank{};
     bank.max_slots = k_moe_max_slots;
     bank.live_slots = k_moe_max_slots;
     bank.floor_slots = 8;
@@ -628,7 +628,7 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
         bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
         bank.layers.push_back({l, bank.floor_slots, k_moe_max_slots, 1});
         for (int p = 0; p < 2; ++p) {
-            moe::MoeCachePlane mp{};
+            moe::Plane mp{};
             mp.layer_index = static_cast<std::size_t>(l);
             mp.stride_bytes = k_moe_slot_stride;
             mp.max_slots = k_moe_max_slots;
@@ -1317,7 +1317,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         ex.w13_layout = weights::ExpertLayout::row_major;
         ex.w2_layout = weights::ExpertLayout::row_major;
 
-        moe::SpillMoeConfig scfg{};
+        moe::SpillConfig scfg{};
         scfg.device_id = 0;
         scfg.use_vmm = true;
         scfg.layers.push_back(moe::SpillLayerSpec{
@@ -1332,10 +1332,10 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
                                        .top_k = 2},
             .is_host_unpinned = true,
         });
-        auto spill = moe::SpillMoe::create(scfg, ctx.facts, ctx.stream.get());
+        auto spill = moe::Spill::create(scfg, ctx.facts, ctx.stream.get());
         SEPPIA_TEST_EQ(spill->layer_count(), 1);
         SEPPIA_TEST_EQ(spill->num_experts(0), k_experts);
-        const moe::CacheSummary ecs_before = moe::summarize_cache(moe::MoeCache{}, spill.get());
+        const moe::CacheSummary ecs_before = moe::summarize_cache(moe::Cache{}, spill.get());
         SEPPIA_TEST_EQ(ecs_before.layer_residency.size(), std::size_t{1});
         SEPPIA_TEST_EQ(ecs_before.layer_residency[0].layer_idx, uint16_t{0});
         SEPPIA_TEST_EQ(ecs_before.layer_residency[0].gpu_slots,
@@ -1345,7 +1345,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         spill->fence_lending(ctx.stream.get());
         const std::size_t lent_bytes = spill->set_kv_lend_bytes(16 * k_mib, ctx.stream.get());
         SEPPIA_TEST_CHECK(lent_bytes > 0);
-        const moe::CacheSummary ecs_lent = moe::summarize_cache(moe::MoeCache{}, spill.get());
+        const moe::CacheSummary ecs_lent = moe::summarize_cache(moe::Cache{}, spill.get());
         SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].gpu_slots, uint16_t{2});
         SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].total_slots, static_cast<uint16_t>(k_experts));
         SEPPIA_TEST_EQ(spill->set_kv_lend_bytes(0, ctx.stream.get()), std::size_t{0});
@@ -1434,7 +1434,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             constexpr int k_experts = 4;
             cuda::Arena tbl_arena(cache::bytes(k_experts, k_experts, 0));
             auto table = cache::bind(tbl_arena.data(), k_experts, k_experts, 0, 1);
-            moe::MoeCache bank;
+            moe::Cache bank;
             bank.layers.push_back({0, 1, k_experts, 1});
             bank.tables.push_back(&table);
             bank.layer_live_slots.push_back(1);
@@ -1554,7 +1554,7 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         cache::seed(table, ctx.stream.get());
         ctx.sync();
 
-        moe::MoeCache bank;
+        moe::Cache bank;
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(2);

@@ -98,26 +98,6 @@ constexpr std::size_t gqa_i8_aux_token_bytes(int head_dim = k_gqa_head_dim) noex
 
 constexpr std::size_t gqa_fp8_aux_token_bytes() noexcept { return k_gqa_fp8_aux_token_bytes; }
 
-constexpr bool gqa_supports_kv_format(kv::Format fmt) noexcept {
-    switch (fmt) {
-        case kv::Format::bf16:
-        case kv::Format::fp8:
-        case kv::Format::int8:
-        case kv::Format::seal4:
-        case kv::Format::seal42:
-        case kv::Format::seal3:
-        case kv::Format::seal2:
-            return true;
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return false;
-    }
-    return false;
-}
-
 constexpr std::size_t gqa_k_bytes(kv::Format fmt, int tokens, int kv_heads,
                                   int head_dim = k_gqa_head_dim) noexcept {
     if (tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return 0;

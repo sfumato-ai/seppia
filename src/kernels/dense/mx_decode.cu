@@ -30,12 +30,6 @@ using weights::QuantFormat;
 using weights::DenseLayout;
 using namespace fp8_detail;
 
-constexpr bool is_mx_decode_format(QuantFormat fmt) noexcept {
-    return fmt == QuantFormat::mxfp8 || fmt == QuantFormat::mxfp8_block32 ||
-           fmt == QuantFormat::fp8_block || fmt == QuantFormat::nvfp4 ||
-           fmt == QuantFormat::bf16;
-}
-
 __device__ __forceinline__ uint16_t select_u16_from_u2(uint32_t lo, uint32_t hi, int gth) {
     const uint32_t word = (gth & 2) ? hi : lo;
     return static_cast<uint16_t>((gth & 1) ? (word >> 16) : (word & 0xFFFFu));
@@ -1464,14 +1458,6 @@ std::size_t mx_splitk_partial_bytes(int row_ctas, int sk, int mw, int m) noexcep
     const std::size_t floats =
         static_cast<std::size_t>(row_ctas) * static_cast<std::size_t>(sk) * tile_floats;
     return math::align_up(floats * sizeof(float), std::size_t{256});
-}
-
-bool can_fast_mx_weight(const weights::Dense& w) noexcept {
-    if (w.format == QuantFormat::bf16 || (w.cols % 256) != 0) return false;
-    const std::uintptr_t scale_mask =
-        (w.format == QuantFormat::fp8_block || w.format == QuantFormat::nvfp4) ? 3u : 1u;
-    return is_aligned_16(w.data) &&
-           (reinterpret_cast<std::uintptr_t>(w.scales) & scale_mask) == 0u;
 }
 
 bool use_mx_narrow_path(QuantFormat fmt, int rows, int cols, int m, int sms) noexcept {

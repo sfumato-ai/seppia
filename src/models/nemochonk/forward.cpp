@@ -90,17 +90,6 @@ bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
            w.format == F::mxfp8_block32 || w.format == F::nvfp4;
 }
 
-std::size_t dense_l2_warm_bytes(const weights::Dense& d) noexcept {
-    if (d.data == nullptr || d.rows <= 0 || d.cols <= 0) return 0;
-    if (d.format == weights::QuantFormat::bf16) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols) * 2u;
-    }
-    if (d.format == weights::QuantFormat::fp8 || d.format == weights::QuantFormat::mxfp8) {
-        return static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols);
-    }
-    return 0;
-}
-
 const StackedProjGroup& mixer_in_proj_of(const LayerWeights& lw) noexcept {
     return (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
 }
@@ -1354,7 +1343,7 @@ void Model::emit_transformer_block(
         if (!c.is_measuring()) emit_post_block_write(ffn_out.data, nullptr, steer_f32);
     } else if (lw.ffn == FfnKind::moe) {
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
-        const std::size_t l2_warm_b = dense_l2_warm_bytes(lw.moe.latent_up);
+        const std::size_t l2_warm_b = nn::dense_l2_warm_bytes(lw.moe.latent_up);
         run_latent_moe_exec(c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
                             &moe_fork, ffn_q8, l2_warm_b > 0 ? lw.moe.latent_up.data : nullptr,
                             l2_warm_b);
@@ -1740,7 +1729,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
             std::min(kv_.max_ctx, std::max(staged_chunk_cap, k_spill_staged_prefill_chunk_tokens));
     }
     VramLoan scratch_loan;
-    moe::SpillMoe::PrefillScope spill_scope;
+    moe::Spill::PrefillScope spill_scope;
     struct SpillPrefillCleanup {
         State* st = nullptr;
         Stream stream = nullptr;

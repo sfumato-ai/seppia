@@ -26,16 +26,16 @@
 
 namespace seppia::moe {
 
-class SpillMoe;
+class Spill;
 
-struct MoeCacheView {
+struct CacheView {
     std::vector<mem::CacheLayer> layers;
     std::vector<int> live;
-    std::vector<MoePlaneSpec> planes;
+    std::vector<PlaneSpec> planes;
     std::vector<cuda::Heap*> heaps;
 };
 
-struct MoeCachePlane {
+struct Plane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
@@ -43,8 +43,8 @@ struct MoeCachePlane {
     int max_slots = 0;
     std::size_t layer_index = 0;
 
-    MoePlaneSpec spec() const noexcept {
-        return MoePlaneSpec{
+    PlaneSpec spec() const noexcept {
+        return PlaneSpec{
             .mapped_bytes = heap.mapped_bytes(),
             .stride_bytes = stride_bytes,
             .granularity_bytes = heap.granularity_bytes(),
@@ -59,8 +59,8 @@ struct MoeCachePlane {
     }
 };
 
-struct MoeCache {
-    std::vector<MoeCachePlane> planes;
+struct Cache {
+    std::vector<Plane> planes;
     std::vector<mem::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
     std::vector<int> layer_live_slots;
@@ -69,7 +69,7 @@ struct MoeCache {
     int live_slots = 0;
     int floor_slots = 0;
     std::size_t runtime_headroom_bytes = 0;
-    SpillMoe* spill = nullptr;
+    Spill* spill = nullptr;
     bool partial = false;
 
     bool has_planes() const noexcept { return !planes.empty(); }
@@ -91,13 +91,14 @@ struct MoeCache {
                           weights::Expert& weights, kernels::moe::cache::Table& table,
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
-    void bind_spill(SpillMoe& owner);
+    void bind_spill(Spill& owner);
     int direct_experts() const noexcept;
     void report(std::span<mem::LayerExpertPlan> placement) const;
     void fill(int device, Stream stream,
               FunctionRef<void(bool, bool)> bind_dispatch = {}, bool allow_direct = true);
     void finalize_floor_slots();
-    MoeCacheView cache_view();
+    std::vector<PlaneSpec> plane_specs() const;
+    CacheView cache_view();
     void commit_slots(std::span<const int> counts, Stream stream,
                       FunctionRef<void(bool, bool)> bind_dispatch = {});
 
@@ -136,15 +137,25 @@ struct MoeCache {
     bool direct_dispatch_ready_ = false;
 };
 
-std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
+std::vector<int> restore_vmm(const CacheView& view, int device,
                                  cuda::VmmReservoir* reservoir, Stream stream);
 
-CacheSummary summarize_cache(const MoeCache& cache, const SpillMoe* spill) noexcept;
-SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
+CacheSummary summarize_cache(const Cache& cache, const Spill* spill) noexcept;
+SpillStats summarize_spill_stats(const Cache& cache, const Spill* spill,
                                  const mem::MemoryPlan& plan) noexcept;
-void report_moe_cache_stats(std::string_view tag,
-                            std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
-                            Stream stream) noexcept;
+void report_cache_stats(std::string_view tag,
+                        std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
+                        Stream stream) noexcept;
+
+template <typename Layers>
+void report_cache_stats(std::string_view tag, const Layers& layers, Stream stream) noexcept {
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(layers.size());
+    for (const auto& layer : layers) {
+        if (layer.moe.cache.is_backed()) stat_ptrs.push_back(layer.moe.cache.stats);
+    }
+    report_cache_stats(tag, std::span<const kernels::moe::cache::Stats* const>(stat_ptrs), stream);
+}
 
 struct ExpertPlaneSpec {
     std::size_t stride_bytes = 0;

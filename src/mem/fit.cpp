@@ -1,4 +1,4 @@
-#include "mem/solver.h"
+#include "mem/fit.h"
 
 #include "core/checked.h"
 #include "seppia/mem.h"
@@ -307,10 +307,6 @@ bool outranks(const Choice& left, const Choice& right) noexcept {
     const int cmp = compare_choice_rank(choice_rank(left), choice_rank(right));
     if (cmp != 0) return cmp > 0;
     return left.id < right.id;
-}
-
-bool can_outrank(const ChoiceUpperBound& bound, const Choice& winner) noexcept {
-    return can_outrank(bound, choice_rank(winner));
 }
 
 Frontier::Frontier(Snapshot snapshot, std::span<const Pressure> history)
