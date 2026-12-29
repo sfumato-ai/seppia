@@ -713,7 +713,7 @@ void Loader::flush() {
     }
     if (!pending_host_.empty()) {
         uploader_.read_host_batch(
-            std::span<const cuda::HostReadSlice>(pending_host_.data(), pending_host_.size()));
+            std::span<const cuda::HostReadSlice>(pending_host_.data(), pending_host_.size()), true);
         pending_host_.clear();
     }
     host_stage_.flush(uploader_, stream_);
