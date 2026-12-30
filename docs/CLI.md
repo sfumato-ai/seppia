@@ -69,6 +69,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
 | `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`0` = auto 100ms) |
 | `--kv-idle-reclaim-ms MS` *(advanced)* | `SEPPIA_KV_IDLE_RECLAIM_MS` | `60000` | Idle delay in ms before elastic VMM KV shrink (`0` disables automatic idle shrink; must be `>= 0`) |
+| `--idle-clock-hold-ms MS` *(advanced)* | `SEPPIA_IDLE_CLOCK_HOLD_MS` | `0` | Windows only. Keep the GPU core clock raised for this long after each request, so the next one starts at full speed. Raises idle power; `0` disables (must be `>= 0`) |
 | `--ple-path PATH`, `--ple PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path (`--ple` aliases `--ple-path`) |
 | `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
 | `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
@@ -117,6 +118,16 @@ Disable automatic idle elastic-VMM KV shrink when keeping expanded long-context 
 ```bash
 seppia serve "$MODEL" --kv-grow on --kv-idle-reclaim-ms 0
 ```
+
+### `--idle-clock-hold-ms` Example
+
+On Windows the driver lowers the core clock a few seconds after the last request, even while the model stays loaded, and the next request spends up to three seconds climbing back. Hold the clock for ten minutes after loading and after each request:
+
+```bash
+seppia serve "$MODEL" --idle-clock-hold-ms 600000
+```
+
+The worker opens and closes a CUDA context every three seconds while idle, never during a request. A request that arrives during one waits for it, usually under 100 ms. Clearing the VRAM cache ends the hold until the next request. A driver error ends it until restart, with a warning. While several models are loaded in one process the hold pauses, because opening a context can stall another model's request.
 
 ### `--layer-policy` Syntax
 
@@ -514,6 +525,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_KV_POOL_TOKENS` | `--kv-pool-tokens` | `off` | Cap KV pool context extent (`>= 16` or `off`) |
 | `SEPPIA_KV_POOL_FLOOR_TOKENS` | `--kv-pool-floor-tokens` | `0` | Minimum KV tokens mapped at boot (`>= 0`) |
 | `SEPPIA_KV_IDLE_RECLAIM_MS` | `--kv-idle-reclaim-ms` | `60000` | Idle delay in ms before elastic VMM KV shrink (`0` disables automatic idle shrink) |
+| `SEPPIA_IDLE_CLOCK_HOLD_MS` | `--idle-clock-hold-ms` | `0` | Windows only. Keep the GPU core clock raised for this long after each request, so the next one starts at full speed. Raises idle power; `0` disables |
 | `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
 | `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |
 | `SEPPIA_MAX_BATCH` | `--max-batch` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |

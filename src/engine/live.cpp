@@ -10,6 +10,7 @@
 #include "core/scope.h"
 #include "cuda/buffer.h"
 #include "cuda/check.h"
+#include "cuda/clock.h"
 #include "cuda/dma.h"
 #include "cuda/graph.h"
 #include "cuda/heap.h"
@@ -207,6 +208,11 @@ class LiveEngine final : public Engine {
             } catch (...) {
                 return std::nullopt;
             }
+        }
+
+        bool pulse_clock() noexcept override {
+            return live_engine_count().load(std::memory_order_acquire) > 1 ||
+                   cuda::pulse_clock(owner_.device_index_);
         }
 
         bool transfer_pages(PageTransfer& req) override {
@@ -459,6 +465,11 @@ class LiveEngine final : public Engine {
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.idle_vmm_reclaim_ms =
             resolve_idle_vmm_reclaim_ms(resolved.options.kv_idle_reclaim_ms);
+        if (os::k_is_windows && selection.facts.is_wddm) {
+            loop_cfg.idle_clock_hold_ms = resolved.options.idle_clock_hold_ms;
+        } else if (resolved.options.idle_clock_hold_ms > 0) {
+            log::info("engine: --idle-clock-hold-ms applies to Windows WDDM only");
+        }
         loop_cfg.vram_floor_bytes = steady_vram_floor;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.is_wddm = selection.facts.is_wddm;

@@ -530,6 +530,9 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
         {"SEPPIA_KV_IDLE_RECLAIM_MS", "5000", {"--kv-idle-reclaim-ms", "15000"},
          [](const Options& o) { return o.kv_idle_reclaim_ms == 5000; },
          [](const Options& o) { return o.kv_idle_reclaim_ms == 15000; }},
+        {"SEPPIA_IDLE_CLOCK_HOLD_MS", "5000", {"--idle-clock-hold-ms", "15000"},
+         [](const Options& o) { return o.idle_clock_hold_ms == 5000; },
+         [](const Options& o) { return o.idle_clock_hold_ms == 15000; }},
     };
 
     for (const EnvCase& tc : cases) {
@@ -725,18 +728,18 @@ void assert_options_aggregate_arity() {
     Options probe{};
     const auto& [f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, f15, f16,
                  f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31, f32,
-                 f33, f34, f35, f36, f37, f38, f39] = probe;
+                 f33, f34, f35, f36, f37, f38, f39, f40] = probe;
     (void)f01; (void)f02; (void)f03; (void)f04; (void)f05; (void)f06; (void)f07; (void)f08;
     (void)f09; (void)f10; (void)f11; (void)f12; (void)f13; (void)f14; (void)f15; (void)f16;
     (void)f17; (void)f18; (void)f19; (void)f20; (void)f21; (void)f22; (void)f23; (void)f24;
     (void)f25; (void)f26; (void)f27; (void)f28; (void)f29; (void)f30; (void)f31; (void)f32;
-    (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39;
+    (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39; (void)f40;
 }
 
 void test_options_completeness_ratchet(MatrixLedger& ledger) {
     assert_options_aggregate_arity();
 
-    static constexpr std::array<OptionBinding, 34> k_option_bindings{{
+    static constexpr std::array<OptionBinding, 35> k_option_bindings{{
         {"model_path", "MODEL", "SEPPIA_MODEL"},
         {"vision_path", "--vision-path", "SEPPIA_VISION_PATH"},
         {"ple_path", "--ple-path", "SEPPIA_PLE_PATH"},
@@ -755,6 +758,7 @@ void test_options_completeness_ratchet(MatrixLedger& ledger) {
         {"cache_isolation", "--cache-isolation", "SEPPIA_CACHE_ISOLATION"},
         {"itl_target_ms", "--itl-target-ms", "SEPPIA_ITL_TARGET_MS"},
         {"kv_idle_reclaim_ms", "--kv-idle-reclaim-ms", "SEPPIA_KV_IDLE_RECLAIM_MS"},
+        {"idle_clock_hold_ms", "--idle-clock-hold-ms", "SEPPIA_IDLE_CLOCK_HOLD_MS"},
         {"use_multi_slot_spec", "--multi-slot-spec", "SEPPIA_MULTI_SLOT_SPEC"},
         {"vram_budget_bytes", "--vram-budget", "SEPPIA_VRAM_BUDGET"},
         {"vram_reserve_bytes", "--vram-reserve", "SEPPIA_VRAM_RESERVE"},
@@ -781,7 +785,7 @@ void test_options_completeness_ratchet(MatrixLedger& ledger) {
         {"prefer_vision_resident", "expert-only SEPPIA_VISION_RESIDENT env toggle"},
     }};
 
-    static_assert(k_option_bindings.size() + k_internal_options.size() == 39);
+    static_assert(k_option_bindings.size() + k_internal_options.size() == 40);
 
     const cli::CommandSchema serve = fresh_schema(cli::CommandId::serve);
     std::unordered_set<std::string_view> seen;
@@ -803,7 +807,7 @@ void test_options_completeness_ratchet(MatrixLedger& ledger) {
         ledger.record_positive("M3", "option:" + std::string(io.field_name), "options_ratchet",
                                "state_conservation", 1);
     }
-    SEPPIA_TEST_EQ(seen.size(), std::size_t{39});
+    SEPPIA_TEST_EQ(seen.size(), std::size_t{40});
 }
 
 }  // namespace

@@ -41,6 +41,7 @@ class LoopDevice {
     virtual bool is_device_fatal() const noexcept { return false; }
     virtual std::optional<std::size_t> vram_headroom_bytes() const { return std::nullopt; }
     virtual bool transfer_pages(PageTransfer& /*req*/) { return false; }
+    virtual bool pulse_clock() noexcept { return false; }
     virtual std::chrono::steady_clock::time_point now() const {
         return std::chrono::steady_clock::now();
     }
@@ -62,6 +63,7 @@ struct LoopConfig {
     int min_park_tokens = 256;
     int itl_target_ms = 0;
     int idle_vmm_reclaim_ms = 60000;
+    int idle_clock_hold_ms = 0;
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     bool sync_bg_park = false;

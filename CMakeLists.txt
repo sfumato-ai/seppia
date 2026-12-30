@@ -617,6 +617,7 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_cuda
     src/cuda/buffer.cpp
+    src/cuda/clock.cpp
     src/cuda/device.cpp
     src/cuda/device_probe.cu
     src/cuda/dma.cpp
@@ -1424,6 +1425,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu spec_policy tests/cpu/spec/policy.cpp seppia_spec_cpu seppia_models_common_host MT)
   seppia_add_test(cpu spec_tree tests/cpu/spec/tree_spec.cpp seppia_core)
   seppia_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp seppia_contract_runtime seppia_cli_cpu seppia_engine_host seppia_serve seppia_spec_cpu seppia_models_common_host ${seppia_family_hosts} seppia_text httplib::httplib nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu engine_idle_clock tests/cpu/engine/idle_clock.cpp seppia_contract_runtime seppia_engine_host MT)
   seppia_add_test(cpu engine_contracts tests/cpu/engine/contracts.cpp seppia_spec_cpu seppia_models_common_host seppia_core)
   seppia_add_test(cpu core_log_json tests/cpu/core/log_json.cpp seppia_core nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_contract_runtime seppia_serve httplib::httplib nlohmann_json::nlohmann_json MT)

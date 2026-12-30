@@ -730,6 +730,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_KV_IDLE_RECLAIM_MS"); !v.empty()) {
         base.kv_idle_reclaim_ms = parse::number<int>("SEPPIA_KV_IDLE_RECLAIM_MS", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_IDLE_CLOCK_HOLD_MS"); !v.empty()) {
+        base.idle_clock_hold_ms = parse::number<int>("SEPPIA_IDLE_CLOCK_HOLD_MS", v, v);
+    }
     apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_evict_first, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
@@ -751,6 +754,9 @@ void validate_options(const Options& options) {
     }
     if (options.kv_idle_reclaim_ms < 0) {
         throw std::invalid_argument("--kv-idle-reclaim-ms must be non-negative");
+    }
+    if (options.idle_clock_hold_ms < 0) {
+        throw std::invalid_argument("--idle-clock-hold-ms must be non-negative");
     }
     if (options.cache_isolation != tier::CacheIsolation::global &&
         options.cache_isolation != tier::CacheIsolation::tenant &&

@@ -808,6 +808,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--kv-idle-reclaim-ms", "MS",
                        "idle delay in ms before elastic VMM KV shrink (default: 60000, 0 disables)",
                        &f.kv_idle_reclaim_ms);
+    ap.advanced_option("--idle-clock-hold-ms", "MS",
+                       "keep the GPU core clock raised this long after a request on Windows "
+                       "(default: 0 = off)",
+                       &f.idle_clock_hold_ms);
     ap.advanced_toggle("--multi-slot-spec", "on|off",
                        "multi-slot speculative decoding (default: on)", &f.multi_slot_spec, "on",
                        is_toggle_token);
@@ -1052,6 +1056,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             parse::fail("--kv-idle-reclaim-ms", std::to_string(f.kv_idle_reclaim_ms), "must be >= 0");
         }
         opt.kv_idle_reclaim_ms = f.kv_idle_reclaim_ms;
+    }
+    if (ap.given("--idle-clock-hold-ms")) {
+        if (f.idle_clock_hold_ms < 0) {
+            parse::fail("--idle-clock-hold-ms", std::to_string(f.idle_clock_hold_ms), "must be >= 0");
+        }
+        opt.idle_clock_hold_ms = f.idle_clock_hold_ms;
     }
     if (ap.given("--multi-slot-spec")) {
         opt.use_multi_slot_spec = parse_toggle_bool("--multi-slot-spec", f.multi_slot_spec);

@@ -228,6 +228,7 @@ struct EngineFlags {
     std::string cache_isolation;
     int itl_target_ms = 0;
     int kv_idle_reclaim_ms = 60000;
+    int idle_clock_hold_ms = 0;
     std::string multi_slot_spec;
     std::string qcache_dir;
     std::string qcache;

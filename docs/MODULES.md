@@ -56,7 +56,7 @@ seppia (single CLI binary: src/cli)
               ├── seppia_nn (src/nn)                        [explicit target: ctx, tensor, norm, linear, mlp, embedding, attn, moe, head]
               └── seppia_kernels_{attn,blas,control,dense,gdn,head,moe,norm,rope}
                     ├── seppia_kernels_common               [.cuh headers + optional sm_120a nvfp4_quant_120a.cu]
-                    └── seppia_cuda                         [CUDA: arena, buffer, check, device, device_probe, dma, doorbell, error, graph, graph_cache, heap, l2_window, pinned_ring, probe, stream, uploader, vmm]
+                    └── seppia_cuda                         [CUDA: arena, buffer, check, clock, device, device_probe, dma, doorbell, error, graph, graph_cache, heap, l2_window, pinned_ring, probe, stream, uploader, vmm]
                           ├── seppia_mem                    [CUDA-free: admission, experts, graph_cost, plan, profile, solver]
                           ├── seppia_nvml                   [CUDA-free: cuda::nvml dynamic loader & telemetry]
                           └── seppia_core                   [CUDA-free leaf: dma_wave, perf, os, log, url, zero include/seppia/ deps]
@@ -116,6 +116,7 @@ seppia (single CLI binary: src/cli)
 | `stream.h`, `doorbell.h`, `pinned_ring.h` | `seppia::cuda` | RAII `OwnedStream`, `Event` (`cudaEventDisableTiming`) drains, mapped-host `Doorbell`, and `PinnedRing` |
 | `device.cpp`, `device_probe.cu`, `l2_window.h` | `seppia::gpu`, `seppia::cuda` | `gpu::read()` querying all `Facts` once at startup (exact `cc == 120` `SEPPIA_HAS_SM120A`, cluster size `>= 2`, CUDA 12.8 `SWITCH`), SSOT `SEPPIA_L2_HINTS`, `cuda_toolkit_version()`, `l2_hints_enabled()`, and L2 persistence window RAII |
 | `probe.{h,cpp}`, `nvml.{h,cpp}` | `seppia::cuda`, `seppia::cuda::nvml` | Sole `cudaMemGetInfo` / `observe_memory` owner, Ledger `pin` budget from `mem::plan_pin_budget()`, and dynamic `cuda::nvml::Api` telemetry loader |
+| `clock.{h,cpp}` | `seppia::cuda` | `pulse_clock()` raises an idle WDDM core clock by cycling a driver context (`--idle-clock-hold-ms`) |
 | `heap.{h,cpp}`, `vmm.{h,cpp}` | `seppia::cuda` | CUDA VMM `Heap` querying `cuMemGetAllocationGranularity(MINIMUM)` + VA pre-reservation, `VmmReservoir`, and atomic `transfer_vmm()` |
 | `arena.h`, `buffer.{h,cpp}` | `seppia::cuda` | Single-allocation `Arena` consuming `layout::pack_slots()`, RAII `DeviceBuffer`, `PinnedHost`, `MappedHost`, budget-checked `try_pin()` / `try_map()` |
 | `dma.{h,cpp}`, `uploader.{h,cpp}` | `seppia::cuda` | `DmaBatch` (consuming pure-CPU `src/core/dma_wave.{h,cpp}`) and batched `Uploader` (2×64 MiB pinned bounce buffers + 4-thread `pread` pool) |

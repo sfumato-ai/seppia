@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/grammar_async.h"
+#include "engine/idle_clock.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
 #include "engine/schedule.h"
@@ -343,6 +344,7 @@ struct Loop::Impl {
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void restore_expert_cache(int mapped_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
+    std::optional<std::chrono::milliseconds> hold_idle_clock();
     void publish_stats_snapshot() noexcept;
     void publish_live_prefill(int64_t now_ns, int tokens, double dur_s) noexcept;
     void publish_live_decode(int64_t now_ns, int tokens, double dur_s) noexcept;
@@ -488,6 +490,7 @@ struct Loop::Impl {
     std::chrono::steady_clock::time_point idle_since_{};
     bool has_idle_since_ = false;
     bool idle_reclaim_blocked_ = false;
+    IdleClock idle_clock_{};
     bool defer_admit_after_preempt_ = false;
     uint64_t tick_progress_events_ = 0;
     uint64_t tick_counter_ = 0;

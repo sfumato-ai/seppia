@@ -284,6 +284,7 @@ struct Options {
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     int itl_target_ms = 0;
     int kv_idle_reclaim_ms = 60000;
+    int idle_clock_hold_ms = 0;
     bool use_multi_slot_spec = true;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> vram_reserve_bytes;

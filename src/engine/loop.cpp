@@ -859,10 +859,29 @@ void Loop::Impl::handle_worker_exception(std::exception_ptr ep, bool known_fatal
     publish_stats_snapshot();
 }
 
+std::optional<std::chrono::milliseconds> Loop::Impl::hold_idle_clock() {
+    if (idle_clock_.hold.count() <= 0 || !active_.empty() || device_ == nullptr ||
+        fatal_device_error_.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    const auto wait = idle_clock_.until_pulse(now());
+    if (!wait || wait->count() > 0) return wait;
+    {
+        std::lock_guard lock(mu_);
+        if (stopping_ || !waiting_.empty() || !control_cmds_.empty()) return std::nullopt;
+    }
+    const bool is_raised = device_->pulse_clock();
+    const auto cur = now();
+    idle_clock_.on_pulse(cur, is_raised);
+    return idle_clock_.until_pulse(cur);
+}
+
 void Loop::Impl::worker_main() noexcept {
+    idle_clock_.hold = std::chrono::milliseconds(cfg_.idle_clock_hold_ms);
+    if (idle_clock_.hold.count() > 0) idle_clock_.on_work(now());
     for (;;) {
         bool should_reclaim_now = false;
-        std::optional<std::chrono::milliseconds> reclaim_wait;
+        std::optional<std::chrono::milliseconds> idle_wait;
         try {
             if (cfg_.idle_vmm_reclaim_ms > 0 && !idle_reclaim_blocked_ && active_.empty() &&
                 kv_pool_.stats().mapped_pages > init_mapped_pages_) {
@@ -877,7 +896,7 @@ void Loop::Impl::worker_main() noexcept {
                 if (elapsed_ms >= cfg_.idle_vmm_reclaim_ms) {
                     should_reclaim_now = true;
                 } else {
-                    reclaim_wait = std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
+                    idle_wait = std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
                 }
             } else {
                 has_idle_since_ = false;
@@ -902,13 +921,16 @@ void Loop::Impl::worker_main() noexcept {
                 continue;
             }
         }
+        if (const auto clock_wait = hold_idle_clock()) {
+            idle_wait = idle_wait ? std::min(*idle_wait, *clock_wait) : *clock_wait;
+        }
         bool should_stop = false;
         {
             std::unique_lock lock(mu_);
             auto wake_pred = [&] {
                 return stopping_ || !waiting_.empty() || !control_cmds_.empty() || !active_.empty();
             };
-            if (reclaim_wait.has_value()) cv_.wait_for(lock, *reclaim_wait, wake_pred);
+            if (idle_wait.has_value()) cv_.wait_for(lock, *idle_wait, wake_pred);
             else cv_.wait(lock, wake_pred);
             should_stop = stopping_;
         }
@@ -974,6 +996,7 @@ void Loop::Impl::worker_main() noexcept {
         }
         std::exception_ptr caught;
         bool known_fatal = false;
+        const uint64_t progress_before = tick_progress_events_;
         try {
             worker_tick();
         } catch (const DeviceError& e) {
@@ -983,6 +1006,9 @@ void Loop::Impl::worker_main() noexcept {
             caught = std::current_exception();
         }
         if (caught) handle_worker_exception(std::move(caught), known_fatal);
+        if (idle_clock_.hold.count() > 0 && tick_progress_events_ != progress_before) {
+            idle_clock_.on_work(now());
+        }
     }
 }
 
@@ -1032,6 +1058,7 @@ void Loop::Impl::handle_control_cmds() {
                 refresh_elastic_cache_gauges();
                 has_idle_since_ = false;
                 idle_reclaim_blocked_ = false;
+                idle_clock_.release();
             });
         }
         const bool clear_l2 = tier::has_tier(cmd->mask, tier::TierMask::l2_ram);

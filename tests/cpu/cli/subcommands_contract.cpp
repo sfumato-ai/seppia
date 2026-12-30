@@ -435,6 +435,12 @@ void test_off_tokens_budgets_xdg_vision_scales_and_idle_reclaim() {
     }
 
     {
+        SEPPIA_TEST_EQ(build_opts({"seppia", "/tmp/m"}).idle_clock_hold_ms, 0);
+        SEPPIA_TEST_THROWS((void)build_opts({"seppia", "/tmp/m", "--idle-clock-hold-ms", "-1"}),
+                           std::invalid_argument);
+    }
+
+    {
         SEPPIA_TEST_THROWS(
             (void)build_opts({"seppia", "/tmp/m", "--cache-isolation", "off", "--kv-host-budget",
                               "2G"}),
