@@ -5,7 +5,9 @@
 #include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
+#include "mem/pool.h"
 #include "nn/dispatch.h"
+#include "spec/gate.h"
 
 #include <cuda_runtime.h>
 
@@ -46,36 +48,43 @@ void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, moe::Spil
                                     const nn::BatchRequest& req, const nn::BatchOut& res,
                                     int capture_slots, int exec_rows, bool defer_gdp) {
     if (spill != nullptr && st.pending_spill_settle_rows > 0) {
-        int total_acc = 0;
+        std::array<int32_t, nn::k_max_spec_verify_rows> acc_rows{};
+        int acc_count = 0;
         for (int i = 0; i < req.active_slots; ++i) {
-            if (i < static_cast<int>(res.slot_accepted_tokens.size())) {
-                total_acc += std::max<int>(0, res.slot_accepted_tokens[static_cast<std::size_t>(i)]);
+            const nn::SlotInput& si = req.slots[static_cast<std::size_t>(i)];
+            if (si.slot_id < 0) continue;
+            const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
+                                    ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
+                                    : 0;
+            const int max_slot_rows = 1 + std::max(0, si.draft_tokens);
+            const int n_acc = std::clamp<int>(acc, 0, max_slot_rows);
+            for (int d = 0; d < n_acc && acc_count < nn::k_max_spec_verify_rows; ++d) {
+                acc_rows[static_cast<std::size_t>(acc_count++)] = si.offset_rows + d;
             }
         }
-        spill->settle_accepted(total_acc > 0 ? total_acc : st.pending_spill_settle_rows);
+        if (acc_count > 0) {
+            spill->settle_accepted(
+                std::span<const int32_t>(acc_rows.data(), static_cast<std::size_t>(acc_count)));
+        } else {
+            spill->settle_accepted(st.pending_spill_settle_rows);
+        }
         st.pending_spill_settle_rows = 0;
     }
     if (defer_gdp) {
         std::array<seppia::kernels::SlotInput, nn::k_max_active_slots> b_slots{};
         std::array<int32_t, nn::k_max_active_slots> b_acc{};
-        std::array<seppia::kernels::SlotTreeCommit, nn::k_max_active_slots> b_commits{};
         for (int i = 0; i < req.active_slots; ++i) {
             b_slots[static_cast<std::size_t>(i)] = req.slots[static_cast<std::size_t>(i)];
-            const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
-                                    ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
-                                    : 0;
-            b_acc[static_cast<std::size_t>(i)] = acc;
-            seppia::kernels::SlotTreeCommit lin{};
-            lin.count = static_cast<int8_t>(std::clamp(acc, 0, k_nemochonk_max_tree_nodes));
-            for (int j = 0; j < static_cast<int>(lin.count); ++j) lin.path[j] = static_cast<int8_t>(j);
-            b_commits[static_cast<std::size_t>(i)] = lin;
+            b_acc[static_cast<std::size_t>(i)] =
+                i < static_cast<int>(res.slot_accepted_tokens.size())
+                    ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
+                    : 0;
         }
         const auto n = static_cast<std::size_t>(capture_slots);
         st.pending_gdp.arm_batch(
-            0, capture_slots, req.active_slots, true, exec_rows,
+            0, capture_slots, req.active_slots, false, exec_rows,
             std::span<const seppia::kernels::SlotInput>(b_slots.data(), n),
-            std::span<const int32_t>(b_acc.data(), n),
-            std::span<const seppia::kernels::SlotTreeCommit>(b_commits.data(), n));
+            std::span<const int32_t>(b_acc.data(), n), {});
     }
     for (int i = 0; i < req.active_slots; ++i) {
         const nn::SlotInput& si = req.slots[static_cast<std::size_t>(i)];
@@ -237,32 +246,34 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         model_.indexer_budget > 0 && kv_.max_ctx > model_.indexer_budget;
     const auto extra_warm = [&] {
         const auto warm_sparse_batch = [&](int slots, int rows, models::WarmHead head,
-                                           bool rec_taps) {
+                                           bool rec_taps, bool force_verify = false) {
             if (!warm_sparse_dsa || slots < 1 || slots > slots_.max_slots) return;
+            const int active_slots =
+                (force_verify && rows == slots && slots >= 2) ? (slots - 1) : slots;
             const int seq_tokens = model_.indexer_budget;
-            const int max_count = rows / slots + (rows % slots != 0 ? 1 : 0);
+            const int max_count = rows / active_slots + (rows % active_slots != 0 ? 1 : 0);
             const int shared_pages = seq_tokens / kv_.page_tokens;
             const int total_need = math::ceil_div(seq_tokens + max_count, kv_.page_tokens);
             const int tail_pages = std::max(1, total_need - shared_pages);
-            if (shared_pages + slots * tail_pages > kv_.mapped_pages) return;
+            if (kv_.mapped_pages <= 0) return;
             if (seq_tokens + max_count > kv_.max_ctx) return;
 
             const auto clear = [&] {
-                for (int i = 0; i < slots; ++i) reset_slot(i);
+                for (int i = 0; i < active_slots; ++i) reset_slot(i);
             };
             try {
-                std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(slots));
+                std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(active_slots));
                 int offset = 0;
-                for (int i = 0; i < slots; ++i) {
-                    const int count = rows / slots + (i < rows % slots ? 1 : 0);
+                for (int i = 0; i < active_slots; ++i) {
+                    const int count = rows / active_slots + (i < rows % active_slots ? 1 : 0);
                     const int slot_pages_n = math::ceil_div(seq_tokens + count, kv_.page_tokens);
                     std::vector<int32_t> pages(static_cast<std::size_t>(slot_pages_n));
                     for (int p = 0; p < std::min(shared_pages, slot_pages_n); ++p) {
-                        pages[static_cast<std::size_t>(p)] = p;
+                        pages[static_cast<std::size_t>(p)] = p % kv_.mapped_pages;
                     }
                     for (int p = shared_pages; p < slot_pages_n; ++p) {
                         pages[static_cast<std::size_t>(p)] =
-                            shared_pages + i * tail_pages + (p - shared_pages);
+                            (shared_pages + i * tail_pages + (p - shared_pages)) % kv_.mapped_pages;
                     }
                     reset_slot(i);
                     set_slot_pages(i, pages);
@@ -277,11 +288,11 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                 const bool masked = (head == models::WarmHead::masked);
                 const int stride = masked ? math::ceil_div(model_.vocab_size, 32) : 0;
                 std::vector<uint32_t> masks(
-                    static_cast<std::size_t>(slots) * static_cast<std::size_t>(stride),
+                    static_cast<std::size_t>(active_slots) * static_cast<std::size_t>(stride),
                     ~uint32_t{0});
-                std::vector<nn::SlotSampling> sampling(static_cast<std::size_t>(slots));
-                const std::vector<int32_t> drafts(static_cast<std::size_t>(rows - slots), 0);
-                for (int i = 0; i < slots; ++i) {
+                std::vector<nn::SlotSampling> sampling(static_cast<std::size_t>(active_slots));
+                const std::vector<int32_t> drafts(static_cast<std::size_t>(rows - active_slots), 0);
+                for (int i = 0; i < active_slots; ++i) {
                     if (head == models::WarmHead::greedy || masked) {
                         sampling[static_cast<std::size_t>(i)].params.temperature = 0.0f;
                     }
@@ -293,8 +304,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                 }
                 const nn::BatchOut result = step_batch({
                     .bucket_slots = slots,
-                    .verify_bucket_rows = rows > slots ? rows : 0,
-                    .active_slots = slots,
+                    .verify_bucket_rows = (rows > slots || force_verify) ? rows : 0,
+                    .active_slots = active_slots,
                     .total_rows = rows,
                     .slots = inputs,
                     .sampling = sampling,
@@ -316,26 +327,45 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         };
 
         if (warm_sparse_dsa) {
+            const int max_per_slot =
+                std::max(k_max_decode_m, 1 + spec::k_batch_suffix_burst_tokens);
             for (int slots : slot_buckets) {
                 if (slots < 1 || slots > slots_.max_slots) continue;
                 warm_sparse_batch(slots, slots, models::WarmHead::greedy, false);
                 if (slots == 1) warm_sparse_batch(1, 1, models::WarmHead::masked, false);
                 if (fast) {
-                    warm_sparse_batch(slots, slots, models::WarmHead::dense, false);
+                    if (!taps) warm_sparse_batch(slots, slots, models::WarmHead::dense, false);
                     warm_sparse_batch(slots, slots, models::WarmHead::topk, false);
                 }
                 if (taps) {
                     warm_sparse_batch(slots, slots, models::WarmHead::greedy, true);
-                    if (fast) warm_sparse_batch(slots, slots, models::WarmHead::dense, true);
-                }
-                for (int rows : verify_row_buckets) {
-                    if (rows <= slots || rows > state_->batch_logits_rows) continue;
-                    if (rows > slots * k_max_decode_m) continue;
-                    warm_sparse_batch(slots, rows, models::WarmHead::greedy, taps);
                     if (fast) {
-                        warm_sparse_batch(slots, rows, models::WarmHead::topk, taps);
-                        warm_sparse_batch(slots, rows, models::WarmHead::dense, taps);
+                        warm_sparse_batch(slots, slots, models::WarmHead::topk, true);
+                        warm_sparse_batch(slots, slots, models::WarmHead::dense, true);
                     }
+                }
+                const int max_rows = mem::pick_verify_bucket_rows(slots * max_per_slot);
+                for (int rows : verify_row_buckets) {
+                    const bool allow_eq_rows = (rows == slots && slots >= 4);
+                    if (rows < slots || (!allow_eq_rows && rows == slots) ||
+                        rows > state_->batch_logits_rows) {
+                        continue;
+                    }
+                    if (rows > max_rows) continue;
+                    const auto warm_sparse_verify = [&](bool rec_taps, bool want_dense) {
+                        warm_sparse_batch(slots, rows, models::WarmHead::greedy, rec_taps,
+                                          allow_eq_rows);
+                        if (fast) {
+                            warm_sparse_batch(slots, rows, models::WarmHead::topk, rec_taps,
+                                              allow_eq_rows);
+                            if (want_dense) {
+                                warm_sparse_batch(slots, rows, models::WarmHead::dense, rec_taps,
+                                                  allow_eq_rows);
+                            }
+                        }
+                    };
+                    warm_sparse_verify(false, !taps);
+                    if (taps) warm_sparse_verify(true, true);
                 }
             }
         }
@@ -346,7 +376,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             const int pos = sparse_dsa ? model_.indexer_budget : 0;
             if (pos + rows > kv_.max_ctx) return;
             const int need_pages = math::ceil_div(pos + rows, kv_.page_tokens);
-            if (need_pages > kv_.mapped_pages) return;
+            if (kv_.mapped_pages <= 0) return;
             uint8_t flags = k_step_paged_kv;
             if (sparse_dsa) flags |= k_step_sparse_dsa;
             if (edit_plan_.is_active()) flags |= k_step_has_edit;
@@ -363,7 +393,9 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             try {
                 reset_slot(0);
                 std::vector<int32_t> pages(static_cast<std::size_t>(need_pages));
-                for (int p = 0; p < need_pages; ++p) pages[static_cast<std::size_t>(p)] = p;
+                for (int p = 0; p < need_pages; ++p) {
+                    pages[static_cast<std::size_t>(p)] = p % kv_.mapped_pages;
+                }
                 set_slot_pages(0, pages);
                 const std::vector<int32_t> tokens(static_cast<std::size_t>(rows), 0);
                 set_inputs(tokens, pos);
@@ -430,6 +462,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                 if (rows <= 1 || rows > solo_cap) continue;
                 warm_solo_for_row(rows, false);
                 if (taps) warm_solo_for_row(rows, true);
+            }
+            if (!pruned_head_.ready && !kv::is_sealed(kv_.format)) {
+                const int wide_cap = std::min(kv_.max_ctx, k_max_step_rows);
+                for (int rows : {16, 32, 64}) {
+                    if (rows > wide_cap) break;
+                    warm_solo_for_row(rows, false);
+                    if (taps) warm_solo_for_row(rows, true);
+                }
             }
         }
     };

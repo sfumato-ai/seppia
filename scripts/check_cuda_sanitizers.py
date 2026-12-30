@@ -27,6 +27,7 @@ SUMMARY_RE = gc.SANITIZER_SUMMARY_RE
 ZERO_ERRORS_RE = gc.SANITIZER_ZERO_ERRORS_RE
 KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
 LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
+INITCHECK_SUPPRESSIONS = SCRIPTS_DIR / "initcheck.supp.xml"
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,8 @@ def build_sanitizer_cmd(
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
         cmd += ["--initcheck-address-space", "all"]
+        if INITCHECK_SUPPRESSIONS.is_file():
+            cmd += ["--suppressions", str(INITCHECK_SUPPRESSIONS)]
     cmd.extend(test.command)
     return cmd
 
@@ -173,6 +176,7 @@ def run_one(
     bin_name = Path(test.command[0]).name if test.command else test.name
     fast_env = (not full) and (tool in ("racecheck", "initcheck"))
     run_env = os.environ.copy()
+    run_env["SEPPIA_UNDER_SANITIZER"] = "1"
     if fast_env:
         run_env["SEPPIA_SANITIZER_FAST"] = "1"
     else:

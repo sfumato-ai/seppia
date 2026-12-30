@@ -287,9 +287,14 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
 
     nn::Tensor<__nv_bfloat16> qkv_conv{};
     nn::Tensor<__nv_bfloat16> gdp_out{};
+    nn::Tensor<float> gdp_out_f32{};
     if (!use_fused_solo) {
         qkv_conv = c.alloc<__nv_bfloat16>(rows, ch);
-        gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+        if (is_prefill) {
+            gdp_out = c.alloc<__nv_bfloat16>(rows, out_dim);
+        } else {
+            gdp_out_f32 = c.alloc<float>(rows, out_dim);
+        }
     }
     auto gated = c.alloc<__nv_bfloat16>(rows, out_dim);
     const std::size_t wy_ws_bytes =
@@ -365,11 +370,11 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             }
             kernels::gdp_decode_slots(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
                                       state_->gdp_rec[gi], state_->gdp_rec_slot_stride, slots_dev,
-                                      bucket_slots, gdp_out.data, gshape, !defer_gdp, c.stream,
-                                      enable_pdl);
-            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                      bucket_slots, gdp_out_f32.data, gshape, !defer_gdp, c.stream,
+                                      enable_pdl, true);
+            kernels::gdp_mamba2_norm_gate(gdp_out_f32.data, z, lw.gdp.o_norm, gated.data, rows,
                                           gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
-                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
+                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl, true);
         } else {
             float* const cstate = state_->gdp_conv[gi] + conv_off;
             float* const rstate = state_->gdp_rec[gi] + rec_off;
@@ -389,11 +394,11 @@ void Model::run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                     ? reinterpret_cast<const uint8_t*>(tree_spec_dev->parent)
                     : nullptr;
             kernels::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias, rstate,
-                                gdp_out.data, rows, gshape, !defer_gdp, tree_parent_dev, c.stream,
-                                &pdl_only);
-            kernels::gdp_mamba2_norm_gate(gdp_out.data, z, lw.gdp.o_norm, gated.data, rows,
+                                gdp_out_f32.data, rows, gshape, !defer_gdp, tree_parent_dev,
+                                c.stream, &pdl_only, true);
+            kernels::gdp_mamba2_norm_gate(gdp_out_f32.data, z, lw.gdp.o_norm, gated.data, rows,
                                           gshape.heads, gshape.v_dim, gshape.rms_eps, c.stream,
-                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl);
+                                          wo_q8.qs, wo_q8.ds, wo_needs_sum, enable_pdl, true);
         }
     }
 
@@ -976,7 +981,7 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
         !is_prefill && !use_spill_moe && !cached_dec && pre_idx_remapped == nullptr &&
         cache_wave_rows >= 1 && rows <= max_resident_rows;
     const bool resident_dec =
-        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= max_resident_rows;
+        !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= k_max_step_rows;
     const bool use_decode_path =
         spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec ||
         cached_dec || cached_wave_decode;

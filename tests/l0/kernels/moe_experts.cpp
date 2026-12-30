@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "l0_harness.h"
 
 #include "weights/tile_layout.h"
@@ -2740,6 +2741,7 @@ bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng&
         const std::size_t shared_bytes =
             std::max(moe::nvfp4_bf16tc_scratch_bytes(r, sh), wb.scratch_bytes);
         DeviceArray<uint8_t> d_shared_scratch(shared_bytes);
+        d_shared_scratch.zero(stream);
         DeviceArray<uint32_t> d_shared_counters(
             std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 256u));
         d_shared_counters.zero(stream);
@@ -4365,7 +4367,8 @@ bool test_prefill_swiglu7_oracle(const GpuContext& ctx, Rng& rng) {
 int main(int argc, char** argv) {
     namespace moe = seppia::kernels::moe;
     if (!require_gpu()) return seppia::test::k_skip_code;
-    const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
+    const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0) ||
+                      seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     return seppia::test::run("kernels_moe_experts", [&] {
         using F = weights::QuantFormat;
         using G = weights::GateUpLayout;

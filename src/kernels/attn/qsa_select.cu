@@ -516,7 +516,9 @@ qsa_score_slots_paged_tc_kernel(const uint16_t* __restrict__ q_idx,
                 uint4 raw = make_uint4(0u, 0u, 0u, 0u);
                 if (b < sub_blocks) {
                     const int lp = b / blocks_per_page;
-                    const int phys_page = (lp >= 0 && lp < max_pages_per_slot) ? bt[lp] : 0;
+                    const int phys_page = (lp >= 0 && lp < max_pages_per_slot)
+                                              ? pdl_load_gpu_relaxed_i32(bt + lp)
+                                              : 0;
                     const int64_t phys_b =
                         static_cast<int64_t>(phys_page) * blocks_per_page + (b % blocks_per_page);
                     raw = pdl_load_gpu_relaxed_u4(reinterpret_cast<const uint4*>(

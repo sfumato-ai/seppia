@@ -1030,11 +1030,11 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
                             plan.drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
                             !(active_decode_count >= 2 &&
                               batch_draft_policy_.is_batch_spec_paused());
-    constexpr int k_batch_suffix_burst_tokens = 12;
     const int suffix_max_tokens =
         (plan.max_suffix_slots > 0 && eff_verify_cap > active_decode_count)
             ? std::max(plan.drafter_max_tokens,
-                       std::min(k_batch_suffix_burst_tokens, eff_verify_cap - active_decode_count))
+                       std::min(spec::k_batch_suffix_burst_tokens,
+                                eff_verify_cap - active_decode_count))
             : plan.drafter_max_tokens;
     plan.stride_tokens = std::max(1, suffix_max_tokens);
 

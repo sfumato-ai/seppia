@@ -3627,10 +3627,10 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
         const std::size_t expected_planned =
             16 * k_mib + 32 * k_mib +
-            std::size_t{40} * std::size_t{5} * mem::k_prepare_graph_per_layer_per_graph_bytes;
+            std::size_t{40} * std::size_t{13} * mem::k_prepare_graph_per_layer_per_graph_bytes;
         SEPPIA_TEST_EQ(planned_graph, expected_planned);
         const std::size_t fill_headroom_floor =
-            mem::elastic_fill_headroom_bytes(planned_graph, 80 * k_mib, true);
+            mem::elastic_fill_headroom_bytes(planned_graph, planned_graph, true);
         SEPPIA_TEST_EQ(fill_headroom_floor, mem::k_min_safety_bytes);
         const std::size_t warm_planned = mem::prepare_graph_bytes(40, true, true, pool, 114);
         const std::size_t fill_headroom =

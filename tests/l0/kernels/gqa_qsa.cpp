@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "l0_harness.h"
@@ -252,9 +253,10 @@ void test_gqa_dense_format(const GpuContext& gpu, kv::Format fmt, int total_ctx,
     const auto gate_buf = with_gate ? randn_bf16(rng, static_cast<std::size_t>(total_ctx) * gate_rs, 1.0)
                                     : std::vector<float>{};
 
+    const int prefill_tail = std::min(total_ctx, 32), prefill_pos0 = total_ctx - prefill_tail;
     DeviceArray<uint16_t> d_k(to_bf16(k_all)), d_v(to_bf16(v_all)), d_q(to_bf16(q_pre)),
         d_gate(with_gate ? to_bf16(gate_buf) : std::vector<uint16_t>{}),
-        d_out_pre(static_cast<std::size_t>(total_ctx) * k_hq * k_d),
+        d_out_pre(static_cast<std::size_t>(prefill_tail) * k_hq * k_d),
         d_out_dec(static_cast<std::size_t>(m_decode) * k_hq * k_d);
 
     PackedKv kv_buf(fmt, total_ctx);
@@ -274,7 +276,6 @@ void test_gqa_dense_format(const GpuContext& gpu, kv::Format fmt, int total_ctx,
         kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), total_ctx);
     }
 
-    const int prefill_tail = std::min(total_ctx, 32), prefill_pos0 = total_ctx - prefill_tail;
     attn::GqaPrefill pre{};
     pre.q = d_q.get() + static_cast<std::size_t>(prefill_pos0) * k_hq * k_d;
     pre.gate = with_gate ? (d_gate.get() + static_cast<std::size_t>(prefill_pos0) * gate_rs + (interleaved_gate ? k_d : 0)) : nullptr;
@@ -332,6 +333,8 @@ void test_qsa_indexer_and_sparse_decode(const GpuContext& gpu, kv::Format fmt, i
     DeviceArray<uint16_t> d_k_idx(to_bf16(k_idx_raw)), d_q_idx(to_bf16(q_idx));
     DeviceArray<float> d_nw(k_norm_w), d_tail(k_qsa_r * k_qsa_d);
     DeviceArray<uint8_t> d_pool(static_cast<std::size_t>(max_blocks) * k_qsa_d);
+    d_tail.zero(gpu.stream.get());
+    d_pool.zero(gpu.stream.get());
 
     const int c0 = std::min(317, std::max(1, ctx_len - 10));
     int cur_pos = 0;
@@ -4286,7 +4289,8 @@ int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_gqa_qsa", [&] {
         GpuContext gpu;
-        const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
+        const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0) ||
+                          seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
         std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d fast=%d)\n", k_d, k_hq, k_hkv,
                     int(fast));
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);

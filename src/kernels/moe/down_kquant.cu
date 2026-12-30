@@ -11,7 +11,8 @@ namespace {
 
 template <int kCols, bool kNeedSum>
 __global__ void __launch_bounds__(64, 8)
-quantize_q8_1_global_kernel(const uint16_t* __restrict__ src, int rows, Q8Block* __restrict__ dst) {
+quantize_q8_1_global_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ idx,
+                            int rows, Q8Block* __restrict__ dst) {
     constexpr int k_blocks = kCols / 32;
     const int r = static_cast<int>(blockIdx.x);
     if (r >= rows) return;
@@ -20,6 +21,10 @@ quantize_q8_1_global_kernel(const uint16_t* __restrict__ src, int rows, Q8Block*
     const int t = tid & 3;
     const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
     pdl_wait();
+    if (idx != nullptr && pdl_load_dep_i32(idx + r) < 0) {
+        pdl_trigger();
+        return;
+    }
     for (int b = grp; b < k_blocks; b += 16) {
         const uint4 v =
             pdl_load_gpu_relaxed_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
@@ -798,7 +803,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                                                            q8_total)
                                 : nullptr;
             detail::launch_quantize_q8_mma_u4(act_bf16, nslots, kI, q8_qs, q8_ds, enable_pdl,
-                                              stream);
+                                              stream, idx);
             for_bools(
                 [&](auto tree_c, auto split_c) {
                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
@@ -830,7 +835,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
             auto* q_act = static_cast<Q8Block*>(ws.scratch);
             CUDA_CHECK(pdl_launch(
                 quantize_q8_1_global_kernel<kI, k_q8_needs_sum<kF>>, dim3(nslots),
-                dim3(64), 0, stream, enable_pdl, act_bf16, nslots, q_act));
+                dim3(64), 0, stream, enable_pdl, act_bf16, idx, nslots, q_act));
             dispatch_bool(use_tree, [&](auto tree_c) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_q8_multi_preq_kernel<kH, kI, kExperts, kF,

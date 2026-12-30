@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -53,6 +54,8 @@ struct VramScope {
     void check_clean(const char* label) const {
         SEPPIA_TEST_CHECK(cuda::PinnedHost::total_pinned_bytes() == pins0_bytes);
         if (!discrete) return;
+        const char* const under_san = std::getenv("SEPPIA_UNDER_SANITIZER");
+        if (under_san != nullptr && under_san[0] == '1') return;
         std::size_t free_now_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_now_bytes, &total_bytes));

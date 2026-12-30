@@ -168,8 +168,8 @@ __device__ __forceinline__ void pack_kv_token_res(
                           sub_off)
                        : nullptr;
         if constexpr (HeadDim == 256) {
-            const uint4 kv = *reinterpret_cast<const uint4*>(k_row + 8 * lane);
-            const uint4 vv = *reinterpret_cast<const uint4*>(v_row + 8 * lane);
+            const uint4 kv = pdl_load_gpu_relaxed_u4(k_row + 8 * lane);
+            const uint4 vv = pdl_load_gpu_relaxed_u4(v_row + 8 * lane);
             *reinterpret_cast<uint4*>(hkd + 8 * lane) = kv;
             *reinterpret_cast<uint4*>(hvd + 8 * lane) = vv;
             if (vkd != nullptr) {
@@ -177,8 +177,8 @@ __device__ __forceinline__ void pack_kv_token_res(
                 *reinterpret_cast<uint4*>(vvd + 8 * lane) = vv;
             }
         } else {
-            const uint2 kv = *reinterpret_cast<const uint2*>(k_row + 4 * lane);
-            const uint2 vv = *reinterpret_cast<const uint2*>(v_row + 4 * lane);
+            const uint2 kv = pdl_load_gpu_relaxed_u2(k_row + 4 * lane);
+            const uint2 vv = pdl_load_gpu_relaxed_u2(v_row + 4 * lane);
             *reinterpret_cast<uint2*>(hkd + 4 * lane) = kv;
             *reinterpret_cast<uint2*>(hvd + 4 * lane) = vv;
             if (vkd != nullptr) {
@@ -515,8 +515,8 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
             const int64_t row = static_cast<int64_t>(row0 + dt);
             const int64_t src_off = (row * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
             float xk[4], xv[4];
-            load_bf16x4(k_src + src_off, xk);
-            load_bf16x4(v_src + src_off, xv);
+            pdl_load_bf16x4(k_src + src_off, xk);
+            pdl_load_bf16x4(v_src + src_off, xv);
             rotate_seal(xk, lane);
             rotate_seal(xv, lane);
             if (stash != nullptr) {
@@ -553,7 +553,7 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
             const int64_t t = pos0 + dt;
             const int lp = static_cast<int>(t >> 4);
             if (lp < 0 || lp >= args.max_pages_per_slot) continue;
-            const int hpid = bt[lp];
+            const int hpid = pdl_load_gpu_relaxed_i32(bt + lp);
             if (hpid < 0) continue;
             const int sub = static_cast<int>(t & 15);
             const int64_t row = static_cast<int64_t>(row0 + dt);
@@ -572,14 +572,14 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
                                      sub_off;
                     if constexpr (HeadDim == 256) {
                         *reinterpret_cast<uint4*>(kd + 8 * lane) =
-                            *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
+                            pdl_load_gpu_relaxed_u4(k_src + src_off + 8 * lane);
                         *reinterpret_cast<uint4*>(vd + 8 * lane) =
-                            *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+                            pdl_load_gpu_relaxed_u4(v_src + src_off + 8 * lane);
                     } else {
                         *reinterpret_cast<uint2*>(kd + 4 * lane) =
-                            *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
+                            pdl_load_gpu_relaxed_u2(k_src + src_off + 4 * lane);
                         *reinterpret_cast<uint2*>(vd + 4 * lane) =
-                            *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+                            pdl_load_gpu_relaxed_u2(v_src + src_off + 4 * lane);
                     }
                 } else if constexpr (Kind == GqaKvKind::fp8) {
                     auto* const kd = reinterpret_cast<uint8_t*>(
@@ -637,7 +637,7 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
 
     pdl_wait_fenced(zero_opaque);
     const SlotInput s = args.slots_dev[b];
-    const int acc = (s.slot_id >= 0) ? args.slot_accepted_dev[b] : 0;
+    const int acc = (s.slot_id >= 0) ? pdl_load_gpu_relaxed_i32(args.slot_accepted_dev + b) : 0;
     if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens || d >= HeadDim) {
         pdl_launch_dependents();
         return;
@@ -660,12 +660,16 @@ gqa_seal_commit_slots_kernel(GqaSealCommitSlots args, uint32_t zero_opaque) {
 
     for (int dt = 0; dt < acc; ++dt) {
         const int src_dt = (args.slot_commits_dev != nullptr && dt < k_max_tree_nodes)
-                               ? static_cast<int>(args.slot_commits_dev[b].path[dt])
+                               ? static_cast<int>(static_cast<int8_t>(pdl_load_gpu_relaxed_u8(
+                                     reinterpret_cast<const uint8_t*>(
+                                         args.slot_commits_dev[b].path + dt))))
                                : dt;
         const int64_t row = static_cast<int64_t>(s.offset_rows + src_dt);
         const int64_t t = static_cast<int64_t>(s.seq_tokens) + dt;
-        const uint16_t kv_k = stash[((row * 2 + 0) * kv_heads + g) * HeadDim + d];
-        const uint16_t kv_v = stash[((row * 2 + 1) * kv_heads + g) * HeadDim + d];
+        const uint16_t kv_k =
+            pdl_load_gpu_relaxed_u16(stash + ((row * 2 + 0) * kv_heads + g) * HeadDim + d);
+        const uint16_t kv_v =
+            pdl_load_gpu_relaxed_u16(stash + ((row * 2 + 1) * kv_heads + g) * HeadDim + d);
         if (t < k_seal_sink) {
             const int64_t dst_off = (static_cast<int64_t>(g) * k_seal_sink + t) * HeadDim + d;
             k_sink[dst_off] = kv_k;
@@ -696,7 +700,9 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
         return;
     }
     const SlotTreeCommit* const commit = args.slot_commits_dev + b;
-    const int n = min(static_cast<int>(commit->count), min(1 + s.draft_tokens, k_max_tree_nodes));
+    const int n = min(static_cast<int>(static_cast<int8_t>(
+                          pdl_load_gpu_relaxed_u8(reinterpret_cast<const uint8_t*>(&commit->count)))),
+                      min(1 + s.draft_tokens, k_max_tree_nodes));
     if (n <= 1) {
         pdl_launch_dependents();
         return;
@@ -711,7 +717,8 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
     const int64_t pos0 = static_cast<int64_t>(s.seq_tokens);
 
     for (int i = 1; i < n; ++i) {
-        const int src_idx = static_cast<int>(commit->path[i]);
+        const int src_idx = static_cast<int>(static_cast<int8_t>(
+            pdl_load_gpu_relaxed_u8(reinterpret_cast<const uint8_t*>(commit->path + i))));
         if (src_idx == i || src_idx < 0) continue;
         const int64_t src_t = pos0 + src_idx;
         const int64_t dst_t = pos0 + i;
@@ -721,8 +728,8 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
             dst_lp >= args.max_pages_per_slot) {
             continue;
         }
-        const int src_pp = bt[src_lp];
-        const int dst_pp = bt[dst_lp];
+        const int src_pp = pdl_load_gpu_relaxed_i32(bt + src_lp);
+        const int dst_pp = pdl_load_gpu_relaxed_i32(bt + dst_lp);
         if (src_pp < 0 || dst_pp < 0) continue;
         const int64_t src_sub_tok_h = static_cast<int64_t>(src_t & 15) * kv_heads + g;
         const int64_t dst_sub_tok_h = static_cast<int64_t>(dst_t & 15) * kv_heads + g;
@@ -777,7 +784,10 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
 
     pdl_wait_fenced(zero_opaque);
     const SlotInput s = args.slots_dev[b];
-    const int acc = (s.slot_id >= 0) ? (args.slot_accepted_dev ? args.slot_accepted_dev[b] : 1) : 0;
+    const int acc =
+        (s.slot_id >= 0)
+            ? (args.slot_accepted_dev ? pdl_load_gpu_relaxed_i32(args.slot_accepted_dev + b) : 1)
+            : 0;
     if (s.slot_id < 0 || acc <= 0 || layer >= args.layers) {
         pdl_launch_dependents();
         return;
@@ -804,13 +814,13 @@ gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opa
 
     for (int bi = old_b; bi < new_b; ++bi) {
         if (bi < 0 || bi >= args.max_pages_per_slot) continue;
-        const int phys_page = bt[bi];
+        const int phys_page = pdl_load_gpu_relaxed_i32(bt + bi);
         if (phys_page < 0) continue;
 
         auto load_slot = [&](int slot) -> uint2 {
             const int64_t t = static_cast<int64_t>(bi) * k_seal_blk + slot;
             const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
-            const uint2 u = *reinterpret_cast<const uint2*>(
+            const uint2 u = pdl_load_gpu_relaxed_u2(
                 win + (static_cast<int64_t>(g) * k_seal_ring + rslot) * HeadDim + h * 128 +
                 4 * lane);
             *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;

@@ -1011,7 +1011,8 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
+    const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0) ||
+                      seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     return seppia::test::run("qwen4_mtp_batch", [&] {
         GpuContext ctx;
         const ModelConfig m = make_tiny_qwen4_config();

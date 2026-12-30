@@ -769,6 +769,7 @@ def run_soak(
                     batch_identity_failure_samples.append(f"warmup: {item}")
         tok_s_start = _extract_cycle_tok_s(warm_id)
         tok_s_end = tok_s_start
+        steady_tok_s_samples: list[float] = []
         follow_warm = serve_id.complete_one(
             base_url, model, prompt0_text, max_tokens=64, seed=42, api_key="", timeout_s=timeout_s
         )
@@ -865,7 +866,19 @@ def run_soak(
 
             cycle_tps = _extract_cycle_tok_s(cycle_id)
             if cycle_tps > 0.0:
-                tok_s_end = cycle_tps
+                steady_tok_s_samples.append(cycle_tps)
+                if len(steady_tok_s_samples) >= 7:
+                    head = sorted(steady_tok_s_samples[1:4])
+                    tail = sorted(steady_tok_s_samples[-3:])
+                    tok_s_start = head[1]
+                    tok_s_end = tail[1]
+                elif len(steady_tok_s_samples) >= 3:
+                    head = sorted(steady_tok_s_samples[:3])
+                    tail = sorted(steady_tok_s_samples[-3:])
+                    tok_s_start = head[1]
+                    tok_s_end = tail[1]
+                else:
+                    tok_s_end = cycle_tps
 
             metrics_before_tier = _read_metrics_l2_l3() if tiering_enabled else None
             if tiering_enabled:
@@ -1114,6 +1127,7 @@ def run_soak(
         "validate_max_kl": validate_max_kl,
         "tok_s_start": round(tok_s_start, 3),
         "tok_s_end": round(tok_s_end, 3),
+        "tok_s_samples": [round(x, 3) for x in steady_tok_s_samples],
         "throughput_retention_ratio": retention,
         "decode_graph_off_count": decode_graph_off_count,
         "decode_graph_on_count": decode_graph_on_count,

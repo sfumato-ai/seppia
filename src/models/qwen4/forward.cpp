@@ -1085,8 +1085,26 @@ void Model::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
     }
     const bool chunk_fp8_a16 = should_chunk_fp8_decode_a16(
         is_prefill, w.format == weights::QuantFormat::fp8, x.rows, seppia::kernels::dense::k_fp8_a16_max_m);
-    make_linear(w, chunk_fp8_a16 ? seppia::kernels::dense::k_fp8_a16_max_m : 0, !is_prefill)
-        .forward(c, x, out, chunk_fp8_a16 ? nullptr : prefill_act);
+    const bool chunk_nvfp4_a16 =
+        !is_prefill && !chunk_fp8_a16 && w.format == weights::QuantFormat::nvfp4 &&
+        w.layout == weights::DenseLayout::row_major &&
+        x.rows > seppia::kernels::dense::k_max_batch_decode_m && x.rows <= k_max_step_rows;
+    const bool chunk_row_quant_a16 =
+        !is_prefill && !chunk_fp8_a16 && !chunk_nvfp4_a16 &&
+        w.layout == weights::DenseLayout::row_major &&
+        x.rows > seppia::kernels::dense::k_max_batch_decode_m &&
+        x.rows <= k_max_step_rows && w.format != weights::QuantFormat::bf16 &&
+        w.format != weights::QuantFormat::fp8 && w.format != weights::QuantFormat::nvfp4 &&
+        w.format != weights::QuantFormat::mxfp8 && w.format != weights::QuantFormat::mxfp8_block32 &&
+        nn::supports_row_dequant_8bit_format(w);
+    const int chunk_rows =
+        chunk_fp8_a16
+            ? seppia::kernels::dense::k_fp8_a16_max_m
+            : ((chunk_nvfp4_a16 || chunk_row_quant_a16) ? seppia::kernels::dense::k_max_batch_decode_m
+                                                        : 0);
+    make_linear(w, chunk_rows, !is_prefill)
+        .forward(c, x, out,
+                 (chunk_fp8_a16 || chunk_nvfp4_a16 || chunk_row_quant_a16) ? nullptr : prefill_act);
 }
 
 nn::Tensor<__nv_bfloat16> Model::run_linear_bf16_prepared(

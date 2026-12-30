@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "l0_harness.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -2557,7 +2558,8 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
             std::vector<uint16_t> q1_all(anc.size() * q_tok, 0u);
             std::copy_n(h_q.data() + static_cast<std::size_t>(row_idx) * q_tok, q_tok,
                         q1_all.data() + (anc.size() - 1) * q_tok);
-            DeviceArray<uint16_t> dq1(q1_all), do1(anc.size() * q_tok);
+            const std::size_t do1_rows = kv::is_sealed(fmt) ? anc.size() : std::size_t{1};
+            DeviceArray<uint16_t> dq1(q1_all), do1(do1_rows * q_tok);
             DeviceArray<SlotInput> ds1(std::vector<SlotInput>{
                 {.slot_id = 0,
                  .token_id = 1,
@@ -4534,7 +4536,7 @@ bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng) {
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool fast = false;
+    bool fast = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     }

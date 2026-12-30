@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "l0_harness.h"
 
 #include "cuda/arena.h"
@@ -191,10 +192,10 @@ void test_active_topk_graph(const GpuContext& ctx, bool fast) {
     struct Output {
         DeviceArray<int32_t> ids{sz(m, stride)};
         DeviceArray<float> vals{sz(m, stride)};
-        DeviceArray<head::pruned::Stats> stats{1};
-        DeviceArray<head::Acceptance> accept{1};
-        DeviceArray<kernels::TreeCommit> commit{1};
-        DeviceArray<int32_t> emitted{m};
+        DeviceArray<head::pruned::Stats> stats{DeviceArray<head::pruned::Stats>::zeroed(1)};
+        DeviceArray<head::Acceptance> accept{DeviceArray<head::Acceptance>::zeroed(1)};
+        DeviceArray<kernels::TreeCommit> commit{DeviceArray<kernels::TreeCommit>::zeroed(1)};
+        DeviceArray<int32_t> emitted{DeviceArray<int32_t>::zeroed(m)};
     } full, prefix;
     DeviceArray<int32_t> packed_ids(sz(m, stride));
     DeviceArray<float> packed_vals(sz(m, stride));
@@ -2356,7 +2357,8 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool fast = false;
+    bool fast = seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false) ||
+                seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }

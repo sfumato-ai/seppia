@@ -606,25 +606,38 @@ class LiveEngine final : public Engine {
                     if (slots == committed_plan_.pool.max_slots) break;
                 }
             }
-            const models::StartupElasticFillPlan fill_plan = models::plan_startup_elastic_fill(
-                models::StartupElasticFillInput{
-                    .use_cuda_graphs = params.use_graphs,
-                    .can_become_direct = cache->can_become_direct(),
-                    .num_layers = runtime_->config().num_layers,
-                    .has_drafter = drafter_ != nullptr,
-                    .pool = committed_plan_.pool,
-                    .expected_warm_graph_count = params.expected_warm_graph_count,
-                    .graph_pool_bytes = graph_pool_bytes,
-                    .spent_graph_bytes = spent_graph_bytes,
-                    .extra_resident_verify_pairs = extra_resident_verify_pairs,
-                    .bytes_to_full_direct =
-                        cache->can_become_direct() ? cache->bytes_to_full_direct()
-                                                   : std::size_t{0},
-                    .steady_primary_floor_bytes = steady_primary_floor,
-                    .cur_free_bytes = cur_free,
-                    .cur_owned_bytes = cur_owned,
-                    .budget_cap_bytes = cap,
-                });
+            bool keep_dual_graphs =
+                committed_plan_.pool.kv.reserved_pages >
+                committed_plan_.pool.kv.initial_mapped_pages;
+            models::StartupElasticFillInput fill_input{
+                .use_cuda_graphs = params.use_graphs,
+                .can_become_direct = cache->can_become_direct(),
+                .num_layers = runtime_->config().num_layers,
+                .has_drafter = drafter_ != nullptr,
+                .pool = committed_plan_.pool,
+                .expected_warm_graph_count = params.expected_warm_graph_count,
+                .graph_pool_bytes = graph_pool_bytes,
+                .spent_graph_bytes = spent_graph_bytes,
+                .extra_resident_verify_pairs = extra_resident_verify_pairs,
+                .bytes_to_full_direct =
+                    cache->can_become_direct() ? cache->bytes_to_full_direct() : std::size_t{0},
+                .steady_primary_floor_bytes = steady_primary_floor,
+                .cur_free_bytes = cur_free,
+                .cur_owned_bytes = cur_owned,
+                .budget_cap_bytes = cap,
+                .trim_inactive_graphs = !keep_dual_graphs,
+            };
+            models::StartupElasticFillPlan fill_plan =
+                models::plan_startup_elastic_fill(fill_input);
+            if (keep_dual_graphs && cache->can_become_direct() && !fill_plan.allow_direct) {
+                fill_input.trim_inactive_graphs = true;
+                const models::StartupElasticFillPlan trim_plan =
+                    models::plan_startup_elastic_fill(fill_input);
+                if (trim_plan.allow_direct) {
+                    fill_plan = trim_plan;
+                    keep_dual_graphs = false;
+                }
+            }
             cache->runtime_headroom_bytes = mem::k_min_safety_bytes;
             if (fill_plan.should_fill) {
                 const bool was_offloaded_before_fill =
@@ -639,7 +652,8 @@ class LiveEngine final : public Engine {
                 const auto bind_after_fill = [&](bool direct, bool trim_inactive) {
                     if (direct) fill_budget.reset();
                     if (auto* moe = runtime_->moe()) {
-                        moe->bind_expert_dispatch(direct, trim_inactive || direct);
+                        moe->bind_expert_dispatch(direct,
+                                                  (trim_inactive || direct) && !keep_dual_graphs);
                     }
                     prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
                     if (direct) prepared_after_fill = true;

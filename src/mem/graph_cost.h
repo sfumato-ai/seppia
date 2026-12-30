@@ -8,7 +8,7 @@ namespace seppia::mem {
 
 inline constexpr int k_initial_auto_expand_verify_rows = 48;
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
-inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{176} << 10;
+inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{240} << 10;
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                 const PoolConfig& pool, int expected_warm_graph_count = 0,

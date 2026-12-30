@@ -29,12 +29,12 @@ __device__ __forceinline__ void stage_paged_q_row(uint16_t* s_q, int r, int q_lo
         gqa_tc_stage_bf16_q_row_as_f16<HeadDim>(s_q, r, q + q_off, lane);
     } else if constexpr (HeadDim == 256) {
         *reinterpret_cast<uint4*>(s_q + swizzle_chunk<k_dch>(r, lane)) =
-            *reinterpret_cast<const uint4*>(q + q_off + 8 * lane);
+            pdl_load_gpu_relaxed_u4(q + q_off + 8 * lane);
     } else {
         const int c0 = lane >> 1;
         const int h0 = (lane & 1) << 2;
         *reinterpret_cast<uint2*>(s_q + swizzle_chunk<k_dch>(r, c0) + h0) =
-            *reinterpret_cast<const uint2*>(q + q_off + 4 * lane);
+            pdl_load_gpu_relaxed_u2(q + q_off + 4 * lane);
     }
 }
 
@@ -98,9 +98,9 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                             static_cast<const char*>(aux_cache) +
                             static_cast<int64_t>(phys_page) * aux_page_stride) +
                         sub_tok_h;
-                    rk = *reinterpret_cast<const uint4*>(kc);
-                    rv = *reinterpret_cast<const uint4*>(vc);
-                    sc = *ac;
+                    rk = pdl_load_gpu_relaxed_u4(kc);
+                    rv = pdl_load_gpu_relaxed_u4(vc);
+                    sc = pdl_load_gpu_relaxed_f32x2(ac);
                 }
             }
             gqa_tc_store_fp8x16_f16<HeadDim>(s_k, row, c, rk, sc.x);
@@ -153,10 +153,10 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                             static_cast<const char*>(aux_cache) +
                             static_cast<int64_t>(phys_page) * aux_page_stride) +
                         sub_tok_h * (2 * k_i8_grps) + (c >> 1);
-                    rk = *reinterpret_cast<const uint4*>(kc);
-                    rv = *reinterpret_cast<const uint4*>(vc);
-                    sk = *ac;
-                    sv = *(ac + k_i8_grps);
+                    rk = pdl_load_gpu_relaxed_u4(kc);
+                    rv = pdl_load_gpu_relaxed_u4(vc);
+                    sk = pdl_load_gpu_relaxed_u16(ac);
+                    sv = pdl_load_gpu_relaxed_u16(ac + k_i8_grps);
                 }
             }
             gqa_tc_store_i8x16_f16<HeadDim>(s_k, row, c, rk, sk);
@@ -205,14 +205,14 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                                 (static_cast<int64_t>(row0 + (tok - pos0)) * kv_heads + g) *
                                     HeadDim +
                                 lane * 8;
-                            rk = *reinterpret_cast<const uint4*>(k_overlay + off);
-                            rv = *reinterpret_cast<const uint4*>(v_overlay + off);
+                            rk = pdl_load_gpu_relaxed_u4(k_overlay + off);
+                            rv = pdl_load_gpu_relaxed_u4(v_overlay + off);
                         } else {
                             const int rslot = tok % window;
                             const int64_t off =
                                 (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 8;
-                            rk = *reinterpret_cast<const uint4*>(k_ring + off);
-                            rv = *reinterpret_cast<const uint4*>(v_ring + off);
+                            rk = pdl_load_gpu_relaxed_u4(k_ring + off);
+                            rv = pdl_load_gpu_relaxed_u4(v_ring + off);
                         }
                     } else {
                         const int lp = tok >> 4;
@@ -232,8 +232,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                                     static_cast<const char*>(v_cache) +
                                     static_cast<int64_t>(phys_page) * v_page_stride) +
                                 sub_off;
-                            rk = *reinterpret_cast<const uint4*>(kc);
-                            rv = *reinterpret_cast<const uint4*>(vc);
+                            rk = pdl_load_gpu_relaxed_u4(kc);
+                            rv = pdl_load_gpu_relaxed_u4(vc);
                         }
                     }
                 }
@@ -249,14 +249,14 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                                 (static_cast<int64_t>(row0 + (tok - pos0)) * kv_heads + g) *
                                     HeadDim +
                                 lane * 4;
-                            rk = *reinterpret_cast<const uint2*>(k_overlay + off);
-                            rv = *reinterpret_cast<const uint2*>(v_overlay + off);
+                            rk = pdl_load_gpu_relaxed_u2(k_overlay + off);
+                            rv = pdl_load_gpu_relaxed_u2(v_overlay + off);
                         } else {
                             const int rslot = tok % window;
                             const int64_t off =
                                 (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 4;
-                            rk = *reinterpret_cast<const uint2*>(k_ring + off);
-                            rv = *reinterpret_cast<const uint2*>(v_ring + off);
+                            rk = pdl_load_gpu_relaxed_u2(k_ring + off);
+                            rv = pdl_load_gpu_relaxed_u2(v_ring + off);
                         }
                     } else {
                         const int lp = tok >> 4;
@@ -276,8 +276,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                                     static_cast<const char*>(v_cache) +
                                     static_cast<int64_t>(phys_page) * v_page_stride) +
                                 sub_off;
-                            rk = *reinterpret_cast<const uint2*>(kc);
-                            rv = *reinterpret_cast<const uint2*>(vc);
+                            rk = pdl_load_gpu_relaxed_u2(kc);
+                            rv = pdl_load_gpu_relaxed_u2(vc);
                         }
                     }
                 }
@@ -303,7 +303,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 t3 == t0 + 3 && (t0 & 15) <= 12) {
                 constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(2 * 256 + 32);
                 const int lp = t0 >> 4;
-                const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_bi =
+                    (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
                 const int slot0 = t0 & 15;
                 const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
                 const char* const k_page =
@@ -318,16 +319,22 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const char* const v1 = (HeadDim == 256) ? (v0 + k_blk_bytes) : nullptr;
                 const char* const a0 = a_page + hb0 * k_seal_aux_bytes;
                 const char* const a1 = (HeadDim == 256) ? (a0 + k_seal_aux_bytes) : nullptr;
-                const uint32_t wk0 = *(reinterpret_cast<const uint32_t*>(k0 + slot0 * 32) + lane);
+                const uint32_t wk0 =
+                    pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(k0 + slot0 * 32) + lane);
                 const uint32_t wk1 =
-                    (HeadDim == 256) ? *(reinterpret_cast<const uint32_t*>(k1 + slot0 * 32) + lane)
-                                     : 0u;
+                    (HeadDim == 256)
+                        ? pdl_load_gpu_relaxed_u32(
+                              reinterpret_cast<const uint32_t*>(k1 + slot0 * 32) + lane)
+                        : 0u;
                 stage_tc_coop_seal2_quad_kv<HeadDim>(s_k, k0, k1, a0, a1, 0, slot0, row_base, wk0,
                                                      wk1, s_lut, lane);
-                const uint32_t wv0 = *(reinterpret_cast<const uint32_t*>(v0 + slot0 * 32) + lane);
+                const uint32_t wv0 =
+                    pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(v0 + slot0 * 32) + lane);
                 const uint32_t wv1 =
-                    (HeadDim == 256) ? *(reinterpret_cast<const uint32_t*>(v1 + slot0 * 32) + lane)
-                                     : 0u;
+                    (HeadDim == 256)
+                        ? pdl_load_gpu_relaxed_u32(
+                              reinterpret_cast<const uint32_t*>(v1 + slot0 * 32) + lane)
+                        : 0u;
                 stage_tc_coop_seal2_quad_kv<HeadDim>(s_v, v0, v1, a0, a1, 1, slot0, row_base, wv0,
                                                      wv1, s_lut, lane);
                 return;
@@ -348,12 +355,12 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const auto* const vs = seal_stash + ((srow * 2 + 1) * kv_heads + g) * HeadDim;
                 if constexpr (HeadDim == 256) {
                     gqa_tc_store_bf16x8_as_f16<256>(s_k, row, lane,
-                                                    *reinterpret_cast<const uint4*>(ks + 8 * lane));
+                                                    pdl_load_gpu_relaxed_u4(ks + 8 * lane));
                     gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane,
-                                                    *reinterpret_cast<const uint4*>(vs + 8 * lane));
+                                                    pdl_load_gpu_relaxed_u4(vs + 8 * lane));
                 } else {
-                    const uint2 rk = *reinterpret_cast<const uint2*>(ks + 4 * lane);
-                    const uint2 rv = *reinterpret_cast<const uint2*>(vs + 4 * lane);
+                    const uint2 rk = pdl_load_gpu_relaxed_u2(ks + 4 * lane);
+                    const uint2 rv = pdl_load_gpu_relaxed_u2(vs + 4 * lane);
                     const int c0 = lane >> 1;
                     const int h0 = (lane & 1) << 2;
                     *reinterpret_cast<uint2*>(s_k + swizzle_chunk<k_dch>(row, c0) + h0) =
@@ -372,12 +379,12 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const auto* const vs = static_cast<const uint16_t*>(is_sink ? v_sink : v_win) + base;
                 if constexpr (HeadDim == 256) {
                     gqa_tc_store_bf16x8_as_f16<256>(s_k, row, lane,
-                                                    *reinterpret_cast<const uint4*>(ks + 8 * lane));
+                                                    pdl_load_gpu_relaxed_u4(ks + 8 * lane));
                     gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane,
-                                                    *reinterpret_cast<const uint4*>(vs + 8 * lane));
+                                                    pdl_load_gpu_relaxed_u4(vs + 8 * lane));
                 } else {
-                    const uint2 rk = *reinterpret_cast<const uint2*>(ks + 4 * lane);
-                    const uint2 rv = *reinterpret_cast<const uint2*>(vs + 4 * lane);
+                    const uint2 rk = pdl_load_gpu_relaxed_u2(ks + 4 * lane);
+                    const uint2 rv = pdl_load_gpu_relaxed_u2(vs + 4 * lane);
                     const int c0 = lane >> 1;
                     const int h0 = (lane & 1) << 2;
                     *reinterpret_cast<uint2*>(s_k + swizzle_chunk<k_dch>(row, c0) + h0) =
@@ -387,7 +394,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 }
             } else {
                 const int lp = tok >> 4;
-                const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int phys_bi =
+                    (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
                 const int slot = tok & 15;
                 const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
                 const char* const k_page =
@@ -500,14 +508,27 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     __syncthreads();
 
     auto emit_empty_split = [&]() {
-        if (splits > 1 && tid < 8) {
-            const int q_local = q_group * 8 + tid;
-            if (q_local < gqa) {
+        if (splits > 1) {
+            if (tid < 8) {
+                const int q_local = q_group * 8 + tid;
+                if (q_local < gqa) {
+                    const int hq = g * gqa + q_local;
+                    const std::size_t slot =
+                        static_cast<std::size_t>(row_idx * q_heads + hq) * splits + sp;
+                    gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
+                        make_float2(k_neg_init, 0.0f);
+                }
+            }
+        } else {
+            auto* const out_u16 = static_cast<uint16_t*>(args.out);
+            for (int sub = 0; sub < 2; ++sub) {
+                const int r = warp * 2 + sub;
+                const int q_local = q_group * 8 + r;
+                if (q_local >= gqa) continue;
                 const int hq = g * gqa + q_local;
-                const std::size_t slot =
-                    static_cast<std::size_t>(row_idx * q_heads + hq) * splits + sp;
-                gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
-                    make_float2(k_neg_init, 0.0f);
+                uint16_t* const out_ptr =
+                    out_u16 + (static_cast<int64_t>(row_idx) * q_heads + hq) * HeadDim;
+                for (int d = lane; d < HeadDim; d += 32) out_ptr[d] = 0u;
             }
         }
         pdl_launch_dependents();
@@ -607,7 +628,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     if (u < sel_tokens) {
                         const int b_ord = u / args.compress_ratio;
                         const int b_rem = u - b_ord * args.compress_ratio;
-                        const int blk = sel_row[b_ord];
+                        const int blk = pdl_load_gpu_relaxed_i32(sel_row + b_ord);
                         if (blk >= 0 && blk < n_pool_blocks) {
                             tok = blk * args.compress_ratio + b_rem;
                         }
@@ -643,7 +664,9 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
                 constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
                 const int lp = tok0 >> 4;
-                const int phys_bi = (lp >= 0 && lp < args.max_pages_per_slot) ? bt[lp] : 0;
+                const int phys_bi = (lp >= 0 && lp < args.max_pages_per_slot)
+                                        ? pdl_load_gpu_relaxed_i32(bt + lp)
+                                        : 0;
                 const int half = (HeadDim == 256) ? (warp >> 1) : 0;
                 const int sub_w = (HeadDim == 256) ? (warp & 1) : warp;
                 const char* const k_page = static_cast<const char*>(args.k_cache) +
@@ -723,15 +746,15 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     }
                     my_m = m_new;
                     my_l = fmaf(my_l, alpha, l_add);
-                    const float av0 = bf16_bits_to_f32(
-                        *(reinterpret_cast<const uint16_t*>(v_page + hb0_g * k_vb + Tag::k_bv * 256) +
-                          k_sm));
+                    const float av0 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(
+                        reinterpret_cast<const uint16_t*>(v_page + hb0_g * k_vb + Tag::k_bv * 256) +
+                        k_sm));
                     sm.s_p[0][qh][k_sm] = __half_as_ushort(f32_to_f16_sat(p * av0));
                     if constexpr (HeadDim == 256) {
-                        const float av1 = bf16_bits_to_f32(
-                            *(reinterpret_cast<const uint16_t*>(
-                                  v_page + (hb0_g + 1) * k_vb + Tag::k_bv * 256) +
-                              k_sm));
+                        const float av1 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(
+                            reinterpret_cast<const uint16_t*>(
+                                v_page + (hb0_g + 1) * k_vb + Tag::k_bv * 256) +
+                            k_sm));
                         sm.s_p[1][qh][k_sm] = __half_as_ushort(f32_to_f16_sat(p * av1));
                     }
                     if (k_sm == 0) {
@@ -754,9 +777,10 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 }
                 uint32_t v0[Tag::k_bv], v1[Tag::k_bv];
                 load_cptc_words<Tag::k_bv, l2::Evict::none>(v_blk, v0, v1, lane, 0ULL);
-                const uint32_t uv_lane = *reinterpret_cast<const uint16_t*>(a_blk + 64 + 2 * lane);
-                const float mv =
-                    bf16_bits_to_f32(*reinterpret_cast<const uint16_t*>(a_blk + 130));
+                const uint32_t uv_lane = pdl_load_gpu_relaxed_u16(
+                    reinterpret_cast<const uint16_t*>(a_blk + 64 + 2 * lane));
+                const float mv = bf16_bits_to_f32(
+                    pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(a_blk + 130)));
                 const int uv_nib_sh = 4 * (gid & 3);
                 const float pj0 = sm.s_l_tile[2 * t4 + 0];
                 const float pj1 = sm.s_l_tile[2 * t4 + 1];
@@ -1059,7 +1083,7 @@ __device__ __forceinline__ void unpack_tc_dense_kv_paged_smem(
                                                         static_cast<int64_t>(phys_page) *
                                                             aux_page_stride) +
                         sub_tok_h;
-                    const float2 s2 = *ac;
+                    const float2 s2 = pdl_load_gpu_relaxed_f32x2(ac);
                     sc = IsV ? s2.y : s2.x;
                 }
             }
@@ -1087,7 +1111,7 @@ __device__ __forceinline__ void unpack_tc_dense_kv_paged_smem(
                                                           static_cast<int64_t>(phys_page) *
                                                               aux_page_stride) +
                         sub_tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1);
-                    sc = *ac;
+                    sc = pdl_load_gpu_relaxed_u16(ac);
                 }
             }
         }
@@ -1137,9 +1161,9 @@ __device__ __forceinline__ void stage_tc_dense_seal_kv_paged_cta(
                 seal_stash + ((srow * 2 + k_kv_slot) * kv_heads + g) * HeadDim;
             if constexpr (HeadDim == 256) {
                 gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane,
-                                                *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                                                pdl_load_gpu_relaxed_u4(ptr + 8 * lane));
             } else {
-                const uint2 r2 = *reinterpret_cast<const uint2*>(ptr + 4 * lane);
+                const uint2 r2 = pdl_load_gpu_relaxed_u2(ptr + 4 * lane);
                 const int c0 = lane >> 1;
                 const int h0 = (lane & 1) << 2;
                 *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_dch>(row, c0) + h0) =
@@ -1155,9 +1179,9 @@ __device__ __forceinline__ void stage_tc_dense_seal_kv_paged_cta(
             const auto* const ptr = static_cast<const uint16_t*>(is_sink ? sink : win) + base;
             if constexpr (HeadDim == 256) {
                 gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane,
-                                                *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                                                pdl_load_gpu_relaxed_u4(ptr + 8 * lane));
             } else {
-                const uint2 r2 = *reinterpret_cast<const uint2*>(ptr + 4 * lane);
+                const uint2 r2 = pdl_load_gpu_relaxed_u2(ptr + 4 * lane);
                 const int c0 = lane >> 1;
                 const int h0 = (lane & 1) << 2;
                 *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_dch>(row, c0) + h0) =
@@ -1165,7 +1189,8 @@ __device__ __forceinline__ void stage_tc_dense_seal_kv_paged_cta(
             }
         } else {
             const int lp = tok >> 4;
-            const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+            const int phys_bi =
+                (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
             const int slot = tok & 15;
             const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
             const char* const c_page =
@@ -1578,6 +1603,21 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         return plan_gqa_token_splits(splits, base_span, full_span).eff_splits;
     };
 
+    auto zero_empty_out = [&]() {
+        if (tid < HeadDim) {
+            out[static_cast<int64_t>(item) * HeadDim + tid] = 0u;
+            if constexpr (!IsSeal) {
+                if (q8_qs != nullptr) {
+                    const std::size_t blk =
+                        static_cast<std::size_t>(item) * static_cast<std::size_t>(HeadDim >> 5) +
+                        static_cast<std::size_t>(warp);
+                    emit_q8_warp32(0u, q8_qs, q8_ds, blk, lane);
+                }
+            }
+        }
+        pdl_launch_dependents();
+    };
+
     int eff_splits = 0;
     float inv_l = 0.0f;
     if (splits <= 32) {
@@ -1616,7 +1656,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         eff_splits = s_eff_splits;
         inv_l = s_inv_l;
         if (eff_splits <= 0 || inv_l <= 0.0f) {
-            pdl_launch_dependents();
+            zero_empty_out();
             return;
         }
     } else {
@@ -1631,7 +1671,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         __syncthreads();
         eff_splits = s_eff_splits;
         if (eff_splits <= 0) {
-            pdl_launch_dependents();
+            zero_empty_out();
             return;
         }
 
@@ -1673,7 +1713,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         const float l_tot = (s_wl[0] + s_wl[1]) + (s_wl[2] + s_wl[3]);
         inv_l = safe_inv_l(l_tot);
         if (inv_l <= 0.0f) {
-            pdl_launch_dependents();
+            zero_empty_out();
             return;
         }
     }
@@ -1695,7 +1735,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
                 const uint16_t* const gate_ptr =
                     gate + static_cast<int64_t>(row_idx) * gate_row_stride +
                     static_cast<int64_t>(hq) * gate_head_stride;
-                o *= sigmoid_fast(bf16_bits_to_f32(gate_ptr[tid]));
+                o *= sigmoid_fast(bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(gate_ptr + tid)));
             }
             const uint16_t bf_bits = f32_to_bf16_bits(o);
             out[static_cast<int64_t>(item) * HeadDim + tid] = bf_bits;

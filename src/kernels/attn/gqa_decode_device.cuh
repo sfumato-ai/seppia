@@ -386,7 +386,7 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
         const int base_lane = r * 8;
         const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + wi0);
         const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + wi1);
-        const float sc0 = bf16_bits_to_f32(__ldg(sc0_ptr + r));
+        const float sc0 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(sc0_ptr + r));
         float x0[4];
         float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t b0 = 0u, b1 = 0u;
@@ -394,7 +394,7 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
         if constexpr (HeadDim == 256) {
             b0 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + wi0);
             b1 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + wi1);
-            sc1 = bf16_bits_to_f32(__ldg(sc1_ptr + r));
+            sc1 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(sc1_ptr + r));
         }
 #pragma unroll
         for (int e = 0; e < 4; ++e) {

@@ -363,6 +363,8 @@ struct Spill::Impl final : weights::PrefillWaveSource {
     cuda::PinnedRing<std::byte> promo_ring;
     std::size_t promo_layer_cursor = 0;
     cuda::PinnedHost h_log_all;
+    std::vector<int32_t> settle_rows_scratch;
+    std::vector<int32_t> settle_ids_scratch;
     bool log_in_flight = false;
 
     struct RingFn {
@@ -1667,23 +1669,47 @@ void Spill::after_graph_launch(Stream compute_stream) {
 
 void Spill::settle_accepted(int accepted_rows) {
     SEPPIA_CHECK(impl_ != nullptr, "Spill::settle_accepted: null instance");
+    const int rows = std::clamp(accepted_rows, 0, impl_->cfg.max_decode_rows);
+    impl_->settle_rows_scratch.resize(static_cast<std::size_t>(rows));
+    for (int r = 0; r < rows; ++r) impl_->settle_rows_scratch[static_cast<std::size_t>(r)] = r;
+    settle_accepted(std::span<const int32_t>(impl_->settle_rows_scratch));
+}
+
+void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
+    SEPPIA_CHECK(impl_ != nullptr, "Spill::settle_accepted: null instance");
     Impl& impl = *impl_;
     cuda::DeviceScope dev_guard(impl.cfg.device_id);
 
     impl.quiesce_decode_window(nullptr);
     impl.check_server_error();
 
-    const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
+    const int max_rows = impl.cfg.max_decode_rows;
+    auto& valid_rows = impl.settle_rows_scratch;
+    if (accepted_row_indices.data() != valid_rows.data()) {
+        valid_rows.clear();
+        for (int32_t r : accepted_row_indices) {
+            if (r >= 0 && r < max_rows) valid_rows.push_back(r);
+        }
+    }
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;
     uint64_t win_misses = 0;
+    auto& gathered_ids = impl.settle_ids_scratch;
 
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         Impl::LayerRuntime& lr = impl.layers[i];
-        const int eff_rows = lr.desc.is_drafter_layer ? std::min(rows, 1) : rows;
-        const std::size_t pairs =
-            static_cast<std::size_t>(eff_rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
-        const std::span<const int32_t> ids(h_log + lr.log_offset, pairs);
+        const int top_k = lr.desc.shape.top_k;
+        const int eff_rows =
+            lr.desc.is_drafter_layer ? std::min<int>(static_cast<int>(valid_rows.size()), 1)
+                                     : static_cast<int>(valid_rows.size());
+        gathered_ids.clear();
+        for (int ri = 0; ri < eff_rows; ++ri) {
+            const int32_t r = valid_rows[static_cast<std::size_t>(ri)];
+            const int32_t* row_ptr =
+                h_log + lr.log_offset + static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k);
+            gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+        }
+        const std::span<const int32_t> ids(gathered_ids);
         if (!lr.desc.is_drafter_layer) {
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             for (int32_t e : ids) {
@@ -1695,7 +1721,7 @@ void Spill::settle_accepted(int accepted_rows) {
         std::vector<PromoClaim>* const claims_dst =
             (eff_rows > 0 && !lr.promo_in_flight && lr.queued_claims.empty()) ? &lr.queued_claims
                                                                               : nullptr;
-        lr.lru.settle_accepted(eff_rows, lr.desc.shape.top_k, ids, static_cast<int>(i), claims_dst);
+        lr.lru.settle_accepted(eff_rows, top_k, ids, static_cast<int>(i), claims_dst);
     }
 
     if (win_hits + win_misses > 0) {

@@ -139,14 +139,14 @@ __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)
                                             float (&acc1)[Slots]) {
     uint32_t act_words[Values / 2];
     if constexpr (Values == 8) {
-        const uint4 p = *reinterpret_cast<const uint4*>(act_ptr);
+        const uint4 p = pdl_load_gpu_relaxed_u4(act_ptr);
         act_words[0] = p.x;
         act_words[1] = p.y;
         act_words[2] = p.z;
         act_words[3] = p.w;
     } else {
-        const uint4 p0 = *reinterpret_cast<const uint4*>(act_ptr);
-        const uint4 p1 = *reinterpret_cast<const uint4*>(act_ptr + 8);
+        const uint4 p0 = pdl_load_gpu_relaxed_u4(act_ptr);
+        const uint4 p1 = pdl_load_gpu_relaxed_u4(act_ptr + 8);
         act_words[0] = p0.x;
         act_words[1] = p0.y;
         act_words[2] = p0.z;

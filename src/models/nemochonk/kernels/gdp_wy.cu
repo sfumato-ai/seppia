@@ -387,7 +387,12 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             tv[r] = (lane < r) ? acc : ((lane == r) ? 1.0f : 0.0f);
         }
         if (wid == 0) {
-            if (lane == 0) dst.chunk_decay = smem.exp_cg[valid - 1];
+            if (lane == 0) {
+                dst.chunk_decay = smem.exp_cg[valid - 1];
+                dst.pad[0] = 0.0f;
+                dst.pad[1] = 0.0f;
+                dst.pad[2] = 0.0f;
+            }
             if (lane < k_q_pad) dst.exp_cg_q[lane] = smem.exp_cg[lane] * smem.inv_q[lane];
             dst.beta[lane] = smem.beta[lane];
             const int tc = div3_u32(lane);

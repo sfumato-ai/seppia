@@ -288,7 +288,8 @@ LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
         supports_native_wide_gemv_cpu(mw, a.rows)) {
         return LinearPath::native_wide;
     }
-    if (a.facts.cc_major >= 8 && supports_small_gemm_q8_cpu(mw, a.rows)) {
+    if (a.facts.cc_major >= 8 &&
+        supports_small_gemm_q8_cpu(mw, (std::min)(a.rows, kernels::dense::k_small_gemm_max_m))) {
         return LinearPath::small_gemm_q8;
     }
     if (can_prefill_fp8_dequant(mw, a.rows, a.facts, a.prefer_a16_decode)) {
@@ -504,7 +505,8 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
         case LinearPath::w8a8:
             return weights::ActMode::int8;
         case LinearPath::small_gemm_q8:
-            return weights::ActMode::q8_small;
+            return rows <= kernels::dense::k_small_gemm_max_m ? weights::ActMode::q8_small
+                                                              : weights::ActMode::none;
         case LinearPath::bf16_row1:
         case LinearPath::nvfp4_lt:
         case LinearPath::block_gemm_120a:
@@ -545,7 +547,8 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
         case weights::ActMode::q8_tc:
             return path == LinearPath::q8_tc;
         case weights::ActMode::q8_small:
-            return path == LinearPath::small_gemm_q8;
+            return path == LinearPath::small_gemm_q8 &&
+                   rows <= kernels::dense::k_small_gemm_max_m;
         case weights::ActMode::auto_pick:
         case weights::ActMode::a16:
         case weights::ActMode::f32:

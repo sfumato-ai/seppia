@@ -1278,10 +1278,7 @@ void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::Mo
     int total_tasks = 0;
     if (use_fused_col_g32) {
         const int total_groups = shape.inter / kcpu::k_mxfp4_qk;
-        pf = (n_missed >= active_threads && (n_missed % active_threads) == 0)
-                 ? 1
-                 : std::clamp((active_threads * 3 + n_missed - 1) / n_missed, 1,
-                              std::min(kcpu::k_max_fused_parts, total_groups));
+        pf = std::clamp(active_threads, 1, std::min(kcpu::k_max_fused_parts, total_groups));
         for (int m = 0; m < n_missed; ++m) {
             impl_->expert_states[static_cast<std::size_t>(m)].parts_left.store(
                 pf, std::memory_order_relaxed);

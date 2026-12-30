@@ -43,6 +43,45 @@ std::uint32_t integer_slot_weight(float weight) {
     return static_cast<std::uint32_t>(scaled);
 }
 
+std::size_t estimate_balanced_slots(const Snapshot& snapshot,
+                                    std::span<const DeviceSnapshot> devices,
+                                    const ModelFootprint& footprint,
+                                    const ExpertPlacement& placement) noexcept {
+    if (devices.empty() || placement.cache_indices.empty()) return 0;
+    const Account& primary =
+        find_account(snapshot, Resource{ResourceKind::device, devices.front().device_id});
+    const std::size_t non_expert =
+        sat_add(sat_add(footprint.static_dense_bytes, footprint.lm_head_bytes),
+                footprint.decode_scratch_bytes);
+    const std::size_t fixed_vram = sat_add(non_expert, placement.fixed.resident_bytes.front());
+    const std::size_t spare_vram = sat_sub(primary.free_bytes, fixed_vram);
+    std::size_t total_slab_bytes = 0;
+    std::size_t min_floor = std::numeric_limits<std::size_t>::max();
+    std::size_t max_cap = std::numeric_limits<std::size_t>::max();
+    for (std::size_t idx = 0; idx < placement.cache_indices.size(); ++idx) {
+        const LayerExpertFootprint& layer = footprint.moe_layers[placement.cache_indices[idx]];
+        total_slab_bytes = sat_add(total_slab_bytes, layer.expert_slab_bytes);
+        min_floor =
+            std::min(min_floor, static_cast<std::size_t>(placement.cache_layers[idx].floor_slots));
+        max_cap =
+            std::min(max_cap, static_cast<std::size_t>(placement.cache_layers[idx].max_slots));
+    }
+    if (total_slab_bytes == 0 || min_floor == std::numeric_limits<std::size_t>::max()) return 0;
+    return std::min(max_cap, sat_add(min_floor, spare_vram / total_slab_bytes));
+}
+
+bool collapses_unpromoted_slots(const Snapshot& snapshot, std::span<const DeviceSnapshot> devices,
+                                const ModelFootprint& footprint, const ExpertPlacement& base,
+                                const ExpertPlacement& cand) noexcept {
+    if (base.uses_tier || !base.is_elastic || base.cache_indices.empty() ||
+        cand.cache_indices.empty()) {
+        return false;
+    }
+    const std::size_t base_slots = estimate_balanced_slots(snapshot, devices, footprint, base);
+    const std::size_t cand_slots = estimate_balanced_slots(snapshot, devices, footprint, cand);
+    return base_slots > 0 && cand_slots * 4u < base_slots * 3u;
+}
+
 }  // namespace
 
 const Account& find_account(const Snapshot& snapshot, Resource resource) {
@@ -324,18 +363,24 @@ std::size_t choose_pin_headroom_promoted(
     std::size_t lo = 1;
     std::size_t hi = n_layers - 1;
     std::size_t best_promoted = 0;
+    ExpertPlacement best_cand{};
     while (lo <= hi) {
         const std::size_t mid = lo + (hi - lo) / 2;
-        const ExpertPlacement cand =
+        ExpertPlacement cand =
             place_experts(snapshot, devices, host, footprint, request, mode,
                           ExpertBacking::pinned_ram, use_peers, mid, reserved_pin_bytes);
         if (cand.is_valid) {
             best_promoted = mid;
+            best_cand = std::move(cand);
             if (mid == lo) break;
             hi = mid - 1;
         } else {
             lo = mid + 1;
         }
+    }
+    if (best_promoted > 0 &&
+        collapses_unpromoted_slots(snapshot, devices, footprint, base, best_cand)) {
+        return 0;
     }
     return best_promoted;
 }

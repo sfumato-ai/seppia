@@ -422,8 +422,8 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
         const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
         const std::size_t kb = kv::k_bytes(fmt, rows, kv_cfg);
         const std::size_t vb = kv::v_bytes(fmt, rows, kv_cfg);
-        DeviceArray<uint8_t> dk_tmp(kb);
-        DeviceArray<uint8_t> dv_tmp(vb);
+        auto dk_tmp = DeviceArray<uint8_t>::zeroed(kb);
+        auto dv_tmp = DeviceArray<uint8_t>::zeroed(vb);
         if (p0 > 0) {
             KvCacheHost bf_src = make_cache(rng, p0, false);
             attn::PackKv pk{};

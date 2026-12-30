@@ -1,4 +1,5 @@
 #include "l0_q8.h"
+#include "core/os.h"
 #include "l0_harness.h"
 
 #include "cuda/arena.h"
@@ -348,7 +349,8 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
 
     DeviceArray<float> dbase(base), dwrite(write), dr(r), ddet(det), dsteer(steer), dparams(params),
         dq(q), dnw(nw), dpart(n), dof(sz(c.q) * n), dcsrc(csrc), dcdst(sz(m, 2, 1024));
-    DeviceArray<uint16_t> dob(sz(c.q) * n), dnew16(sz(m, 2, k_h)), dcopy16(sz(m, 2, k_h));
+    DeviceArray<uint16_t> dob(sz(c.q) * n), dnew16(std::vector<uint16_t>(sz(m, 2, k_h), 0u)),
+        dcopy16(std::vector<uint16_t>(sz(m, 2, k_h), 0u));
 
     dense::Mix args{};
     args.blocks = c.nb ? reinterpret_cast<const float* const*>(table.get()) : nullptr;
@@ -450,8 +452,10 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
     if (c.f32) ok &= OracleCheck{"mix f32", 1e-4, 1e-5, 1.0}(dof.download(), ref_f32);
     if (c.bf16) ok &= OracleCheck{"mix bf16", 1.0 / 128.0, 1e-5, 0.01}(bf16_download(dob), ref_b, &ref_br);
     if (c.side) {
-        const auto gn = bf16_download(dnew16), gc = bf16_download(dcopy16), gb = bf16_download(dob),
-                   gd = dcdst.download();
+        const auto gn = bf16_download(dnew16);
+        const auto gc = copy_out ? bf16_download(dcopy16) : std::vector<float>{};
+        const auto gb = copy_out ? bf16_download(dob) : std::vector<float>{};
+        const auto gd = dcdst.download();
         std::size_t bad = 0;
         for (int i = 0; i < m; ++i) {
             for (int k = 0; k < k_h; ++k) {
@@ -3479,7 +3483,7 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
 }
 
 int main(int argc, char** argv) {
-    bool fast_mode = false;
+    bool fast_mode = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }

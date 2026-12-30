@@ -6,9 +6,11 @@
 #include "cuda/check.h"
 #include "cuda/probe.h"
 #include "kernels/common/tree_spec.h"
+#include "mem/pool.h"
 #include "models/common/footprint.h"
 #include "models/common/model.h"
 #include "nn/ctx.h"
+#include "spec/gate.h"
 #include "weights/layout.h"
 
 #include <algorithm>
@@ -22,19 +24,21 @@ namespace seppia::models {
 namespace {
 
 template <class Fn>
-void prepare_slots(Model& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
+void prepare_slots(Model& runtime, int first_slot, int slots, int rows, bool force_verify,
+                   Fn&& dispatch) {
     const auto spec = runtime.batch_spec();
     if (first_slot < 0 || first_slot >= spec.max_slots || slots < 1 ||
         slots > std::min(spec.max_slots - first_slot, nn::k_max_active_slots) || rows < slots ||
         rows > nn::k_max_spec_verify_rows || spec.page_tokens < 1) {
         throw std::invalid_argument("invalid preparation batch");
     }
-    std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(slots));
+    const int active_slots = (force_verify && rows == slots && slots >= 2) ? (slots - 1) : slots;
+    std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(active_slots));
     std::vector<int32_t> pages(static_cast<std::size_t>(rows));
     std::iota(pages.begin(), pages.end(), 0);
     const auto clear = [&] {
         cuda::sync_setup(runtime.stream());
-        for (int i = 0; i < slots; ++i) {
+        for (int i = 0; i < active_slots; ++i) {
             runtime.reset_slot(first_slot + i);
             runtime.set_slot_pages(first_slot + i, {});
         }
@@ -43,8 +47,8 @@ void prepare_slots(Model& runtime, int first_slot, int slots, int rows, Fn&& dis
     try {
         int offset = 0;
         int page = 0;
-        for (int i = 0; i < slots; ++i) {
-            const int count = rows / slots + (i < rows % slots);
+        for (int i = 0; i < active_slots; ++i) {
+            const int count = rows / active_slots + (i < rows % active_slots);
             const int need = math::ceil_div(count, spec.page_tokens);
             if (page + need > spec.mapped_kv_pages) {
                 throw std::logic_error("preparation batch exceeds mapped KV pages");
@@ -70,49 +74,53 @@ void prepare_slots(Model& runtime, int first_slot, int slots, int rows, Fn&& dis
 }  // namespace
 
 void prepare_solo(Model& runtime, int rows, FunctionRef<void(std::span<const int32_t>)> dispatch) {
-    prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
+    prepare_slots(runtime, 0, 1, rows, false, [&](const auto&) {
         const std::vector<int32_t> tokens(static_cast<std::size_t>(rows));
         dispatch(tokens);
     });
 }
 
 void prepare_batch(Model& runtime, WarmBatch batch) {
-    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
-    prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const nn::SlotInput> inputs) {
-        const bool masked = head == WarmHead::masked;
-        const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
-        std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
-        std::vector<kernels::TreeSpec> trees(use_tree ? static_cast<std::size_t>(slots) : 0u);
-        std::vector<nn::SlotSampling> sampling(static_cast<std::size_t>(slots));
-        const std::vector<int32_t> drafts(static_cast<std::size_t>(rows - slots));
-        for (int i = 0; i < slots; ++i) {
-            const auto ui = static_cast<std::size_t>(i);
-            if (use_tree) trees[ui] = kernels::make_linear_tree_spec(1 + inputs[ui].draft_tokens);
-            if (head == WarmHead::greedy || masked) sampling[ui].params.temperature = 0.0f;
-            if (head == WarmHead::topk) {
-                sampling[ui].params.top_k = kernels::head::pruned::k_max_top_k;
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot, force_verify] =
+        batch;
+    prepare_slots(
+        runtime, first_slot, slots, rows, force_verify, [&](std::span<const nn::SlotInput> inputs) {
+            const int active_slots = static_cast<int>(inputs.size());
+            const bool masked = head == WarmHead::masked;
+            const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
+            std::vector<uint32_t> masks(checked::mul(active_slots, stride), ~uint32_t{0});
+            std::vector<kernels::TreeSpec> trees(
+                use_tree ? static_cast<std::size_t>(active_slots) : 0u);
+            std::vector<nn::SlotSampling> sampling(static_cast<std::size_t>(active_slots));
+            const std::vector<int32_t> drafts(static_cast<std::size_t>(rows - active_slots));
+            for (int i = 0; i < active_slots; ++i) {
+                const auto ui = static_cast<std::size_t>(i);
+                if (use_tree) trees[ui] = kernels::make_linear_tree_spec(1 + inputs[ui].draft_tokens);
+                if (head == WarmHead::greedy || masked) sampling[ui].params.temperature = 0.0f;
+                if (head == WarmHead::topk) {
+                    sampling[ui].params.top_k = kernels::head::pruned::k_max_top_k;
+                }
+                sampling[ui].has_bitmask = masked;
             }
-            sampling[ui].has_bitmask = masked;
-        }
-        const auto result = runtime.step_batch({
-            .bucket_slots = slots,
-            .verify_bucket_rows = rows > slots ? rows : 0,
-            .active_slots = slots,
-            .total_rows = rows,
-            .slots = inputs,
-            .sampling = sampling,
-            .draft_token_ids = drafts,
-            .slot_trees = trees,
-            .bitmasks_host = masked ? masks.data() : nullptr,
-            .bitmask_stride_words = stride,
-            .record_taps = record_taps,
-            .allow_graph = allow_graph,
+            const auto result = runtime.step_batch({
+                .bucket_slots = slots,
+                .verify_bucket_rows = (rows > slots || force_verify) ? rows : 0,
+                .active_slots = active_slots,
+                .total_rows = rows,
+                .slots = inputs,
+                .sampling = sampling,
+                .draft_token_ids = drafts,
+                .slot_trees = trees,
+                .bitmasks_host = masked ? masks.data() : nullptr,
+                .bitmask_stride_words = stride,
+                .record_taps = record_taps,
+                .allow_graph = allow_graph,
+            });
+            if (std::ranges::any_of(result.slot_errors,
+                                    [](auto e) { return e != nn::SlotError::none; })) {
+                throw std::runtime_error("invalid decode result during graph preparation");
+            }
         });
-        if (std::ranges::any_of(result.slot_errors,
-                                [](auto e) { return e != nn::SlotError::none; })) {
-            throw std::runtime_error("invalid decode result during graph preparation");
-        }
-    });
 }
 
 void prepare_decode(Model& runtime, const WarmDecodeConfig& cfg) {
@@ -137,9 +145,13 @@ void prepare_decode(Model& runtime, const WarmDecodeConfig& cfg) {
         batch.head = WarmHead::greedy;
         batch.record_taps = true;
         prepare_batch(runtime, batch);
-        if (fast_head && warm_dense) {
-            batch.head = WarmHead::dense;
+        if (fast_head) {
+            batch.head = WarmHead::topk;
             prepare_batch(runtime, batch);
+            if (warm_dense) {
+                batch.head = WarmHead::dense;
+                prepare_batch(runtime, batch);
+            }
         }
     }
 }
@@ -149,18 +161,32 @@ void prepare_verify(Model& runtime, const WarmVerifyConfig& cfg) {
     const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
     const bool use_tree = has_warm_flag(cfg.flags, k_warm_trees);
     const bool warm_dense = has_warm_flag(cfg.flags, k_warm_dense_decode);
-    prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, record_taps});
-    if (fast_head) {
-        prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, record_taps});
-        if (warm_dense) {
-            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::dense, record_taps});
-        }
-    }
-    if (use_tree) {
-        prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, record_taps, true});
+    const bool force_verify = (cfg.rows == cfg.slots);
+    const auto warm_for = [&](bool rec_taps, bool with_tree, bool with_dense) {
+        prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, rec_taps, false, true, 0,
+                                force_verify});
         if (fast_head) {
-            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, record_taps, true});
+            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, rec_taps, false, true, 0,
+                                    force_verify});
+            if (with_dense) {
+                prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::dense, rec_taps, false, true,
+                                        0, force_verify});
+            }
         }
+        if (with_tree) {
+            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, rec_taps, true, true, 0,
+                                    force_verify});
+            if (fast_head) {
+                prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, rec_taps, true, true,
+                                        0, force_verify});
+            }
+        }
+    };
+    if (record_taps) {
+        warm_for(true, use_tree, warm_dense);
+        warm_for(false, false, false);
+    } else {
+        warm_for(false, use_tree, warm_dense);
     }
 }
 
@@ -186,22 +212,43 @@ void warm_runtime_graphs(Model& model, cuda::GraphCache<nn::StepKey>& cache,
             if (slots == 1 && warm_second && plan.max_slots > 1) {
                 prepare_decode(model, {.slots = 1, .first_slot = 1, .flags = base_flags});
             }
+            const int max_per_slot =
+                plan.max_decode_m > 0
+                    ? std::max(plan.max_decode_m, 1 + spec::k_batch_suffix_burst_tokens)
+                    : 0;
+            const int max_rows_for_slots =
+                max_per_slot > 0 ? mem::pick_verify_bucket_rows(slots * max_per_slot) : 0;
             for (int rows : verify_row_buckets) {
-                if (rows <= slots || rows > plan.max_verify_rows) continue;
-                if (plan.max_decode_m > 0 && rows > slots * plan.max_decode_m) continue;
-                const bool tree = supports_trees && slots >= 2 &&
-                                  slots <= kernels::k_max_batch_tree_slots && rows >= slots * 4;
+                if (rows < slots || (rows == slots && slots < 4) || rows > plan.max_verify_rows) {
+                    continue;
+                }
+                if (max_rows_for_slots > 0 && rows > max_rows_for_slots) continue;
+                const bool force_verify = (rows == slots);
+                const bool tree = !force_verify && supports_trees && slots >= 2 &&
+                                  slots <= kernels::k_max_batch_tree_slots && rows >= slots * 4 &&
+                                  (plan.max_decode_m <= 0 || rows <= slots * plan.max_decode_m);
                 if (warm_topk_verify) {
                     prepare_verify(model, {.slots = slots,
                                            .rows = rows,
                                            .flags = base_flags | (tree ? k_warm_trees : k_warm_none)});
                 } else {
-                    prepare_batch(model, {slots, rows, WarmHead::greedy, record_taps});
-                    if (!fast_head && warm_dense_slow) {
-                        prepare_batch(model, {slots, rows, WarmHead::dense, record_taps});
-                    }
-                    if (tree) {
-                        prepare_batch(model, {slots, rows, WarmHead::greedy, record_taps, true});
+                    const auto warm_plain = [&](bool rec_taps, bool with_tree, bool with_dense) {
+                        prepare_batch(model, {slots, rows, WarmHead::greedy, rec_taps, false, true,
+                                              0, force_verify});
+                        if (with_dense) {
+                            prepare_batch(model, {slots, rows, WarmHead::dense, rec_taps, false,
+                                                  true, 0, force_verify});
+                        }
+                        if (with_tree) {
+                            prepare_batch(model, {slots, rows, WarmHead::greedy, rec_taps, true,
+                                                  true, 0, force_verify});
+                        }
+                    };
+                    if (record_taps) {
+                        warm_plain(true, tree, !fast_head && warm_dense_slow);
+                        warm_plain(false, false, false);
+                    } else {
+                        warm_plain(false, tree, !fast_head && warm_dense_slow);
                     }
                 }
             }

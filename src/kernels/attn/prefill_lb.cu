@@ -266,7 +266,10 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
             for (int j = 0; j < 2; ++j) {
                 uint4 a[k_stage];
 #pragma unroll
-                for (int bb = 0; bb < k_stage; ++bb) a[bb] = dcur[(bb * k_nfrag + 2 * kk + j) * 32];
+                for (int bb = 0; bb < k_stage; ++bb) {
+                    a[bb] = (bb < nv) ? dcur[(bb * k_nfrag + 2 * kk + j) * 32]
+                                      : make_uint4(0u, 0u, 0u, 0u);
+                }
 #pragma unroll
                 for (int bb = 0; bb < k_stage; ++bb)
 #pragma unroll
@@ -278,6 +281,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
         float mgrp[2][2] = {{st.m[0][0], st.m[0][1]}, {st.m[1][0], st.m[1][1]}};
 #pragma unroll
         for (int bb = 0; bb < k_stage; ++bb) {
+            if (bb >= nv) break;
             const int kbase = (grp * k_stage + bb) * k_lb_blk;
             const float2 ks = kcur[bb * 32];
 #pragma unroll
@@ -296,14 +300,12 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                         s[bb][nn][v] = fix(kbase, gid + (v >> 1) * 8, 8 * nn + 2 * t4 + (v & 1), s[bb][nn][v]);
                     }
             }
-            if (bb < nv) {
 #pragma unroll
-                for (int nn = 0; nn < 2; ++nn)
+            for (int nn = 0; nn < 2; ++nn)
 #pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        mgrp[nn][h] = fmaxf(mgrp[nn][h], fmaxf(s[bb][nn][h], s[bb][nn][h + 2]));
-                    }
-            }
+                for (int h = 0; h < 2; ++h) {
+                    mgrp[nn][h] = fmaxf(mgrp[nn][h], fmaxf(s[bb][nn][h], s[bb][nn][h + 2]));
+                }
         }
 
         bool grow = false;

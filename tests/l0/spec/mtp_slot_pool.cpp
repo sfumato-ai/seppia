@@ -303,8 +303,12 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
     const auto obs_plan = moved.analyze_observe_slots(obs_slots, obs_toks, pool, 32, 32, true);
     SEPPIA_CHECK(obs_plan.valid_slots == 2 && obs_plan.total_rows == 1 && obs_plan.can_batch,
                  "analyze_observe_slots");
-    cuda::Arena fake_taps(3u * 32u * sizeof(uint16_t));
-    cuda::Arena fake_h_in(1u * 32u * sizeof(uint16_t));
+    constexpr std::size_t k_fake_taps_bytes = 3u * 32u * sizeof(uint16_t);
+    constexpr std::size_t k_fake_h_in_bytes = 1u * 32u * sizeof(uint16_t);
+    cuda::Arena fake_taps(k_fake_taps_bytes);
+    cuda::Arena fake_h_in(k_fake_h_in_bytes);
+    CUDA_CHECK(cudaMemsetAsync(fake_taps.data(), 0, k_fake_taps_bytes, s));
+    CUDA_CHECK(cudaMemsetAsync(fake_h_in.data(), 0, k_fake_h_in_bytes, s));
     std::array<int32_t, 4> obs_host_toks{};
     bool touched0 = false;
     const int kv_slots = moved.stage_observe_batch(

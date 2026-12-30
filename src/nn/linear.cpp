@@ -105,6 +105,7 @@ bool uses_prequant_act(LinearPath path, const weights::Dense& w,
             return prefill_act->kind == weights::ActMode::q8_tc;
         case LinearPath::small_gemm_q8:
             return prefill_act->kind == weights::ActMode::q8_small &&
+                   prefill_act->rows <= kernels::dense::k_small_gemm_max_m &&
                    (!kernels::dense::q8_1_needs_sum(w.format) || prefill_act->has_sum);
         case LinearPath::bf16_row1:
         case LinearPath::block_gemm_120a:
@@ -453,9 +454,10 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
             return;
         }
         case LinearPath::small_gemm_q8: {
-            for (int r0 = 0; r0 < rows; r0 += step) {
+            const int strip = std::min(step, kernels::dense::k_small_gemm_max_m);
+            for (int r0 = 0; r0 < rows; r0 += strip) {
                 auto tmp = c.scope();
-                const int n = std::min(step, rows - r0);
+                const int n = std::min(strip, rows - r0);
                 auto norm_tmp = norm.active() ? c.alloc<Bf16>(n, in_cols) : Tensor<Bf16>{};
                 auto y_tmp = need_y_tmp ? c.alloc<Bf16>(n, out_cols) : Tensor<Bf16>{};
                 auto qws = reuse_prequant

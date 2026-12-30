@@ -531,6 +531,8 @@ void test_split_tiles_preserves_cache(Fixture& fx) {
     DeviceArray<int32_t> d_hit_n(1);
     DeviceArray<moe::TileArgs> d_miss(tiles.size());
     DeviceArray<int32_t> d_miss_n(1);
+    d_hit.zero(fx.ctx.stream.get());
+    d_miss.zero(fx.ctx.stream.get());
     moe::RouteWork work{};
     work.tiles = d_tiles.get();
     work.tiles_n = d_n.get();
@@ -586,6 +588,7 @@ void test_split_tiles_preserves_cache(Fixture& fx) {
                                 static_cast<std::byte*>(stage_f.data()), k_factor_stride};
     sp.plane_count = 2;
     DeviceArray<moe::TileArgs> d_batch(tiles.size());
+    d_batch.zero(fx.ctx.stream.get());
     DeviceArray<int32_t> d_batch_n(1);
     DeviceArray<int32_t> d_batch_cnt(1);
     std::set<int32_t> staged_seen;

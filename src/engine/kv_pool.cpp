@@ -249,6 +249,9 @@ void KvPool::compact_nodes_if_quiescent_locked() {
     for (int32_t nid = 1; nid < static_cast<int32_t>(nodes_.size()); ++nid) {
         if (!nodes_[static_cast<std::size_t>(nid)].is_alive) free_nodes_.push_back(nid);
     }
+    if (nodes_.capacity() > nodes_.size() * 4u + 256u) {
+        nodes_.shrink_to_fit();
+    }
 }
 
 void KvPool::link_child_locked(int32_t parent_id, int32_t child_id) {

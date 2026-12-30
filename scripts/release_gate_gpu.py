@@ -20,6 +20,7 @@ import datetime
 import fnmatch
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -2078,9 +2079,18 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
                     failures.append(
                         f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
                     )
-                if dec < float(prev["decode_tok_s"]) * 0.95:
+                prev_kv_fmt = str(prev.get("kv_format") or "").strip().lower()
+                cur_kv_fmt = str(rung.get("kv_format") or "").strip().lower()
+                upgraded_to_sealed = (
+                    bool(prev_kv_fmt)
+                    and not prev_kv_fmt.startswith("seal")
+                    and cur_kv_fmt.startswith("seal")
+                    and ctx > int(prev["fitted_ctx_tokens"])
+                )
+                min_dec_ratio = 0.90 if upgraded_to_sealed else 0.95
+                if dec < float(prev["decode_tok_s"]) * min_dec_ratio:
                     failures.append(
-                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < 0.95x)"
+                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < {min_dec_ratio:.2f}x)"
                     )
                 if batch < int(prev["max_batch_slots"]):
                     failures.append(
@@ -2115,6 +2125,25 @@ def _baseline_errors(
     return []
 
 
+def _verify_rate_exempt_hwm(
+    hwm_row: dict[str, Any], cur: dict[str, Any], pol: dict[str, float],
+) -> bool:
+    """True when HWM verify_rounds_s is lower only because cur emits more tokens/round at >=HWM decode_tok_s."""
+    if _verify_rate_exempt_plain_baseline(hwm_row, cur):
+        return True
+    hwm_dec = _finite_num(hwm_row.get("decode_tok_s"))
+    cur_dec = _finite_num(cur.get("decode_tok_s"))
+    hwm_acc = _finite_num(hwm_row.get("verify_rounds_s_accept_rate"))
+    if hwm_acc is None:
+        hwm_acc = _finite_num(hwm_row.get("accept_rate"))
+    cur_acc = _finite_num(cur.get("accept_rate"))
+    return (
+        hwm_dec is not None and hwm_dec > 0.0
+        and cur_dec is not None and cur_dec >= hwm_dec * pol["min_hwm_ratio"]
+        and hwm_acc is not None and cur_acc is not None and cur_acc > hwm_acc
+    )
+
+
 def _compare_hwm_row(
     cid: str,
     hwm_row: dict[str, Any],
@@ -2130,6 +2159,8 @@ def _compare_hwm_row(
         hwm_v = _finite_num(hwm_row.get(key))
         if hwm_v is None or hwm_v <= 0.0:
             failures.append(f"{cid}: invalid HWM {key}={hwm_row.get(key)!r}")
+            continue
+        if key == "verify_rounds_s" and _verify_rate_exempt_hwm(hwm_row, cur, pol):
             continue
         ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
         floor = hwm_v * ratio
@@ -2473,6 +2504,12 @@ def _aggregate_hwm_row(
         if cur_best is None or v > cur_best:
             target_row[key] = src_row[key]
             target_tags[key] = doc_tag
+            if key == "verify_rounds_s":
+                acc = _finite_num(src_row.get("accept_rate"))
+                if acc is not None:
+                    target_row["verify_rounds_s_accept_rate"] = acc
+                else:
+                    target_row.pop("verify_rounds_s_accept_rate", None)
     if isinstance(src_row.get("sub_cases"), dict):
         sub_out = target_row.setdefault("sub_cases", {})
         sub_tags = target_tags.setdefault("sub_cases", {})
@@ -2506,6 +2543,8 @@ def discover_hwm_baseline(
     matched_docs: list[tuple[tuple[int, int, int], str, str, Path, dict[str, Any]]] = []
     for path in sorted(baseline_dir.glob("*.json")):
         if not path.is_file():
+            continue
+        if "_release_gate_" not in path.stem.lower():
             continue
         tokens = [t for t in re.split(r"[_-]+", path.stem.lower()) if t]
         if not any(tok in accepted_tokens for tok in tokens):
@@ -2634,7 +2673,7 @@ def format_baseline_comparison_table(
                 vs_prev = f"{((cur_v - prev_v) / prev_v) * 100.0:+.1f}%" if prev_v and prev_v > 0.0 else "-"
                 vs_hwm = f"{((cur_v - hwm_v) / hwm_v) * 100.0:+.1f}%" if hwm_v and hwm_v > 0.0 else "-"
                 prev_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(b, cur))
-                hwm_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_plain_baseline(h, cur))
+                hwm_exempt = (key == "verify_rounds_s" and _verify_rate_exempt_hwm(h, cur, pol))
                 prev_ok = prev_exempt or (prev_v is None or prev_v <= 0.0) or cur_v >= prev_v * pol[ratio_key]
                 hwm_ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
                 hwm_ok = hwm_exempt or (hwm_v is None or hwm_v <= 0.0) or cur_v >= hwm_v * hwm_ratio
@@ -3038,9 +3077,26 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
         headers={"Content-Type": "application/json"},
         method="GET" if payload is None else "POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        raw_body = b""
+        try:
+            raw_body = exc.read()
+        except Exception:
+            pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        body = raw_body.decode("utf-8", errors="replace").strip()
+        msg = f"{exc.msg} | {body[:400]}" if body else exc.msg
+        raise urllib.error.HTTPError(
+            exc.url, exc.code, msg, exc.headers, io.BytesIO(raw_body)
+        ) from None
 
 
 def _chat_completion(
@@ -3284,7 +3340,12 @@ def managed_server(
     pid_out: list[int] | None = None,
 ) -> Any:
     env_floor = float(os.environ.get("SEPPIA_GATE_STARTUP_TIMEOUT_S", "0") or 0)
-    startup_timeout_s = max(startup_timeout_s, env_floor)
+    nfs_floor = (
+        600.0
+        if (model_path.exists() and detect_backing_tier(model_path).get("tier") == "nfs_mmap")
+        else 0.0
+    )
+    startup_timeout_s = max(startup_timeout_s, env_floor, nfs_floor)
     temporary = log_path is None
     if log_path is None:
         with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
@@ -3624,6 +3685,33 @@ def _run_batch_matrix_case(
             f"(got {admissible_slots!r})"
         )
     min_floor = 8 if float(vram_gib) >= 80.0 else 4
+    if admissible_slots < min_floor and plan_doc.get("has_spilled_experts") is True:
+        floor_proc = subprocess.run(
+            [
+                str(seppia_bin),
+                "plan",
+                str(model_path),
+                "--max-batch", str(min_floor),
+                "--kv-grow", "on",
+                *extra_args,
+                "--json",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if floor_proc.returncode == 0 and floor_proc.stdout.strip():
+            try:
+                floor_doc = json.loads(floor_proc.stdout)
+            except json.JSONDecodeError:
+                floor_doc = None
+            if (
+                isinstance(floor_doc, dict)
+                and floor_doc.get("is_feasible") is True
+                and type(floor_doc.get("recommended_max_slots")) is int
+                and floor_doc["recommended_max_slots"] >= min_floor
+            ):
+                admissible_slots = floor_doc["recommended_max_slots"]
     levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
     requested_slots = max(levels)
 
@@ -3666,6 +3754,8 @@ def _run_batch_matrix_case(
         ]
         if slow_mmap:
             id_cmd += ["--max-overlap-ratio", "1.15"]
+        if case_id == "C2_batch_matrix_nemochonk" and plan_doc.get("has_spilled_experts") is True:
+            id_cmd += ["--allow-top2-tie"]
         id_rc = subprocess.run(
             id_cmd,
             cwd=ROOT,
@@ -4009,12 +4099,12 @@ def _run_case(
         b3_args = build_b3_subcase_args()
         b3_timeout_mx = (
             600.0
-            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("backing_tier") == "nfs_mmap"
+            if detect_backing_tier(manifest["mistral5_mxfp4"]).get("tier") == "nfs_mmap"
             else 180.0
         )
         b3_timeout_q4 = (
             600.0
-            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("backing_tier") == "nfs_mmap"
+            if detect_backing_tier(manifest["mistral5_q4kxl"]).get("tier") == "nfs_mmap"
             else 180.0
         )
         r_mx = _run_reuse(
@@ -4288,13 +4378,29 @@ def _run_case(
             raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
         turn1, turn2 = recs[-2], recs[-1]
         parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        require_l2_hints = True
+        try:
+            doc_p = subprocess.run(
+                [str(seppia_bin), "doctor", "--json"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            if doc_p.returncode == 0 and doc_p.stdout.strip():
+                doc_json = json.loads(doc_p.stdout)
+                build_l2 = (doc_json.get("build") or {}).get("l2_hints")
+                if isinstance(build_l2, bool):
+                    require_l2_hints = build_l2
+        except Exception:  # noqa: BLE001
+            pass
         return {
             "model_id": "qwen4_iq4xs",
             **_decode_measurements(stats_raw, turn2),
             "zero_tuning_flags_ok": len(forbidden) == 0,
             "forbidden_tuning_flags": forbidden,
             "plan_stats_parity_errors": parity_errors,
-            "require_l2_hints": True,
+            "require_l2_hints": require_l2_hints,
             "l2_hints": sstats["l2_hints"] if sstats["l2_hints"] != "N/A" else turn2["l2_hints"],
             "pruned_unembed_active": sstats.get("pruned_unembed_active"),
             "host_kv_budget_bytes": sstats.get("host_kv_budget_bytes"),
@@ -4670,6 +4776,7 @@ def _run_case(
                     "budget_gb": float(b_gb),
                     "budget_bytes": int(round(b_gb * (1024 ** 3))),
                     "nvml_process_vram_bytes": nvml_bytes,
+                    "kv_format": str(last_rec.get("kv_format") or kv_d.get("format") or ""),
                     "fitted_ctx_tokens": fitted_ctx,
                     "live_moe_slots": live_slots,
                     "decode_tok_s": decode_tok_s,

@@ -690,6 +690,7 @@ bool test_hc_up_pre_mix_prefill(const GpuContext& ctx, Rng& rng) {
             constexpr int k_num_taps = 4;
             constexpr int k_tap_slot = 2;
             DeviceArray<uint16_t> d_taps(sz(m, k_num_taps * k_h));
+            d_taps.zero(ctx.stream.get());
 
             q4k::HcReadPrefillArgs ra{};
             ra.hc_state_ro = reinterpret_cast<const __nv_bfloat16*>(d_hc.get());

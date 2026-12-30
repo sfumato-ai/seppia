@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -240,26 +241,10 @@ inline __m512 round_bf16_avx512(__m512 x) noexcept {
 }
 
 inline __m512 tanh_avx512(__m512 x) noexcept {
-    const __m512 hi = _mm512_set1_ps(7.90531110763549805f);
-    const __m512 lo = _mm512_set1_ps(-7.90531110763549805f);
-    const __m512 xc = _mm512_max_ps(lo, _mm512_min_ps(hi, x));
-    const __m512 x2 = _mm512_mul_ps(xc, xc);
-    __m512 p = _mm512_fmadd_ps(x2, _mm512_set1_ps(-2.76076847742355e-16f),
-                               _mm512_set1_ps(2.00018790482477e-13f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(-8.60467152213735e-11f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(5.12229709037114e-08f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(1.48572235717979e-05f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(6.37261928875436e-04f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(4.89352455891786e-03f));
-    p = _mm512_mul_ps(xc, p);
-
-    __m512 q = _mm512_fmadd_ps(x2, _mm512_set1_ps(1.19825839466702e-06f),
-                               _mm512_set1_ps(1.18534705686654e-04f));
-    q = _mm512_fmadd_ps(x2, q, _mm512_set1_ps(2.26843463243900e-03f));
-    q = _mm512_fmadd_ps(x2, q, _mm512_set1_ps(4.89352518554385e-03f));
-    const __m512 res = _mm512_div_ps(p, q);
-    const __mmask16 is_nan = _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q);
-    return _mm512_mask_mov_ps(res, is_nan, x);
+    alignas(64) float buf[16];
+    _mm512_store_ps(buf, x);
+    for (int i = 0; i < 16; ++i) buf[i] = std::tanh(buf[i]);
+    return _mm512_load_ps(buf);
 }
 
 inline __m512 decode_e8m0_half_avx512(__m512i e) noexcept {

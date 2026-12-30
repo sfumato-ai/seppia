@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::models::nemochonk::kernels {
 namespace {
@@ -105,12 +106,12 @@ __device__ __forceinline__ float dot4(float4 a, float4 b) {
 #endif
 }
 
-template <int RowsPerWarp>
+template <int RowsPerWarp, typename OutT = __nv_bfloat16>
 __device__ __forceinline__ void gdp_step_warp32(
     float4 (&s)[RowsPerWarp], const __nv_bfloat16* __restrict__ qkv_row,
     const __nv_bfloat16* __restrict__ a_row, const __nv_bfloat16* __restrict__ b_row, int hi,
     int heads, int v_base, float neg_exp_a_val, float dt_bias_val, float decay_min,
-    __nv_bfloat16* __restrict__ out_row, int lane) {
+    OutT* __restrict__ out_row, int lane) {
     const float a_raw = gdp_load_bf16(a_row + hi);
     const float decay = expf(gdp_compute_decay(a_raw, neg_exp_a_val, dt_bias_val, decay_min));
 #pragma unroll
@@ -154,18 +155,23 @@ __device__ __forceinline__ void gdp_step_warp32(
         for (int r = 0; r < RowsPerWarp; ++r) {
             const float o = seppia::kernels::warp_reduce_sum(dot4(s[r], qh));
             if (lane == 0) {
-                out_row[hi * k_gdp_dv + v_base + r] = __float2bfloat16(o);
+                if constexpr (std::is_same_v<OutT, float>) {
+                    out_row[hi * k_gdp_dv + v_base + r] = o;
+                } else {
+                    out_row[hi * k_gdp_dv + v_base + r] = __float2bfloat16(o);
+                }
             }
         }
     }
 }
 
-template <bool FusedNormGate, int RowsPerWarp, bool InlineConv, bool EmitQ8, bool NeedsSum>
+template <bool FusedNormGate, int RowsPerWarp, bool InlineConv, bool EmitQ8, bool NeedsSum,
+          typename OutT = __nv_bfloat16>
 __global__ void __launch_bounds__(FusedNormGate ? 512 : 64, FusedNormGate ? 2 : 16)
 gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a,
                   const __nv_bfloat16* __restrict__ b, const float* __restrict__ neg_exp_a,
                   const float* __restrict__ dt_bias, float* __restrict__ rec_state,
-                  __nv_bfloat16* __restrict__ out, int tokens, int heads, int channels,
+                  OutT* __restrict__ out, int tokens, int heads, int channels,
                   float decay_min, float rms_eps, bool update_state,
                   const uint8_t* __restrict__ tree_parent, const __nv_bfloat16* __restrict__ z,
                   const float* __restrict__ o_norm, const float* __restrict__ conv_w,
@@ -389,7 +395,7 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
 
     if (tree_parent == nullptr) {
         for (int t = 0; t < tokens; ++t) {
-            gdp_step_warp32<RowsPerWarp>(
+            gdp_step_warp32<RowsPerWarp, OutT>(
                 s, qkv + static_cast<std::size_t>(t) * channels,
                 a + static_cast<std::size_t>(t) * a_stride,
                 b + static_cast<std::size_t>(t) * b_stride, hi, heads, v_base, neg_exp_a_val,
@@ -423,14 +429,14 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
             }
             for (int k = depth - 1; k >= 0; --k) {
                 const int anc = __shfl_sync(0xFFFFFFFFu, chain_lane, k);
-                gdp_step_warp32<RowsPerWarp>(
+                gdp_step_warp32<RowsPerWarp, OutT>(
                     s, qkv + static_cast<std::size_t>(anc) * channels,
                     a + static_cast<std::size_t>(anc) * a_stride,
                     b + static_cast<std::size_t>(anc) * b_stride, hi, heads, v_base, neg_exp_a_val,
-                    dt_bias_val, decay_min, nullptr, lane);
+                    dt_bias_val, decay_min, static_cast<OutT*>(nullptr), lane);
             }
         }
-        gdp_step_warp32<RowsPerWarp>(
+        gdp_step_warp32<RowsPerWarp, OutT>(
             s, qkv + static_cast<std::size_t>(t) * channels,
             a + static_cast<std::size_t>(t) * a_stride, b + static_cast<std::size_t>(t) * b_stride,
             hi, heads, v_base, neg_exp_a_val, dt_bias_val, decay_min,
@@ -439,13 +445,14 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
     seppia::kernels::pdl_trigger();
 }
 
+template <typename OutT>
 __global__ void __launch_bounds__(64, 16)
 gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a,
                         const __nv_bfloat16* __restrict__ b, const float* __restrict__ neg_exp_a,
                         const float* __restrict__ dt_bias, float* __restrict__ rec_state_base,
                         int64_t rec_slot_stride_elems,
                         const seppia::kernels::SlotInput* __restrict__ slots_dev,
-                        __nv_bfloat16* __restrict__ out, int heads, int channels, float decay_min,
+                        OutT* __restrict__ out, int heads, int channels, float decay_min,
                         bool update_state) {
     seppia::kernels::pdl_wait();
 
@@ -480,7 +487,7 @@ gdp_decode_slots_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat
     const int n_tok = 1 + slot.draft_tokens;
     for (int dt = 0; dt < n_tok; ++dt) {
         const int row = slot.offset_rows + dt;
-        gdp_step_warp32<2>(
+        gdp_step_warp32<2, OutT>(
             s, qkv + static_cast<std::size_t>(row) * channels,
             a + static_cast<std::size_t>(row) * a_stride,
             b + static_cast<std::size_t>(row) * b_stride, hi, heads, v_base, neg_exp_a_val,
@@ -929,9 +936,9 @@ gdp_commit_rec_slots_kernel(const GdpCommitLayerArgs* __restrict__ descs, int nu
     *reinterpret_cast<float4*>(st_out + k_gdp_dk + 4 * lane) = s[1];
 }
 
-template <bool EmitQ8, bool NeedsSum>
+template <typename OType, bool EmitQ8, bool NeedsSum>
 __global__ void __launch_bounds__(128, 4)
-gdp_mamba2_norm_gate_kernel(const __nv_bfloat16* __restrict__ o,
+gdp_mamba2_norm_gate_kernel(const OType* __restrict__ o,
                             const __nv_bfloat16* __restrict__ z,
                             const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
                             int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int heads,
@@ -950,8 +957,15 @@ gdp_mamba2_norm_gate_kernel(const __nv_bfloat16* __restrict__ o,
 
     const int i0 = lane;
     const int i1 = lane + 32;
-    const float o0 = gdp_load_bf16(o + base + i0);
-    const float o1 = gdp_load_bf16(o + base + i1);
+    float o0 = 0.0f;
+    float o1 = 0.0f;
+    if constexpr (std::is_same_v<OType, float>) {
+        o0 = seppia::kernels::pdl_load_gpu_relaxed_f32(o + base + i0);
+        o1 = seppia::kernels::pdl_load_gpu_relaxed_f32(o + base + i1);
+    } else {
+        o0 = gdp_load_bf16(o + base + i0);
+        o1 = gdp_load_bf16(o + base + i1);
+    }
     const float z0 = gdp_load_bf16(z + base + i0);
     const float z1 = gdp_load_bf16(z + base + i1);
     const float u0 = o0 * (z0 / (1.0f + expf(-z0)));
@@ -1040,9 +1054,10 @@ void dispatch_gdp_fused_one(dim3 grid, dim3 block, cudaStream_t s, bool enable_p
 }  // namespace
 
 void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
-                const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_bf16,
+                const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_buf,
                 int tokens, const GdpShape& shape, bool update_state,
-                const uint8_t* tree_parent_dev, Stream stream, const GdpFusedDecodeArgs* fused) {
+                const uint8_t* tree_parent_dev, Stream stream, const GdpFusedDecodeArgs* fused,
+                bool out_f32) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(shape.heads > 0 && shape.qk_dim == k_gdp_dk && shape.v_dim == k_gdp_dv &&
                      shape.num_updates == k_gdp_r,
@@ -1052,8 +1067,8 @@ void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
     auto s = static_cast<cudaStream_t>(stream);
     const bool enable_pdl = (fused != nullptr) ? fused->enable_pdl : false;
     const bool use_fused = (fused != nullptr && fused->z_bf16 != nullptr &&
-                            fused->o_norm != nullptr && out_bf16 != nullptr && tokens == 1 &&
-                            tree_parent_dev == nullptr);
+                            fused->o_norm != nullptr && out_buf != nullptr && tokens == 1 &&
+                            tree_parent_dev == nullptr && !out_f32);
     if (use_fused) {
         const bool inline_conv = (fused->conv_w != nullptr && fused->conv_state != nullptr &&
                                   update_state);
@@ -1064,7 +1079,7 @@ void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
         auto* const qkv_p = static_cast<const __nv_bfloat16*>(qkv_bf16);
         auto* const a_p = static_cast<const __nv_bfloat16*>(a_bf16);
         auto* const b_p = static_cast<const __nv_bfloat16*>(b_bf16);
-        auto* const out_p = static_cast<__nv_bfloat16*>(out_bf16);
+        auto* const out_p = static_cast<__nv_bfloat16*>(out_buf);
         if (inline_conv) {
             if (!emit_q8) {
                 dispatch_gdp_fused_one<true, false, false>(
@@ -1099,23 +1114,37 @@ void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
 
     const dim3 grid(static_cast<unsigned>(shape.heads), 16u);
     const dim3 block(64u);
-    CUDA_CHECK(seppia::kernels::pdl_launch(
-        gdp_decode_kernel<false, 2, false, false, false>, grid, block, 0, s, enable_pdl,
-        static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
-        static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_f32,
-        static_cast<__nv_bfloat16*>(out_bf16), tokens, shape.heads, shape.channels(),
-        shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
-        static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(nullptr),
-        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
-        static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr),
-        static_cast<const seppia::kernels::SlotInput*>(nullptr), int64_t{0}, int64_t{0}));
+    if (out_f32) {
+        CUDA_CHECK(seppia::kernels::pdl_launch(
+            gdp_decode_kernel<false, 2, false, false, false, float>, grid, block, 0, s, enable_pdl,
+            static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
+            static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_f32,
+            static_cast<float*>(out_buf), tokens, shape.heads, shape.channels(),
+            shape.decay_min, shape.rms_eps, update_state, tree_parent_dev,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<const float*>(nullptr),
+            static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+            static_cast<int32_t*>(nullptr), static_cast<float2*>(nullptr),
+            static_cast<const seppia::kernels::SlotInput*>(nullptr), int64_t{0}, int64_t{0}));
+    } else {
+        CUDA_CHECK(seppia::kernels::pdl_launch(
+            gdp_decode_kernel<false, 2, false, false, false, __nv_bfloat16>, grid, block, 0, s,
+            enable_pdl, static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<const __nv_bfloat16*>(a_bf16), static_cast<const __nv_bfloat16*>(b_bf16),
+            neg_exp_a, dt_bias, rec_state_f32, static_cast<__nv_bfloat16*>(out_buf), tokens,
+            shape.heads, shape.channels(), shape.decay_min, shape.rms_eps, update_state,
+            tree_parent_dev, static_cast<const __nv_bfloat16*>(nullptr),
+            static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+            static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr),
+            static_cast<float2*>(nullptr), static_cast<const seppia::kernels::SlotInput*>(nullptr),
+            int64_t{0}, int64_t{0}));
+    }
 }
 
 void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                       const float* neg_exp_a, const float* dt_bias, float* rec_state_base,
                       int64_t rec_slot_stride_elems, const seppia::kernels::SlotInput* slots_dev,
-                      int bucket_slots, void* out_bf16, const GdpShape& shape, bool update_state,
-                      Stream stream, bool enable_pdl) {
+                      int bucket_slots, void* out_buf, const GdpShape& shape, bool update_state,
+                      Stream stream, bool enable_pdl, bool out_f32) {
     if (bucket_slots <= 0) return;
     SEPPIA_CHECK(shape.heads > 0 && shape.qk_dim == k_gdp_dk && shape.v_dim == k_gdp_dv &&
                      shape.num_updates == k_gdp_r,
@@ -1124,12 +1153,23 @@ void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf
                      slots_dev,
                  "gdp_decode_slots: null pointer");
     const dim3 grid(static_cast<unsigned>(shape.heads), 16u, static_cast<unsigned>(bucket_slots));
-    CUDA_CHECK(seppia::kernels::pdl_launch(
-        gdp_decode_slots_kernel, grid, dim3(64u), 0, static_cast<cudaStream_t>(stream), enable_pdl,
-        static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
-        static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_base,
-        rec_slot_stride_elems, slots_dev, static_cast<__nv_bfloat16*>(out_bf16), shape.heads,
-        shape.channels(), shape.decay_min, update_state));
+    if (out_f32) {
+        CUDA_CHECK(seppia::kernels::pdl_launch(
+            gdp_decode_slots_kernel<float>, grid, dim3(64u), 0, static_cast<cudaStream_t>(stream),
+            enable_pdl, static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<const __nv_bfloat16*>(a_bf16), static_cast<const __nv_bfloat16*>(b_bf16),
+            neg_exp_a, dt_bias, rec_state_base, rec_slot_stride_elems, slots_dev,
+            static_cast<float*>(out_buf), shape.heads, shape.channels(), shape.decay_min,
+            update_state));
+    } else {
+        CUDA_CHECK(seppia::kernels::pdl_launch(
+            gdp_decode_slots_kernel<__nv_bfloat16>, grid, dim3(64u), 0,
+            static_cast<cudaStream_t>(stream), enable_pdl,
+            static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
+            static_cast<const __nv_bfloat16*>(b_bf16), neg_exp_a, dt_bias, rec_state_base,
+            rec_slot_stride_elems, slots_dev, static_cast<__nv_bfloat16*>(out_buf), shape.heads,
+            shape.channels(), shape.decay_min, update_state));
+    }
 }
 
 void gdp_commit_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
@@ -1179,33 +1219,39 @@ void gdp_commit_slots_all_layers(const GdpCommitLayerArgs* descs_dev, int num_la
     CUDA_CHECK(cudaGetLastError());
 }
 
-void gdp_mamba2_norm_gate(const void* o_bf16, const void* z_bf16, const float* norm_w,
+void gdp_mamba2_norm_gate(const void* o_buf, const void* z_bf16, const float* norm_w,
                           void* out_bf16, int tokens, int heads, int v_dim, float eps,
                           Stream stream, int32_t* q8_qs, float* q8_ds, bool q8_needs_sum,
-                          bool enable_pdl) {
+                          bool enable_pdl, bool o_f32) {
     if (tokens <= 0 || heads <= 0) return;
     SEPPIA_CHECK(v_dim == k_gdp_dv, "gdp_mamba2_norm_gate: v_dim must be 64");
-    SEPPIA_CHECK(o_bf16 && z_bf16 && norm_w && out_bf16, "gdp_mamba2_norm_gate: null pointer");
+    SEPPIA_CHECK(o_buf && z_bf16 && norm_w && out_bf16, "gdp_mamba2_norm_gate: null pointer");
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((heads + 3) / 4));
     const dim3 block(128u);
     auto s = static_cast<cudaStream_t>(stream);
     const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
-    auto* const op = static_cast<const __nv_bfloat16*>(o_bf16);
     auto* const zp = static_cast<const __nv_bfloat16*>(z_bf16);
     auto* const outp = static_cast<__nv_bfloat16*>(out_bf16);
     auto* const ds2 = reinterpret_cast<float2*>(q8_ds);
-    if (!emit_q8) {
-        CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<false, false>, grid, block, 0, s,
-                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
-                                       eps));
-    } else if (q8_needs_sum) {
-        CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<true, true>, grid, block, 0, s,
-                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
-                                       eps));
+    const auto launch = [&]<typename OType>(const OType* op) {
+        if (!emit_q8) {
+            CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<OType, false, false>,
+                                                   grid, block, 0, s, enable_pdl, op, zp, norm_w,
+                                                   outp, q8_qs, ds2, heads, v_dim, eps));
+        } else if (q8_needs_sum) {
+            CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<OType, true, true>,
+                                                   grid, block, 0, s, enable_pdl, op, zp, norm_w,
+                                                   outp, q8_qs, ds2, heads, v_dim, eps));
+        } else {
+            CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<OType, true, false>,
+                                                   grid, block, 0, s, enable_pdl, op, zp, norm_w,
+                                                   outp, q8_qs, ds2, heads, v_dim, eps));
+        }
+    };
+    if (o_f32) {
+        launch(static_cast<const float*>(o_buf));
     } else {
-        CUDA_CHECK(seppia::kernels::pdl_launch(gdp_mamba2_norm_gate_kernel<true, false>, grid, block, 0, s,
-                                       enable_pdl, op, zp, norm_w, outp, q8_qs, ds2, heads, v_dim,
-                                       eps));
+        launch(static_cast<const __nv_bfloat16*>(o_buf));
     }
 }
 

@@ -1490,7 +1490,7 @@ if(SEPPIA_BUILD_TESTS)
 
     seppia_add_test(l0 core_cuda_memory tests/l0/cuda/cuda_memory.cpp seppia_cuda SANITIZER_LIFECYCLE)
     seppia_add_test(l0 core_load_plan_gpu tests/l0/cuda/load_plan.cpp seppia_cuda SANITIZER_LIFECYCLE)
-    seppia_add_test(l0 tier_auto_pin_note tests/l0/tier/auto_pin_note.cpp seppia_tier SANITIZER_LIFECYCLE)
+    seppia_add_test(l0 tier_auto_pin_note tests/l0/tier/auto_pin_note.cpp seppia_tier seppia_cuda SANITIZER_LIFECYCLE)
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier/disk_pinned.cpp seppia_tier SANITIZER_LIFECYCLE)
     seppia_add_test(l0 dma_stream_hazard_contract tests/l0/cuda/dma_stream_hazard_contract.cpp seppia_spec seppia_models_common seppia_cuda SANITIZER_KERNEL)
     target_sources(test_dma_stream_hazard_contract PRIVATE tests/l0/cuda/dma_stream_hazard_kernels.cu)

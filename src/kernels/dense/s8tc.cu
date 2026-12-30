@@ -238,8 +238,7 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = epi.preserve_f32 ? s : round_bf16(s);
                     } else {
-                        (void)epi;
-                        static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(s);
+                        store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     }
                 }
             }
@@ -383,11 +382,8 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                     static_cast<std::size_t>(gr);
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[idx] = epi.preserve_f32 ? total : round_bf16(total);
-                } else if constexpr (BT <= 2) {
-                    store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 } else {
-                    (void)epi;
-                    static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(total);
+                    store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 }
             }
         }
@@ -444,11 +440,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
                 static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
                 static_cast<std::size_t>(r);
             if constexpr (OutF32) static_cast<float*>(out)[idx] = epi.preserve_f32 ? v : round_bf16(v);
-            else if constexpr (BT <= 2) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
-            else {
-                (void)epi;
-                static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);
-            }
+            else store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
         };
         store1(r0, lm0, acc[bt][0]);
         store1(r0, lm1, acc[bt][1]);

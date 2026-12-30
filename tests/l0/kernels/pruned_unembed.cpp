@@ -1,6 +1,7 @@
 #include "l0_q8.h"
 #include "l0_harness.h"
 
+#include "core/os.h"
 #include "cuda/graph.h"
 #include "weights/io/safetensors.h"
 #include "kernels/dense/dense.h"
@@ -1763,7 +1764,8 @@ void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool fast = false;
+    bool fast = seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false) ||
+                seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--fast") fast = true;

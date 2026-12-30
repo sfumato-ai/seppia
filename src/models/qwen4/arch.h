@@ -80,7 +80,7 @@ inline constexpr std::size_t k_ple_ring_default_cap_bytes = std::size_t{32} << 2
 inline constexpr std::size_t k_ple_ring_max_cap_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_ple_ring_align_bytes = 256;
 inline constexpr int k_ple_async_min_tokens = 256;
-inline constexpr std::size_t k_qwen4_base_pinned_ram_bytes = std::size_t{64} << 20;
+inline constexpr std::size_t k_qwen4_base_pinned_ram_bytes = std::size_t{192} << 20;
 
 constexpr bool needs_ple_staging_ring(bool has_ple, bool ple_uva_active,
                                       int prefill_chunk_tokens) noexcept {

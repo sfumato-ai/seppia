@@ -1789,7 +1789,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const std::size_t sampler_logits_extra =
         static_cast<std::size_t>(pin.config.vocab_size) * sizeof(float);
     SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + sampler_logits_extra);
-    SEPPIA_TEST_EQ(q4_fp.expected_warm_graph_count, 0);
+    SEPPIA_TEST_EQ(q4_fp.expected_warm_graph_count, 28);
     SEPPIA_TEST_EQ(q4_fp.min_verify_rows, 0);
 
     models::FootprintProbeInput pin_drafter = pin;
@@ -1797,7 +1797,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const mem::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
     SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
                    static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
-    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 114);
+    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 185);
     SEPPIA_TEST_EQ(q4_fp_draft.min_verify_rows, q4::k_tight_gdn_stash_rows);
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
@@ -1808,6 +1808,10 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     q35_in.profile.precision.kv = kv::Format::fp8;
     const mem::ModelFootprint q35_fp = q35_fam->probe_footprint(q35_in);
     SEPPIA_TEST_CHECK(q35_fp.decode_scratch_bytes >= (std::size_t{128} << 20) + q8_ws);
+    SEPPIA_TEST_EQ(q35_fp.expected_warm_graph_count, 24);
+    models::FootprintProbeInput q35_draft_in = q35_in;
+    q35_draft_in.has_drafter = true;
+    SEPPIA_TEST_EQ(q35_fam->probe_footprint(q35_draft_in).expected_warm_graph_count, 160);
 
     const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_CHECK(mg_fam != nullptr);
@@ -1879,7 +1883,7 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
     pin_nodraft.profile.precision.kv = kv::Format::fp8;
     pin_nodraft.has_drafter = false;
     const mem::ModelFootprint fp_nodraft = q4_fam->probe_footprint(pin_nodraft);
-    SEPPIA_TEST_EQ(fp_nodraft.expected_warm_graph_count, 0);
+    SEPPIA_TEST_EQ(fp_nodraft.expected_warm_graph_count, 28);
     SEPPIA_TEST_EQ(fp_nodraft.min_verify_rows, 0);
 }
 

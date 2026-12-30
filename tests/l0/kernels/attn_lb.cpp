@@ -640,6 +640,8 @@ bool run_prefill_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int pos0, i
     const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
     DeviceArray<uint8_t> dk(kv::k_bytes(f.kv, l_len, kv_cfg)),
         dv(kv::v_bytes(f.kv, l_len, kv_cfg));
+    dk.zero(ctx.stream.get());
+    dv.zero(ctx.stream.get());
 
     kv::CacheView view{};
     view.k[0] = dk.get();

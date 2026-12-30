@@ -386,7 +386,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         mem::sat_add(mem::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
         mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
-    fp.expected_warm_graph_count = in.has_drafter ? 114 : 0;
+    fp.expected_warm_graph_count = in.has_drafter ? 185 : 28;
     return fp;
 }
 

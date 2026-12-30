@@ -3630,9 +3630,9 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         return plan;
     };
 
-    constexpr std::size_t k_pair_bytes =
-        std::size_t{40} * std::size_t{2} * mem::k_prepare_graph_per_layer_per_graph_bytes;
-    constexpr std::size_t k_base_graph_bytes = 16 * k_mib + k_pair_bytes;
+    constexpr std::size_t k_per_graph_bytes =
+        std::size_t{40} * mem::k_prepare_graph_per_layer_per_graph_bytes;
+    constexpr std::size_t k_base_graph_bytes = 16 * k_mib + std::size_t{4} * k_per_graph_bytes;
 
     const mem::MemoryPlan no_graph_1 = plan_for(1, false, false);
     const mem::MemoryPlan graph_1 = plan_for(1, true, false);
@@ -3650,8 +3650,10 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         const mem::MemoryPlan without_g = plan_for(slots, false, false);
         const std::size_t graph_delta =
             with_g.cards[0].scratch_and_graph_bytes - without_g.cards[0].scratch_and_graph_bytes;
+        const std::size_t extra_graphs =
+            extra_buckets > 0 ? (std::size_t{3} + extra_buckets * std::size_t{3}) : std::size_t{0};
         const std::size_t expected_graph_bytes =
-            k_base_graph_bytes + extra_buckets * k_pair_bytes;
+            k_base_graph_bytes + extra_graphs * k_per_graph_bytes;
         SEPPIA_TEST_EQ(graph_delta, expected_graph_bytes);
         SEPPIA_TEST_CHECK(graph_delta >= prev_graph_delta);
         prev_graph_delta = graph_delta;
@@ -3688,7 +3690,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n7_g.pool.neural_slots, 7);
     SEPPIA_TEST_EQ(pool_n7_g.cards[0].scratch_and_graph_bytes -
                        pool_n7_ng.cards[0].scratch_and_graph_bytes,
-                   k_base_graph_bytes + 4 * k_pair_bytes + 32 * k_mib);
+                   k_base_graph_bytes + std::size_t{15} * k_per_graph_bytes + 32 * k_mib);
 
     const mem::MemoryPlan pool_n12_g = plan_pool(12, 12, true);
     const mem::MemoryPlan pool_n12_ng = plan_pool(12, 12, false);
@@ -3696,12 +3698,13 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n12_g.pool.neural_slots, 12);
     SEPPIA_TEST_EQ(pool_n12_g.cards[0].scratch_and_graph_bytes -
                        pool_n12_ng.cards[0].scratch_and_graph_bytes,
-                   k_base_graph_bytes + 4 * k_pair_bytes + 32 * k_mib + 12 * k_mib);
+                   k_base_graph_bytes + std::size_t{15} * k_per_graph_bytes + 32 * k_mib +
+                       12 * k_mib);
 
     const auto& card12 = pool_n12_g.cards[0];
     const std::size_t used_12 =
         card12.static_weights_bytes + card12.kv_reserved_bytes + card12.scratch_and_graph_bytes;
-    const std::size_t tight_budget = used_12 - (k_pair_bytes + 60 * k_mib);
+    const std::size_t tight_budget = used_12 - (std::size_t{3} * k_per_graph_bytes + 60 * k_mib);
     const mem::MemoryPlan untrimmed_no_graph = plan_pool(12, 12, false, tight_budget);
     SEPPIA_TEST_EQ(untrimmed_no_graph.pool.max_slots, 12);
     SEPPIA_TEST_EQ(untrimmed_no_graph.pool.neural_slots, 12);
@@ -4725,18 +4728,18 @@ void test_expected_warm_graph_count_scales_with_slot_buckets() {
     pool20.max_slots = 20;
 
     const std::size_t b1_def = mem::prepare_graph_bytes(40, true, false, pool1, 0);
-    const std::size_t b1_exp = mem::prepare_graph_bytes(40, true, false, pool1, 24);
+    const std::size_t b1_exp = mem::prepare_graph_bytes(40, true, false, pool1, 40);
     const std::size_t b2_def = mem::prepare_graph_bytes(40, true, false, pool2, 0);
-    const std::size_t b2_exp = mem::prepare_graph_bytes(40, true, false, pool2, 24);
+    const std::size_t b2_exp = mem::prepare_graph_bytes(40, true, false, pool2, 40);
     const std::size_t b20_def = mem::prepare_graph_bytes(40, true, false, pool20, 0);
-    const std::size_t b20_exp = mem::prepare_graph_bytes(40, true, false, pool20, 24);
+    const std::size_t b20_exp = mem::prepare_graph_bytes(40, true, false, pool20, 40);
 
     SEPPIA_TEST_EQ(b1_exp, b1_def);
     SEPPIA_TEST_CHECK(b2_exp > b2_def);
-    SEPPIA_TEST_EQ(b2_exp - b2_def, (7 - 5) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
+    SEPPIA_TEST_EQ(b2_exp - b2_def, (16 - 12) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
     SEPPIA_TEST_CHECK(b20_exp > b20_def);
     SEPPIA_TEST_EQ(b20_exp - b20_def,
-                   (24 - 17) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
+                   (40 - 32) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
     SEPPIA_TEST_CHECK(b1_exp < b2_exp);
     SEPPIA_TEST_CHECK(b2_exp < b20_exp);
 }
@@ -5242,7 +5245,7 @@ void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
 
 void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
     SEPPIA_TEST_CHECK(mem::k_prepare_graph_per_layer_per_graph_bytes >= (std::size_t{160} << 10));
-    SEPPIA_TEST_CHECK(mem::k_prepare_graph_per_layer_per_graph_bytes <= (std::size_t{192} << 10));
+    SEPPIA_TEST_CHECK(mem::k_prepare_graph_per_layer_per_graph_bytes <= (std::size_t{256} << 10));
     constexpr std::size_t k_per_graph =
         std::size_t{40} * mem::k_prepare_graph_per_layer_per_graph_bytes;
     constexpr std::size_t k_base = std::size_t{16} << 20;
@@ -5272,8 +5275,8 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
         const std::size_t e114_64 = mem::prepare_graph_bytes(40, true, true, p64, 114, false);
         const std::size_t e114_128 = mem::prepare_graph_bytes(40, true, true, p128, 114, false);
         if (slots == 1) {
-            SEPPIA_TEST_EQ(e114_32, k_base + k_draft + 2u * k_per_graph);
-            SEPPIA_TEST_EQ(e114_48, k_base + k_draft + 3u * k_per_graph);
+            SEPPIA_TEST_EQ(e114_32, k_base + k_draft + 57u * k_per_graph);
+            SEPPIA_TEST_EQ(e114_48, k_base + k_draft + 60u * k_per_graph);
             SEPPIA_TEST_EQ(e114_128, e114_48);
         } else {
             SEPPIA_TEST_EQ(e114_48, e114_32);

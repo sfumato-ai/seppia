@@ -136,6 +136,12 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                     if "initcheck" in c:
                         self.assertIn("--initcheck-address-space", c)
                         self.assertEqual(c[c.index("--initcheck-address-space") + 1], "all")
+                        self.assertIn("--suppressions", c)
+                        self.assertEqual(
+                            c[c.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
+                        )
+                    else:
+                        self.assertNotIn("--suppressions", c)
 
                 # Any skip even alongside a pass MUST fail closed (rc=1).
                 rc_partial_skip = mod.main(["--build", str(root), "--filter", "(kern_one|skip_one)", "--tools", "memcheck"])
@@ -174,6 +180,17 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         cmd_direct = mod.build_sanitizer_cmd("/fake/compute-sanitizer", direct, "memcheck", False)
         self.assertIn("--target-processes", cmd_direct)
         self.assertEqual(cmd_direct[cmd_direct.index("--target-processes") + 1], "all")
+        self.assertNotIn("--suppressions", cmd_direct)
+
+        cmd_init = mod.build_sanitizer_cmd("/fake/compute-sanitizer", direct, "initcheck", False)
+        self.assertTrue(mod.INITCHECK_SUPPRESSIONS.is_file())
+        self.assertIn("--suppressions", cmd_init)
+        self.assertEqual(
+            cmd_init[cmd_init.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
+        )
+        supp_xml = mod.INITCHECK_SUPPRESSIONS.read_text(encoding="utf-8")
+        self.assertIn("libcublasLt", supp_xml)
+        self.assertNotIn("seppia", supp_xml.lower())
 
         with mock.patch.object(
             mod.subprocess,

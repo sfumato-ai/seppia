@@ -626,9 +626,12 @@ int run_gen_prompts(const Options& opt, const std::filesystem::path& prompts_pat
         sampling.temperature = static_cast<float>(temperature);
         sampling.seed = 0;
 
+        Prompt prompt{rendered.ids, {}};
+        prompt.cache_prompt = false;
+        prompt.tenant_ns = static_cast<uint64_t>(items.size() + 1);
         std::vector<int32_t> out_ids;
         const GenerateStats st = generate_tokens(
-            *engine, Prompt{rendered.ids, {}}, cap, sampling, stop,
+            *engine, prompt, cap, sampling, stop,
             [&](std::span<const int32_t> chunk) {
                 out_ids.insert(out_ids.end(), chunk.begin(), chunk.end());
             });

@@ -168,7 +168,6 @@ Uploader::~Uploader() noexcept {
 bool Uploader::ensure_gpu() {
     if (gpu_init_attempted_) return ready_;
     gpu_init_attempted_ = true;
-    const std::size_t alloc_bytes = bounce_bytes_ + 2 * k_direct_align_bytes;
     auto fail = [&](const char* reason, bool clear) {
         perf::state().note_engine("uploader_unpinned", reason);
         if (clear) clear_gpu_buffers();
@@ -176,22 +175,47 @@ bool Uploader::ensure_gpu() {
     };
     const os::HostMemInfo mem = os::host_mem_info();
     const std::size_t avail_bytes = mem.effective_available_bytes();
-    if (mem.total_bytes > 0 &&
-        (2 * alloc_bytes > avail_bytes || k_headroom_bytes > avail_bytes - 2 * alloc_bytes)) {
-        return fail("low_host_ram", false);
-    }
-    try {
-        for (int i = 0; i < k_bounce_count; ++i) {
-            buf_[static_cast<std::size_t>(i)] = PinnedHost(alloc_bytes, k_headroom_bytes);
-            if (!buf_[static_cast<std::size_t>(i)].is_pinned()) {
-                return fail("pinned_alloc_failed", true);
-            }
+    const std::array<std::size_t, 3> steps{
+        bounce_bytes_,
+        std::min(bounce_bytes_, std::size_t{16} << 20),
+        std::min(bounce_bytes_, std::size_t{4} << 20),
+    };
+    const char* last_reason = "low_host_ram";
+    std::size_t prev_bytes = 0;
+    for (const std::size_t cand_bytes : steps) {
+        if (cand_bytes == 0 || cand_bytes == prev_bytes) continue;
+        prev_bytes = cand_bytes;
+        const std::size_t alloc_bytes = cand_bytes + 2 * k_direct_align_bytes;
+        const std::size_t cand_headroom =
+            (cand_bytes <= (std::size_t{4} << 20))
+                ? std::min(k_headroom_bytes, std::size_t{128} << 20)
+                : k_headroom_bytes;
+        if (mem.total_bytes > 0 &&
+            (2 * alloc_bytes > avail_bytes || cand_headroom > avail_bytes - 2 * alloc_bytes)) {
+            last_reason = "low_host_ram";
+            continue;
         }
-    } catch (const std::exception&) {
-        return fail("pinned_alloc_failed", true);
+        bool ok = true;
+        try {
+            for (int i = 0; i < k_bounce_count; ++i) {
+                buf_[static_cast<std::size_t>(i)] = PinnedHost(alloc_bytes, cand_headroom);
+                if (!buf_[static_cast<std::size_t>(i)].is_pinned()) {
+                    ok = false;
+                    break;
+                }
+            }
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        if (ok) {
+            bounce_bytes_ = cand_bytes;
+            ready_ = true;
+            return true;
+        }
+        last_reason = "pinned_alloc_failed";
+        clear_gpu_buffers();
     }
-    ready_ = true;
-    return true;
+    return fail(last_reason, true);
 }
 
 std::byte* Uploader::ensure_host_bounce() {

@@ -640,6 +640,7 @@ void Loop::Impl::bg_park_main() noexcept {
                                "background KV tier park threw an unknown exception");
         }
         job.blob = {};
+        bool should_trim = false;
         {
             std::lock_guard lock(bg_park_mu_);
             bg_park_inflight_bytes_ -= inflight_bytes;
@@ -651,8 +652,12 @@ void Loop::Impl::bg_park_main() noexcept {
                 bg_park_idle_cv_.notify_all();
                 return;
             }
-            if (bg_park_queue_.empty()) bg_park_idle_cv_.notify_all();
+            if (bg_park_queue_.empty()) {
+                should_trim = true;
+                bg_park_idle_cv_.notify_all();
+            }
         }
+        if (should_trim) os::trim_heap();
     }
 }
 

@@ -36,24 +36,31 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
                    k_prepare_verify_bucket_step_rows - 1) /
                   k_prepare_verify_bucket_step_rows)
             : std::size_t{0};
-    constexpr std::size_t k_base_decode_graphs = 2;
-    const std::size_t default_decode_graphs =
-        checked::add(k_base_decode_graphs, checked::mul(extra_buckets, std::size_t{2}));
+    constexpr std::size_t k_base_decode_graphs = 4;
+    const std::size_t second_slot_graphs = extra_buckets > 0 ? std::size_t{3} : std::size_t{0};
+    const std::size_t default_decode_graphs = checked::add(
+        checked::add(k_base_decode_graphs, second_slot_graphs),
+        checked::mul(extra_buckets, std::size_t{3}));
     const std::size_t verify_slot_buckets = std::max<std::size_t>(1, extra_buckets);
-    const std::size_t verify_graphs = checked::mul(extra_verify_buckets, verify_slot_buckets);
+    const std::size_t verify_heads_per_pair = has_drafter ? std::size_t{3} : std::size_t{2};
+    const std::size_t verify_graphs =
+        checked::mul(checked::mul(extra_verify_buckets, verify_slot_buckets), verify_heads_per_pair);
     std::size_t total_graphs = checked::add(default_decode_graphs, verify_graphs);
     if (expected_warm_graph_count > 0) {
         const std::size_t target_graphs = static_cast<std::size_t>(expected_warm_graph_count);
-        if (extra_buckets == 0 || target_graphs <= k_base_decode_graphs) {
-            total_graphs = checked::add(std::min(target_graphs, default_decode_graphs), verify_graphs);
+        const std::size_t solo_base =
+            has_drafter ? std::min<std::size_t>(target_graphs / 2u, std::size_t{64})
+                        : std::min(target_graphs, default_decode_graphs);
+        if (extra_buckets == 0 || target_graphs <= solo_base) {
+            total_graphs = std::max(total_graphs, checked::add(solo_base, verify_graphs));
         } else {
             constexpr std::size_t k_ref_extra_buckets = 5;
-            const std::size_t extra_target = target_graphs - k_base_decode_graphs;
+            const std::size_t eff_buckets = std::min(extra_buckets, k_ref_extra_buckets);
+            const std::size_t extra_target = target_graphs - solo_base;
             const std::size_t scaled_extra =
-                (checked::mul(extra_target, extra_buckets) + k_ref_extra_buckets - 1) /
+                (checked::mul(extra_target, eff_buckets) + k_ref_extra_buckets - 1) /
                 k_ref_extra_buckets;
-            total_graphs = std::max(checked::add(default_decode_graphs, verify_graphs),
-                                    checked::add(k_base_decode_graphs, scaled_extra));
+            total_graphs = std::max(total_graphs, checked::add(solo_base, scaled_extra));
         }
     }
     const std::size_t dispatch_sets = dual_dispatch_graphs ? std::size_t{2} : std::size_t{1};
@@ -91,12 +98,17 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
             : std::size_t{0};
     const std::size_t incremental_bytes = sat_add(extra_verify_bytes, extra_drafter_bytes);
     if (trim_inactive) return incremental_bytes;
+    if (measured_first_set_bytes > 0) {
+        const std::size_t measured_with_margin =
+            sat_add(measured_first_set_bytes, measured_first_set_bytes / 8u);
+        return sat_add(measured_with_margin, incremental_bytes);
+    }
     const std::size_t single = prepare_graph_bytes(num_layers, true, has_drafter, pool,
                                                    expected_warm_graph_count, false);
     const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool,
                                                  expected_warm_graph_count, true);
     const std::size_t planned_second = sat_sub(dual, single);
-    return sat_add(std::max(measured_first_set_bytes, planned_second), incremental_bytes);
+    return sat_add(planned_second, incremental_bytes);
 }
 
 std::size_t elastic_fill_headroom_bytes(

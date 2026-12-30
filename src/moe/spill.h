@@ -122,6 +122,7 @@ class Spill {
                             Stream moe_stream, bool enable_pdl, bool record_done_event = true);
     void after_graph_launch(Stream compute_stream);
     void settle_accepted(int accepted_rows);
+    void settle_accepted(std::span<const int32_t> accepted_row_indices);
     PrefillScope start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                Stream compute_stream, int chunk_tokens = 0,
                                std::size_t per_token_state_bytes = 0);

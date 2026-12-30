@@ -79,6 +79,9 @@ void test_spec_policy_offloaded_moe_guard() {
     const WarmVerifyCaps off_caps_4 = plan_warm_verify_caps(4, 128, true);
     SEPPIA_TEST_EQ(off_caps_4.solo_rows, 128);
     SEPPIA_TEST_EQ(off_caps_4.batch_rows, 20);
+    const WarmVerifyCaps off_caps_8 = plan_warm_verify_caps(8, 128, true);
+    SEPPIA_TEST_EQ(off_caps_8.solo_rows, 128);
+    SEPPIA_TEST_EQ(off_caps_8.batch_rows, 32);
     const WarmVerifyCaps off_caps_2 = plan_warm_verify_caps(2, 48, true);
     SEPPIA_TEST_EQ(off_caps_2.solo_rows, 48);
     SEPPIA_TEST_EQ(off_caps_2.batch_rows, 12);

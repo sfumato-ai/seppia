@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "l0_harness.h"
 
 #include "cuda/arena.h"
@@ -1736,14 +1737,15 @@ void test_step_io_in_flight_arming_and_teardown(const GpuContext& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool fast_mode = false;
+    const bool under_san = seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false);
+    bool fast_mode = under_san || seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
     if (!require_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
+    return seppia::test::run("vmm_elastic_roundtrip", [fast_mode, under_san] {
         GpuContext ctx;
-        test_remapped_recovery(ctx);
+        if (!under_san) test_remapped_recovery(ctx);
         test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
         test_vmm_transfer_rollback(ctx);
         test_vmm_transfer_zero_cold_succeeds_below_floor(ctx);

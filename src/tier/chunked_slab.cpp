@@ -364,6 +364,11 @@ std::shared_ptr<const Meta> HostRam::meta(uint64_t id) const {
         target.cached_meta.reset();
         return nullptr;
     }
+    if (inner->id == id) {
+        target.inner_meta.reset();
+        target.cached_meta.reset();
+        return inner;
+    }
     if (target.inner_meta.get() == inner.get() && target.cached_meta != nullptr) {
         return target.cached_meta;
     }

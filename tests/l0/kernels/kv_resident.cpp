@@ -284,6 +284,8 @@ void test_clock_wraparound_and_epoch_wrap(GpuContext& ctx, bool fast) {
     DeviceArray<uint64_t> d_chunks(chunks_h);
     cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
     cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    CUDA_CHECK(cudaMemsetAsync(vram_k.data(), 0, vram_k.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(vram_v.data(), 0, vram_v.bytes(), ctx.stream.get()));
 
     std::vector<int32_t> bt(static_cast<std::size_t>(k_slots * k_max_pages_per_slot), -1);
     for (int s = 0; s < k_slots; ++s) {
@@ -632,6 +634,8 @@ void test_d2h_evict_ldcv_refetch_event_fence(GpuContext& ctx, bool fast) {
 
     cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
     cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    CUDA_CHECK(cudaMemsetAsync(vram_k.data(), 0, vram_k.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(vram_v.data(), 0, vram_v.bytes(), ctx.stream.get()));
     cuda::DeviceBuffer vram_a(static_cast<std::size_t>(k_resident) * k_aux_bytes);
 
     cuda::DeviceBuffer d2h_stage_k(k_page_bytes);
@@ -860,6 +864,8 @@ void test_graph_lazy_slab_growth_zero_recaptures(GpuContext& ctx) {
 
     cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
     cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    CUDA_CHECK(cudaMemsetAsync(vram_k.data(), 0, vram_k.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(vram_v.data(), 0, vram_v.bytes(), ctx.stream.get()));
 
     DeviceArray<int32_t> d_bt(std::vector<int32_t>{10, 11, 12, 13, 14, 15, 16, 17});
     DeviceArray<SlotInput> d_slots(
@@ -1518,6 +1524,8 @@ void test_scattered_sparse_blocks_max_misses(GpuContext& ctx) {
     DeviceArray<uint64_t> d_chunks(chunks_h);
     cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
     cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    CUDA_CHECK(cudaMemsetAsync(vram_k.data(), 0, vram_k.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(vram_v.data(), 0, vram_v.bytes(), ctx.stream.get()));
 
     std::vector<int32_t> bt(k_reserved);
     std::iota(bt.begin(), bt.end(), 0);
@@ -1602,6 +1610,8 @@ void test_plan_prefill_spans_and_resolve(GpuContext& ctx) {
     DeviceArray<uint64_t> d_chunks(chunks_h);
     cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
     cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    CUDA_CHECK(cudaMemsetAsync(vram_k.data(), 0, vram_k.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(vram_v.data(), 0, vram_v.bytes(), ctx.stream.get()));
 
     std::vector<int32_t> bt(k_reserved);
     std::iota(bt.begin(), bt.end(), 0);
@@ -1611,6 +1621,7 @@ void test_plan_prefill_spans_and_resolve(GpuContext& ctx) {
     attn::kv_resident_reset(mb.view(), ctx.stream.get());
 
     DeviceArray<int32_t> d_span_ends(k_num_rows);
+    d_span_ends.zero(ctx.stream.get());
     DeviceArray<int32_t> d_num_spans(1);
 
     for (int mode = 0; mode < 2; ++mode) {

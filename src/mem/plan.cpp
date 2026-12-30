@@ -848,9 +848,11 @@ struct Planner {
             const int verify_rows =
                 std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
                           solo_verify_rows, footprint.min_verify_rows});
+            const bool keep_dual_graphs =
+                pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
             const bool dual_dispatch_graphs =
                 placement.is_elastic && placement.mode == SpillMode::gpu && !placement.uses_tier &&
-                !placement.cache_layers.empty() && total_moe_experts > 0 &&
+                keep_dual_graphs && total_moe_experts > 0 &&
                 inventory.capacity.resident_experts == total_moe_experts;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
@@ -1231,10 +1233,13 @@ struct Planner {
             const ExpertPlacement* res_placement_ptr = &placement;
             const CacheSchedule* res_schedule_ptr = &schedule;
             if (placement.backing == ExpertBacking::pinned_ram) {
-                const int target_pages =
-                    checked::narrow<int>(checked::ceil_div(target.tokens, fmt_layout.page_tokens));
+                const int reserve_pages =
+                    (request.ctx.mode == CtxMode::fixed)
+                        ? checked::narrow<int>(
+                              checked::ceil_div(target.tokens, fmt_layout.page_tokens))
+                        : probe_res_pages;
                 const std::size_t kv_res_pin_bytes =
-                    kv_resident_host_bytes_for(fmt_layout, target_pages, host.page_bytes);
+                    kv_resident_host_bytes_for(fmt_layout, reserve_pages, host.page_bytes);
                 const std::size_t reserved_pin_bytes =
                     add(non_expert_pin_bytes(variant, true), kv_res_pin_bytes);
                 const std::size_t base_expert_pin_bytes =

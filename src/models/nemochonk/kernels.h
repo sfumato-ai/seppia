@@ -116,16 +116,16 @@ void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_c
                         uint8_t* out_scales, float* out_global_scale_host, Stream stream);
 
 void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
-                const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_bf16,
+                const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_buf,
                 int tokens, const GdpShape& shape, bool update_state,
                 const uint8_t* tree_parent_dev, Stream stream,
-                const GdpFusedDecodeArgs* fused = nullptr);
+                const GdpFusedDecodeArgs* fused = nullptr, bool out_f32 = false);
 
 void gdp_decode_slots(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                       const float* neg_exp_a, const float* dt_bias, float* rec_state_base,
                       int64_t rec_slot_stride_elems, const seppia::kernels::SlotInput* slots_dev,
-                      int bucket_slots, void* out_bf16, const GdpShape& shape, bool update_state,
-                      Stream stream, bool enable_pdl = false);
+                      int bucket_slots, void* out_buf, const GdpShape& shape, bool update_state,
+                      Stream stream, bool enable_pdl = false, bool out_f32 = false);
 
 void gdp_commit_all_layers(const GdpCommitLayerArgs* descs_dev, int num_layers,
                            const seppia::kernels::TreeCommit* commit_dev, const GdpShape& shape,
@@ -144,10 +144,10 @@ void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16
                     void* out_bf16, int tokens, const GdpShape& shape, void* scratch,
                     std::size_t scratch_bytes, Stream stream);
 
-void gdp_mamba2_norm_gate(const void* o_bf16, const void* z_bf16, const float* norm_w,
+void gdp_mamba2_norm_gate(const void* o_buf, const void* z_bf16, const float* norm_w,
                           void* out_bf16, int tokens, int heads, int v_dim, float eps,
                           Stream stream, int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
-                          bool q8_needs_sum = false, bool enable_pdl = false);
+                          bool q8_needs_sum = false, bool enable_pdl = false, bool o_f32 = false);
 
 void strided_slice_rows_bf16(const void* src_bf16, int src_stride_cols, void* dst_bf16,
                              int col_offset, int copy_cols, int rows, Stream stream);

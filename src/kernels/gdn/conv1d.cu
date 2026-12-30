@@ -57,7 +57,8 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
         hist[j] = state_in[static_cast<std::size_t>(j) * channels + c];
     }
 
-    const float xt = __bfloat162float(x[c]);
+    const float xt = __bfloat162float(
+        __ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + c))));
     float acc = w[0] * hist[0];
 #pragma unroll
     for (int j = 1; j < k_conv - 1; ++j) {
@@ -99,7 +100,8 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     for (int t = 0; t < tokens; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
-        const float xt = __bfloat162float(x[x_idx]);
+        const float xt = __bfloat162float(__ushort_as_bfloat16(
+            pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + x_idx))));
         float acc = w[0] * hist[0];
 #pragma unroll
         for (int j = 1; j < k_conv - 1; ++j) {
@@ -170,7 +172,8 @@ conv1d_prefill_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     for (int t = t_base; t < t_end; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
-        const float xt = __bfloat162float(x[x_idx]);
+        const float xt = __bfloat162float(__ushort_as_bfloat16(
+            pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + x_idx))));
         float acc = w[0] * hist[0];
 #pragma unroll
         for (int j = 1; j < k_conv - 1; ++j) {
@@ -288,7 +291,8 @@ conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
     for (int t = 0; t < tokens; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * C + c;
-        const __nv_bfloat16 x_raw = x[x_idx];
+        const __nv_bfloat16 x_raw = __ushort_as_bfloat16(
+            pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + x_idx)));
         if (conv_in_stash) conv_in_stash[out_idx] = x_raw;
         const float xt = __bfloat162float(x_raw);
         sm_x[t][tx] = xt;
@@ -323,7 +327,8 @@ conv1d_deferred_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_str
     for (int t = 0; t < tokens; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
-        const __nv_bfloat16 x_raw = x[x_idx];
+        const __nv_bfloat16 x_raw = __ushort_as_bfloat16(
+            pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + x_idx)));
         if (conv_in_stash) conv_in_stash[out_idx] = x_raw;
         const float xt = __bfloat162float(x_raw);
         float acc = w[0] * hist[0];
@@ -373,7 +378,8 @@ conv1d_deferred_prefill_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
     for (int t = t_base; t < t_end; ++t) {
         const std::size_t x_idx = static_cast<std::size_t>(t) * x_row_stride + c;
         const std::size_t out_idx = static_cast<std::size_t>(t) * channels + c;
-        const __nv_bfloat16 x_raw = x[x_idx];
+        const __nv_bfloat16 x_raw = __ushort_as_bfloat16(
+            pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(x + x_idx)));
         if (conv_in_stash) conv_in_stash[out_idx] = x_raw;
         const float xt = __bfloat162float(x_raw);
         float acc = w[0] * hist[0];

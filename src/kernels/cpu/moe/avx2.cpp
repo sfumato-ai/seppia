@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -253,25 +254,10 @@ inline __m256 exp_avx2(__m256 x) noexcept {
 }
 
 inline __m256 tanh_avx2(__m256 x) noexcept {
-    const __m256 hi = _mm256_set1_ps(7.90531110763549805f);
-    const __m256 lo = _mm256_set1_ps(-7.90531110763549805f);
-    const __m256 xc = _mm256_max_ps(lo, _mm256_min_ps(hi, x));
-    const __m256 x2 = _mm256_mul_ps(xc, xc);
-    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(-2.76076847742355e-16f),
-                               _mm256_set1_ps(2.00018790482477e-13f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(-8.60467152213735e-11f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(5.12229709037114e-08f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(1.48572235717979e-05f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(6.37261928875436e-04f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(4.89352455891786e-03f));
-    p = _mm256_mul_ps(xc, p);
-
-    __m256 q = _mm256_fmadd_ps(x2, _mm256_set1_ps(1.19825839466702e-06f),
-                               _mm256_set1_ps(1.18534705686654e-04f));
-    q = _mm256_fmadd_ps(x2, q, _mm256_set1_ps(2.26843463243900e-03f));
-    q = _mm256_fmadd_ps(x2, q, _mm256_set1_ps(4.89352518554385e-03f));
-    const __m256 res = _mm256_div_ps(p, q);
-    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    alignas(32) float buf[8];
+    _mm256_store_ps(buf, x);
+    for (int i = 0; i < 8; ++i) buf[i] = std::tanh(buf[i]);
+    return _mm256_load_ps(buf);
 }
 
 inline __m256 eval_gated_vec(__m256 g_raw, __m256 u_raw, bool is_softcap, float swiglu_limit) noexcept {

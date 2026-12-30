@@ -309,7 +309,8 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      const gpu::Paths& paths, Stream stream, DenseEpilogue epi,
                      Q8WorkspaceView q8_ws) {
     SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr && ws != nullptr && w.cols == cols &&
-                     supports_small_gemm_q8(w, m),
+                     m > 0 && m <= k_small_gemm_max_m &&
+                     supports_small_gemm_q8(w, (std::max)(m, k_max_decode_m + 1)),
                  "dense::small_gemm_bf16: invalid arguments");
     if (!x_q8_ready) {
         prepare_small_gemm_q8(x_bf16, m, cols, q8_1_needs_sum(w.format), ws, ws_bytes, stream);

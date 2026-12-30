@@ -17,6 +17,7 @@ Always check `gh pr list --repo <owner/repo> --state all --limit 30` and recent 
 | **Blackwell / Multi-Model CUDA Engines** | `PcificLtd/perence` | RTX 5090 / `sm_120` NVFP4/FP8 prefill (`Tile8Fp8`), Muse-Glimmer, narrow-`N` `m16n8k64` |
 | **DGX Spark / Blackwell & Speculative** | `devteapot/Sparkles` | Adaptive MTP + ConsensusSuffix, split shortlists, `TC-M16` W4A16 verify, persistent ring WY GDP |
 | **Dedicated Mistral 5 / NemoChonk Engines** | `V3sr/chonk.cpp` | Dedicated Mistral 5 / NemoChonk kernels, MXFP4/Q4_K MoE, GDP/QSA, MTP/DFlash2 |
+| **Dedicated Mistral 5 / NemoChonk Engines** | `hamb1y/nimblechonk` | Dedicated NemoChonk / Mistral 5 engine, kernels, MoE/GDP/QSA, offload, spec/MTP & serving fast paths |
 | **Dedicated Mistral 5 / NemoChonk Engines** | `ouroborosofficial/nemochonk-engine` | Standalone Mistral 5 / NemoChonk CUDA engine, quant & decode/prefill tricks |
 | **Dedicated Mistral 5 / NemoChonk Engines** | `schlambos/ninfer-nemochonk-3090` | 24 GB `sm_86` spilled MoE, expert-cache LRU/LFU, multi-chunk layer-major prefill, 32 GB host RAM |
 | **Dedicated Mistral 5 / NemoChonk Engines** | `iamwavecut/ninfer-all` | Upstream ninfer MoE/MTP/prefill PRs & spill scheduling |

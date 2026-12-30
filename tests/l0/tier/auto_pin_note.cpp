@@ -1,15 +1,16 @@
 #include "cuda/buffer.h"
+#include "cuda/check.h"
+#include "cuda/stream.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "l0_harness.h"
 #include "seppia/tier.h"
-#include "test_support.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
-#include <cstdio>
-#include <mutex>
-#include <string>
+#include <vector>
 
 namespace {
 
@@ -19,15 +20,14 @@ constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_full_snapshot_bytes = 64 * k_mib;
 
 void test_refused_parking_pins_leave_no_pageable_note() {
-    if (cuda::has_driver()) {
-        int devices = 0;
-        SEPPIA_TEST_CHECK(cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0);
-        (void)cudaGetLastError();
-    }
-
     test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "8192");
     test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
     SEPPIA_TEST_EQ(os::host_mem_info().effective_available_bytes(), 8192 * k_mib);
+
+    cuda::OwnedStream stream = cuda::OwnedStream::create();
+    cuda::DeviceBuffer dev_payload(4096);
+    CUDA_CHECK(cudaMemsetAsync(dev_payload.data(), 0x5A, dev_payload.bytes(), stream.get()));
+    cuda::sync_setup(stream.get());
 
     perf::state().reset();
     tier::Settings settings{};
@@ -38,8 +38,9 @@ void test_refused_parking_pins_leave_no_pageable_note() {
     SEPPIA_TEST_EQ(store->stats().host->used_bytes, std::size_t{0});
     {
         test::ScopedEnv low_ram_env("SEPPIA_HOST_RAM_MB", "32");
-        const std::vector<std::byte> payload(4096, std::byte{0x5A});
-        const auto id = store->park_bytes(tier::Entry{{1, 2, 3}, {}}, payload);
+        const std::array<ConstDeviceSpan, 1> spans{
+            ConstDeviceSpan{dev_payload.data(), dev_payload.bytes(), dev_payload.bytes(), 1}};
+        const auto id = store->park(tier::Entry{{1, 2, 3}, {}}, spans, stream.get());
         SEPPIA_TEST_CHECK(!id.has_value());
     }
     SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_pin_clamped"), std::size_t{1});
@@ -58,7 +59,6 @@ void test_refused_parking_pins_leave_no_pageable_note() {
 }  // namespace
 
 int main() {
-    os::set_env("CUDA_VISIBLE_DEVICES", "-1");
-    return test::run("tier_auto_pin_note",
-                     [] { test_refused_parking_pins_leave_no_pageable_note(); });
+    return test::l0::run_gpu("tier_auto_pin_note",
+                             [] { test_refused_parking_pins_leave_no_pageable_note(); });
 }

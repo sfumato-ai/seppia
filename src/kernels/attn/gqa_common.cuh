@@ -57,7 +57,7 @@ __device__ __forceinline__ int gqa_map_tok(const int32_t* __restrict__ bt, int m
                                            int tok) {
     if (bt == nullptr) return tok;
     const int lp = tok >> 4;
-    const int pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int pp = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
     return (pp << 4) | (tok & 15);
 }
 
@@ -65,14 +65,14 @@ __device__ __forceinline__ int64_t gqa_map_tok64(const int32_t* __restrict__ bt,
                                                  int64_t tok) {
     if (bt == nullptr) return tok;
     const int lp = static_cast<int>(tok >> 4);
-    const int pp = (lp >= 0 && lp < max_pages) ? __ldg(bt + lp) : 0;
+    const int pp = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
     return (static_cast<int64_t>(pp) << 4) | (tok & 15);
 }
 
 __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int max_pages,
                                              int bi) {
     if (bt == nullptr) return bi;
-    return (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
+    return (bi >= 0 && bi < max_pages) ? pdl_load_gpu_relaxed_i32(bt + bi) : 0;
 }
 
 template <bool HasResTable>
@@ -85,7 +85,9 @@ __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, i
         return gqa_map_tok(bt, max_pages, tok);
     } else {
         const int lp = tok >> 4;
-        const int hpid = (bt != nullptr) ? ((lp >= 0 && lp < max_pages) ? bt[lp] : -1) : lp;
+        const int hpid = (bt != nullptr)
+                             ? ((lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : -1)
+                             : lp;
         if (hpid < 0 || hpid >= res_table_pages) return -1;
         const int vslot = pdl_load_res_table(res_table, hpid);
         if (vslot < 0) return -1;
@@ -97,7 +99,7 @@ template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, int max_pages,
                                                 const int32_t* __restrict__ res_table,
                                                 int res_table_pages, int lp) {
-    const int hpid = (lp >= 0 && lp < max_pages) ? bt[lp] : -1;
+    const int hpid = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : -1;
     if constexpr (!HasResTable) {
         (void)res_table;
         (void)res_table_pages;
@@ -106,6 +108,14 @@ __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, 
         if (hpid < 0 || hpid >= res_table_pages) return -1;
         return pdl_load_res_table(res_table, hpid);
     }
+}
+
+__device__ __forceinline__ void pdl_load_bf16x4(const uint16_t* p, float (&f)[4]) {
+    const uint2 u = pdl_load_gpu_relaxed_u2(p);
+    f[0] = bf16_lo_to_f32(u.x);
+    f[1] = bf16_hi_to_f32(u.x);
+    f[2] = bf16_lo_to_f32(u.y);
+    f[3] = bf16_hi_to_f32(u.y);
 }
 
 enum class GqaKvKind : int { bf16 = 0, fp8 = 1, int8 = 2, seal = 3 };
@@ -137,7 +147,7 @@ __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ bl
     constexpr int k_nw_tok = 4 * B;
     const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
     // Warp-shuffle circular word broadcast avoids local-memory array indexing spills.
-    const uint32_t w_lane = (lane < k_nw_tok) ? __ldg(words + lane) : 0u;
+    const uint32_t w_lane = (lane < k_nw_tok) ? pdl_load_gpu_relaxed_u32(words + lane) : 0u;
     const int bit0 = B * 4 * lane;
     const int wi0 = bit0 >> 5;
     const int rel0 = bit0 & 31;
@@ -150,8 +160,8 @@ __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ bl
         s2 = __shfl_sync(0xFFFFFFFFu, w_lane, wi2);
     }
 
-    const float a_sc =
-        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
+    const float a_sc = bf16_bits_to_f32(
+        pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
@@ -213,10 +223,10 @@ __device__ __forceinline__ void gqa_tc_stage_seal_q_row(uint16_t* dst, int row,
                                                         int lane) {
     float q0[4];
     float q1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    load_bf16x4(src + 4 * lane, q0);
+    pdl_load_bf16x4(src + 4 * lane, q0);
     rotate_seal(q0, lane);
     if constexpr (HeadDim == 256) {
-        load_bf16x4(src + 128 + 4 * lane, q1);
+        pdl_load_bf16x4(src + 128 + 4 * lane, q1);
         rotate_seal(q1, lane);
     }
     gqa_tc_store_f32x8_f16<HeadDim>(dst, row, q0, q1, lane);
@@ -227,10 +237,10 @@ __device__ __forceinline__ void gqa_tc_stage_bf16_q_row_as_f16(uint16_t* dst, in
                                                                const uint16_t* __restrict__ src,
                                                                int lane) {
     if constexpr (HeadDim == 256) {
-        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src + 8 * lane));
+        const uint4 raw = pdl_load_gpu_relaxed_u4(src + 8 * lane);
         gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane, raw);
     } else {
-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
+        const uint2 raw = pdl_load_gpu_relaxed_u2(src + 4 * lane);
         const int c0 = lane >> 1;
         const int h0 = (lane & 1) << 2;
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<HeadDim / 8>(row, c0) + h0) =
@@ -339,26 +349,26 @@ __device__ __forceinline__ void gqa_i8_pack_warp_token(
     constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     {
         float k0[4];
-        load_bf16x4(k_src + 4 * lane, k0);
+        pdl_load_bf16x4(k_src + 4 * lane, k0);
         gqa_i8_pack_warp_half<DualWrite>(k0, lane, k_dst, aux_dst, k_dst2, aux_dst2);
     }
     {
         float v0[4];
-        load_bf16x4(v_src + 4 * lane, v0);
+        pdl_load_bf16x4(v_src + 4 * lane, v0);
         gqa_i8_pack_warp_half<DualWrite>(v0, lane, v_dst, aux_dst + k_i8_grps, v_dst2,
                                          aux_dst2 != nullptr ? (aux_dst2 + k_i8_grps) : nullptr);
     }
     if constexpr (HeadDim == 256) {
         {
             float k1[4];
-            load_bf16x4(k_src + 128 + 4 * lane, k1);
+            pdl_load_bf16x4(k_src + 128 + 4 * lane, k1);
             gqa_i8_pack_warp_half<DualWrite>(
                 k1, lane, k_dst + 128, aux_dst + 4, k_dst2 != nullptr ? (k_dst2 + 128) : nullptr,
                 aux_dst2 != nullptr ? (aux_dst2 + 4) : nullptr);
         }
         {
             float v1[4];
-            load_bf16x4(v_src + 128 + 4 * lane, v1);
+            pdl_load_bf16x4(v_src + 128 + 4 * lane, v1);
             gqa_i8_pack_warp_half<DualWrite>(
                 v1, lane, v_dst + 128, aux_dst + k_i8_grps + 4,
                 v_dst2 != nullptr ? (v_dst2 + 128) : nullptr,
@@ -473,14 +483,14 @@ __device__ __forceinline__ void gqa_fp8_pack_warp_token(
     uint8_t* __restrict__ k_dst2 = nullptr, uint8_t* __restrict__ v_dst2 = nullptr,
     float2* __restrict__ aux_dst2 = nullptr) {
     float k0[4], v0[4];
-    load_bf16x4(k_src + 4 * lane, k0);
-    load_bf16x4(v_src + 4 * lane, v0);
+    pdl_load_bf16x4(k_src + 4 * lane, k0);
+    pdl_load_bf16x4(v_src + 4 * lane, v0);
     float km = fmaxf(fmaxf(fabsf(k0[0]), fabsf(k0[1])), fmaxf(fabsf(k0[2]), fabsf(k0[3])));
     float vm = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
     float k1[4], v1[4];
     if constexpr (HeadDim == 256) {
-        load_bf16x4(k_src + 128 + 4 * lane, k1);
-        load_bf16x4(v_src + 128 + 4 * lane, v1);
+        pdl_load_bf16x4(k_src + 128 + 4 * lane, k1);
+        pdl_load_bf16x4(v_src + 128 + 4 * lane, v1);
         km = fmaxf(km, fmaxf(fmaxf(fabsf(k1[0]), fabsf(k1[1])), fmaxf(fabsf(k1[2]), fabsf(k1[3]))));
         vm = fmaxf(vm, fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
     }
@@ -815,12 +825,12 @@ __device__ __forceinline__ void gqa_store_out(float (&o0)[4], float (&o1)[4], fl
     }
     if (gate_ptr != nullptr) {
         float g0[4];
-        load_bf16x4(gate_ptr + 4 * lane, g0);
+        pdl_load_bf16x4(gate_ptr + 4 * lane, g0);
 #pragma unroll
         for (int e = 0; e < 4; ++e) o0[e] *= sigmoid_fast(g0[e]);
         if constexpr (HeadDim == 256) {
             float g1[4];
-            load_bf16x4(gate_ptr + 128 + 4 * lane, g1);
+            pdl_load_bf16x4(gate_ptr + 128 + 4 * lane, g1);
 #pragma unroll
             for (int e = 0; e < 4; ++e) o1[e] *= sigmoid_fast(g1[e]);
         }

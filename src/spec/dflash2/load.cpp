@@ -655,7 +655,7 @@ std::size_t pinned_bytes(const Config& cfg, const ShortlistTierPlan& plan, bool 
                            : 0;
     const auto runtime = pin(k_cascade_io_bytes) + pin(sizeof(BatchDeviceParams)) +
                          pin(plan.hot_pin_bytes()) + embed;
-    return pin(host_codebook_bytes) + std::max(uploads, runtime);
+    return pin(host_codebook_bytes) + uploads + runtime;
 }
 
 struct Candidate {

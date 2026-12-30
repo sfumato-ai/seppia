@@ -683,7 +683,7 @@ void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
     auto d_rs_ref = upload(rstate_f);
     auto d_rs_fus = upload(rstate_f);
     cuda::DeviceBuffer d_qkv_conv(static_cast<std::size_t>(ch) * sizeof(uint16_t));
-    cuda::DeviceBuffer d_o_ref(static_cast<std::size_t>(odim) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_o_ref(static_cast<std::size_t>(odim) * sizeof(float));
     cuda::DeviceBuffer d_g_ref(static_cast<std::size_t>(odim) * sizeof(uint16_t));
     cuda::DeviceBuffer d_g_fus(static_cast<std::size_t>(odim) * sizeof(uint16_t));
     const std::size_t gq8_b = kernels::dense::q8_1_scratch_bytes(1, odim);
@@ -700,9 +700,10 @@ void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
     knc::gdp_decode(d_qkv_conv.data(), d_a.data(), d_b.data(),
                     static_cast<const float*>(d_na.data()), static_cast<const float*>(d_dt.data()),
                     static_cast<float*>(d_rs_ref.data()), d_o_ref.data(), 1, sh, true, nullptr,
-                    stream);
+                    stream, nullptr, true);
     knc::gdp_mamba2_norm_gate(d_o_ref.data(), d_z.data(), static_cast<const float*>(d_on.data()),
-                              d_g_ref.data(), 1, sh.heads, sh.v_dim, sh.rms_eps, stream);
+                              d_g_ref.data(), 1, sh.heads, sh.v_dim, sh.rms_eps, stream, nullptr,
+                              nullptr, false, false, true);
 
     const knc::GdpFusedDecodeArgs fargs{
         .z_bf16 = d_z.data(),
@@ -724,7 +725,7 @@ void test_pass2_fused_wide_res_gdp_and_q8(Stream stream) {
     const auto cs_fus_h = download<float>(d_cs_fus, cstate_f.size());
     const auto rs_ref_h = download<float>(d_rs_ref, rstate_f.size());
     const auto rs_fus_h = download<float>(d_rs_fus, rstate_f.size());
-    for (std::size_t i = 0; i < g_ref_h.size(); ++i) SEPPIA_TEST_NEAR(g_fus_h[i], g_ref_h[i], 2e-2f);
+    for (std::size_t i = 0; i < g_ref_h.size(); ++i) SEPPIA_TEST_NEAR(g_fus_h[i], g_ref_h[i], 1e-2f);
     for (std::size_t i = 0; i < cs_ref_h.size(); ++i) SEPPIA_TEST_NEAR(cs_fus_h[i], cs_ref_h[i], 1e-5f);
     for (std::size_t i = 0; i < rs_ref_h.size(); ++i) SEPPIA_TEST_NEAR(rs_fus_h[i], rs_ref_h[i], 1e-3f);
 

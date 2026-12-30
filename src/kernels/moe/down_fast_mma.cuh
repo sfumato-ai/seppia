@@ -190,6 +190,11 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
             const int bid = static_cast<int>(blockIdx.x);
             const int wb = (bid * total_work) / grid_n;
             const int we = ((bid + 1) * total_work) / grid_n;
+            sched[1] = 0;
+            sched[2] = 0;
+            sched[3] = 0;
+            sched[4] = 0;
+            sched[5] = 0;
             if (wb >= we) {
                 sched[0] = 0;
             } else {

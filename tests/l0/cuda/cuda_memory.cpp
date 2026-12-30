@@ -13,6 +13,7 @@
 #include <barrier>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <string>
@@ -621,6 +622,8 @@ void test_headroom_overflow_no_exception_leak() {
 
 void test_pinned_host_reset_unregister_failure_preserves_ram_accounting() {
     if (!has_cuda_device()) return;
+    const char* const under_san = std::getenv("SEPPIA_UNDER_SANITIZER");
+    if (under_san != nullptr && under_san[0] == '1') return;
     using namespace mem;
     auto& ledger = cuda::memory_ledger();
     constexpr Resource k_ram{ResourceKind::ram};

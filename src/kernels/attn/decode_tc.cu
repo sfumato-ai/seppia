@@ -255,6 +255,9 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     }
     for (int i = tid; i < (k_nrp - k_rows) * k_d / 2; i += k_nt) sm[L::k_qb + k_rows * k_d / 2 + i] = 0.0f;
     for (int i = tid; i < (k_nrp - k_rows) * k_rel_dim; i += k_nt) sm[L::k_reld + k_rows * k_rel_dim + i] = 0.0f;
+    if constexpr ((k_rows & 1) != 0) {
+        if (tid == 0) sm[L::k_sink + k_rows] = 0.0f;
+    }
     if (owner) {
         if constexpr (Tree) {
             owner_conv_tree<M, Full>(sm + L::k_st, sm + L::k_x, sm + L::k_w, sm + L::k_dyn,

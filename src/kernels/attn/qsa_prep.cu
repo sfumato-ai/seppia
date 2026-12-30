@@ -59,9 +59,12 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
         const __nv_bfloat16 val =
-            (tid < head_dim) ? v_src[static_cast<std::size_t>(token) * v_row_stride +
-                                     static_cast<std::size_t>(vh) * head_dim + tid]
-                             : __nv_bfloat16{};
+            (tid < head_dim)
+                ? __ushort_as_bfloat16(seppia::kernels::pdl_load_gpu_relaxed_u16(
+                      reinterpret_cast<const uint16_t*>(
+                          v_src + static_cast<std::size_t>(token) * v_row_stride +
+                          static_cast<std::size_t>(vh) * head_dim + tid)))
+                : __nv_bfloat16{};
         if (direct_kv) {
             const int64_t ptok = map_kv_ptok();
             if (ptok < 0) {
@@ -234,8 +237,12 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
                   (static_cast<std::size_t>(token) * kv_heads + kv_h) * 128u;
         }
 
-        const __nv_bfloat162 vlo = *reinterpret_cast<const __nv_bfloat162*>(src + 2 * lane);
-        const __nv_bfloat162 vhi = *reinterpret_cast<const __nv_bfloat162*>(src + 64 + 2 * lane);
+        const uint32_t vlo_u =
+            seppia::kernels::pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(src + 2 * lane));
+        const uint32_t vhi_u = seppia::kernels::pdl_load_gpu_relaxed_u32(
+            reinterpret_cast<const uint32_t*>(src + 64 + 2 * lane));
+        const __nv_bfloat162 vlo = *reinterpret_cast<const __nv_bfloat162*>(&vlo_u);
+        const __nv_bfloat162 vhi = *reinterpret_cast<const __nv_bfloat162*>(&vhi_u);
         if (is_v) {
             store_head(vlo, vhi, dst, dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
         } else {
@@ -348,9 +355,9 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                 s_kv_sub = static_cast<int>(kv_pos & 15);
                 s_phys_page =
                     (lp >= 0 && lp < kv_store.max_pages_per_slot)
-                        ? kv_store.block_tables[static_cast<int64_t>(s.slot_id) *
-                                                    kv_store.max_pages_per_slot +
-                                                lp]
+                        ? kernels::pdl_load_gpu_relaxed_i32(
+                              kv_store.block_tables +
+                              static_cast<int64_t>(s.slot_id) * kv_store.max_pages_per_slot + lp)
                         : -1;
             } else {
                 s_kv_sub = 0;
@@ -372,9 +379,12 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
         const __nv_bfloat16 val =
-            (tid < head_dim) ? v_src[static_cast<int64_t>(row_idx) * v_row_stride +
-                                     static_cast<int64_t>(vh) * head_dim + tid]
-                             : __nv_bfloat16{};
+            (tid < head_dim)
+                ? __ushort_as_bfloat16(kernels::pdl_load_gpu_relaxed_u16(
+                      reinterpret_cast<const uint16_t*>(
+                          v_src + static_cast<int64_t>(row_idx) * v_row_stride +
+                          static_cast<int64_t>(vh) * head_dim + tid)))
+                : __nv_bfloat16{};
         if (direct_kv) {
             if (s_phys_page >= 0) {
                 char* const v_page = static_cast<char*>(kv_store.v_cache) +

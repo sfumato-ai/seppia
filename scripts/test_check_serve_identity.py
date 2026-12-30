@@ -1645,6 +1645,78 @@ def test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie() -> None:
         assert exc.code == 2, f"expected argparse exit code 2, got {exc.code}"
     else:
         raise AssertionError("expected SystemExit(2) when both --strict-batch-exact and --allow-top2-tie are passed")
+
+
+def test_tool_call_near_tie_and_long_det_cold0_logprobs() -> None:
+    ref_tc = {
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": '{"path":"src/config.h","old_string":"int max_batch = 4;","new_string":"int max_batch = 8;"}',
+            },
+        }],
+    }
+    got_ws = {
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": '{"path":"src/config.h","old_string":"        int max_batch = 4;","new_string":"        int max_batch = 8;"}',
+            },
+        }],
+    }
+    got_bad = {
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": '{"path":"src/config.h","old_string":"struct max_batch = 4;","new_string":"int max_batch = 8;"}',
+            },
+        }],
+    }
+
+    def make_lp(alt_lp: float) -> dict[str, Any]:
+        return {
+            **ref_tc,
+            "logprobs": [
+                {"token": '{"path":"src/config.h","old_string":"', "logprob": -0.01, "top_logprobs": [{"token": '{"path":"src/config.h","old_string":"', "logprob": -0.01}]},
+                {
+                    "token": "int",
+                    "logprob": -0.6331,
+                    "top_logprobs": [
+                        {"token": "int", "logprob": -0.6331},
+                        {"token": "       ", "logprob": alt_lp},
+                    ],
+                },
+                {"token": ' max_batch = 4;","new_string":"int max_batch = 8;"}', "logprob": -0.01, "top_logprobs": [{"token": ' max_batch = 4;","new_string":"int max_batch = 8;"}', "logprob": -0.01}]},
+            ],
+        }
+
+    flip_ok = csi._tool_call_near_tie_flip(
+        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: make_lp(-0.7581), max_logprob_gap=0.15
+    )
+    assert flip_ok is not None and flip_ok["key"] == "old_string" and flip_ok["gap_nats"] <= 0.15, flip_ok
+
+    flip_gap = csi._tool_call_near_tie_flip(
+        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: make_lp(-1.85), max_logprob_gap=0.15
+    )
+    assert flip_gap is None, flip_gap
+
+    flip_oob = csi._tool_call_near_tie_flip(
+        "tools_ag_nested[repeat]", ref_tc, got_bad, lambda: make_lp(-0.7581), max_logprob_gap=0.15
+    )
+    assert flip_oob is None, flip_oob
+
+    flip_nolp = csi._tool_call_near_tie_flip(
+        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: ref_tc, max_logprob_gap=0.15
+    )
+    assert flip_nolp is None, flip_nolp
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1668,7 +1740,8 @@ def main() -> int:
     test_wave5f2_tools_determinism_and_long_ctx_math()
     test_multi_wave_namespace_isolation_and_1024_floors()
     test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie()
-    print("PASS test_check_serve_identity (22/22)")
+    test_tool_call_near_tie_and_long_det_cold0_logprobs()
+    print("PASS test_check_serve_identity (23/23)")
     return 0
 
 

@@ -48,7 +48,7 @@ struct SlotVecTraits<128> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        return load_bf16x4(p);
+        return detail::load_bf16x4_pdl(p);
     }
 
     __device__ __forceinline__ static float dot(Vec a, Vec b) { return dot4(a, b); }
@@ -86,7 +86,7 @@ struct SlotVecTraits<64> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
+        const uint32_t u = pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(p));
         return make_float2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
     }
 
@@ -118,7 +118,7 @@ commit_conv_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, 
 
     pdl_wait_fenced(zero_opaque);
     const SlotInput s = slots[b];
-    const int acc = (s.slot_id >= 0) ? slot_accepted[b] : 0;
+    const int acc = (s.slot_id >= 0) ? pdl_load_gpu_relaxed_i32(slot_accepted + b) : 0;
     if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens || c >= channels) {
         pdl_launch_dependents();
         return;
@@ -148,9 +148,12 @@ commit_conv_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, 
             }
         } else {
             const int src_step =
-                slot_commits ? static_cast<int>(slot_commits[b].path[src_i]) : src_i;
+                slot_commits
+                    ? static_cast<int>(static_cast<int8_t>(pdl_load_gpu_relaxed_u8(
+                          reinterpret_cast<const uint8_t*>(slot_commits[b].path + src_i))))
+                    : src_i;
             const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
-            next_s[j] = __bfloat162float(desc.conv_in[row * ch + c]);
+            next_s[j] = __bfloat162float(detail::load_bf16_pdl(desc.conv_in + row * ch + c));
         }
     }
 #pragma unroll
@@ -176,7 +179,7 @@ commit_rec_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, i
     const int layer_idx = static_cast<int>(blockIdx.z) / bucket_slots;
     const int b = static_cast<int>(blockIdx.z) % bucket_slots;
     const SlotInput s = slots[b];
-    const int acc = (s.slot_id >= 0) ? slot_accepted[b] : 0;
+    const int acc = (s.slot_id >= 0) ? pdl_load_gpu_relaxed_i32(slot_accepted + b) : 0;
     if (s.slot_id < 0 || acc <= 0 || acc > 1 + s.draft_tokens) {
         pdl_launch_dependents();
         return;
@@ -223,23 +226,27 @@ commit_rec_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, i
             const int chunk = min(k_chunk, acc - base);
             for (int c = wid; c < chunk; c += k_warps) {
                 const int src_step =
-                    slot_commits ? static_cast<int>(slot_commits[b].path[base + c]) : (base + c);
+                    slot_commits
+                        ? static_cast<int>(static_cast<int8_t>(pdl_load_gpu_relaxed_u8(
+                              reinterpret_cast<const uint8_t*>(slot_commits[b].path + base + c))))
+                        : (base + c);
                 const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
                 Vec kv_p = V::load_bf16(k_base + row * qkv_stride +
                                         static_cast<int64_t>(hk) * k_head_dim + i0);
                 const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
                 s_k_c[c][lane] = V::scale(kv_p, kinv_p);
                 if (lane < k_cta_rows) {
-                    s_v_c[c][lane] = __bfloat162float(
-                        v_base_ptr[row * qkv_stride + static_cast<int64_t>(h) * k_head_dim +
-                                   j_base + lane]);
+                    s_v_c[c][lane] = __bfloat162float(detail::load_bf16_pdl(
+                        v_base_ptr + row * qkv_stride + static_cast<int64_t>(h) * k_head_dim +
+                        j_base + lane));
                 }
                 if (lane == 0) {
                     const int64_t gh = row * ba_stride + h;
                     const float g_val =
-                        neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+                        neg_a *
+                        softplus_f32(__bfloat162float(detail::load_bf16_pdl(desc.a + gh)) + dt_b);
                     s_decay_c[c] = expf(g_val);
-                    s_beta_c[c] = sigmoid_f32(__bfloat162float(desc.b[gh]));
+                    s_beta_c[c] = sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(desc.b + gh)));
                 }
             }
             __syncthreads();
@@ -272,15 +279,19 @@ commit_rec_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, i
         Vec s1 = V::template load_state<k_evict_state>(rec_state + off1);
         for (int step = 0; step < acc; ++step) {
             const int src_step =
-                slot_commits ? static_cast<int>(slot_commits[b].path[step]) : step;
+                slot_commits
+                    ? static_cast<int>(static_cast<int8_t>(pdl_load_gpu_relaxed_u8(
+                          reinterpret_cast<const uint8_t*>(slot_commits[b].path + step))))
+                    : step;
             const int64_t row = static_cast<int64_t>(s.offset_rows + src_step);
             Vec kv = V::load_bf16(k_base + row * qkv_stride +
                                   static_cast<int64_t>(hk) * k_head_dim + i0);
             const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
             kv = V::scale(kv, kinv);
             const int64_t gh = row * ba_stride + h;
-            const float decay = expf(neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b));
-            const float beta_t = sigmoid_f32(__bfloat162float(desc.b[gh]));
+            const float decay = expf(
+                neg_a * softplus_f32(__bfloat162float(detail::load_bf16_pdl(desc.a + gh)) + dt_b));
+            const float beta_t = sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(desc.b + gh)));
 
             s0 = V::scale(s0, decay);
             s1 = V::scale(s1, decay);
@@ -288,8 +299,9 @@ commit_rec_all_layers_slots_kernel(const CommitLayerArgs* __restrict__ layers, i
             const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
             const int64_t v_off =
                 row * qkv_stride + static_cast<int64_t>(h) * k_head_dim + j0;
-            const float2 vf =
-                __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_base_ptr + v_off));
+            const uint32_t vu =
+                pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(v_base_ptr + v_off));
+            const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vu));
             const float delta0 = (vf.x - kv_mem0) * beta_t;
             const float delta1 = (vf.y - kv_mem1) * beta_t;
             s0 = V::fma(kv, delta0, s0);

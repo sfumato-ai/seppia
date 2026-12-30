@@ -78,7 +78,7 @@ struct SlotVecTraits<128> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        return load_bf16x4(p);
+        return detail::load_bf16x4_pdl(p);
     }
 
     __device__ __forceinline__ static float dot(Vec a, Vec b) { return dot4(a, b); }
@@ -116,7 +116,7 @@ struct SlotVecTraits<64> {
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
-        const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
+        const uint32_t u = pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(p));
         return make_float2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
     }
 
@@ -192,9 +192,7 @@ __device__ __forceinline__ void gdn_step_2rows_slots(float4& s0, float4& s1, flo
 }
 
 __device__ __forceinline__ float4 load_v4_bf16(const __nv_bfloat16* p) {
-    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
-    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p + 2));
-    return make_float4(lo.x, lo.y, hi.x, hi.y);
+    return detail::load_bf16x4_pdl(p);
 }
 
 __device__ __forceinline__ void store_out_quad(__nv_bfloat16* p, float4 o) {
@@ -251,7 +249,8 @@ conv1d_silu_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     for (int j = 0; j < k_conv - 1; ++j) {
         hist[j] = state[static_cast<int64_t>(j) * ch + c];
     }
-    const float xt = __bfloat162float(x[static_cast<int64_t>(b) * x_row_stride + c]);
+    const float xt = __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
+        reinterpret_cast<const uint16_t*>(x + static_cast<int64_t>(b) * x_row_stride + c))));
     float acc = w[0] * hist[0];
 #pragma unroll
     for (int j = 1; j < k_conv - 1; ++j) {
@@ -341,7 +340,8 @@ conv1d_silu_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row
 
     for (int t = 0; t < n_tok; ++t) {
         const int64_t row = static_cast<int64_t>(row0 + t);
-        const __nv_bfloat16 x_raw = x[row * x_row_stride + c];
+        const __nv_bfloat16 x_raw = __ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
+            reinterpret_cast<const uint16_t*>(x + row * x_row_stride + c)));
         if (conv_in_stash) conv_in_stash[row * ch + c] = x_raw;
         const float xt = __bfloat162float(x_raw);
         float acc = w[0] * hist[0];
@@ -413,8 +413,9 @@ recurrent_step_slots_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bflo
     kv = V::scale(kv, kinv);
 
     const int64_t gh = static_cast<int64_t>(b) * gate_stride + h;
-    const float decay = expf(neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b));
-    const float beta_t = sigmoid_f32(__bfloat162float(b_gate[gh]));
+    const float decay =
+        expf(neg_a * softplus_f32(__bfloat162float(detail::load_bf16_pdl(a + gh)) + dt_b));
+    const float beta_t = sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(b_gate + gh)));
 
     s0 = V::scale(s0, decay);
     s1 = V::scale(s1, decay);
@@ -422,7 +423,8 @@ recurrent_step_slots_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bflo
     const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
     const int64_t v_base =
         static_cast<int64_t>(b) * v_stride + static_cast<int64_t>(h) * k_head_dim + j0;
-    const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v + v_base));
+    const uint32_t vu = pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(v + v_base));
+    const float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vu));
     const float delta0 = (vf.x - kv_mem0) * beta_t;
     const float delta1 = (vf.y - kv_mem1) * beta_t;
     s0 = V::fma(kv, delta0, s0);
@@ -546,8 +548,9 @@ recurrent_step_fused_norm_gated_slots_128_g16_kernel(
     kv = V::scale(kv, kinv);
 
     const int64_t gh = static_cast<int64_t>(b) * gate_stride + h;
-    const float decay = expf(neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b));
-    const float beta_t = sigmoid_f32(__bfloat162float(b_gate[gh]));
+    const float decay =
+        expf(neg_a * softplus_f32(__bfloat162float(detail::load_bf16_pdl(a + gh)) + dt_b));
+    const float beta_t = sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(b_gate + gh)));
 
     const int64_t v_base =
         static_cast<int64_t>(b) * v_stride + static_cast<int64_t>(h) * k_head_dim + j0;
@@ -735,7 +738,7 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
                                                 static_cast<int64_t>(hk) * k_head_dim + i0);
                         Vec kv_p = V::load_bf16(k + t_row * k_stride +
                                                 static_cast<int64_t>(hk) * k_head_dim + i0);
-                        reinterpret_cast<uint2*>(s_v[wid])[lane] = *reinterpret_cast<const uint2*>(
+                        reinterpret_cast<uint2*>(s_v[wid])[lane] = pdl_load_gpu_relaxed_u2(
                             v + t_row * v_stride + static_cast<int64_t>(h) * k_head_dim + i0);
                         const float qinv_p =
                             rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
@@ -744,9 +747,12 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
                         s_k[wid][lane] = V::scale(kv_p, kinv_p);
                         if (lane == 0) {
                             const int64_t gh = t_row * gate_stride + h;
-                            s_decay[wid] =
-                                expf(neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b));
-                            s_beta[wid] = sigmoid_f32(__bfloat162float(b_gate[gh]));
+                            s_decay[wid] = expf(
+                                neg_a *
+                                softplus_f32(__bfloat162float(detail::load_bf16_pdl(a + gh)) +
+                                             dt_b));
+                            s_beta[wid] =
+                                sigmoid_f32(__bfloat162float(detail::load_bf16_pdl(b_gate + gh)));
                         }
                     }
                     __syncthreads();
@@ -1092,7 +1098,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             const int r0 = s_row0;
             for (int c = 0; c < nt; ++c) {
                 const int64_t t_row = static_cast<int64_t>(r0 + c);
-                const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
+                const __nv_bfloat16 x_raw = detail::load_bf16_pdl(qkv_raw + t_row * qkv_stride + conv_ch);
                 if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
                 const float xt = __bfloat162float(x_raw);
                 const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
@@ -1113,8 +1119,8 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             const int c = tid - k_conv_threads_cta;
             const int64_t t_row = static_cast<int64_t>(s_row0 + c);
             const int64_t gh = t_row * gate_stride + h;
-            const __nv_bfloat16 a_raw = a[gh];
-            const __nv_bfloat16 b_raw = b_gate[gh];
+            const __nv_bfloat16 a_raw = detail::load_bf16_pdl(a + gh);
+            const __nv_bfloat16 b_raw = detail::load_bf16_pdl(b_gate + gh);
             if constexpr (k_deferred_fold) {
                 const int64_t st_gh = t_row * v_heads + h;
                 if (s_a_dst != nullptr) s_a_dst[st_gh] = a_raw;
@@ -1266,7 +1272,8 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
                     for (int c = 0; c < chunk; ++c) {
                         const int64_t t_row = static_cast<int64_t>(r0 + base + c);
-                        const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
+                        const __nv_bfloat16 x_raw =
+                            detail::load_bf16_pdl(qkv_raw + t_row * qkv_stride + conv_ch);
                         if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
                         const float xt = __bfloat162float(x_raw);
                         const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
@@ -1287,8 +1294,8 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     const int c = tid - k_conv_threads_cta;
                     const int64_t t_row = static_cast<int64_t>(r0 + base + c);
                     const int64_t gh = t_row * gate_stride + h;
-                    const __nv_bfloat16 a_raw = a[gh];
-                    const __nv_bfloat16 b_raw = b_gate[gh];
+                    const __nv_bfloat16 a_raw = detail::load_bf16_pdl(a + gh);
+                    const __nv_bfloat16 b_raw = detail::load_bf16_pdl(b_gate + gh);
                     if constexpr (k_deferred_fold) {
                         if (tile == 0) {
                             const int64_t st_gh = t_row * v_heads + h;
@@ -1505,7 +1512,7 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
         const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
         for (int c = 0; c < nt; ++c) {
             const int64_t t_row = static_cast<int64_t>(r0 + c);
-            const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
+            const __nv_bfloat16 x_raw = detail::load_bf16_pdl(qkv_raw + t_row * qkv_stride + conv_ch);
             if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
             const float xt = __bfloat162float(x_raw);
             sm_x[(c + 3) * k_tree_conv_channels + ch_idx] = xt;
@@ -1524,8 +1531,8 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
         const int c = tid - 128;
         const int64_t t_row = static_cast<int64_t>(r0 + c);
         const int64_t gh = t_row * gate_stride + h;
-        const __nv_bfloat16 a_raw = a[gh];
-        const __nv_bfloat16 b_raw = b_gate[gh];
+        const __nv_bfloat16 a_raw = detail::load_bf16_pdl(a + gh);
+        const __nv_bfloat16 b_raw = detail::load_bf16_pdl(b_gate + gh);
         if constexpr (k_deferred_fold) {
             const int64_t st_gh = t_row * v_heads + h;
             if (s_bk.a_dst != nullptr) s_bk.a_dst[st_gh] = a_raw;

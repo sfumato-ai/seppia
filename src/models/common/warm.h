@@ -43,6 +43,7 @@ struct WarmBatch {
     bool use_tree = false;
     bool allow_graph = true;
     int first_slot = 0;
+    bool force_verify = false;
 };
 
 struct WarmDecodeConfig {

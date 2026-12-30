@@ -103,13 +103,22 @@ struct WarmVerifyCaps {
 };
 static_assert(std::is_trivially_copyable_v<WarmVerifyCaps>);
 
+inline constexpr int k_batch_suffix_burst_tokens = 12;
+
 constexpr WarmVerifyCaps plan_warm_verify_caps(int max_slots, int max_verify_rows,
                                                bool has_offloaded_experts) noexcept {
     const int clamped = mem::floor_verify_bucket_rows(max_verify_rows);
     const int solo = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
-    const int batch_slots = std::min(4, std::max(1, max_slots));
-    const int batch =
-        std::min(clamped, effective_verify_row_cap(batch_slots, clamped, has_offloaded_experts));
+    const int upper_slots = std::min(std::max(1, max_slots), nn::k_max_active_slots);
+    int batch = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
+    if (upper_slots >= 2) {
+        batch = 0;
+        for (int s = 2; s <= upper_slots; ++s) {
+            batch = std::max(
+                batch,
+                std::min(clamped, effective_verify_row_cap(s, clamped, has_offloaded_experts)));
+        }
+    }
     return {solo, batch};
 }
 

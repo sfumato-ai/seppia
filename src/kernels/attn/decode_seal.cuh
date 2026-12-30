@@ -62,7 +62,7 @@ constexpr int seal_min_blocks() {
 #else
     return ((M == 1 && !(B_K == 4 && B_V == 2) &&
              !(!Tree && ((B_K == 4 && B_V == 4) || (B_K == 2 && B_V == 2)))) ||
-            (M == 2 && !Tree && B_K <= 3))
+            (M == 2 && !Tree && B_K <= 2))
                ? 2
                : 1;
 #endif

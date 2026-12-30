@@ -119,6 +119,9 @@ void TierIndex::compact_trailing_nodes() {
     for (int32_t i = 1; i < static_cast<int32_t>(nodes_.size()); ++i) {
         if (!nodes_[static_cast<std::size_t>(i)].is_alive) free_nodes_.push_back(i);
     }
+    if (nodes_.capacity() > nodes_.size() * 4u + 256u) {
+        nodes_.shrink_to_fit();
+    }
 }
 
 bool TierIndex::attach(std::span<const int32_t> prefix_tokens,

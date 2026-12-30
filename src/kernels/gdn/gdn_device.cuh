@@ -5,6 +5,7 @@
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/numerics.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
@@ -71,6 +72,17 @@ __device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
 #endif
 }
 
+__device__ __forceinline__ float4 load_bf16x4_pdl(const __nv_bfloat16* p) {
+    const uint2 u = seppia::kernels::pdl_load_gpu_relaxed_u2(p);
+    return make_float4(bf16_lo_to_f32(u.x), bf16_hi_to_f32(u.x), bf16_lo_to_f32(u.y),
+                       bf16_hi_to_f32(u.y));
+}
+
+__device__ __forceinline__ __nv_bfloat16 load_bf16_pdl(const __nv_bfloat16* p) {
+    return __ushort_as_bfloat16(
+        seppia::kernels::pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(p)));
+}
+
 template <class T>
 __device__ __forceinline__ float4 load4_f32(const T* p) {
     if constexpr (std::is_same_v<T, float>) {
@@ -115,7 +127,7 @@ __device__ __forceinline__ void rms_norm_gated_128_warp(
         }
     }
 
-    const float4 zv = load_bf16x4(z_row + col);
+    const float4 zv = load_bf16x4_pdl(z_row + col);
     const float4 wv = load4_f32(weight + col);
 
     const float4 yv = make_float4(xv.x * inv * wv.x * apply_gate_f32(zv.x, gate_silu),

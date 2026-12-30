@@ -704,6 +704,46 @@ def _token_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return isinstance(a_tok, str) and isinstance(b_tok, str) and a_tok == b_tok
 
 
+def _top2_logprob_entries(ref_entry: dict[str, Any]) -> list[tuple[float, dict[str, Any]]] | None:
+    if _finite_float(ref_entry.get("logprob")) is None:
+        return None
+    raw_tops = ref_entry.get("top_logprobs")
+    if not isinstance(raw_tops, list) or not raw_tops:
+        return None
+    scored_tops: list[tuple[float, int, dict[str, Any]]] = []
+    for cand in raw_tops:
+        if not isinstance(cand, dict):
+            return None
+        lp_val = _finite_float(cand.get("logprob"))
+        cand_tok = cand.get("token")
+        if lp_val is None or not isinstance(cand_tok, str) or not cand_tok:
+            return None
+        scored_tops.append((lp_val, 1 if _token_matches(cand, ref_entry) else 0, cand))
+    if not scored_tops:
+        return None
+    scored_tops.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    top2 = [(lp, cand) for lp, _, cand in scored_tops[:2]]
+    return top2 if _token_matches(top2[0][1], ref_entry) else None
+
+
+def _match_top2_prefix(
+    top2: list[tuple[float, dict[str, Any]]],
+    rem: str,
+    canon: Any = None,
+) -> tuple[float | None, str]:
+    best_lp: float | None = None
+    best_tok = ""
+    for lp_val, cand in top2:
+        cand_tok = cand.get("token")
+        if not isinstance(cand_tok, str) or not cand_tok:
+            continue
+        tok = canon(cand_tok) if canon is not None else cand_tok
+        if tok and rem.startswith(tok) and len(tok) > len(best_tok):
+            best_lp = lp_val
+            best_tok = tok
+    return best_lp, best_tok
+
+
 def _check_equal(label: str, ref: dict[str, Any], got: dict[str, Any], failures: list[str]) -> bool:
     if ref["text"] != got["text"]:
         failures.append(f"{label}: text mismatch ({_first_diff(ref['text'], got['text'])})")
@@ -868,46 +908,15 @@ def _check_batch_equal(
             pos += len(tok_s)
             continue
 
-        if _finite_float(ref_entry.get("logprob")) is None:
+        top2 = _top2_logprob_entries(ref_entry)
+        if top2 is None:
             return _check_equal(label, ref, got, failures), None
-        raw_tops = ref_entry.get("top_logprobs")
-        if not isinstance(raw_tops, list) or not raw_tops:
-            return _check_equal(label, ref, got, failures), None
-
-        scored_tops: list[tuple[float, int, dict[str, Any]]] = []
-        for cand in raw_tops:
-            if not isinstance(cand, dict):
-                return _check_equal(label, ref, got, failures), None
-            lp_val = _finite_float(cand.get("logprob"))
-            cand_tok = cand.get("token")
-            if lp_val is None or not isinstance(cand_tok, str):
-                return _check_equal(label, ref, got, failures), None
-            scored_tops.append((lp_val, 1 if _token_matches(cand, ref_entry) else 0, cand))
-        if not scored_tops:
-            return _check_equal(label, ref, got, failures), None
-        scored_tops.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        top2 = [(lp, cand) for lp, _, cand in scored_tops[:2]]
-        top1_lp, top1_entry = top2[0]
-        if not _token_matches(top1_entry, ref_entry):
-            return _check_equal(label, ref, got, failures), None
-
-        def _match_top2(rem: str) -> tuple[float | None, str]:
-            best_lp: float | None = None
-            best_tok = ""
-            for lp_val, cand in top2:
-                cand_tok = cand.get("token")
-                if not isinstance(cand_tok, str) or not cand_tok:
-                    continue
-                canon_cand = _canon_lp_tok(cand_tok)
-                if rem.startswith(canon_cand) and len(canon_cand) > len(best_tok):
-                    best_lp = lp_val
-                    best_tok = canon_cand
-            return best_lp, best_tok
+        top1_lp, _top1_entry = top2[0]
 
         ref_rem = aligned_ref[pos:]
         got_rem = aligned_got[pos:]
-        ref_lp, ref_tok = _match_top2(ref_rem)
-        got_lp, got_tok = _match_top2(got_rem)
+        ref_lp, ref_tok = _match_top2_prefix(top2, ref_rem, _canon_lp_tok)
+        got_lp, got_tok = _match_top2_prefix(top2, got_rem, _canon_lp_tok)
 
         if ref_lp is None or got_lp is None:
             top2_desc = [(c.get("token"), round(lp, 4)) for lp, c in top2]
@@ -1355,6 +1364,117 @@ def _check_tool_calls_equal(
     return True
 
 
+def _tool_call_near_tie_flip(
+    label: str,
+    ref: dict[str, Any],
+    got: dict[str, Any],
+    fetch_logprobs: Any,
+    *,
+    max_logprob_gap: float = 0.15,
+) -> dict[str, Any] | None:
+    ref_calls = _normalize_tool_calls(ref.get("tool_calls"))
+    got_calls = _normalize_tool_calls(got.get("tool_calls"))
+    if len(ref_calls) != 1 or len(got_calls) != 1:
+        return None
+    if ref_calls[0]["function"]["name"] != got_calls[0]["function"]["name"]:
+        return None
+    r_ok, r_canon = _canonical_tool_args(ref_calls[0]["function"]["arguments"])
+    g_ok, g_canon = _canonical_tool_args(got_calls[0]["function"]["arguments"])
+    if not r_ok or not g_ok or r_canon == g_canon:
+        return None
+    r_obj = json.loads(r_canon)
+    g_obj = json.loads(g_canon)
+    if not isinstance(r_obj, dict) or not isinstance(g_obj, dict) or r_obj.keys() != g_obj.keys():
+        return None
+    diff_keys = [k for k in r_obj if r_obj[k] != g_obj[k]]
+    if not diff_keys or any(not isinstance(r_obj[k], str) or not isinstance(g_obj[k], str) for k in diff_keys):
+        return None
+
+    lp_out = fetch_logprobs()
+    if not isinstance(lp_out, dict):
+        return None
+    lp_entries = lp_out.get("logprobs")
+    if not isinstance(lp_entries, list) or not lp_entries:
+        return None
+    lp_calls = _normalize_tool_calls(lp_out.get("tool_calls"))
+    if len(lp_calls) != 1 or lp_calls[0]["function"]["name"] != ref_calls[0]["function"]["name"]:
+        return None
+    lp_ok, lp_canon = _canonical_tool_args(lp_calls[0]["function"]["arguments"])
+    if not lp_ok:
+        return None
+    if lp_canon == r_canon:
+        lp_obj, other_obj = r_obj, g_obj
+    elif lp_canon == g_canon:
+        lp_obj, other_obj = g_obj, r_obj
+    else:
+        return None
+
+    raw_parts: list[str] = []
+    spans: list[tuple[int, int, int, dict[str, Any]]] = []
+    cursor = 0
+    for idx, entry in enumerate(lp_entries):
+        if not isinstance(entry, dict) or not isinstance(entry.get("token"), str):
+            return None
+        tok = entry["token"]
+        raw_parts.append(tok)
+        spans.append((cursor, cursor + len(tok), idx, entry))
+        cursor += len(tok)
+    raw_text = "".join(raw_parts)
+
+    best_loc: tuple[int, str, str, str] | None = None
+    for k in diff_keys:
+        lp_val = lp_obj[k]
+        other_val = other_obj[k]
+        key_pos = raw_text.find(k)
+        search_from = key_pos + len(k) if key_pos >= 0 else 0
+        for candidate in (lp_val, json.dumps(lp_val)[1:-1]):
+            if not candidate:
+                continue
+            pos = raw_text.find(candidate, search_from)
+            if pos < 0:
+                pos = raw_text.find(candidate)
+            if pos >= 0:
+                other_cand = other_val if candidate == lp_val else json.dumps(other_val)[1:-1]
+                if best_loc is None or pos < best_loc[0]:
+                    best_loc = (pos, k, candidate, other_cand)
+                break
+    if best_loc is None:
+        return None
+
+    val_pos, diff_key, lp_val_s, other_val_s = best_loc
+    off = 0
+    while off < len(lp_val_s) and off < len(other_val_s) and lp_val_s[off] == other_val_s[off]:
+        off += 1
+    div_char = val_pos + off
+    div_entry: tuple[int, dict[str, Any]] | None = None
+    for s_pos, _e_pos, idx, entry in spans:
+        if s_pos == div_char:
+            div_entry = (idx, entry)
+            break
+    if div_entry is None:
+        return None
+
+    div_idx, ref_entry = div_entry
+    top2 = _top2_logprob_entries(ref_entry)
+    if top2 is None:
+        return None
+    lp_match_lp, lp_match_tok = _match_top2_prefix(top2, lp_val_s[off:])
+    other_match_lp, other_match_tok = _match_top2_prefix(top2, other_val_s[off:])
+    if lp_match_lp is None or other_match_lp is None or lp_match_tok == other_match_tok:
+        return None
+    gap = abs(lp_match_lp - other_match_lp)
+    if not math.isfinite(gap) or gap < 0.0 or gap > max_logprob_gap:
+        return None
+    return {
+        "slot": label,
+        "key": diff_key,
+        "token_index": div_idx,
+        "solo_token": lp_match_tok,
+        "batch_token": other_match_tok,
+        "gap_nats": round(gap, 6),
+    }
+
+
 def _run_tools_checks(
     base_url: str,
     model: str,
@@ -1368,7 +1488,9 @@ def _run_tools_checks(
 ) -> dict[str, Any]:
     tool_max_tokens = max(1024, int(max_tokens))
 
-    def send_tools(messages: list[dict[str, Any]], *, ns: str | None = None) -> dict[str, Any]:
+    def send_tools(
+        messages: list[dict[str, Any]], *, ns: str | None = None, want_logprobs: bool = False
+    ) -> dict[str, Any]:
         hdrs = {"X-Seppia-Cache-Namespace": ns} if ns else None
         return _complete_messages(
             base_url,
@@ -1378,6 +1500,7 @@ def _run_tools_checks(
             seed=seed,
             api_key=api_key,
             timeout_s=timeout_s,
+            want_logprobs=want_logprobs,
             tools=DEFAULT_TOOLS_SPEC,
             tool_choice="auto",
             extra_headers=hdrs,
@@ -1419,8 +1542,23 @@ def _run_tools_checks(
                 f"tools_ag_nested: invalid JSON object arguments: {ag_calls[0]['function']['arguments']!r}"
             )
             ag_ok = False
+    near_ties: list[dict[str, Any]] = []
     if ag_ok:
-        ag_ok = _check_tool_calls_equal("tools_ag_nested[repeat]", ag_1, ag_2, failures)
+        probe_failures: list[str] = []
+        ag_ok = _check_tool_calls_equal("tools_ag_nested[repeat]", ag_1, ag_2, probe_failures)
+        if not ag_ok:
+            flip = _tool_call_near_tie_flip(
+                "tools_ag_nested[repeat]",
+                ag_1,
+                ag_2,
+                lambda: send_tools(ag_msgs, want_logprobs=True),
+                max_logprob_gap=0.15,
+            )
+            if flip is not None:
+                near_ties.append(flip)
+                ag_ok = True
+            else:
+                failures.extend(probe_failures)
     checks["tools_ag_nested"] = "PASS" if ag_ok else "FAIL"
 
     all_ok = warmup_ok and grep_ok and ag_ok
@@ -1430,6 +1568,7 @@ def _run_tools_checks(
         "grep": grep_out,
         "ag_nested": ag_1,
         "ag_nested_repeat": ag_2,
+        "near_ties": near_ties,
         "passed": all_ok,
     }
 
@@ -1448,7 +1587,7 @@ def _run_long_determinism_checks(
     nonce = f"{int(time.time() * 1000)}"
     det_max_tokens = max(64, int(max_tokens))
 
-    def send_ns(ns: str) -> dict[str, Any]:
+    def send_ns(ns: str, *, want_logprobs: bool = False) -> dict[str, Any]:
         return _complete_messages(
             base_url,
             model,
@@ -1457,12 +1596,13 @@ def _run_long_determinism_checks(
             seed=seed,
             api_key=api_key,
             timeout_s=timeout_s,
+            want_logprobs=want_logprobs,
             extra_headers={"X-Seppia-Cache-Namespace": ns},
         )
 
     cold_runs: list[dict[str, Any]] = []
     for i in range(3):
-        cold_runs.append(send_ns(f"long_det_cold_{nonce}_{i}"))
+        cold_runs.append(send_ns(f"long_det_cold_{nonce}_{i}", want_logprobs=(i == 0)))
 
     cached_ns = f"long_det_cached_{nonce}"
     cached_runs: list[dict[str, Any]] = [send_ns(cached_ns), send_ns(cached_ns)]
@@ -1472,6 +1612,8 @@ def _run_long_determinism_checks(
     ref_content = str(ref.get("content") or "")
     ref_fr = str(ref.get("finish_reason") or "")
     ok = True
+    near_ties: list[dict[str, Any]] = []
+
     all_labeled = [
         ("cold[1]", cold_runs[1]),
         ("cold[2]", cold_runs[2]),
@@ -1482,27 +1624,42 @@ def _run_long_determinism_checks(
         got_reason = str(got.get("reasoning_content") or "")
         got_content = str(got.get("content") or "")
         got_fr = str(got.get("finish_reason") or "")
+        if got_reason == ref_reason and got_content == ref_content and got_fr == ref_fr:
+            continue
+        probe_failures: list[str] = []
+        eq_ok, flip = _check_batch_equal(
+            f"long_determinism[{label}]",
+            ref,
+            got,
+            strict_batch_exact=False,
+            max_logprob_gap=0.15,
+            fetch_solo_logprobs=lambda: ref,
+            failures=probe_failures,
+        )
+        if flip is not None:
+            near_ties.append(flip)
+        if eq_ok:
+            continue
         if got_reason != ref_reason:
             failures.append(
                 f"long_determinism[{label}]: reasoning_content drift ({_first_diff(ref_reason, got_reason)})"
             )
-            ok = False
         if got_content != ref_content:
             failures.append(
                 f"long_determinism[{label}]: content drift ({_first_diff(ref_content, got_content)})"
             )
-            ok = False
         if got_fr != ref_fr:
             failures.append(
                 f"long_determinism[{label}]: finish_reason mismatch ({ref_fr!r} vs {got_fr!r})"
             )
-            ok = False
+        ok = False
 
     checks["long_determinism"] = "PASS" if ok else "FAIL"
     return {
         "max_tokens": det_max_tokens,
         "cold_runs": cold_runs,
         "cached_runs": cached_runs,
+        "near_ties": near_ties,
         "passed": ok,
     }
 

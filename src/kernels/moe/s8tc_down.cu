@@ -15,14 +15,22 @@ namespace {
 using namespace detail;
 
 __global__ void __launch_bounds__(128)
-quantize_q8_mma_u4_rt_kernel(const uint16_t* __restrict__ act, int nslots, int inter,
-                             uint32_t* __restrict__ qs, float2* __restrict__ ds) {
+quantize_q8_mma_u4_rt_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                             int nslots, int inter, uint32_t* __restrict__ qs,
+                             float2* __restrict__ ds) {
     const int blks_per_slot = inter >> 5;
     const int tid = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     const int blk = tid >> 2;
     const int t = tid & 3;
     if (blk >= nslots * blks_per_slot) return;
     pdl_wait();
+    if (idx != nullptr) {
+        const int slot = blk / blks_per_slot;
+        if (pdl_load_dep_i32(idx + slot) < 0) {
+            pdl_trigger();
+            return;
+        }
+    }
     const uint32_t gmask = 0xFu << ((static_cast<int>(threadIdx.x) & 31) & ~3);
     quantize_block32_q8<true>(act + static_cast<std::size_t>(blk) * 32u, t, gmask,
                               qs + static_cast<std::size_t>(blk) * 8u, ds + blk);
@@ -837,11 +845,12 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
 namespace detail {
 
 void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint32_t* q8_qs,
-                               float2* q8_ds, bool enable_pdl, cudaStream_t stream) {
+                               float2* q8_ds, bool enable_pdl, cudaStream_t stream,
+                               const int32_t* idx) {
     const std::size_t total_blks = static_cast<std::size_t>(nslots) * (inter >> 5);
     const unsigned qgrid = static_cast<unsigned>((total_blks + 31u) / 32u);
     CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel, dim3(qgrid), dim3(128), 0, stream,
-                          enable_pdl, act, nslots, inter, q8_qs, q8_ds));
+                          enable_pdl, act, idx, nslots, inter, q8_qs, q8_ds));
 }
 
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,

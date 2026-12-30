@@ -454,9 +454,11 @@ int Loop::Impl::sync_shrink_kv_pages(int desired_pages, KvShrinkOpts opts) {
     } else if (opts.park_before_evict && store_ != nullptr) {
         (void)park_cached_branches_above(floor_pages, opts.protected_id);
     }
+    const int rt_before = kv_pool_.stats().mapped_pages;
     (void)kv_state_.evict_cached_above(floor_pages);
     const int rt_after = kv_state_.kv_shrink(floor_pages, opts.release_to_driver);
     refresh_elastic_cache_gauges();
+    if (rt_after < rt_before) os::trim_heap();
     return rt_after;
 }
 
