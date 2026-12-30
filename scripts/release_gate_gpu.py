@@ -2076,6 +2076,7 @@ def compare_against_baselines(
     *,
     allow_hwm_reset_reason: str | None = None,
     require_all_baseline_cases: bool = True,
+    require_baseline_truetok: bool = False,
 ) -> list[str]:
     """Compare current run results against previous-tag and series HWM baselines (fail closed)."""
     if allow_hwm_reset_reason is not None and not allow_hwm_reset_reason.strip():
@@ -2114,6 +2115,11 @@ def compare_against_baselines(
                     failures.append(f"{cid}: present in baseline but skipped in current run")
                 continue
             compared += 1
+            if (require_baseline_truetok and cid == "E1_mem_leak_and_quality" and
+                    "truetok_pass_rates" not in b and "truetok_core_score" not in b):
+                failures.append(
+                    f"{cid}: baseline missing truetok_pass_rates (refusing silent quality skip)"
+                )
             failures.extend(_compare_row(cid, b, cur, pol, require_rates=cid in PERFORMANCE_CASES))
         if not compared:
             failures.append("baseline comparison matched 0 executed cases")
@@ -5536,8 +5542,12 @@ def main(argv: list[str] | None = None) -> int:
     runner_sha = current_git_sha()
     build_sha = args.build_sha or runner_sha
     before_digest = binary_digest(seppia_bin) if not args.dry_run else None
-    if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
-        print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
+    case_filter = args.cases.split(",") if args.cases else None
+    full_release = (args.tier == "release" and case_filter is None)
+    effective_require_truetok = bool(args.require_truetok or full_release)
+    effective_with_truetok = bool(args.with_truetok or effective_require_truetok)
+    if effective_require_truetok and not args.dry_run and not shutil.which("truetok"):
+        print("ERROR: truetok is required for --tier release / --require-truetok but 'truetok' is not in PATH", file=sys.stderr)
         return 2
     if args.with_nsys and not args.dry_run and not shutil.which("nsys") and not Path("/usr/local/cuda/bin/nsys").is_file():
         print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
@@ -5626,13 +5636,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: invalid manifest ({manifest_path}): {exc}", file=sys.stderr)
         return 2
 
-    case_filter = args.cases.split(",") if args.cases else None
     selected = select_cases(args.tier, case_filter)
     if not selected:
         print("ERROR: 0 cases selected", file=sys.stderr)
         return 2
 
-    if not args.dry_run and (args.with_truetok or args.require_truetok):
+    if not args.dry_run and effective_with_truetok:
         if not any(spec["id"] == "E1_mem_leak_and_quality" for spec in selected):
             print("ERROR: truetok requires selection of E1_mem_leak_and_quality", file=sys.stderr)
             return 2
@@ -5728,7 +5737,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest=manifest,
                 port=args.port,
                 with_nsys=args.with_nsys,
-                with_truetok=args.with_truetok or args.require_truetok,
+                with_truetok=effective_with_truetok,
                 check_growth=args.tier == "release",
                 build_sha=build_sha,
                 quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
@@ -5786,6 +5795,7 @@ def main(argv: list[str] | None = None) -> int:
                 hwm_doc,
                 allow_hwm_reset_reason=hwm_reset_reason,
                 require_all_baseline_cases=require_all,
+                require_baseline_truetok=effective_require_truetok,
             )
         )
 
@@ -5793,7 +5803,7 @@ def main(argv: list[str] | None = None) -> int:
         failures.append("release binary changed during measurement")
     if not args.build_sha and current_git_sha() != runner_sha:
         failures.append("source revision changed during measurement")
-    if (args.with_truetok or args.require_truetok) and not cases_out.get(
+    if effective_with_truetok and not cases_out.get(
             "E1_mem_leak_and_quality", {}).get("truetok_pass_rates"):
         failures.append("missing verified truetok results")
 

@@ -4363,6 +4363,53 @@ while True:
             self.assertEqual(rungs[2]["nvml_process_vram_bytes"], int(22 * gib))
             self.assertEqual(gate.evaluate_case_floors("M5_vram_budget_ladder", res), [])
 
+    def test_release_tier_forces_truetok_and_rejects_baseline_without_truetok(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "seppia"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text("{}", encoding="utf-8")
+            with mock.patch.object(gate.shutil, "which", return_value=None):
+                rc = gate.main([
+                    "--bin", str(fake_bin),
+                    "--manifest", str(manifest_path),
+                    "--tier", "release",
+                ])
+            self.assertEqual(rc, 2)
+
+        prev_no_truetok = {
+            "schema_version": 1,
+            "cases": {
+                "E1_mem_leak_and_quality": {
+                    "status": "RUN",
+                    "vram_leak_mb": 0.0,
+                    "fd_leak": 0,
+                    "orphans": 0,
+                }
+            },
+        }
+        cur_with_truetok = {
+            "E1_mem_leak_and_quality": {
+                "status": "RUN",
+                "vram_leak_mb": 0.0,
+                "fd_leak": 0,
+                "orphans": 0,
+                "truetok_pass_rates": dict.fromkeys(gate.QUALITY_TRACKS, 0.9),
+            }
+        }
+        fails = gate.compare_against_baselines(
+            cur_with_truetok,
+            prev_no_truetok,
+            require_all_baseline_cases=True,
+            require_baseline_truetok=True,
+        )
+        self.assertTrue(
+            any("baseline missing truetok_pass_rates" in f for f in fails),
+            f"expected fail-closed missing baseline truetok, got: {fails}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
