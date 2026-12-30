@@ -194,6 +194,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
                        &f.max_queue);
     ap.flag("--zdr", "zero data retention: disable request logging and KV disk cache", &f.zdr);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
+    ap.option("--chat-template", "PATH|builtin",
+              "override checkpoint chat template with a .jinja file or 'builtin' dialect fallback",
+              &f.chat_template);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.exclusive({"--model-id", "--model"});
     ap.exclusive({"--model-id", "--models-config"});
@@ -287,6 +290,18 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
         throw std::invalid_argument("invalid image limits");
     }
     if (f.max_model_len < 0) throw std::invalid_argument("--max-model-len must be >= 0");
+    if (ap.given("--chat-template")) {
+        const std::string_view tmpl = parse::trim_ascii(f.chat_template);
+        if (tmpl.empty()) throw std::invalid_argument("--chat-template must not be empty");
+        if (parse::ascii_lower(tmpl) != "builtin") {
+            std::error_code ec;
+            const std::filesystem::path p = os::path_from_utf8(tmpl);
+            if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+                throw std::invalid_argument(
+                    "--chat-template must be 'builtin' or an existing file: " + std::string(tmpl));
+            }
+        }
+    }
     if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
         throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
     }

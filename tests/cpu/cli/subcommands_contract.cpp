@@ -584,6 +584,7 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
         const std::string ini =
             "[*]\n"
             "kv-host-budget = 4G\n"
+            "chat-template = builtin\n"
             "[m1]\n"
             "model = " +
             mdir.string() + "\n";
@@ -600,6 +601,62 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
         SEPPIA_TEST_CHECK(!zspecs[0].engine_options.tier.disk_dir.has_value());
         SEPPIA_TEST_EQ(zspecs[0].engine_options.checkpoint_slots.value_or(-1), 0);
         SEPPIA_TEST_EQ(zspecs[0].engine_options.cache_isolation, tier::CacheIsolation::off);
+        SEPPIA_TEST_EQ(zspecs[0].chat_template_override, std::string("builtin"));
+    }
+
+    {
+        const auto tmpl_file = tmp.child("override.jinja");
+        test::write_text_file(tmpl_file, "{{ messages[0].content }}");
+
+        auto parse_check = [](std::initializer_list<std::string_view> args) {
+            ArgvBuf buf(args);
+            cli::ServeFlags f{};
+            cli::ArgParser ap("seppia serve", "test");
+            cli::add_flags(ap, f);
+            ap.parse_or_throw(buf.argc(), buf.data());
+            cli::check_flags(ap, f, 4096);
+            return f;
+        };
+        const std::string tmpl_utf8 = os::path_utf8(tmpl_file);
+        const std::string missing_utf8 = os::path_utf8(tmp.child("no_such.jinja"));
+        SEPPIA_TEST_EQ(parse_check({"seppia", "/tmp/m", "--chat-template", "builtin"}).chat_template,
+                       std::string("builtin"));
+        SEPPIA_TEST_EQ(parse_check({"seppia", "/tmp/m", "--chat-template", tmpl_utf8}).chat_template,
+                       tmpl_utf8);
+        SEPPIA_TEST_THROWS((void)parse_check({"seppia", "/tmp/m", "--chat-template", "   "}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_check({"seppia", "/tmp/m", "--chat-template", missing_utf8}),
+                           std::invalid_argument);
+
+        ArgvBuf buf({"seppia", "--model", "m=" + mdir.string(), "--chat-template", "builtin"});
+        cli::ServeFlags f{};
+        cli::ArgParser ap("seppia serve", "test");
+        cli::add_flags(ap, f);
+        ap.parse_or_throw(buf.argc(), buf.data());
+        const Options base = cli::build_engine_options(ap, f.engine, true);
+        const serve::ModelSpec cli_spec = cli::parse_model_cli_spec(f.models[0], ap, f, base);
+        SEPPIA_TEST_EQ(cli_spec.chat_template_override, std::string("builtin"));
+
+        const auto cfg_path = tmp.child("models_tmpl.json");
+        test::write_text_file(
+            cfg_path,
+            Json({{"models", Json::array({{{"id", "mt"},
+                                           {"path", mdir.string()},
+                                           {"chat_template", tmpl_utf8}}})}})
+                .dump());
+        const auto cfg_specs = cli::load_models_config_file(cfg_path.string(), ap, f, base);
+        SEPPIA_TEST_EQ(cfg_specs.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(cfg_specs[0].chat_template_override, tmpl_utf8);
+
+        const auto bad_cfg_path = tmp.child("models_bad_tmpl.json");
+        test::write_text_file(
+            bad_cfg_path,
+            Json({{"models", Json::array({{{"id", "mt"},
+                                           {"path", mdir.string()},
+                                           {"chat_template", "  "}}})}})
+                .dump());
+        SEPPIA_TEST_THROWS((void)cli::load_models_config_file(bad_cfg_path.string(), ap, f, base),
+                           std::invalid_argument);
     }
 
     {

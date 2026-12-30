@@ -1719,6 +1719,80 @@ void test_prefill_arena_reclaim_and_q8_footprint() {
                       (std::size_t{64} << 20) + kernels::dense::q8_workspace_bytes());
 }
 
+void test_chat_template_override_builtin_and_file() {
+    test::TempDir tmp("nemochonk_chat_template_override");
+    const auto mdir = tmp.child("nc_model");
+    test::write_text_file(
+        mdir / "config.json",
+        R"({"hybrid_layer_pattern":"M-M-","gdp":{},"residual":{"wide_residual":{}}})");
+    test::write_text_file(mdir / "tokenizer.json",
+                          test::make_byte_tokenizer_json(test::k_nemochonk_specials));
+    const std::string quadratic_tmpl =
+        "{%- for message in messages -%}"
+        "{%- set idx = loop.index0 -%}"
+        "{%- set run = namespace(open=true) -%}"
+        "{%- for m in messages[idx:] -%}"
+        "{%- set mi = idx + loop.index0 -%}"
+        "{%- if m.role != message.role -%}{%- set run.open = false -%}{%- endif -%}"
+        "{%- if run.open -%}{%- endif -%}"
+        "{%- endfor -%}"
+        "{{- '[INST]' + message.content + '[/INST]' -}}"
+        "{%- endfor -%}"
+        "{#- [AVAILABLE_TOOLS] [TOOL_RESULTS] -#}";
+    test::write_text_file(mdir / "chat_template.jinja", quadratic_tmpl);
+
+    nlohmann::ordered_json long_msgs = nlohmann::ordered_json::array();
+    long_msgs.push_back({{"role", "system"}, {"content", "Be brief."}});
+    for (int i = 0; i < 249; ++i) {
+        long_msgs.push_back({{"role", "user"}, {"content", "u" + std::to_string(i)}});
+        long_msgs.push_back({{"role", "assistant"}, {"content", "a" + std::to_string(i)}});
+    }
+    long_msgs.push_back({{"role", "user"}, {"content", "final"}});
+    const text::ChatOptions opts{};
+
+    const text::ChatFormat default_fmt = models::load_chat_format(mdir);
+    bool hit_step_limit = false;
+    try {
+        (void)default_fmt.render(long_msgs, nlohmann::ordered_json::array(), opts);
+    } catch (const text::ChatError& e) {
+        hit_step_limit =
+            std::string_view(e.what()).find("template execution step limit exceeded") !=
+            std::string_view::npos;
+    }
+    SEPPIA_TEST_CHECK(hit_step_limit);
+
+    const text::ChatFormat builtin_fmt = models::load_chat_format(mdir, "builtin");
+    const text::RenderedPrompt rendered_builtin =
+        builtin_fmt.render(long_msgs, nlohmann::ordered_json::array(), opts);
+    SEPPIA_TEST_CHECK(rendered_builtin.text.find("[INST]final[/INST]") != std::string::npos);
+
+    const auto custom_path = tmp.child("custom.jinja");
+    test::write_text_file(custom_path,
+                          "CUSTOM:{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}");
+    const text::ChatFormat custom_fmt =
+        models::load_chat_format(mdir, os::path_utf8(custom_path));
+    const nlohmann::ordered_json short_msgs = nlohmann::ordered_json::array({
+        {{"role", "user"}, {"content", "hello"}},
+    });
+    const text::RenderedPrompt rendered_custom =
+        custom_fmt.render(short_msgs, nlohmann::ordered_json::array(), opts);
+    SEPPIA_TEST_EQ(rendered_custom.text, std::string("CUSTOM:[user:hello]"));
+
+    const auto empty_path = tmp.child("empty.jinja");
+    test::write_text_file(empty_path, "   \n");
+    SEPPIA_TEST_THROWS((void)models::load_chat_format(mdir, os::path_utf8(empty_path)),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)models::load_chat_format(mdir, os::path_utf8(tmp.child("missing.jinja"))),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)models::load_chat_format(mdir, os::path_utf8(mdir)),
+                       std::invalid_argument);
+
+    text::ChatDialect no_fallback = nc::chat_dialect();
+    no_fallback.fallback_template = {};
+    SEPPIA_TEST_THROWS((void)text::ChatFormat::load(mdir, no_fallback, "builtin"),
+                       std::invalid_argument);
+}
+
 }  // namespace
 
 int main() {
@@ -1742,5 +1816,6 @@ int main() {
     test_sidecar_gguf_mtp_expert_tiering_ssot();
     test_mtp_ring_ctx_and_slot_caps_pro6000_geometry();
     test_prefill_arena_reclaim_and_q8_footprint();
+    test_chat_template_override_builtin_and_file();
     return 0;
 }

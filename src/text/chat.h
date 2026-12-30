@@ -250,9 +250,11 @@ class ChatFormat {
   public:
     static const ChatDialect* match_dialect(const Tokenizer& tokenizer,
                                             std::span<const ChatDialect> dialects) noexcept;
-    static ChatFormat load(const std::filesystem::path& model_path, const ChatDialect& dialect);
+    static ChatFormat load(const std::filesystem::path& model_path, const ChatDialect& dialect,
+                           std::string_view template_override = {});
     static ChatFormat load(const std::filesystem::path& model_path,
-                           std::span<const ChatDialect> dialects);
+                           std::span<const ChatDialect> dialects,
+                           std::string_view template_override = {});
     static ChatFormat from_gguf(const weights::gguf::File& file, const ChatDialect& dialect);
     static ChatFormat from_gguf(const weights::gguf::File& file, std::span<const ChatDialect> dialects);
     static ChatFormat from_parts(Tokenizer tokenizer, const std::string& chat_template,
@@ -306,6 +308,10 @@ class ChatFormat {
     int32_t image_end_id() const noexcept;
 
   private:
+    static ChatFormat from_parts_impl(Tokenizer tokenizer, const std::string& chat_template,
+                                      const ChatDialect& dialect, bool explicit_override);
+    static ChatFormat load_override(Tokenizer tokenizer, const ChatDialect& dialect,
+                                    std::string_view trimmed_override);
     explicit ChatFormat(std::shared_ptr<const detail::FormatData> data) : data_(std::move(data)) {}
     std::shared_ptr<const detail::FormatData> data_;
 };

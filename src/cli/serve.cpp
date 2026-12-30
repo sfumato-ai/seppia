@@ -162,7 +162,8 @@ int cmd_serve(int argc, char** argv) {
 
         auto factory = [](const serve::ModelSpec& spec) -> serve::LoadedModel {
             std::unique_ptr<Engine> eng = open_engine(spec.engine_options);
-            text::ChatFormat fmt = models::load_chat_format(spec.engine_options.model_path);
+            text::ChatFormat fmt = models::load_chat_format(spec.engine_options.model_path,
+                                                            spec.chat_template_override);
             return serve::LoadedModel{std::move(eng), std::move(fmt)};
         };
 
@@ -179,7 +180,8 @@ int cmd_serve(int argc, char** argv) {
                 LoadProgressHud loader(show_banner && os::is_tty_stdout(), load_label);
                 engine = open_engine(base_options);
             }
-            const text::ChatFormat fmt = models::load_chat_format(base_options.model_path);
+            const text::ChatFormat fmt =
+                models::load_chat_format(base_options.model_path, f.chat_template);
             initial_stats = engine->live_stats();
             vision_grid = engine->vision_grid();
             has_vision = engine->has_vision();
@@ -190,6 +192,7 @@ int cmd_serve(int argc, char** argv) {
             spec.device_indices = {base_options.device_index};
             spec.max_model_len = f.max_model_len;
             spec.sampling_defaults = default_sampling;
+            spec.chat_template_override = f.chat_template;
             specs.push_back(std::move(spec));
 
             router = std::make_unique<serve::ModelRouter>(specs, router_opts, factory);

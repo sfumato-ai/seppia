@@ -99,7 +99,8 @@ VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in);
 mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
                                     const VisionSource& vision);
 mem::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
-text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
+text::ChatFormat load_chat_format(const std::filesystem::path& model_path,
+                                  std::string_view template_override = {});
 
 void register_factory(ArchFamily family, MakeRuntimeFn factory);
 

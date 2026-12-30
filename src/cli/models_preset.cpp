@@ -21,7 +21,7 @@ namespace {
 
 constexpr auto k_sampling_flags = std::to_array<std::string_view>({
     "--temperature", "--top-p", "--top-k", "--min-p", "--presence-penalty", "--frequency-penalty",
-    "--repeat-penalty", "--repeat-last-n", "--max-model-len",
+    "--repeat-penalty", "--repeat-last-n", "--max-model-len", "--chat-template",
 });
 
 constexpr auto k_rejected_flags = std::to_array<std::string_view>({"--gpu-plan", "--qcache", "--qcache-dir"});
@@ -318,6 +318,7 @@ serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
     spec.engine_options = base_opts;
     spec.device_indices = {base_opts.device_index};
     spec.max_model_len = f.max_model_len;
+    spec.chat_template_override = f.chat_template;
 
     const std::size_t cards_pos = rest.rfind(":cards=");
     if (cards_pos != std::string_view::npos) {
@@ -366,6 +367,16 @@ std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_st
         spec.max_model_len = entry.value("max_model_len", f.max_model_len);
         if (spec.max_model_len < 0) {
             throw std::invalid_argument("--models-config max_model_len must be non-negative");
+        }
+        if (entry.contains("chat_template")) {
+            const std::string raw_tmpl =
+                std::string(parse::trim_ascii(entry.at("chat_template").get<std::string>()));
+            if (raw_tmpl.empty()) {
+                throw std::invalid_argument("--models-config chat_template must not be empty");
+            }
+            spec.chat_template_override = raw_tmpl;
+        } else {
+            spec.chat_template_override = f.chat_template;
         }
         spec.device_indices = {base_opts.device_index};
         if (entry.contains("cards") && entry.at("cards").is_array()) {
@@ -465,6 +476,7 @@ serve::ModelSpec plan_preset_spec(const PresetModel& pm, const std::vector<std::
         if (zdr) apply_zdr(spec.engine_options);
         spec.sampling_defaults = resolve_sampling(sap, sf, spec.engine_options).values;
         spec.max_model_len = sf.max_model_len;
+        spec.chat_template_override = sf.chat_template;
         spec.device_indices = (pm.cards.empty() || cli.given("--device"))
                                   ? std::vector<int>{spec.engine_options.device_index}
                                   : pm.cards;

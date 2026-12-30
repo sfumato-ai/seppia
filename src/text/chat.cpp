@@ -4,6 +4,7 @@
 #include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/json.h"
 #include "text/limits.h"
 #include "text/pyjson.h"
@@ -928,9 +929,29 @@ std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
     return {};
 }
 
+std::string read_chat_template_override_file(std::string_view raw_path) {
+    const std::filesystem::path tmpl_path = os::path_from_utf8(raw_path);
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::status(tmpl_path, ec);
+    if (ec || !std::filesystem::is_regular_file(st)) {
+        throw std::invalid_argument("--chat-template must be 'builtin' or an existing file: " +
+                                    std::string(raw_path));
+    }
+    const std::uintmax_t file_bytes = std::filesystem::file_size(tmpl_path, ec);
+    if (!ec && file_bytes > limits::k_max_chat_template_bytes) {
+        throw std::invalid_argument("--chat-template file exceeds 1 MiB limit (" +
+                                    std::to_string(file_bytes) + " bytes): " +
+                                    std::string(raw_path));
+    }
+    std::string text = os::read_text(tmpl_path);
+    if (parse::trim_ascii(text).empty()) {
+        throw std::invalid_argument("--chat-template file is empty: " + std::string(raw_path));
+    }
+    return text;
+}
+
 template <class DialectArg>
-ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
-    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+ChatFormat load_from_path(const std::filesystem::path& resolved, DialectArg&& dialect_arg) {
     if (auto pg = weights::checkpoint::open_gguf_meta(resolved)) {
         const auto gguf_tmpl = pg->gguf->kv_string("tokenizer.chat_template");
         if (gguf_tmpl.has_value() && !gguf_tmpl->empty()) {
@@ -994,8 +1015,13 @@ const ChatDialect* ChatFormat::match_dialect(const Tokenizer& tokenizer,
 
 ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_template,
                                   const ChatDialect& dialect) {
+    return from_parts_impl(std::move(tokenizer), chat_template, dialect, false);
+}
+
+ChatFormat ChatFormat::from_parts_impl(Tokenizer tokenizer, const std::string& chat_template,
+                                       const ChatDialect& dialect, bool explicit_override) {
     bool template_missing_required = false;
-    if (!dialect.fallback_template.empty() && !chat_template.empty()) {
+    if (!explicit_override && !dialect.fallback_template.empty() && !chat_template.empty()) {
         for (const std::string_view req_tok : dialect.required_template_tokens) {
             if (!req_tok.empty() && chat_template.find(req_tok) == std::string::npos) {
                 template_missing_required = true;
@@ -1004,7 +1030,7 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         }
     }
     const std::string effective =
-        (chat_template.empty() || template_missing_required)
+        (!explicit_override && (chat_template.empty() || template_missing_required))
             ? std::string(dialect.fallback_template)
             : chat_template;
     if (dialect.require_template && effective.empty()) {
@@ -1166,13 +1192,45 @@ ChatFormat ChatFormat::from_gguf(const weights::gguf::File& file, std::span<cons
     return load_from_gguf(file, dialects);
 }
 
-ChatFormat ChatFormat::load(const std::filesystem::path& model_path, const ChatDialect& dialect) {
-    return load_from_path(model_path, dialect);
+ChatFormat ChatFormat::load_override(Tokenizer tokenizer, const ChatDialect& dialect,
+                                     std::string_view trimmed_override) {
+    if (parse::ascii_lower(trimmed_override) == "builtin") {
+        if (dialect.fallback_template.empty()) {
+            throw std::invalid_argument("chat template override 'builtin' unavailable: dialect '" +
+                                        std::string(dialect.name) +
+                                        "' has no built-in fallback template");
+        }
+        return from_parts_impl(std::move(tokenizer), std::string(dialect.fallback_template),
+                               dialect, true);
+    }
+    return from_parts_impl(std::move(tokenizer), read_chat_template_override_file(trimmed_override),
+                           dialect, true);
+}
+
+ChatFormat ChatFormat::load(const std::filesystem::path& model_path, const ChatDialect& dialect,
+                            std::string_view template_override) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    const std::string_view trimmed = parse::trim_ascii(template_override);
+    if (!trimmed.empty()) {
+        return load_override(Tokenizer::load(resolved), dialect, trimmed);
+    }
+    return load_from_path(resolved, dialect);
 }
 
 ChatFormat ChatFormat::load(const std::filesystem::path& model_path,
-                            std::span<const ChatDialect> dialects) {
-    return load_from_path(model_path, dialects);
+                            std::span<const ChatDialect> dialects,
+                            std::string_view template_override) {
+    const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
+    const std::string_view trimmed = parse::trim_ascii(template_override);
+    if (!trimmed.empty()) {
+        Tokenizer tok = Tokenizer::load(resolved);
+        const ChatDialect* matched = match_dialect(tok, dialects);
+        if (matched == nullptr) {
+            throw std::invalid_argument("tokenizer does not match any registered chat dialect");
+        }
+        return load_override(std::move(tok), *matched, trimmed);
+    }
+    return load_from_path(resolved, dialects);
 }
 
 const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }

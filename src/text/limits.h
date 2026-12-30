@@ -14,6 +14,7 @@ inline constexpr std::size_t k_max_pyjson_dump_bytes = std::size_t{16} << 20;
 
 inline constexpr std::size_t k_max_template_steps = 1000000;
 inline constexpr int k_max_template_json_depth = 64;
+inline constexpr std::size_t k_max_chat_template_bytes = std::size_t{1} << 20;
 inline constexpr std::size_t k_render_cache_max_bytes = std::size_t{8} << 20;
 
 inline constexpr int k_max_tool_schema_depth = 16;

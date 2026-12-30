@@ -264,6 +264,7 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--cors-origin ORIGIN` | `SEPPIA_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
 | `--model-id NAME` | — | Checkpoint name | Model ID reported by `/v1/models` and API responses |
 | `--max-model-len N` *(advanced)* | — | Engine `--ctx` | Override context length reported/enforced by the API (`>= 0`; `0` uses engine context) |
+| `--chat-template PATH\|builtin` | — | *(checkpoint)* | Override the checkpoint chat template with a `.jinja` file (`<= 1 MiB`) or `builtin` to force the matched dialect's built-in fallback template |
 | `--max-queue N` *(advanced)* | — | `64` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
 | `--zdr` | — | `false` | Zero data retention: disable request logging, KV disk cache, and cross-request cache reuse |
 | `--stats-history N` | — | `240` | Rolling telemetry history samples in `[0, 4096]` |
@@ -340,13 +341,14 @@ temperature = 0.0
 | Precedence | Command line > model section > `[*]` |
 | Keys | Any per-model engine flag. Plain aliases resolve to their flag (`ple` sets `--ple-path`); value aliases such as `no-<flag>` are rejected (write `<flag> = off`) |
 | Sampling | `temperature`, `top-p`, `top-k`, `min-p`, penalties, and `max-model-len` apply per model and show in `/v1/models` as `sampling_defaults` |
+| Chat template | `chat-template = PATH\|builtin` overrides the checkpoint template per model (or in `[*]`; also accepted as `"chat_template"` in `--models-config` JSON) |
 | Section-only keys | `model` (required), `id`/`alias` (rename), `cards = N` (single GPU index; cannot be combined with `device` in one section) |
 | `[*]`-only keys | `load-on-startup = ID`, `cache-isolation` (server-wide; `--cache-isolation` on the command line wins; `--zdr` forces `off`) |
 | Lazy start | Without `load-on-startup` no model loads at startup and `/ready` reports ready; each model loads on its first request. `/ready` stays ready even if a model later fails to load: the load error is returned to the request that triggered it |
 | Server-wide flags | `host`, `port`, `api-key`, `qcache`, ... are rejected in the file and set on the command line |
 | Paths | Relative paths and `~` are used as written, relative to the current directory; `~` is not expanded |
 | File syntax | Duplicate `[*]` or sections, `version` inside a section, and NUL bytes are rejected; UTF-8 BOM and CRLF are accepted |
-| Not llama.cpp-compatible | Keys are seppia long flag names (no `c`/`ngl`/`hf`/short forms); `chat-template` is unsupported |
+| Not llama.cpp-compatible | Keys are seppia long flag names (no `c`/`ngl`/`hf`/short forms) |
 
 ---
 

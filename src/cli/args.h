@@ -246,6 +246,7 @@ struct ServeFlags {
     std::string models_config;
     std::string models_preset;
     std::string model_cache;
+    std::string chat_template;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
     std::string thinking_loop_guard_opt = "off";
