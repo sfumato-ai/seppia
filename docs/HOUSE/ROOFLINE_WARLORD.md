@@ -35,8 +35,9 @@ Violating any of these five laws is an immediate rejection.
 - The fastest byte is the byte never written to DRAM. Reaching `98% HBM SOL` on a redundant standalone pass is still a loss if that pass can be fused out of existence.
 - Before micro-tuning a memory-bound kernel, check whether its output is immediately consumed by a neighbor pass: fuse residual + gate + norm + quantize, fuse dual-projection SwiGLU + activation quantization, fuse activation casts into producer epilogues, and eliminate intermediate BF16/FP16 round-trips. Keep CUDA Graphs (`decode_graph=ON`, `spec_graph=ON`) and PDL (`sm >= 90`) active to erase inter-kernel launch bubbles.
 
-### Law 4 — Dual-CUDA (`12.8` + `13.4`) 0-Spill & Lint Gate (`sm_86`, `sm_89`, `sm_120`, `sm_120a`)
+### Law 4 — Dual-CUDA (`12.8` + `13.4`) 0-Spill, Multi-Arch Live Execution & Lint Gate (`sm_86`, `sm_89`, `sm_120`, `sm_120a`)
 - Every modified `.cu` kernel MUST compile with `STACK:0 LOCAL:0` and `0` SASS `STL`/`LDL` (`python3 scripts/check_spills.py <build_dir> --strict-hot`) across Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120` / `sm_120a`) on **both CUDA `12.8` and CUDA `13.4`**.
+- **Multi-Arch Live Execution Law (Fail-Closed):** Never sign off any shared `.cu`/`.cuh` or arch-specific kernel diff on offline compile-only or `sm_89`-only testing — you **MUST** execute the affected L0 kernel tests + `compute-sanitizer` (`memcheck`/`synccheck`/`racecheck`) **LIVE on every affected GPU architecture (`sm_86` RTX 3090, `sm_89` RTX 4090, and cloud `sm_120`/`sm_120a` Blackwell)**.
 - Zero `-Wall -Wextra -Werror` warnings, zero `scripts/perf_lint.py --strict` violations (including `pdl-missing-wait` and `hot-event-sync`), zero `scripts/check_cuda_sanitizers.py` hazards, and 100% CUDA Graph capture safety.
 
 ### Law 5 — Target-Silicon Iron Law, Amdahl Triage & No-Blind-Bundle
