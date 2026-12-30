@@ -35,6 +35,8 @@ class HostMockDrafter final : public spec::Drafter {
     int propose_calls = 0;
     int advance_calls = 0;
     int finish_calls = 0;
+    int commit_pending_calls = 0;
+    int last_commit_pending_pos = -1;
     int override_calls = 0;
     std::vector<int32_t> last_override;
     int dummy_tree_spec = 1;
@@ -74,6 +76,10 @@ class HostMockDrafter final : public spec::Drafter {
     void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                       Stream) override {
         ++finish_calls;
+    }
+    void commit_pending_kv(int32_t, int abs_pos0, Stream) override {
+        ++commit_pending_calls;
+        last_commit_pending_pos = abs_pos0;
     }
     spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream) override {
         ++override_calls;
@@ -167,7 +173,49 @@ void test_suffix_hybrid_drafter_flat() {
     const spec::Proposal p = hybrid.propose(5, 4, 0.0f, 1u, nullptr);
     SEPPIA_TEST_CHECK(p.host_count > 0);
     SEPPIA_TEST_CHECK(raw_mock->propose_calls >= 0);
+    hybrid.commit_pending_kv(5, 3, nullptr);
+    SEPPIA_TEST_EQ(raw_mock->commit_pending_calls, 1);
+    SEPPIA_TEST_EQ(raw_mock->last_commit_pending_pos, 3);
     hybrid.reset(nullptr);
+}
+
+void test_mtp_calibrated_chain_policy_disables_on_spill_moe() {
+    MtpCalibratedChainInput base{
+        .stochastic = false,
+        .embed_on_host = false,
+        .enable_calibrated_chain = true,
+        .has_pruned_head = true,
+        .has_spill_moe = false,
+        .min_confidence_explicit = false,
+        .max_tokens_explicit = false,
+        .has_cost_model = true,
+        .min_confidence = 0.0f,
+        .steps = 4,
+    };
+    SEPPIA_TEST_CHECK(should_run_mtp_calibrated_chain(base));
+
+    MtpCalibratedChainInput spilled = base;
+    spilled.has_spill_moe = true;
+    SEPPIA_TEST_CHECK(!should_run_mtp_calibrated_chain(spilled));
+
+    MtpCalibratedChainInput spilled_explicit = spilled;
+    spilled_explicit.min_confidence_explicit = true;
+    spilled_explicit.min_confidence = 0.75f;
+    SEPPIA_TEST_CHECK(!should_run_mtp_calibrated_chain(spilled_explicit));
+
+    MtpCalibratedChainInput resident_explicit = base;
+    resident_explicit.has_cost_model = false;
+    resident_explicit.min_confidence_explicit = true;
+    resident_explicit.min_confidence = 0.75f;
+    SEPPIA_TEST_CHECK(should_run_mtp_calibrated_chain(resident_explicit));
+
+    MtpCalibratedChainInput stoch = base;
+    stoch.stochastic = true;
+    SEPPIA_TEST_CHECK(!should_run_mtp_calibrated_chain(stoch));
+
+    MtpCalibratedChainInput step1 = base;
+    step1.steps = 1;
+    SEPPIA_TEST_CHECK(!should_run_mtp_calibrated_chain(step1));
 }
 
 }  // namespace
@@ -177,5 +225,6 @@ int main() {
     return seppia::test::run("models_spec_stage1", [] {
         seppia::test_plan_batch_step_and_forced_match();
         seppia::test_suffix_hybrid_drafter_flat();
+        seppia::test_mtp_calibrated_chain_policy_disables_on_spill_moe();
     });
 }

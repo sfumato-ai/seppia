@@ -2,6 +2,7 @@
 
 #include "cuda/graph_cache.h"
 #include "kernels/head/pruned_unembed.h"
+#include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "seppia/function_ref.h"
 
@@ -14,57 +15,25 @@ namespace seppia::models {
 
 class Model;
 
-enum class WarmHead : std::uint8_t { greedy, dense, topk, masked };
-
-enum WarmFlag : std::uint32_t {
-    k_warm_none = 0u,
-    k_warm_graphs_enabled = 1u << 0,
-    k_warm_pool_ready = 1u << 1,
-    k_warm_fast_head = 1u << 2,
-    k_warm_record_taps = 1u << 3,
-    k_warm_trees = 1u << 4,
-    k_warm_second_slot = 1u << 5,
-    k_warm_topk_verify = 1u << 6,
-    k_warm_dense_verify_slow = 1u << 7,
-    k_warm_dense_decode = 1u << 8,
-    k_warm_seal_after = 1u << 9,
-};
-using WarmFlags = std::uint32_t;
-
-constexpr bool has_warm_flag(WarmFlags flags, WarmFlag f) noexcept {
-    return (flags & static_cast<WarmFlags>(f)) != 0u;
-}
-
-struct WarmBatch {
-    int slots;
-    int rows;
-    WarmHead head = WarmHead::greedy;
-    bool record_taps = false;
-    bool use_tree = false;
-    bool allow_graph = true;
-    int first_slot = 0;
-    bool force_verify = false;
-};
-
-struct WarmDecodeConfig {
-    int slots = 1;
-    int first_slot = 0;
-    WarmFlags flags = k_warm_none;
-};
-
-struct WarmVerifyConfig {
-    int slots = 1;
-    int rows = 2;
-    WarmFlags flags = k_warm_none;
-};
-
-struct WarmGraphPlan {
-    WarmFlags flags = k_warm_none;
-    int max_slots = 0;
-    int max_verify_rows = 0;
-    int max_decode_m = 0;
-    std::size_t vram_floor_bytes = 0;
-};
+using mem::has_warm_flag;
+using mem::k_warm_dense_decode;
+using mem::k_warm_dense_verify_slow;
+using mem::k_warm_fast_head;
+using mem::k_warm_graphs_enabled;
+using mem::k_warm_none;
+using mem::k_warm_pool_ready;
+using mem::k_warm_record_taps;
+using mem::k_warm_seal_after;
+using mem::k_warm_second_slot;
+using mem::k_warm_topk_verify;
+using mem::k_warm_trees;
+using mem::WarmBatch;
+using mem::WarmDecodeConfig;
+using mem::WarmFlag;
+using mem::WarmFlags;
+using mem::WarmGraphPlan;
+using mem::WarmHead;
+using mem::WarmVerifyConfig;
 
 void prepare_batch(Model& runtime, WarmBatch batch);
 void prepare_decode(Model& runtime, const WarmDecodeConfig& cfg);

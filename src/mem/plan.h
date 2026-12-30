@@ -331,7 +331,7 @@ struct ModelFootprint {
     int max_prefill_chunk_tokens = 0;
     int min_prefill_chunk_tokens = 0;
     int min_verify_rows = 0;
-    int expected_warm_graph_count = 0;
+    WarmGraphProfile warm_graphs{};
 
     constexpr bool format_has_slot_checkpoints(kv::Format fmt) const noexcept {
         const auto& kv = kv_by_format[static_cast<std::size_t>(fmt)];

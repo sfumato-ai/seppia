@@ -123,72 +123,18 @@ void prepare_batch(Model& runtime, WarmBatch batch) {
         });
 }
 
+static_assert(mem::k_max_batch_tree_slots == kernels::k_max_batch_tree_slots);
+static_assert(mem::k_batch_suffix_burst_tokens == spec::k_batch_suffix_burst_tokens);
+static_assert(mem::k_max_pruned_batch_rows == kernels::head::pruned::k_max_batch_rows);
+
 void prepare_decode(Model& runtime, const WarmDecodeConfig& cfg) {
-    const bool fast_head = has_warm_flag(cfg.flags, k_warm_fast_head);
-    const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
-    const bool warm_dense = has_warm_flag(cfg.flags, k_warm_dense_decode);
-    WarmBatch batch{.slots = cfg.slots, .rows = cfg.slots, .first_slot = cfg.first_slot};
-    prepare_batch(runtime, batch);
-    if (cfg.slots == 1 && cfg.first_slot == 0) {
-        batch.head = WarmHead::masked;
-        prepare_batch(runtime, batch);
-    }
-    if (fast_head) {
-        if ((cfg.slots == 1 && cfg.first_slot == 0) || warm_dense) {
-            batch.head = WarmHead::dense;
-            prepare_batch(runtime, batch);
-        }
-        batch.head = WarmHead::topk;
-        prepare_batch(runtime, batch);
-    }
-    if (record_taps) {
-        batch.head = WarmHead::greedy;
-        batch.record_taps = true;
-        prepare_batch(runtime, batch);
-        if (fast_head) {
-            batch.head = WarmHead::topk;
-            prepare_batch(runtime, batch);
-            if (warm_dense) {
-                batch.head = WarmHead::dense;
-                prepare_batch(runtime, batch);
-            }
-        }
-    }
+    const auto emit = [&](const WarmBatch& batch) { prepare_batch(runtime, batch); };
+    mem::for_each_decode_graph(cfg, emit);
 }
 
 void prepare_verify(Model& runtime, const WarmVerifyConfig& cfg) {
-    const bool fast_head = has_warm_flag(cfg.flags, k_warm_fast_head);
-    const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
-    const bool use_tree = has_warm_flag(cfg.flags, k_warm_trees);
-    const bool warm_dense =
-        has_warm_flag(cfg.flags, k_warm_dense_decode) && (cfg.slots >= 2 || !fast_head);
-    const bool force_verify = (cfg.rows == cfg.slots);
-    const auto warm_for = [&](bool rec_taps, bool with_tree, bool with_dense) {
-        prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, rec_taps, false, true, 0,
-                                force_verify});
-        if (fast_head) {
-            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, rec_taps, false, true, 0,
-                                    force_verify});
-            if (with_dense) {
-                prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::dense, rec_taps, false, true,
-                                        0, force_verify});
-            }
-        }
-        if (with_tree) {
-            prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, rec_taps, true, true, 0,
-                                    force_verify});
-            if (fast_head) {
-                prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::topk, rec_taps, true, true,
-                                        0, force_verify});
-            }
-        }
-    };
-    if (record_taps) {
-        warm_for(true, use_tree, warm_dense);
-        if (cfg.slots >= 2) warm_for(false, false, false);
-    } else {
-        warm_for(false, use_tree, warm_dense);
-    }
+    const auto emit = [&](const WarmBatch& batch) { prepare_batch(runtime, batch); };
+    mem::for_each_verify_graph(cfg, emit);
 }
 
 void warm_runtime_graphs(Model& model, cuda::GraphCache<nn::StepKey>& cache,
@@ -198,62 +144,9 @@ void warm_runtime_graphs(Model& model, cuda::GraphCache<nn::StepKey>& cache,
         !has_warm_flag(plan.flags, k_warm_pool_ready)) {
         return;
     }
-    const bool fast_head = has_warm_flag(plan.flags, k_warm_fast_head);
-    const bool record_taps = has_warm_flag(plan.flags, k_warm_record_taps);
-    const bool supports_trees = has_warm_flag(plan.flags, k_warm_trees);
-    const bool warm_second = has_warm_flag(plan.flags, k_warm_second_slot);
-    const bool warm_topk_verify = has_warm_flag(plan.flags, k_warm_topk_verify);
-    const bool warm_dense_slow = has_warm_flag(plan.flags, k_warm_dense_verify_slow);
-    const WarmFlags base_flags =
-        plan.flags & (k_warm_fast_head | k_warm_record_taps | k_warm_dense_decode);
+    const auto emit = [&](const WarmBatch& batch) { prepare_batch(model, batch); };
     cache.prepare(plan.vram_floor_bytes, [&] {
-        for (int slots : slot_buckets) {
-            if (slots < 1 || slots > plan.max_slots) continue;
-            prepare_decode(model, {.slots = slots, .first_slot = 0, .flags = base_flags});
-            if (slots == 1 && warm_second && plan.max_slots > 1) {
-                prepare_decode(model, {.slots = 1, .first_slot = 1, .flags = base_flags});
-            }
-            const int max_per_slot =
-                plan.max_decode_m > 0
-                    ? std::max(plan.max_decode_m, 1 + spec::k_batch_suffix_burst_tokens)
-                    : 0;
-            const int max_rows_for_slots =
-                max_per_slot > 0 ? mem::pick_verify_bucket_rows(slots * max_per_slot) : 0;
-            for (int rows : verify_row_buckets) {
-                if (rows < slots || (rows == slots && slots < 4) || rows > plan.max_verify_rows) {
-                    continue;
-                }
-                if (max_rows_for_slots > 0 && rows > max_rows_for_slots) continue;
-                const bool force_verify = (rows == slots);
-                const bool tree = !force_verify && supports_trees && slots >= 2 &&
-                                  slots <= kernels::k_max_batch_tree_slots && rows >= slots * 4 &&
-                                  (plan.max_decode_m <= 0 || rows <= slots * plan.max_decode_m);
-                if (warm_topk_verify) {
-                    prepare_verify(model, {.slots = slots,
-                                           .rows = rows,
-                                           .flags = base_flags | (tree ? k_warm_trees : k_warm_none)});
-                } else {
-                    const auto warm_plain = [&](bool rec_taps, bool with_tree, bool with_dense) {
-                        prepare_batch(model, {slots, rows, WarmHead::greedy, rec_taps, false, true,
-                                              0, force_verify});
-                        if (with_dense) {
-                            prepare_batch(model, {slots, rows, WarmHead::dense, rec_taps, false,
-                                                  true, 0, force_verify});
-                        }
-                        if (with_tree) {
-                            prepare_batch(model, {slots, rows, WarmHead::greedy, rec_taps, true,
-                                                  true, 0, force_verify});
-                        }
-                    };
-                    if (record_taps) {
-                        warm_plain(true, tree, !fast_head && warm_dense_slow);
-                        if (slots >= 2) warm_plain(false, false, false);
-                    } else {
-                        warm_plain(false, tree, !fast_head && warm_dense_slow);
-                    }
-                }
-            }
-        }
+        mem::for_each_warm_graph(plan, slot_buckets, verify_row_buckets, emit);
         if (extra_warm) extra_warm();
     });
     if (has_warm_flag(plan.flags, k_warm_seal_after)) cache.seal();

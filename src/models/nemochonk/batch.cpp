@@ -229,8 +229,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
     const Stream stream = stream_.get();
-    models::WarmFlags warm_flags =
-        models::k_warm_topk_verify | models::k_warm_dense_decode | models::k_warm_seal_after;
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
@@ -334,47 +333,10 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         };
 
         if (warm_sparse_dsa) {
-            const int max_per_slot =
-                std::max(k_max_decode_m, 1 + spec::k_batch_suffix_burst_tokens);
-            for (int slots : slot_buckets) {
-                if (slots < 1 || slots > slots_.max_slots) continue;
-                warm_sparse_batch(slots, slots, models::WarmHead::greedy, false);
-                if (slots == 1) warm_sparse_batch(1, 1, models::WarmHead::masked, false);
-                if (fast) {
-                    if (!taps) warm_sparse_batch(slots, slots, models::WarmHead::dense, false);
-                    warm_sparse_batch(slots, slots, models::WarmHead::topk, false);
-                }
-                if (taps) {
-                    warm_sparse_batch(slots, slots, models::WarmHead::greedy, true);
-                    if (fast) {
-                        warm_sparse_batch(slots, slots, models::WarmHead::topk, true);
-                        warm_sparse_batch(slots, slots, models::WarmHead::dense, true);
-                    }
-                }
-                const int max_rows = mem::pick_verify_bucket_rows(slots * max_per_slot);
-                for (int rows : verify_row_buckets) {
-                    const bool allow_eq_rows = (rows == slots && slots >= 4);
-                    if (rows < slots || (!allow_eq_rows && rows == slots) ||
-                        rows > state_->batch_logits_rows) {
-                        continue;
-                    }
-                    if (rows > max_rows) continue;
-                    const auto warm_sparse_verify = [&](bool rec_taps, bool want_dense) {
-                        warm_sparse_batch(slots, rows, models::WarmHead::greedy, rec_taps,
-                                          allow_eq_rows);
-                        if (fast) {
-                            warm_sparse_batch(slots, rows, models::WarmHead::topk, rec_taps,
-                                              allow_eq_rows);
-                            if (want_dense) {
-                                warm_sparse_batch(slots, rows, models::WarmHead::dense, rec_taps,
-                                                  allow_eq_rows);
-                            }
-                        }
-                    };
-                    warm_sparse_verify(false, !taps);
-                    if (taps) warm_sparse_verify(true, true);
-                }
-            }
+            const auto emit_sparse = [&](const mem::WarmBatch& b) {
+                warm_sparse_batch(b.slots, b.rows, b.head, b.record_taps, b.force_verify);
+            };
+            mem::for_each_warm_graph(plan, slot_buckets, verify_row_buckets, emit_sparse);
         }
 
         const auto warm_solo = [&](int rows, nn::HeadSamplePath head_path, bool sparse_dsa,

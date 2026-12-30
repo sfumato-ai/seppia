@@ -386,6 +386,17 @@ void test_choose_host_stage_bg_park_and_vram_bounce() {
     SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(16 * k_gib), 1 * k_gib);
     SEPPIA_TEST_EQ(pick_bg_park_budget_bytes(128 * k_gib), 1 * k_gib);
 
+    const std::size_t avail_before = 8 * k_gib;
+    const std::size_t blob_bytes = 512 * k_mib;
+    const std::size_t avail_after = avail_before - blob_bytes;
+    SEPPIA_TEST_CHECK(pick_bg_park_budget_bytes(avail_after) < blob_bytes);
+    SEPPIA_TEST_EQ(pick_bg_park_budget_after_alloc_bytes(avail_after, blob_bytes), 512 * k_mib);
+    SEPPIA_TEST_CHECK(blob_bytes <=
+                      pick_bg_park_budget_after_alloc_bytes(avail_after, blob_bytes));
+    const std::size_t external_drop_avail = 4 * k_gib;
+    SEPPIA_TEST_CHECK(blob_bytes >
+                      pick_bg_park_budget_after_alloc_bytes(external_drop_avail, blob_bytes));
+
     SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(0, 16 * k_gib), std::size_t{0});
     SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(8 * k_mib, 16 * k_gib), 8 * k_mib);
     SEPPIA_TEST_EQ(seppia::mem::pick_vram_park_bounce_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);

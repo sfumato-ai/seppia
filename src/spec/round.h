@@ -475,6 +475,30 @@ inline bool match_wide_slice(std::span<const int32_t> target_tokens,
     return false;
 }
 
+struct MtpCalibratedChainInput {
+    bool stochastic = false;
+    bool embed_on_host = false;
+    bool enable_calibrated_chain = false;
+    bool has_pruned_head = false;
+    bool has_spill_moe = false;
+    bool min_confidence_explicit = false;
+    bool max_tokens_explicit = false;
+    bool has_cost_model = false;
+    float min_confidence = 0.0f;
+    int steps = 0;
+};
+static_assert(std::is_trivially_copyable_v<MtpCalibratedChainInput>);
+
+constexpr bool should_run_mtp_calibrated_chain(const MtpCalibratedChainInput& in) noexcept {
+    if (in.stochastic || in.embed_on_host || !in.enable_calibrated_chain || in.steps <= 1 ||
+        !in.has_pruned_head || in.has_spill_moe) {
+        return false;
+    }
+    const bool explicit_min_conf = in.min_confidence_explicit && in.min_confidence > 0.0f;
+    const bool calibrated = !explicit_min_conf && !in.max_tokens_explicit && in.has_cost_model;
+    return explicit_min_conf || calibrated;
+}
+
 struct TreeModeScope {
     spec::Drafter& drafter;
     ~TreeModeScope() noexcept { drafter.set_tree_config(spec::TreeConfig{.enabled = false}); }

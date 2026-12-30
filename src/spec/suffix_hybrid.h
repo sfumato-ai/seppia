@@ -123,6 +123,9 @@ class SuffixHybridDrafter final : public spec::Drafter {
     void finish_round(std::span<const int32_t> accepted_tokens,
                       const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
                       int first_accepted_pos, Stream stream) override;
+    void commit_pending_kv(int32_t anchor_token, int abs_pos0, Stream stream) override {
+        inner_->commit_pending_kv(anchor_token, abs_pos0, stream);
+    }
 
     void save_checkpoint(Stream stream) override;
     void restore_checkpoint(Stream stream) override;

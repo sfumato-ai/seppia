@@ -79,6 +79,11 @@ constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
     return direct_graphs_prepared && all_slots_direct;
 }
 
+constexpr int spill_vmm_cap_slots(int vram_slots, int experts, bool elastic_layer) noexcept {
+    if (!elastic_layer || experts <= 1) return vram_slots;
+    return std::max(vram_slots, experts - 1);
+}
+
 void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
                                      std::span<const int> committed_counts);
 std::size_t plane_target_bytes(const PlaneSpec& plane, int slots);

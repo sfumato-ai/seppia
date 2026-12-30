@@ -64,9 +64,6 @@ inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
 inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr std::array<uint8_t, 19> k_step_row_buckets = {
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
-static_assert(k_step_row_buckets.back() == k_max_step_rows);
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;

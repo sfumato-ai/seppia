@@ -264,6 +264,7 @@ struct Spill::Impl final : weights::PrefillWaveSource {
 
     struct LayerRuntime {
         SpillLayerSpec desc{};
+        int cap_slots = 0;
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
@@ -1382,14 +1383,16 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
         const SpillLayerSpec& d = impl.cfg.layers[i];
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
+        const int vmm_probe_slots = std::max(d.vram_slots, d.shape.experts - 1);
         const bool any_vmm_plane =
             use_vmm && std::ranges::any_of(d.plane_strides, [&](std::size_t stride) {
-                return stride > 0u && checked::mul(d.vram_slots, stride) >= vmm_gran;
+                return stride > 0u && checked::mul(vmm_probe_slots, stride) >= vmm_gran;
             });
 
         Impl::LayerRuntime& lr = impl.layers[i];
         lr.desc = d;
         const bool elastic_layer = use_vmm && any_vmm_plane;
+        lr.cap_slots = spill_vmm_cap_slots(d.vram_slots, d.shape.experts, elastic_layer);
         lr.floor_slots = elastic_layer ? (d.initial_slots ? d.initial_slots : minimum) : d.vram_slots;
         lr.max_slots = lr.live_slots =
             (elastic_layer && d.initial_slots) ? d.initial_slots : d.vram_slots;
@@ -1397,7 +1400,7 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         lr.log_offset = impl.total_log_elems;
         lr.done_ev = cuda::Event::create();
         lr.promo_ev = cuda::Event::create();
-        lr.lru.reset(d.shape.experts, d.vram_slots, cfg.policy);
+        lr.lru.reset(d.shape.experts, lr.cap_slots, cfg.policy);
         lr.lru.seed_initial(lr.live_slots);
 
         impl.total_tab_elems += static_cast<std::size_t>(d.shape.experts);
@@ -1416,7 +1419,7 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             const std::size_t stride = d.plane_strides[p];
             if (stride == 0u) continue;
-            const std::size_t cap_bytes = checked::mul(d.vram_slots, stride);
+            const std::size_t cap_bytes = checked::mul(lr.cap_slots, stride);
             const std::size_t live_bytes = checked::mul(lr.live_slots, stride);
             if (use_vmm && cap_bytes >= vmm_gran) {
                 lr.plane_is_vmm[p] = true;
@@ -1962,9 +1965,10 @@ CacheView Spill::cache_view(bool startup) {
     for (std::size_t i = 0; i < layers.size(); ++i) {
         auto& lr = impl_->layers[i];
         const auto& d = lr.desc;
-        const int slots = startup ? d.vram_slots : lr.max_slots;
+        const int slots = startup ? lr.cap_slots : lr.max_slots;
+        const int floor = startup ? std::max(lr.floor_slots, lr.live_slots) : lr.floor_slots;
         const auto weight = static_cast<uint32_t>(std::ldexp(d.slot_weight, shift));
-        view.layers.push_back({d.layer, lr.floor_slots, slots, weight});
+        view.layers.push_back({d.layer, floor, slots, weight});
         view.live.push_back(lr.live_slots);
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             if (!lr.plane_is_vmm[p] || d.plane_strides[p] == 0u) continue;

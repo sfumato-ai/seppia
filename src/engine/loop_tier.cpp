@@ -191,8 +191,10 @@ bool Loop::Impl::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_
             if (!transfer([&] { return device_->transfer_pages(req); })) {
                 return false;
             }
-            enqueue_bg_park(std::move(entry), std::move(blob), protected_id, submit_gen);
-            return true;
+            if (enqueue_bg_park(entry, std::move(blob), protected_id, submit_gen)) {
+                return true;
+            }
+            if (store_->kind() == tier::Kind::disk) return false;
         }
     }
 
@@ -497,17 +499,19 @@ std::size_t Loop::Impl::run_force_park_on_worker() {
     return std::max(parked, flushed);
 }
 
-void Loop::Impl::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id,
-                           uint64_t submit_generation) {
+bool Loop::Impl::enqueue_bg_park(tier::Entry& entry, std::vector<std::byte> blob,
+                                 uint64_t protected_id, uint64_t submit_generation) {
     const uint64_t key = park_entry_key_hash(entry);
     std::unique_lock lock(bg_park_mu_);
-    if (bg_park_stopping_) return;
-    const std::size_t max_bg_park_bytes =
-        tier::detail::pick_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
+    if (bg_park_stopping_) return false;
+    const std::size_t max_bg_park_bytes = tier::detail::pick_bg_park_budget_after_alloc_bytes(
+        os::host_mem_info().effective_available_bytes(), blob.size());
     if (blob.size() > max_bg_park_bytes) {
-        perf::state().note("tier_bg_park_oversize",
-                           "dropped background KV disk park entry exceeding single-entry cap");
-        return;
+        if (store_->kind() == tier::Kind::disk) {
+            perf::state().note("tier_bg_park_oversize",
+                               "dropped background KV disk park entry exceeding single-entry cap");
+        }
+        return false;
     }
     for (auto it = bg_park_queue_.begin(); it != bg_park_queue_.end(); ++it) {
         if (it->key_hash == key && it->entry.tenant_ns == entry.tenant_ns &&
@@ -525,22 +529,27 @@ void Loop::Impl::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob,
                            "background KV disk park queue dropped stale entry under budget cap");
     }
     if (bg_park_inflight_bytes_ + blob.size() > max_bg_park_bytes) {
-        perf::state().note("tier_bg_park_inflight_cap",
-                           "dropped background KV disk park entry under in-flight RAM cap");
-        return;
+        if (store_->kind() == tier::Kind::disk) {
+            perf::state().note("tier_bg_park_inflight_cap",
+                               "dropped background KV disk park entry under in-flight RAM cap");
+        }
+        return false;
     }
     const std::size_t blob_bytes = blob.size();
     try {
         bg_park_queue_.push_back(
             BgParkJob{std::move(entry), std::move(blob), key, protected_id, submit_generation});
     } catch (const std::bad_alloc&) {
-        perf::state().note("tier_bg_park_oversize",
-                           "dropped background KV disk park job on host allocation failure");
-        return;
+        if (store_->kind() == tier::Kind::disk) {
+            perf::state().note("tier_bg_park_oversize",
+                               "dropped background KV disk park job on host allocation failure");
+        }
+        return false;
     }
     bg_park_queued_bytes_ += blob_bytes;
     lock.unlock();
     bg_park_cv_.notify_one();
+    return true;
 }
 
 bool Loop::Impl::bg_park_is_active() const noexcept {

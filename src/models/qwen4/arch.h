@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -503,6 +504,86 @@ constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int 
         return tokens > 32 || ((w.rows + 15) / 16) >= eff_sms || (w.cols >> 5) < 32;
     }
     return ((w.rows + 15) / 16) >= eff_sms;
+}
+
+constexpr int balanced_chunk_count(int total, int max_chunk) noexcept {
+    if (total <= 0) return 0;
+    const int cap = max_chunk > 0 ? max_chunk : total;
+    return math::ceil_div(total, cap);
+}
+
+constexpr int balanced_chunk_size(int total, int max_chunk, int chunk_index) noexcept {
+    const int chunks = balanced_chunk_count(total, max_chunk);
+    if (chunks <= 0 || chunk_index < 0 || chunk_index >= chunks) return 0;
+    return total / chunks + (chunk_index < (total % chunks) ? 1 : 0);
+}
+
+inline constexpr int k_short_prefill_tokens = 16;
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+    mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_solo = 0;
+    int extra_verify_solo = 0;
+    if (in.has_sparse_attn) {
+        const int head_variants = in.fast_head ? 3 : 1;
+        extra_solo += head_variants;
+        extra_solo += in.record_taps ? (in.fast_head ? 6 : 2) : head_variants;
+    }
+    if (!in.staged_ple) {
+        extra_solo += 1 + (in.has_sparse_attn ? 1 : 0);
+        for (std::uint8_t br : k_step_row_buckets) {
+            const int rows = static_cast<int>(br);
+            if (rows > 1 && rows <= k_short_prefill_tokens) ++extra_verify_solo;
+        }
+    }
+    if (in.has_drafter) {
+        const int sparse_mult = in.has_sparse_attn ? 2 : 1;
+        const int ple_slot_mult = in.staged_ple ? 2 : 1;
+        int wide_step_graphs = 0;
+        if (in.fast_head) {
+            for (std::uint8_t br : k_step_row_buckets) {
+                const int rows = static_cast<int>(br);
+                if (rows > k_max_decode_m) {
+                    wide_step_graphs += (rows <= mem::k_max_pruned_batch_rows) ? 2 : 1;
+                }
+            }
+            wide_step_graphs *= sparse_mult;
+        }
+        const int solo_verify =
+            in.use_trees
+                ? (2 * (in.fast_head ? 5 : 1) * ple_slot_mult * sparse_mult)
+                : ((k_max_decode_m - 1) * (in.fast_head ? 3 : 1) * sparse_mult);
+        extra_verify_solo += solo_verify + wide_step_graphs;
+    }
+    if (in.has_sparse_attn) {
+        int sparse_verify_widths = 0;
+        int prev_bucket = 0;
+        for (int rows : mem::k_verify_bucket_rows) {
+            if (rows <= 1 || rows > k_max_decode_m) continue;
+            const int bucket = static_cast<int>(pick_step_row_bucket(rows));
+            if (bucket != prev_bucket) {
+                ++sparse_verify_widths;
+                prev_bucket = bucket;
+            }
+        }
+        const int per_verify =
+            in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
+        extra_verify_solo += sparse_verify_widths * per_verify;
+    }
+    mem::WarmGraphProfile profile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_solo_graphs = extra_solo,
+        .extra_verify_solo_graphs = extra_verify_solo,
+    };
+    mem::set_step_row_buckets(profile, k_step_row_buckets);
+    return profile;
 }
 
 }  // namespace seppia::models::qwen4

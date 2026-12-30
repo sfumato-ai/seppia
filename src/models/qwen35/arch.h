@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/math.h"
+#include "mem/graph_cost.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
@@ -14,6 +15,7 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -33,6 +35,9 @@ inline constexpr int k_top_k = 8;
 inline constexpr int k_shared_inter = 512;
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_max_step_rows = 128;
+inline constexpr std::array<std::uint8_t, 19> k_step_row_buckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_min_vram_clamped_chunk = 512;
 
@@ -199,5 +204,52 @@ std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                            int num_taps = 0) noexcept;
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
+    mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_verify_solo = 0;
+    if (in.has_drafter) {
+        const int per_verify = in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
+        int unbucketed_linear_widths = 0;
+        for (int rows = 2; rows <= k_max_decode_m; ++rows) {
+            bool in_verify_buckets = false;
+            for (int vb : mem::k_verify_bucket_rows) {
+                if (vb == rows) {
+                    in_verify_buckets = true;
+                    break;
+                }
+            }
+            if (!in_verify_buckets) ++unbucketed_linear_widths;
+        }
+        extra_verify_solo += unbucketed_linear_widths * per_verify;
+        if (in.can_solo_graph) {
+            const int heads = in.fast_head ? 3 : 1;
+            int wide_solo = 0;
+            for (std::uint8_t br : k_step_row_buckets) {
+                const int rows = static_cast<int>(br);
+                if (rows > k_max_decode_m) {
+                    wide_solo += (rows <= mem::k_max_pruned_batch_rows) ? heads : 1;
+                }
+            }
+            const int tree_solo = in.use_trees ? (2 * (in.fast_head ? 5 : 1)) : 0;
+            const int linear_solo = (k_max_decode_m - 1) * heads;
+            extra_verify_solo += tree_solo + linear_solo + wide_solo;
+        }
+    }
+    mem::WarmGraphProfile profile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_verify_solo_graphs = extra_verify_solo,
+    };
+    mem::set_step_row_buckets(profile, k_step_row_buckets);
+    return profile;
+}
 
 }  // namespace seppia::models::qwen35

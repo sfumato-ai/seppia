@@ -2388,6 +2388,85 @@ void test_issue_684_async_checkpoint_park_restore_evict_tsan() {
     SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
 }
 
+void test_ram_bg_park_oversize_falls_back_to_sync_park_without_note() {
+    auto cpu_chunk_alloc = [](std::size_t bytes, std::string*) -> std::optional<tier::ChunkBuffer> {
+        auto* raw = static_cast<std::byte*>(os::alloc_aligned(bytes, 64));
+        return tier::ChunkBuffer{
+            .data = raw,
+            .bytes = bytes,
+            .owner = std::shared_ptr<void>(raw, [](void* p) noexcept { os::free_aligned(p); }),
+            .is_pinned = true,
+        };
+    };
+    tier::HostRam store(std::size_t{256} << 10, std::size_t{64} << 10, cpu_chunk_alloc);
+
+    struct BigPageContract final : test::ContractRuntime {
+        explicit BigPageContract(test::ContractConfig cfg) : test::ContractRuntime(cfg) {
+            info_.batch_spec.kv_page_bytes = std::size_t{256} << 20;
+        }
+    };
+    test::ContractConfig rcfg{};
+    rcfg.max_ctx_tokens = 128;
+    rcfg.max_batch_slots = 2;
+    rcfg.max_batch = 2;
+    BigPageContract rt(rcfg);
+
+    struct RamFallbackDevice final : engine::LoopDevice {
+        tier::Store* store = nullptr;
+        std::atomic<int> snap_calls{0};
+        std::atomic<int> park_calls{0};
+        bool transfer_pages(engine::PageTransfer& req) override {
+            if (req.probe_only) {
+                return req.kind == engine::PageTransfer::Kind::park ||
+                       req.kind == engine::PageTransfer::Kind::snapshot ||
+                       req.kind == engine::PageTransfer::Kind::restore;
+            }
+            if (req.kind == engine::PageTransfer::Kind::snapshot) {
+                snap_calls.fetch_add(1, std::memory_order_relaxed);
+                req.out_blob->assign(64u, std::byte{0x42});
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::park) {
+                park_calls.fetch_add(1, std::memory_order_relaxed);
+                std::vector<std::byte> blob(64u, std::byte{0x42});
+                auto id = store->park_bytes(*req.entry, blob, req.id);
+                if (!id) return false;
+                req.id = *id;
+                return true;
+            }
+            if (req.kind == engine::PageTransfer::Kind::restore) {
+                std::vector<std::byte> out(64u);
+                return store->restore_bytes(req.id, out);
+            }
+            return false;
+        }
+    };
+    auto dev = std::make_unique<RamFallbackDevice>();
+    auto* dev_ptr = dev.get();
+    dev_ptr->store = &store;
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 128;
+    lcfg.min_park_tokens = 32;
+    lcfg.sync_bg_park = false;
+    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(dev));
+
+    perf::RequestScope perf_scope;
+    NullTokenStream sink{};
+    for (int turn = 0; turn < 2; ++turn) {
+        std::vector<int32_t> prompt(96);
+        for (int i = 0; i < 96; ++i) prompt[static_cast<std::size_t>(i)] = turn * 1000 + 100 + i;
+        Prompt p{};
+        p.ids = prompt;
+        const GenerateStats gs = loop.generate(p, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(gs.generated_tokens, 2);
+    }
+    loop.stop();
+    SEPPIA_TEST_EQ(dev_ptr->snap_calls.load(std::memory_order_relaxed), 0);
+    SEPPIA_TEST_CHECK(dev_ptr->park_calls.load(std::memory_order_relaxed) >= 1);
+    SEPPIA_TEST_EQ(test::perf_note_count("tier_bg_park_oversize"), std::size_t{0});
+}
+
 }  // namespace
 
 int main() {
@@ -2418,5 +2497,6 @@ int main() {
         test_wave_u_contracts_tsan();
         test_nvfp4_separate_gate_up_concurrent_tsan();
         test_issue_684_async_checkpoint_park_restore_evict_tsan();
+        test_ram_bg_park_oversize_falls_back_to_sync_park_without_note();
     });
 }

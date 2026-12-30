@@ -160,7 +160,7 @@ class LiveEngine final : public Engine {
             bool is_wddm = false;
             bool is_unified_memory = false;
             std::size_t primary_vram_bytes = 0;
-            int expected_warm_graph_count = 0;
+            mem::WarmGraphProfile warm_graphs{};
             bool is_auto_ctx = false;
             std::size_t vmm_granularity_bytes = 0;
             std::size_t park_chunk_bytes = 0;
@@ -500,7 +500,7 @@ class LiveEngine final : public Engine {
                        .is_wddm = selection.facts.is_wddm,
                        .is_unified_memory = selection.facts.is_unified_memory,
                        .primary_vram_bytes = selection.facts.vram_bytes,
-                       .expected_warm_graph_count = selection.footprint.expected_warm_graph_count,
+                       .warm_graphs = selection.footprint.warm_graphs,
                        .is_auto_ctx = is_auto_ctx,
                        .vmm_granularity_bytes = vmm_granularity_bytes,
                        .park_chunk_bytes = park_chunk_bytes,
@@ -615,7 +615,7 @@ class LiveEngine final : public Engine {
                 .num_layers = runtime_->config().num_layers,
                 .has_drafter = drafter_ != nullptr,
                 .pool = committed_plan_.pool,
-                .expected_warm_graph_count = params.expected_warm_graph_count,
+                .warm_graphs = params.warm_graphs,
                 .graph_pool_bytes = graph_pool_bytes,
                 .spent_graph_bytes = spent_graph_bytes,
                 .extra_resident_verify_pairs = extra_resident_verify_pairs,

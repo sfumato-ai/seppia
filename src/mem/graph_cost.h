@@ -1,21 +1,151 @@
 #pragma once
 
 #include "mem/pool.h"
+#include "seppia/function_ref.h"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <span>
+#include <type_traits>
 
 namespace seppia::mem {
 
 inline constexpr int k_initial_auto_expand_verify_rows = 48;
+inline constexpr int k_max_batch_tree_slots = 32;
+inline constexpr int k_batch_suffix_burst_tokens = 12;
+inline constexpr int k_max_pruned_batch_rows = 32;
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
-inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{192} << 10;
+inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{144} << 10;
+
+enum class WarmHead : std::uint8_t { greedy, dense, topk, masked };
+
+enum WarmFlag : std::uint32_t {
+    k_warm_none = 0u,
+    k_warm_graphs_enabled = 1u << 0,
+    k_warm_pool_ready = 1u << 1,
+    k_warm_fast_head = 1u << 2,
+    k_warm_record_taps = 1u << 3,
+    k_warm_trees = 1u << 4,
+    k_warm_second_slot = 1u << 5,
+    k_warm_topk_verify = 1u << 6,
+    k_warm_dense_verify_slow = 1u << 7,
+    k_warm_dense_decode = 1u << 8,
+    k_warm_seal_after = 1u << 9,
+};
+using WarmFlags = std::uint32_t;
+
+constexpr bool has_warm_flag(WarmFlags flags, WarmFlag f) noexcept {
+    return (flags & static_cast<WarmFlags>(f)) != 0u;
+}
+
+struct WarmBatch {
+    int slots = 1;
+    int rows = 1;
+    WarmHead head = WarmHead::greedy;
+    bool record_taps = false;
+    bool use_tree = false;
+    bool allow_graph = true;
+    int first_slot = 0;
+    bool force_verify = false;
+};
+
+struct WarmDecodeConfig {
+    int slots = 1;
+    int first_slot = 0;
+    WarmFlags flags = k_warm_none;
+};
+
+struct WarmVerifyConfig {
+    int slots = 1;
+    int rows = 2;
+    WarmFlags flags = k_warm_none;
+};
+
+struct WarmGraphPlan {
+    WarmFlags flags = k_warm_none;
+    int max_slots = 0;
+    int max_verify_rows = 0;
+    int max_decode_m = 0;
+    std::size_t vram_floor_bytes = 0;
+};
+
+struct WarmGraphProfileInput {
+    bool fast_head = true;
+    bool has_drafter = false;
+    bool record_taps = false;
+    bool use_trees = false;
+    bool has_sparse_attn = false;
+    bool embed_on_host = false;
+    bool staged_ple = false;
+    bool can_solo_graph = true;
+    int graph_layers = 0;
+    int max_compress_ratio = 1;
+};
+static_assert(std::is_trivially_copyable_v<WarmGraphProfileInput>);
+
+struct WarmGraphProfile {
+    WarmFlags flags = k_warm_none;
+    int max_decode_m = 0;
+    int max_verify_rows_cap = -1;
+    int graph_layers = 0;
+    int extra_solo_graphs = 0;
+    int extra_verify_solo_graphs = 0;
+    std::array<std::uint8_t, 24> step_row_buckets{};
+    std::uint8_t step_row_bucket_count = 0;
+    bool doubles_sparse_batches = false;
+
+    constexpr bool empty() const noexcept {
+        return flags == k_warm_none && max_decode_m == 0 && max_verify_rows_cap == -1 &&
+               graph_layers == 0 && extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
+               step_row_bucket_count == 0 && !doubles_sparse_batches;
+    }
+
+    constexpr bool operator==(const WarmGraphProfile&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<WarmGraphProfile>);
+
+template <std::size_t N>
+constexpr void set_step_row_buckets(WarmGraphProfile& profile,
+                                    const std::array<std::uint8_t, N>& buckets) noexcept {
+    static_assert(N <= std::tuple_size_v<decltype(WarmGraphProfile::step_row_buckets)>);
+    profile.step_row_bucket_count = static_cast<std::uint8_t>(N);
+    for (std::size_t i = 0; i < N; ++i) profile.step_row_buckets[i] = buckets[i];
+}
+
+void for_each_decode_graph(const WarmDecodeConfig& cfg,
+                           FunctionRef<void(const WarmBatch&)> emit);
+
+void for_each_verify_graph(const WarmVerifyConfig& cfg,
+                           FunctionRef<void(const WarmBatch&)> emit);
+
+void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_buckets,
+                         std::span<const int> verify_row_buckets,
+                         FunctionRef<void(const WarmBatch&)> emit);
+
+constexpr WarmGraphProfile default_warm_graph_profile(bool has_drafter) noexcept {
+    WarmFlags flags =
+        k_warm_fast_head | k_warm_second_slot | k_warm_topk_verify | k_warm_dense_decode;
+    if (has_drafter) flags |= k_warm_record_taps;
+    return WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = 8,
+    };
+}
+
+std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
+                                   const WarmGraphProfile& profile) noexcept;
+
+std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
+                              bool has_drafter);
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool, int expected_warm_graph_count = 0,
+                                const PoolConfig& pool, const WarmGraphProfile& profile = {},
                                 bool dual_dispatch_graphs = false);
 
 std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                            const PoolConfig& pool, int expected_warm_graph_count,
+                                            const PoolConfig& pool,
+                                            const WarmGraphProfile& profile,
                                             std::size_t measured_first_set_bytes,
                                             int extra_resident_verify_pairs = 0,
                                             bool trim_inactive = false);

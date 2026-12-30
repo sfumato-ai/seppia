@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
+#include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
@@ -467,6 +468,27 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
     const std::size_t prefill_taps =
         estimate_prefill_taps_arena_bytes(arch, std::max(1, prefill_chunk_tokens), tap_count);
     return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_topk_verify | mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    if (in.use_trees) flags |= mem::k_warm_trees;
+    int extra_verify_solo = 0;
+    if (in.has_drafter) {
+        extra_verify_solo = k_max_decode_m * (in.fast_head ? 2 : 1);
+        if (in.fast_head && !in.embed_on_host) extra_verify_solo += k_max_decode_m - 1;
+        if (in.fast_head && in.record_taps && in.use_trees) extra_verify_solo += 3;
+    }
+    return mem::WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = 0,
+        .extra_verify_solo_graphs = extra_verify_solo,
+    };
 }
 
 }  // namespace seppia::models::muse_glimmer

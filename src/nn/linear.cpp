@@ -456,12 +456,21 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
             return;
         }
         case LinearPath::small_gemm_q8: {
-            for (int r0 = 0; r0 < rows; r0 += step) {
+            const int decode_strip =
+                lin.prefer_a16_decode
+                    ? (kernel_epi.kind != kernels::dense::DenseEpilogueKind::none
+                           ? 16
+                           : kernels::dense::k_max_batch_decode_m)
+                    : 0;
+            const int eff_step = (decode_strip > 0) ? std::min(step, decode_strip) : step;
+            const bool strip_reuse_prequant = reuse_prequant && (eff_step >= rows);
+            for (int r0 = 0; r0 < rows; r0 += eff_step) {
                 auto tmp = c.scope();
-                const int n = std::min(step, rows - r0);
+                const int n = std::min(eff_step, rows - r0);
                 auto norm_tmp = norm.active() ? c.alloc<Bf16>(n, in_cols) : Tensor<Bf16>{};
                 auto y_tmp = need_y_tmp ? c.alloc<Bf16>(n, out_cols) : Tensor<Bf16>{};
-                auto qws = reuse_prequant
+                const bool use_gemv = (decode_strip > 0) && (n <= kernels::dense::k_max_decode_m);
+                auto qws = (strip_reuse_prequant || use_gemv)
                                ? Workspace{}
                                : c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(n, in_cols));
                 if (c.is_measuring()) continue;
@@ -469,12 +478,17 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
                 auto slice_dst = dst_buf.slice(r0, n);
                 auto gemm_dst =
                     (out_kind == detail::OutKind::write_y || fuse_add_h) ? slice_dst : y_tmp;
-                if (!reuse_prequant) require_bf16_source();
-                kernels::dense::small_gemm_bf16(
-                    in.data, n, in_cols, lin.w, gemm_dst.data,
-                    reuse_prequant ? const_cast<void*>(prefill_act->data) : qws.data,
-                    reuse_prequant ? prefill_act->ws_bytes : qws.bytes, reuse_prequant, facts,
-                    paths, c.stream, kernel_epi, c.q8_ws);
+                if (!strip_reuse_prequant) require_bf16_source();
+                if (use_gemv) {
+                    kernels::dense::gemv_bf16(in.data, n, in_cols, lin.w, gemm_dst.data, facts,
+                                              paths, c.stream, kernel_epi, c.q8_ws);
+                } else {
+                    kernels::dense::small_gemm_bf16(
+                        in.data, n, in_cols, lin.w, gemm_dst.data,
+                        strip_reuse_prequant ? const_cast<void*>(prefill_act->data) : qws.data,
+                        strip_reuse_prequant ? prefill_act->ws_bytes : qws.bytes,
+                        strip_reuse_prequant, facts, paths, c.stream, kernel_epi, c.q8_ws);
+                }
                 apply_post_epilogue(lin, c, gemm_dst, slice_dst, y_tmp, n, out_kind, epi,
                                     fuse_add_h, fuse_sqrelu);
             }

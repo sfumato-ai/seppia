@@ -12,6 +12,7 @@
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "spec/dflash2/dflash2.h"
+#include "spec/verify.h"
 #endif
 #include "seppia/spec.h"
 #include "test_support.h"
@@ -1581,6 +1582,225 @@ void test_concurrent_dflash2_config_and_discovery() {
     }
 }
 
+#ifdef SEPPIA_HAS_CUDA
+void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
+    struct FakeMtpDrafter final : public spec::Drafter {
+        int32_t dummy_toks[4]{1, 2, 3, 4};
+        int pending_h_pos = -1;
+        int propose_calls = 0;
+        int advance_calls = 0;
+        int finish_calls = 0;
+        int commit_pending_calls = 0;
+        std::vector<int> kv_positions;
+
+        spec::Kind kind() const noexcept override { return spec::Kind::mtp; }
+        bool has_taps() const noexcept override { return true; }
+        int max_tokens() const noexcept override { return 2; }
+        uint64_t fingerprint_hash() const noexcept override { return 1u; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {
+            pending_h_pos = -1;
+            kv_positions.clear();
+        }
+        void note_prompt(std::span<const int32_t> tokens, const uint16_t*, int start_pos,
+                         Stream) override {
+            const int n = static_cast<int>(tokens.size());
+            for (int i = 0; i + 1 < n; ++i) kv_positions.push_back(start_pos + i);
+            pending_h_pos = start_pos + n - 1;
+        }
+        spec::Proposal propose(int32_t, int token_pos, float, uint64_t, Stream) override {
+            ++propose_calls;
+            const int abs_pos0 = token_pos - 1;
+            SEPPIA_TEST_EQ(pending_h_pos, abs_pos0);
+            kv_positions.push_back(abs_pos0);
+            spec::Proposal p{};
+            p.tokens_dev = dummy_toks;
+            p.max_tokens = 2;
+            p.host_count = 2;
+            return p;
+        }
+        spec::Proposal advance(std::span<const int32_t> verified, const int32_t*,
+                               const uint16_t*, int first_verified_pos, float, uint64_t,
+                               Stream) override {
+            ++advance_calls;
+            const int accepted = static_cast<int>(verified.size()) - 1;
+            const int abs_pos0 = first_verified_pos - 1;
+            for (int i = 0; i < accepted; ++i) kv_positions.push_back(abs_pos0 + i);
+            kv_positions.push_back(abs_pos0 + accepted);
+            spec::Proposal p{};
+            p.tokens_dev = dummy_toks;
+            p.max_tokens = 2;
+            p.host_count = 2;
+            return p;
+        }
+        void finish_round(std::span<const int32_t> accepted_tokens, const int32_t*,
+                          const uint16_t*, int first_accepted_pos, Stream) override {
+            ++finish_calls;
+            const int keep_acc = static_cast<int>(accepted_tokens.size());
+            const int cell0 = first_accepted_pos - 1;
+            for (int i = 0; i < keep_acc; ++i) kv_positions.push_back(cell0 + i);
+            pending_h_pos = cell0 + keep_acc;
+        }
+        void commit_pending_kv(int32_t, int abs_pos0, Stream) override {
+            if (abs_pos0 < 0 || pending_h_pos != abs_pos0) return;
+            ++commit_pending_calls;
+            kv_positions.push_back(abs_pos0);
+            pending_h_pos = -1;
+        }
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    };
+
+    struct ClockSink final : public spec::RoundSink {
+        spec::SpecGate spec_gate;
+        std::chrono::steady_clock::time_point cur{};
+        explicit ClockSink(spec::SpecGateConfig gcfg) : spec_gate(gcfg) {}
+        void advance_ms(int ms) { cur += std::chrono::milliseconds(ms); }
+        std::chrono::steady_clock::time_point now() override { return cur; }
+        spec::SpecGate* gate() noexcept override { return &spec_gate; }
+    };
+
+    struct StubVerifyModel final : public spec::VerifyModel {
+        ClockSink& sink;
+        float dummy_logit = 0.0f;
+        int verify_calls = 0;
+        int m1_calls = 0;
+        int spec_ms = 10;
+        int cold_spec_rounds = 0;
+        int cold_spec_ms = 50;
+        int plain_ms = 3;
+        int accepted_per_spec = 1;
+
+        explicit StubVerifyModel(ClockSink& s) : sink(s) {}
+        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
+            spec::VerifyMode m{};
+            m.caps = spec::VerifyCaps::device_draft_handoff;
+            return m;
+        }
+        spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
+                                            spec::Drafter&) override {
+            ++verify_calls;
+            const int dur = (verify_calls <= cold_spec_rounds) ? cold_spec_ms : spec_ms;
+            sink.advance_ms(dur);
+            spec::VerifyStepOutcome out{};
+            out.verified_rows = req.m;
+            const int acc = std::min(accepted_per_spec, std::max(0, req.m - 1));
+            out.accepted = acc;
+            for (int i = 0; i <= acc; ++i) {
+                out.emitted[static_cast<std::size_t>(i)] =
+                    req.forced_tokens[static_cast<std::size_t>(req.generated_tokens + i)];
+            }
+            out.emitted_filled = true;
+            out.next_token = out.emitted[static_cast<std::size_t>(acc)];
+            out.rng_counter_after = req.rng.counter;
+            return out;
+        }
+        void commit_or_rollback(const spec::StateCommit&) override {}
+        const float* decode_logits(int32_t, int) override {
+            ++m1_calls;
+            sink.advance_ms(plain_ms);
+            return &dummy_logit;
+        }
+    };
+
+    {
+        spec::SpecGateConfig gcfg{};
+        gcfg.min_warm_rounds = 8;
+        gcfg.plain_probe_rounds = 4;
+        gcfg.paused_retry_rounds = 4;
+        ClockSink sink(gcfg);
+        StubVerifyModel vm(sink);
+        FakeMtpDrafter drafter;
+        const std::array<int32_t, 4> prompt{1, 2, 3, 4};
+        drafter.note_prompt(prompt, nullptr, 0, nullptr);
+
+        std::vector<int32_t> forced(64);
+        for (int i = 0; i < 64; ++i) forced[static_cast<std::size_t>(i)] = 100 + i;
+        Sampling sampling{};
+        sampling.temperature = 0.0f;
+        sampling.forced = forced;
+
+        spec::DraftCostModel cost{};
+        int cur_pos = 4;
+        int slot0_pos = 4;
+        const spec::VerifyConfig vcfg{
+            .solo_draft_cost = &cost,
+            .slot0_pos = &slot0_pos,
+            .cur_pos = &cur_pos,
+            .vocab_size = 1024,
+            .max_ctx_tokens = 256,
+            .max_decode_m = 4,
+            .use_decode_logits_for_m1 = true,
+            .use_spec_gate = true,
+        };
+        const spec::Stats st = spec::run_verify(
+            vm, vcfg, nullptr, 4, 29, sampling, {}, drafter, {}, CancelToken{}, {}, &sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 29);
+        SEPPIA_TEST_EQ(vm.m1_calls, 8);
+        SEPPIA_TEST_EQ(vm.verify_calls, 10);
+        SEPPIA_TEST_EQ(st.rounds, 10);
+        SEPPIA_TEST_EQ(st.accepted_tokens, 10);
+        SEPPIA_TEST_EQ(drafter.advance_calls, 8);
+        SEPPIA_TEST_EQ(drafter.propose_calls, 2);
+        SEPPIA_TEST_EQ(static_cast<int>(drafter.kv_positions.size()), cur_pos - 1);
+        for (int i = 0; i < cur_pos - 1; ++i) {
+            SEPPIA_TEST_EQ(drafter.kv_positions[static_cast<std::size_t>(i)], i);
+        }
+        SEPPIA_TEST_EQ(drafter.pending_h_pos, cur_pos - 1);
+    }
+
+    {
+        spec::SpecGateConfig gcfg{};
+        gcfg.min_warm_rounds = 8;
+        gcfg.plain_probe_rounds = 4;
+        gcfg.paused_retry_rounds = 8;
+        ClockSink sink(gcfg);
+        StubVerifyModel vm(sink);
+        vm.cold_spec_rounds = 4;
+        vm.cold_spec_ms = 50;
+        vm.spec_ms = 8;
+        vm.plain_ms = 6;
+        FakeMtpDrafter drafter;
+        const std::array<int32_t, 4> prompt{1, 2, 3, 4};
+        drafter.note_prompt(prompt, nullptr, 0, nullptr);
+
+        std::vector<int32_t> forced(64);
+        for (int i = 0; i < 64; ++i) forced[static_cast<std::size_t>(i)] = 200 + i;
+        Sampling sampling{};
+        sampling.temperature = 0.0f;
+        sampling.forced = forced;
+
+        spec::DraftCostModel cost{true};
+        int cur_pos = 4;
+        int slot0_pos = 4;
+        const spec::VerifyConfig vcfg{
+            .solo_draft_cost = &cost,
+            .slot0_pos = &slot0_pos,
+            .cur_pos = &cur_pos,
+            .vocab_size = 1024,
+            .max_ctx_tokens = 256,
+            .max_decode_m = 4,
+            .has_offloaded_experts = true,
+            .use_decode_logits_for_m1 = true,
+            .use_spec_gate = true,
+        };
+        const spec::Stats st = spec::run_verify(
+            vm, vcfg, nullptr, 4, 25, sampling, {}, drafter, {}, CancelToken{}, {}, &sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 25);
+        SEPPIA_TEST_EQ(vm.m1_calls, 4);
+        SEPPIA_TEST_EQ(sink.spec_gate.mode(), spec::SpecGateMode::active);
+        SEPPIA_TEST_EQ(static_cast<int>(drafter.kv_positions.size()), cur_pos - 1);
+        for (int i = 0; i < cur_pos - 1; ++i) {
+            SEPPIA_TEST_EQ(drafter.kv_positions[static_cast<std::size_t>(i)], i);
+        }
+    }
+}
+#endif
+
 }
 
 int main() {
@@ -1603,6 +1823,7 @@ int main() {
         test_nn_ctx_measure_sizing();
         test_measured_placements();
         test_codebook_placement_boundaries();
+        test_run_verify_spec_gate_plain_rounds_and_kv_sync();
 #endif
     });
 }

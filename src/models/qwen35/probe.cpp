@@ -242,7 +242,15 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         std::max<std::size_t>(fp.decode_scratch_bytes,
                               mem::sat_add(decode_base,
                                             mem::sat_add(fixed.total_bytes, sampler_single_logits)));
-    fp.expected_warm_graph_count = in.has_drafter ? 128 : 24;
+    const bool has_taps =
+        in.has_drafter && (fp.drafter.tap_count > 0 || fp.drafter.native != spec::Kind::mtp);
+    const bool can_solo_graph = !embed_on_host && !kv::is_sealed(probe_kv_fmt);
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .record_taps = has_taps,
+        .use_trees = has_taps,
+        .can_solo_graph = can_solo_graph,
+    });
     return fp;
 }
 

@@ -386,7 +386,15 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         mem::sat_add(mem::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes),
         mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), fixed_sampler_and_spec_io_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
-    fp.expected_warm_graph_count = in.has_drafter ? 148 : 28;
+    const bool has_taps =
+        in.has_drafter && (fp.drafter.tap_count > 0 || fp.drafter.native != spec::Kind::mtp);
+    fp.warm_graphs = warm_graph_profile({
+        .has_drafter = in.has_drafter,
+        .record_taps = has_taps,
+        .use_trees = has_taps,
+        .has_sparse_attn = num_full_layers(cfg) > 0,
+        .staged_ple = has_ple && !ple_uva_expected,
+    });
     return fp;
 }
 

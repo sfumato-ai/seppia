@@ -533,8 +533,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool taps = drafter_ && drafter_->has_taps();
     const bool fast_head =
         pruned_head_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
-    models::WarmFlags warm_flags = models::k_warm_topk_verify | models::k_warm_dense_verify_slow |
-                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    static_assert(k_decode_widths.back() == seppia::kernels::control::k_max_decode_rows);
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast_head) warm_flags |= models::k_warm_fast_head;

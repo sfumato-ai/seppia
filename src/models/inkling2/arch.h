@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "kernels/attn/attn.h"
+#include "mem/graph_cost.h"
 #include "seppia/model_config.h"
 
 #include <algorithm>
@@ -441,6 +442,29 @@ constexpr int plan_dspark_ctx_tokens(int max_ctx_tokens, std::size_t usable_vram
                                     ? static_cast<std::size_t>(min_ctx)
                                     : aligned;
     return static_cast<int>(clamped);
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_topk_verify | mem::k_warm_dense_verify_slow | mem::k_warm_dense_decode |
+    mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags | mem::k_warm_second_slot;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    const int extra_solo = 1 + (in.fast_head ? 1 : 0);
+    const int extra_verify_solo =
+        in.has_drafter
+            ? (static_cast<int>(k_decode_widths.size()) - 1 +
+               static_cast<int>(k_verify_widths.size()))
+            : 0;
+    return mem::WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = k_decode_widths.back(),
+        .graph_layers = in.graph_layers,
+        .extra_solo_graphs = extra_solo,
+        .extra_verify_solo_graphs = extra_verify_solo,
+    };
 }
 
 }

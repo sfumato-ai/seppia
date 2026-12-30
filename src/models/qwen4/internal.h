@@ -72,7 +72,6 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr int k_short_prefill_tokens = 16;
 inline constexpr int k_ple_prev_ring_slots = 64;
 static_assert((k_ple_prev_ring_slots & (k_ple_prev_ring_slots - 1)) == 0);
 

@@ -141,7 +141,7 @@ struct StartupElasticFillInput {
     int num_layers = 0;
     bool has_drafter = false;
     mem::PoolConfig pool{};
-    int expected_warm_graph_count = 0;
+    mem::WarmGraphProfile warm_graphs{};
     std::size_t graph_pool_bytes = 0;
     std::size_t spent_graph_bytes = 0;
     int extra_resident_verify_pairs = 0;

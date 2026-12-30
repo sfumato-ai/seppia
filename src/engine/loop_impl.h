@@ -441,7 +441,7 @@ struct Loop::Impl {
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
-    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id = 0,
+    bool enqueue_bg_park(tier::Entry& entry, std::vector<std::byte> blob, uint64_t protected_id = 0,
                          uint64_t submit_generation = 0);
     bool bg_park_is_active() const noexcept;
     bool bg_park_has_matching_prefix(std::span<const int32_t> tokens,

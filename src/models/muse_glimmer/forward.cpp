@@ -863,7 +863,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
         drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
-    models::WarmFlags warm_flags = models::k_warm_topk_verify | models::k_warm_seal_after;
+    models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;

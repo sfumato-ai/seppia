@@ -656,7 +656,7 @@ seppia::kernels::attn::GqaDecodePaged make_gqa_decode_paged(
         .slot_trees = slot_trees,
         .bucket_slots = bucket_slots,
         .max_rows = tokens,
-        .max_slot_m = tokens,
+        .max_slot_m = 0,
         .selected_blocks = sel_blocks,
         .top_blocks = sel_blocks != nullptr ? d.top_blocks : 0,
         .compress_ratio = d.idx_ratio,
@@ -1579,7 +1579,7 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
             }
             xn = xn_buf;
         }
-        if (cfg_.facts.cc_major >= 8 && merged_or_no_inj &&
+        if (is_prefill && cfg_.facts.cc_major >= 8 && merged_or_no_inj &&
             seppia::kernels::dense::supports_small_gemm_gated_mix(down_w, hc.up, tokens, hc_lowrank,
                                                           tail_rows, hc_count, hidden)) {
             const bool emit_mix_q8 = emit_x_q8 && tokens <= seppia::kernels::dense::k_max_batch_decode_m;
@@ -1593,6 +1593,66 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                     cfg_.facts, cfg_.profile.precision.paths, c.stream, emit_mix_q8 ? 0 : -1,
                     c.q8_ws);
                 x_q8_ready = emit_mix_q8;
+            }
+            return mixed;
+        }
+
+        const int hc_decode_strip = seppia::kernels::dense::k_max_batch_decode_m;
+        const bool strip_decode_hc =
+            !is_prefill && tokens > hc_decode_strip && merged_or_no_inj &&
+            seppia::kernels::dense::can_gemv_silu_q8(down_w, hc_decode_strip, hc_lowrank,
+                                                     tail_rows) &&
+            seppia::kernels::dense::can_gemv_gated_mix(hc.up, hc_decode_strip, hc_count, hidden);
+        if (strip_decode_hc) {
+            const bool want_strip_lo_q8 =
+                seppia::kernels::dense::can_prepare_q8_1(hc.up, hc_decode_strip);
+            const bool emit_lo_q8 =
+                want_strip_lo_q8 && !seppia::kernels::dense::is_native_format(down_w.format) &&
+                down_w.format != weights::QuantFormat::fp8;
+            auto strip_lo =
+                emit_lo_q8 ? nn::Tensor<__nv_bfloat16>{}
+                           : c.alloc<__nv_bfloat16>(hc_decode_strip, hc_lowrank);
+            if (!c.is_measuring()) {
+                const seppia::kernels::dense::SiluQ8Spec silu_spec{
+                    .silu_rows = hc_lowrank,
+                    .tail_rows = tail_rows,
+                    .pre_scale = 1.0f / static_cast<float>(hc_count),
+                    .tail_scale = 2.0f,
+                    .q8_in_slot = 0,
+                    .q8_out_slot = 1};
+                for (int r0 = 0; r0 < tokens; r0 += hc_decode_strip) {
+                    const int cm = std::min(hc_decode_strip, tokens - r0);
+                    const __nv_bfloat16* const xn_strip =
+                        xn.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_dim);
+                    __nv_bfloat16* const mixed_strip =
+                        mixed.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
+                    float* const tail_strip =
+                        tail_rows > 0 ? (inject_out + static_cast<std::size_t>(r0) *
+                                                          static_cast<std::size_t>(hc_count))
+                                      : nullptr;
+                    uint16_t* const tap_strip =
+                        tap_ptr != nullptr
+                            ? (tap_ptr + static_cast<std::size_t>(r0) *
+                                             static_cast<std::size_t>(tap_row_elems))
+                            : nullptr;
+                    seppia::kernels::dense::gemv_silu_q8(
+                        xn_strip, cm, hc_dim, down_w, silu_spec, false,
+                        emit_lo_q8 ? nullptr : strip_lo.data, tail_strip, cfg_.facts,
+                        cfg_.profile.precision.paths, c.stream, c.q8_ws);
+                    seppia::kernels::dense::gemv_gated_mix(
+                        emit_lo_q8 ? nullptr : strip_lo.data, xn_strip, cm, hc_lowrank, hc.up,
+                        {.groups = hc_count,
+                         .group_dim = hidden,
+                         .q8_in_slot = 1,
+                         .q8_out_slot = 0,
+                         .emit_q8 = false,
+                         .tap_out = tap_strip,
+                         .tap_row_elems = tap_row_elems,
+                         .tap_col_offset = tap_col_off},
+                        emit_lo_q8, mixed_strip, cfg_.facts, cfg_.profile.precision.paths, c.stream,
+                        c.q8_ws);
+                }
             }
             return mixed;
         }
@@ -2727,8 +2787,9 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const std::size_t hc_stride =
                 static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden);
-            for (int r0 = 0; r0 < tokens; r0 += cache_chunk_m) {
-                const int cm = std::min(cache_chunk_m, tokens - r0);
+            const int num_chunks = balanced_chunk_count(tokens, cache_chunk_m);
+            for (int ci = 0, r0 = 0; ci < num_chunks; ++ci) {
+                const int cm = balanced_chunk_size(tokens, cache_chunk_m, ci);
                 const std::size_t pair_off =
                     static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
                 const int32_t* const chunk_top = top_idx.data + pair_off;
@@ -2778,6 +2839,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                         next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps,
                         c.stream, nullptr, nullptr, cvec_dir);
                 }
+                r0 += cm;
             }
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;

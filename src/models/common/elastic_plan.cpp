@@ -84,16 +84,19 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept {
     StartupElasticFillPlan out{};
     const bool concurrent_dual = !in.trim_inactive_graphs;
+    const std::size_t measured_first_graph_bytes =
+        std::max(in.graph_pool_bytes, in.spent_graph_bytes);
     out.second_graph_est_bytes =
         (in.use_cuda_graphs && in.can_become_direct)
             ? mem::estimate_second_graph_set_bytes(
-                  in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
-                  in.graph_pool_bytes, in.extra_resident_verify_pairs, in.trim_inactive_graphs)
+                  in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
+                  measured_first_graph_bytes, in.extra_resident_verify_pairs,
+                  in.trim_inactive_graphs)
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
     if (in.use_cuda_graphs && in.can_become_direct) {
         const std::size_t direct_planned_graph_bytes = mem::prepare_graph_bytes(
-            in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
+            in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
             concurrent_dual);
         const std::size_t direct_fill_headroom = mem::elastic_fill_headroom_bytes(
             direct_planned_graph_bytes, in.spent_graph_bytes, true, true,
@@ -124,7 +127,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     out.expects_dual_dispatch =
         in.use_cuda_graphs && in.can_become_direct && out.allow_direct;
     out.planned_graph_bytes = mem::prepare_graph_bytes(
-        in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.expected_warm_graph_count,
+        in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.warm_graphs,
         out.expects_dual_dispatch && concurrent_dual);
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};

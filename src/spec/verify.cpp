@@ -336,6 +336,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
     TreeMetaEma tree_meta{};
     int high_accept_streak = 0;
+    int cold_offloaded_spec_skips = cfg.has_offloaded_experts ? 4 : 0;
     const int max_before_round_tokens = std::max(cfg.max_wide_rows, cfg.max_decode_m);
     std::array<int32_t, k_max_spec_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_spec_step_rows> draft_host{};
@@ -654,6 +655,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             if (forced_mode) {
                 commit_slot0_modifiers(cfg, std::span<const int32_t>(&single_tok, 1));
             }
+            const int32_t prev_anchor = anchor;
+            const uint16_t* const taps = cfg.taps_dev;
+            if (round_pos > 0) {
+                drafter.commit_pending_kv(prev_anchor, round_pos - 1, cfg.stream);
+            }
+            drafter.finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
+
             const auto round_t1 = clock_now();
             const double raw_ms =
                 std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
@@ -664,7 +672,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             pos = round_pos + 1;
             update_slot0_positions(cfg, pos);
             ++stats.generated_tokens;
-            ++stats.rounds;
 
             const std::array<int32_t, 1> verified{single_tok};
             const bool hit_stop = is_stop_token(single_tok, stop_ids);
@@ -674,9 +681,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
             const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
             const bool pre_cancel = cancel.is_requested();
-            const uint16_t* const taps = cfg.taps_dev;
             if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-                drafter.finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
                 const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
                 stats.drafter_synced = !hit_cancel;
                 stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
@@ -684,9 +689,17 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             }
             anchor = single_tok;
             sync_tree_mode(pos);
-            prop = drafter.advance(verified, nullptr, taps, round_pos + 1, sp.temperature,
-                                   next_draft_seed(), cfg.stream);
-            queue_proposal_sidecars(prop);
+            const bool next_gate_spec =
+                !cfg.use_spec_gate || (spec_gate == nullptr) || spec_gate->should_speculate();
+            if (next_gate_spec) {
+                prop = drafter.propose(single_tok, round_pos + 1, sp.temperature, next_draft_seed(),
+                                       cfg.stream);
+                queue_proposal_sidecars(prop);
+            } else {
+                drafter.observe_slot(0, round_pos + 1, verified, nullptr, cfg.stream);
+                prop = {};
+                tree_meta_queued = false;
+            }
             high_accept_streak = 0;
             if ((on_tokens && !on_tokens(verified)) ||
                 (sink != nullptr && !sink->after_round(pos, verified))) {
@@ -866,9 +879,18 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             cost_model->observe_cost(exec_rows, verify_ms);
         }
         const int round_draft_tokens = std::max(0, verified_rows - 1);
+        const uint16_t* const taps = out.taps_dev != nullptr ? out.taps_dev : cfg.taps_dev;
+        if (round_draft_tokens == 0 && round_pos > 0) {
+            drafter.commit_pending_kv(batch_tokens[0], round_pos - 1, cfg.stream);
+        }
         if (spec_gate != nullptr) {
             if (round_draft_tokens > 0) {
-                spec_gate->observe_spec_round(round_draft_tokens, accepted, round_ms);
+                double gate_round_ms = round_ms;
+                if (cold_offloaded_spec_skips > 0) {
+                    --cold_offloaded_spec_skips;
+                    gate_round_ms = 0.0;
+                }
+                spec_gate->observe_spec_round(round_draft_tokens, accepted, gate_round_ms);
             } else if (!(out.was_graph_capture && spec_gate->is_probing_plain())) {
                 spec_gate->observe_plain_round(keep_rows, round_ms);
             }
@@ -887,14 +909,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         pos = round_pos + keep_rows;
         update_slot0_positions(cfg, pos);
         stats.generated_tokens += kept;
-        ++stats.rounds;
+        if (round_draft_tokens > 0) ++stats.rounds;
         stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += std::min(accepted, std::max(0, committed_rows - 1));
         high_accept_streak =
             (accepted >= std::max(1, cfg.max_decode_m - 2)) ? (high_accept_streak + 1) : 0;
 
         const bool pre_cancel = cancel.is_requested();
-        const uint16_t* const taps = out.taps_dev != nullptr ? out.taps_dev : cfg.taps_dev;
 
         if (pre_cancel || will_terminate) {
             if (!out.used_device_overlap) {
@@ -913,14 +934,26 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
         anchor = committed[static_cast<std::size_t>(keep_rows - 1)];
         sync_tree_mode(pos);
+        const bool next_gate_spec =
+            !cfg.use_spec_gate || (spec_gate == nullptr) || spec_gate->should_speculate();
         if (out.used_device_overlap) {
             prop = out.overlapped_prop;
+            queue_proposal_sidecars(prop);
+        } else if (!next_gate_spec) {
+            const int fin_acc = std::max(0, keep_rows - 1);
+            drafter.finish_round(
+                std::span<const int32_t>(committed.data(), static_cast<std::size_t>(fin_acc)),
+                nullptr, taps, round_pos + 1, cfg.stream);
+            drafter.observe_slot(0, round_pos + keep_rows,
+                                 std::span<const int32_t>(&anchor, 1), nullptr, cfg.stream);
+            prop = {};
+            tree_meta_queued = false;
         } else {
             prop = drafter.advance(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_rows)),
                 nullptr, taps, round_pos + 1, sp.temperature, next_draft_seed(), cfg.stream);
+            queue_proposal_sidecars(prop);
         }
-        queue_proposal_sidecars(prop);
 
         if ((on_tokens && !on_tokens(emit_span)) ||
             (sink != nullptr && !sink->after_round(pos, emit_span))) {

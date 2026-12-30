@@ -348,11 +348,17 @@ std::size_t kv_resident_host_bytes_for(const KvFormatFootprint& layout, int rese
     return mul(total_slabs, slab_pin);
 }
 
+enum class PoolFitMode : std::uint8_t {
+    full = 0,
+    prepare_only = 1,
+    no_auto_expand = 2,
+};
+
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                            PoolGeometry base_geom, int seal_tail_if_ckpt,
                            bool grow_initial_with_tail, int prefill_chunk_tokens,
-                           AcceptsFn&& accepts, bool prepare_only) {
+                           AcceptsFn&& accepts, PoolFitMode mode) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
@@ -436,11 +442,11 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                                        : max_verify_rows;
     fit_verify_rows(initial_verify_cap);
     fit_draft_slots();
+    if (mode == PoolFitMode::prepare_only) return pool;
     if (!protect_checkpoint) {
         maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
     }
-    if (prepare_only) return pool;
-    if (limits.auto_expand_slots) {
+    if (limits.auto_expand_slots && mode == PoolFitMode::full) {
         const int target_slots = std::min(max_slots, limits.recommended_max_slots);
         const int draft_paired_slots = (pool.max_spec_verify_rows > 0 && max_neural_slots > 0)
                                            ? std::min(target_slots, max_neural_slots)
@@ -538,6 +544,8 @@ struct Planner {
                                      bool uses_kv_resident = false) const {
         const std::size_t ple_pin_bytes =
             policy.ple_io == PleIoPreference::ram ? align_pin_bytes(footprint.aux_mmap_bytes) : 0;
+        const std::size_t vision_host_pin_bytes =
+            policy.vision == VisionMode::dynamic ? align_pin_bytes(footprint.vision_bytes) : 0;
         const std::size_t fixed_kv_pin_bytes =
             (!uses_kv_resident && footprint.supports_tier_parking &&
              request.kv_host_mode == tier::HostMode::fixed_bytes)
@@ -546,7 +554,7 @@ struct Planner {
         return sum_bytes({effective_aux_pin_bytes(),
                           policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
                           policy.drafter ? align_pin_bytes(policy.drafter->pinned_host_bytes) : 0,
-                          ple_pin_bytes, fixed_kv_pin_bytes});
+                          ple_pin_bytes, vision_host_pin_bytes, fixed_kv_pin_bytes});
     }
 
     bool evaluate_candidate(const PolicyVariant& policy, const ExpertPlacement& placement,
@@ -664,8 +672,10 @@ struct Planner {
              footprint.pruned_unembed_bytes, plan.dense_fp8_repack_bytes});
         const std::size_t total_weights_bytes = add(target_weights_bytes, draft_weights_bytes);
 
+        const std::size_t dynamic_vision_pin_bytes =
+            policy.vision == VisionMode::dynamic ? align_pin_bytes(footprint.vision_bytes) : 0;
         const HostLoadCost host_cost = host_load_cost(
-            effective_aux_pin_bytes(),
+            add(effective_aux_pin_bytes(), dynamic_vision_pin_bytes),
             policy.is_embed_host ? footprint.embed_host_bytes(host.page_bytes) : 0,
             draft ? align_pin_bytes(draft->pinned_host_bytes) : 0, inventory.host_bytes,
             inventory.pinned_stage_bytes, align_pin_bytes(plan.ple_host_ram_bytes),
@@ -858,7 +868,7 @@ struct Planner {
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.expected_warm_graph_count, dual_dispatch_graphs);
+                footprint.warm_graphs, dual_dispatch_graphs);
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())
@@ -1002,7 +1012,9 @@ struct Planner {
                         }
                         return score_pool(candidate, false);
                     },
-                    prepare_only || suppress_auto_expand);
+                    prepare_only ? PoolFitMode::prepare_only
+                                 : (suppress_auto_expand ? PoolFitMode::no_auto_expand
+                                                         : PoolFitMode::full));
                 if (!pool.max_slots) return std::nullopt;
                 return pool;
             }
@@ -1803,7 +1815,8 @@ PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefi
     base_geom.tail_pages = 0;
     return fit_pool_config(
         limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk_tokens,
-        [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); }, prepare_only);
+        [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); },
+        prepare_only ? PoolFitMode::prepare_only : PoolFitMode::full);
 }
 
 MemoryPlan plan(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,

@@ -13,6 +13,7 @@
 #include "kernels/head/topk_lm_head.h"
 #include "nn/head.h"
 #include "spec/gate.h"
+#include "spec/round.h"
 #include "spec/suffix.h"
 #include "weights/layout.h"
 
@@ -826,14 +827,18 @@ spec::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
 
 bool MtpDrafter::should_run_calibrated_chain(bool stochastic, int steps) const noexcept {
     const MtpConfig& c = cfg();
-    if (stochastic || c.embed_on_host || !c.enable_calibrated_chain || steps <= 1 ||
-        !buf().has_pruned_head) {
-        return false;
-    }
-    const bool explicit_min_conf = c.min_confidence_explicit && c.min_confidence > 0.0f;
-    const bool calibrated =
-        !explicit_min_conf && !c.max_tokens_explicit && chain_cost_model_ != nullptr;
-    return explicit_min_conf || calibrated;
+    return should_run_mtp_calibrated_chain(MtpCalibratedChainInput{
+        .stochastic = stochastic,
+        .embed_on_host = c.embed_on_host,
+        .enable_calibrated_chain = c.enable_calibrated_chain,
+        .has_pruned_head = buf().has_pruned_head,
+        .has_spill_moe = buf().spill_moe != nullptr,
+        .min_confidence_explicit = c.min_confidence_explicit,
+        .max_tokens_explicit = c.max_tokens_explicit,
+        .has_cost_model = chain_cost_model_ != nullptr,
+        .min_confidence = c.min_confidence,
+        .steps = steps,
+    });
 }
 
 spec::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_pos0,
@@ -1055,29 +1060,25 @@ spec::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, con
                                   abs_pos0, chain_pos0, 1, 0.0f, 0, stream);
                 const MtpGraphKey key{MtpGraphMode::commit_kv, commit_acc, 0, 0, h_rows, 1, false,
                                       0, 0, nullptr};
-                auto commit_body = [&] {
-                    cuda::replay_or_emit(
-                        draft_graphs_, key, stream, perf::state().spec_graph(),
-                        "mtp_graph_fallback", "spec::MtpDrafter: solo commit_kv graph failed",
-                        [&] {
-                            nn::Ctx ctx = scratch_ctx(stream);
-                            backend_->emit_kv_only(
-                                ctx, MtpKvArgs{
-                                         .slot_id = 0,
-                                         .tokens = commit_acc,
-                                         .bucket_slots = 1,
-                                         .tok_dev = dev_solo_stage_->kv_toks,
-                                         .host_tokens = {},
-                                         .h_in = {h_rows, commit_acc, c.hidden_row_elems},
-                                         .cell0 = 0,
-                                         .rope_pos0 = 0,
-                                         .pos_dev = dev_solo_stage_->kv_pos,
-                                         .slots_dev = nullptr,
-                                         .rope_off_dev = nullptr,
-                                     });
-                        });
-                };
-                run_in_spill_window(buf().spill_moe, stream, commit_body);
+                cuda::replay_or_emit(
+                    draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
+                    "spec::MtpDrafter: solo commit_kv graph failed", [&] {
+                        nn::Ctx ctx = scratch_ctx(stream);
+                        backend_->emit_kv_only(
+                            ctx, MtpKvArgs{
+                                     .slot_id = 0,
+                                     .tokens = commit_acc,
+                                     .bucket_slots = 1,
+                                     .tok_dev = dev_solo_stage_->kv_toks,
+                                     .host_tokens = {},
+                                     .h_in = {h_rows, commit_acc, c.hidden_row_elems},
+                                     .cell0 = 0,
+                                     .rope_pos0 = 0,
+                                     .pos_dev = dev_solo_stage_->kv_pos,
+                                     .slots_dev = nullptr,
+                                     .rope_off_dev = nullptr,
+                                 });
+                    });
             } else {
                 const int take = std::min(commit_acc, sv.window.remaining_from(abs_pos0));
                 if (take > 0) {
@@ -1158,6 +1159,7 @@ void MtpDrafter::commit_pending_kv(int32_t anchor_token, int abs_pos0, Stream st
     if (abs_pos0 < 0 || sv.pending_h_pos != abs_pos0 || !sv.window.contains(abs_pos0)) return;
     run_kv_pairs_slot(0, std::span<const int32_t>(&anchor_token, 1), sv.pending_h_bf16, abs_pos0,
                       stream);
+    sv.pending_h_pos = -1;
 }
 
 void MtpDrafter::commit_verified_kv(std::span<const int32_t> verified_tokens,

@@ -3478,6 +3478,71 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         std::printf("PASS bf16_wide_chunked M={33,48,64,96,128}\n");
     }
 
+    {
+        constexpr int k_rows = 256;
+        constexpr int k_cols = 2048;
+        const std::vector<float> x_64 = randn_bf16(rng, sz(64, k_cols), 0.65);
+        const std::vector<uint16_t> x_64_u16 = to_bf16(x_64);
+        DeviceArray<uint16_t> dx_64(x_64_u16);
+        for (F fmt : {F::iq4_xs, F::q8_0}) {
+            const DenseMat raw = make_dense(rng, k_rows, k_cols, fmt, 0.05);
+            DeviceArray<uint8_t> s8_buf;
+            const weights::Dense w = repack_s8tc(ctx, raw, s8_buf);
+            nn::Linear lin{};
+            lin.w = w;
+            lin.facts = &ctx.facts;
+            lin.paths = &ctx.paths;
+            lin.prefer_a16_decode = true;
+
+            nn::Ctx mctx = nn::Ctx::measure();
+            lin.forward(mctx, nn::Tensor<const seppia::Bf16>{nullptr, 64, k_cols},
+                        nn::Tensor<seppia::Bf16>{nullptr, 64, k_rows});
+            DeviceArray<uint8_t> arena(std::max<std::size_t>(mctx.peak_bytes, 4096u));
+
+            std::vector<uint16_t> ref_rows(sz(64, k_rows));
+            DeviceArray<uint16_t> ob1(k_rows);
+            for (int r = 0; r < 64; ++r) {
+                nn::Ctx ectx = nn::Ctx::over(arena.get(), arena.bytes(), s, {}, q8_ws.view());
+                ob1.poison_nan(s);
+                lin.forward(
+                    ectx,
+                    nn::Tensor<const seppia::Bf16>{
+                        reinterpret_cast<const seppia::Bf16*>(dx_64.get()) +
+                            static_cast<std::size_t>(r) * static_cast<std::size_t>(k_cols),
+                        1, k_cols},
+                    nn::Tensor<seppia::Bf16>{reinterpret_cast<seppia::Bf16*>(ob1.get()), 1, k_rows});
+                ctx.sync();
+                const auto got1 = ob1.download();
+                std::copy_n(got1.data(), k_rows,
+                            ref_rows.data() +
+                                static_cast<std::size_t>(r) * static_cast<std::size_t>(k_rows));
+            }
+            for (int m : {24, 32, 48, 64}) {
+                DeviceArray<uint16_t> obm(sz(m, k_rows));
+                nn::Ctx ectx = nn::Ctx::over(arena.get(), arena.bytes(), s, {}, q8_ws.view());
+                obm.poison_nan(s);
+                lin.forward(
+                    ectx,
+                    nn::Tensor<const seppia::Bf16>{
+                        reinterpret_cast<const seppia::Bf16*>(dx_64.get()), m, k_cols},
+                    nn::Tensor<seppia::Bf16>{reinterpret_cast<seppia::Bf16*>(obm.get()), m, k_rows});
+                ctx.sync();
+                const auto gotm = obm.download();
+                for (std::size_t i = 0; i < gotm.size(); ++i) {
+                    if (gotm[i] != ref_rows[i]) {
+                        std::fprintf(stderr,
+                                     "FAIL s8tc decode parity fmt=%d m=%d idx=%zu got=0x%04x "
+                                     "ref=0x%04x\n",
+                                     static_cast<int>(fmt), m, i, gotm[i], ref_rows[i]);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        std::printf("PASS s8tc_decode_strip_bit_exact_parity M={1,24,32,48,64}\n");
+    }
+
     std::printf("%s test_s8tc_tiled_and_runtime_k_gemv\n", ok ? "PASS" : "FAIL");
     return ok;
 }

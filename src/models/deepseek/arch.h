@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mem/graph_cost.h"
 #include "seppia/engine.h"
 #include "seppia/model_config.h"
 #include "vision/image.h"
@@ -164,6 +165,21 @@ constexpr ModelConfig default_config() noexcept {
         .has_vision = true,
         .has_mtp = true,
         .max_mtp_depth = k_mtp_layers,
+    };
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_second_slot | mem::k_warm_seal_after;
+inline constexpr int k_verify_width_count = 5;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    const int r = in.max_compress_ratio > 1 ? in.max_compress_ratio : 1;
+    const int extra_solo = (r - 1) + (in.has_drafter ? (k_verify_width_count - 1) * r : 0);
+    return mem::WarmGraphProfile{
+        .flags = k_base_warm_flags,
+        .max_decode_m = 0,
+        .max_verify_rows_cap = 0,
+        .extra_solo_graphs = extra_solo,
     };
 }
 

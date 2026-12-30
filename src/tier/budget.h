@@ -32,6 +32,11 @@ constexpr std::size_t pick_bg_park_budget_bytes(
     return std::clamp(effective_avail_ram_bytes / 16, k_min_bg_park_bytes, k_max_bg_park_bytes);
 }
 
+constexpr std::size_t pick_bg_park_budget_after_alloc_bytes(
+    std::size_t avail_after_alloc_bytes, std::size_t blob_bytes) noexcept {
+    return pick_bg_park_budget_bytes(mem::sat_add(avail_after_alloc_bytes, blob_bytes));
+}
+
 struct AutoHostBudgetInput {
     HostMemInfo mem{};
     std::size_t currently_pinned_bytes = 0;

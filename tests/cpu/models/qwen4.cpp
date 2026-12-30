@@ -1789,7 +1789,11 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const std::size_t sampler_logits_extra =
         static_cast<std::size_t>(pin.config.vocab_size) * sizeof(float);
     SEPPIA_TEST_CHECK(q4_fp.decode_scratch_bytes >= q4_base + q8_ws + sampler_logits_extra);
-    SEPPIA_TEST_EQ(q4_fp.expected_warm_graph_count, 28);
+    const mem::PoolConfig solo_pool{.max_slots = 1, .max_spec_verify_rows = 48};
+    const mem::PoolConfig batch_pool{.max_slots = 8, .max_spec_verify_rows = 128};
+    SEPPIA_TEST_CHECK(!q4_fp.warm_graphs.empty());
+    SEPPIA_TEST_EQ(q4_fp.warm_graphs,
+                   q4::warm_graph_profile({.has_sparse_attn = true, .staged_ple = true}));
     SEPPIA_TEST_EQ(q4_fp.min_verify_rows, 0);
 
     models::FootprintProbeInput pin_drafter = pin;
@@ -1797,7 +1801,14 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const mem::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
     SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
                    static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
-    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 148);
+    SEPPIA_TEST_EQ(q4_fp_draft.warm_graphs,
+                   q4::warm_graph_profile({.has_drafter = true,
+                                           .record_taps = true,
+                                           .use_trees = true,
+                                           .has_sparse_attn = true,
+                                           .staged_ple = true}));
+    SEPPIA_TEST_CHECK(mem::count_warm_graphs(q4_fp_draft.warm_graphs, batch_pool, true) >
+                      mem::count_warm_graphs(q4_fp.warm_graphs, batch_pool, false));
     SEPPIA_TEST_EQ(q4_fp_draft.min_verify_rows, q4::k_tight_gdn_stash_rows);
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
@@ -1808,10 +1819,12 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     q35_in.profile.precision.kv = kv::Format::fp8;
     const mem::ModelFootprint q35_fp = q35_fam->probe_footprint(q35_in);
     SEPPIA_TEST_CHECK(q35_fp.decode_scratch_bytes >= (std::size_t{128} << 20) + q8_ws);
-    SEPPIA_TEST_EQ(q35_fp.expected_warm_graph_count, 24);
+    SEPPIA_TEST_CHECK(!q35_fp.warm_graphs.empty());
     models::FootprintProbeInput q35_draft_in = q35_in;
     q35_draft_in.has_drafter = true;
-    SEPPIA_TEST_EQ(q35_fam->probe_footprint(q35_draft_in).expected_warm_graph_count, 128);
+    const mem::ModelFootprint q35_fp_draft = q35_fam->probe_footprint(q35_draft_in);
+    SEPPIA_TEST_CHECK(mem::count_warm_graphs(q35_fp_draft.warm_graphs, batch_pool, true) >
+                      mem::count_warm_graphs(q35_fp.warm_graphs, batch_pool, false));
 
     const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_CHECK(mg_fam != nullptr);
@@ -1821,11 +1834,12 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const mem::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
     SEPPIA_TEST_CHECK(mg_fp.aliases_prefill_decode_scratch);
     SEPPIA_TEST_CHECK(mg_fp.prefill.minimum_bytes >= (std::size_t{128} << 20) + q8_ws);
-    SEPPIA_TEST_CHECK(mg_fp.expected_warm_graph_count > 0);
+    SEPPIA_TEST_CHECK(!mg_fp.warm_graphs.empty());
     models::FootprintProbeInput mg_draft_in = mg_in;
     mg_draft_in.has_drafter = true;
-    SEPPIA_TEST_CHECK(mg_fam->probe_footprint(mg_draft_in).expected_warm_graph_count >
-                      mg_fp.expected_warm_graph_count);
+    const mem::ModelFootprint mg_fp_draft = mg_fam->probe_footprint(mg_draft_in);
+    SEPPIA_TEST_CHECK(mem::count_warm_graphs(mg_fp_draft.warm_graphs, solo_pool, true) >
+                      mem::count_warm_graphs(mg_fp.warm_graphs, solo_pool, false));
 
     for (models::ArchFamily fam_id :
          {models::ArchFamily::inkling2, models::ArchFamily::nemochonk,
@@ -1836,10 +1850,11 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
         fin.config = fam->default_config();
         fin.profile.prefill_chunk_tokens = 2048;
         const mem::ModelFootprint fp_base = fam->probe_footprint(fin);
-        SEPPIA_TEST_CHECK(fp_base.expected_warm_graph_count > 0);
+        SEPPIA_TEST_CHECK(!fp_base.warm_graphs.empty());
         fin.has_drafter = true;
         const mem::ModelFootprint fp_draft = fam->probe_footprint(fin);
-        SEPPIA_TEST_CHECK(fp_draft.expected_warm_graph_count > fp_base.expected_warm_graph_count);
+        SEPPIA_TEST_CHECK(mem::count_warm_graphs(fp_draft.warm_graphs, solo_pool, true) >
+                          mem::count_warm_graphs(fp_base.warm_graphs, solo_pool, false));
     }
 }
 
@@ -1903,7 +1918,8 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
     pin_nodraft.profile.precision.kv = kv::Format::fp8;
     pin_nodraft.has_drafter = false;
     const mem::ModelFootprint fp_nodraft = q4_fam->probe_footprint(pin_nodraft);
-    SEPPIA_TEST_EQ(fp_nodraft.expected_warm_graph_count, 28);
+    SEPPIA_TEST_EQ(fp_nodraft.warm_graphs,
+                   q4::warm_graph_profile({.has_sparse_attn = true, .staged_ple = true}));
     SEPPIA_TEST_EQ(fp_nodraft.min_verify_rows, 0);
 }
 
@@ -2163,6 +2179,49 @@ void test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora() {
     SEPPIA_TEST_EQ(p_hyb_dense.resolved_spill_mode, SpillMode::hybrid);
 }
 
+void test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile() {
+    for (int rows : {16, 24, 32, 48}) {
+        const auto plan = kernels::attn::plan_gqa_decode_paged(8, rows, 0, false, false);
+        SEPPIA_TEST_CHECK(plan.use_dense_slot);
+    }
+    SEPPIA_TEST_CHECK(!kernels::attn::plan_gqa_decode_paged(8, 24, 24, false, false).use_dense_slot);
+
+    SEPPIA_TEST_EQ(q4::balanced_chunk_count(32, 31), 2);
+    SEPPIA_TEST_EQ(q4::balanced_chunk_size(32, 31, 0), 16);
+    SEPPIA_TEST_EQ(q4::balanced_chunk_size(32, 31, 1), 16);
+    for (int cap : {3, 4, 16, 31, 32}) {
+        for (int tokens = 2; tokens <= 128; ++tokens) {
+            const int n = q4::balanced_chunk_count(tokens, cap);
+            SEPPIA_TEST_CHECK(n >= 1);
+            int sum = 0;
+            for (int ci = 0; ci < n; ++ci) {
+                const int cm = q4::balanced_chunk_size(tokens, cap, ci);
+                SEPPIA_TEST_CHECK(cm >= 2);
+                SEPPIA_TEST_CHECK(cm <= cap);
+                sum += cm;
+            }
+            SEPPIA_TEST_EQ(sum, tokens);
+        }
+    }
+
+    const mem::WarmGraphProfile uva_prof = q4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+        .staged_ple = false,
+    });
+    const mem::WarmGraphProfile staged_prof = q4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+        .staged_ple = true,
+    });
+    SEPPIA_TEST_CHECK(uva_prof.extra_solo_graphs > staged_prof.extra_solo_graphs);
+    SEPPIA_TEST_CHECK(staged_prof.extra_verify_solo_graphs > uva_prof.extra_verify_solo_graphs);
+}
+
 }  // namespace
 
 int main() {
@@ -2192,5 +2251,6 @@ int main() {
         test_issue663c_gdn_stash_ssot_no_cliff_or_double_count();
         test_dense_no_splitk_non_fp8_m1_guard();
         test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora();
+        test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile();
     });
 }

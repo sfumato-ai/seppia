@@ -125,10 +125,11 @@ class MtpBackend final : public spec::MtpBackend {
           min_confidence(settings.min_confidence) {
         constexpr int k_mtp_calibrated_max_depth = 6;
         const int base_depth = weights->cfg.depth > 0 ? weights->cfg.depth : k_mtp_default_depth;
-        const int req_depth =
-            settings.max_tokens_explicit && settings.max_tokens > 0
-                ? settings.max_tokens
-                : std::max(base_depth, k_mtp_calibrated_max_depth);
+        const int req_depth = settings.max_tokens_explicit && settings.max_tokens > 0
+                                  ? settings.max_tokens
+                                  : (is_offloaded_mtp()
+                                         ? base_depth
+                                         : std::max(base_depth, k_mtp_calibrated_max_depth));
         max_steps =
             std::clamp(req_depth, 1, std::min(k_max_decode_m - 1, spec::k_mtp_staging_max_steps));
         if (!settings.max_tokens_explicit && settings.max_verify_nodes >= 2) {
@@ -193,7 +194,7 @@ class MtpBackend final : public spec::MtpBackend {
             .embed_on_host = rt.weights().embed_on_host,
             .graphs_enabled = rt.graphs_enabled(),
             .has_taps = true,
-            .enable_calibrated_chain = true,
+            .enable_calibrated_chain = !is_offloaded_mtp(),
             .max_tokens_explicit = max_tokens_explicit,
             .min_confidence_explicit = min_confidence_explicit,
             .min_confidence = min_confidence,
@@ -961,6 +962,13 @@ class MtpBackend final : public spec::MtpBackend {
         shortlist_obs = 0;
         shortlist_win_pos = 0;
         shortlist_escalated_128k = false;
+    }
+
+  private:
+    bool is_offloaded_mtp() const noexcept {
+        return (weights != nullptr && weights->moe.spill_index >= 0 &&
+                rt.weights().spill_moe != nullptr) ||
+               rt.batch_spec().has_offloaded_experts;
     }
 };
 

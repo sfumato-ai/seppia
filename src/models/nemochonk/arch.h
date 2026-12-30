@@ -3,6 +3,7 @@
 #include "core/checked.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "mem/graph_cost.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -503,6 +504,28 @@ inline void validate_arch_config(const ArchConfig& arch) {
                                                  arch.gdp_v_head_dim) *
                                  sizeof(float),
                              "nemochonk: gdp_state");
+}
+
+inline constexpr mem::WarmFlags k_base_warm_flags =
+    mem::k_warm_topk_verify | mem::k_warm_dense_decode | mem::k_warm_seal_after;
+
+constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
+    mem::WarmFlags flags = k_base_warm_flags;
+    if (in.fast_head) flags |= mem::k_warm_fast_head;
+    if (in.record_taps) flags |= mem::k_warm_record_taps;
+    const int sparse_mult = in.has_sparse_attn ? 2 : 1;
+    const int tap_mult = in.record_taps ? 2 : 1;
+    const int solo_1 = (1 + (in.fast_head ? 1 : 0)) * sparse_mult * tap_mult;
+    const int verify_heads = 1 + (in.fast_head ? (1 + (!in.embed_on_host ? 1 : 0)) : 0);
+    const int extra_verify_solo =
+        in.has_drafter ? (k_max_decode_m - 1) * verify_heads * sparse_mult * tap_mult : 0;
+    return mem::WarmGraphProfile{
+        .flags = flags,
+        .max_decode_m = k_max_decode_m,
+        .extra_solo_graphs = solo_1,
+        .extra_verify_solo_graphs = extra_verify_solo,
+        .doubles_sparse_batches = in.has_sparse_attn,
+    };
 }
 
 }  // namespace seppia::models::nemochonk
