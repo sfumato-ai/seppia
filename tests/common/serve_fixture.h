@@ -283,9 +283,13 @@ inline socket_t connect_raw(int port) {
 }
 
 inline void send_all(socket_t fd, std::string_view data) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
     std::size_t off = 0;
     while (off < data.size()) {
-        const auto n = ::send(fd, data.data() + off, static_cast<int>(data.size() - off), 0);
+        const auto n = ::send(fd, data.data() + off, static_cast<int>(data.size() - off), flags);
         if (n <= 0) break;
         off += static_cast<std::size_t>(n);
     }
