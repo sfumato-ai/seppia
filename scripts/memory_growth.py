@@ -237,7 +237,9 @@ def _check_completion_usage(
 
 def _stats_vram_and_fds(stats: dict[str, Any]) -> tuple[int | None, int | None]:
     gpu = stats.get("gpu") if isinstance(stats.get("gpu"), dict) else {}
-    vram_raw = gpu.get("vram_used_bytes")
+    vram_raw = gpu.get("process_vram_bytes")
+    if type(vram_raw) is not int or vram_raw <= 0:
+        vram_raw = gpu.get("vram_used_bytes")
     vram = vram_raw if type(vram_raw) is int and vram_raw > 0 else None
     fd_raw = stats.get("open_fds")
     if fd_raw is None and isinstance(stats.get("process"), dict):

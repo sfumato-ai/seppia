@@ -1,6 +1,7 @@
 #include "nn/dispatch.h"
 
 #include "core/math.h"
+#include "kernels/common/slot_input.h"
 #include "kernels/dense/dense.h"
 
 #include <algorithm>
@@ -288,8 +289,7 @@ LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
         supports_native_wide_gemv_cpu(mw, a.rows)) {
         return LinearPath::native_wide;
     }
-    if (a.facts.cc_major >= 8 &&
-        supports_small_gemm_q8_cpu(mw, (std::min)(a.rows, kernels::dense::k_small_gemm_max_m))) {
+    if (a.facts.cc_major >= 8 && supports_small_gemm_q8_cpu(mw, a.rows)) {
         return LinearPath::small_gemm_q8;
     }
     if (can_prefill_fp8_dequant(mw, a.rows, a.facts, a.prefer_a16_decode)) {
@@ -307,6 +307,32 @@ LinearPath pick_linear_path(const LinearDispatchArgs& a) noexcept {
         return LinearPath::w8a8;
     }
     return LinearPath::bf16_dequant;
+}
+
+LinearStepPlan pick_linear_step(const LinearDispatchArgs& a, int max_chunk_rows) noexcept {
+    const bool has_prefill_act = (a.prefill_act != nullptr && a.prefill_act->valid());
+    int step = has_prefill_act
+                   ? a.rows
+                   : ((max_chunk_rows > 0 && max_chunk_rows < a.rows) ? max_chunk_rows : a.rows);
+    LinearDispatchArgs step_args = a;
+    step_args.rows = step;
+    step_args.prefill_act = has_prefill_act ? a.prefill_act : nullptr;
+    LinearPath path = pick_linear_path(step_args);
+    if (a.prefer_a16_decode && (!has_prefill_act || a.prefill_act->has_bf16_source) &&
+        a.w.format == weights::QuantFormat::nvfp4 &&
+        a.w.layout == weights::DenseLayout::row_major &&
+        step > kernels::dense::k_mx_mma_max_m && a.rows <= kernels::k_max_spec_verify_rows &&
+        path != LinearPath::nvfp4_lt && path != LinearPath::block_gemm_120a) {
+        LinearDispatchArgs chunk_args = step_args;
+        chunk_args.rows = kernels::dense::k_mx_mma_max_m;
+        chunk_args.prefill_act = nullptr;
+        const LinearPath chunk_path = pick_linear_path(chunk_args);
+        if (chunk_path == LinearPath::mx_mma) {
+            step = kernels::dense::k_mx_mma_max_m;
+            path = chunk_path;
+        }
+    }
+    return LinearStepPlan{path, step};
 }
 
 HeadPath pick_head_path(const HeadDispatchArgs& a) noexcept {
@@ -505,8 +531,7 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
         case LinearPath::w8a8:
             return weights::ActMode::int8;
         case LinearPath::small_gemm_q8:
-            return rows <= kernels::dense::k_small_gemm_max_m ? weights::ActMode::q8_small
-                                                              : weights::ActMode::none;
+            return weights::ActMode::q8_small;
         case LinearPath::bf16_row1:
         case LinearPath::nvfp4_lt:
         case LinearPath::block_gemm_120a:
@@ -547,8 +572,7 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
         case weights::ActMode::q8_tc:
             return path == LinearPath::q8_tc;
         case weights::ActMode::q8_small:
-            return path == LinearPath::small_gemm_q8 &&
-                   rows <= kernels::dense::k_small_gemm_max_m;
+            return path == LinearPath::small_gemm_q8;
         case weights::ActMode::auto_pick:
         case weights::ActMode::a16:
         case weights::ActMode::f32:

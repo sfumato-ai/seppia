@@ -132,21 +132,27 @@ __device__ __forceinline__ MxPack<k_fmt, Values> load_mx_pack(const uint8_t* ptr
     return out;
 }
 
-template <QuantFormat k_fmt, int Values, int Slots>
+__device__ __forceinline__ int swz_narrow_u4(int v, int values_per_lane) {
+    return (values_per_lane == 16) ? (v ^ ((v >> 3) & 1)) : v;
+}
+
+template <QuantFormat k_fmt, int Values, int Slots, bool FromSmem = false>
 __device__ __forceinline__ void accum_mx_m1(const MxPack<k_fmt, Values> (&codes)[Slots],
-                                            const float (&scales)[Slots],
-                                            const __nv_bfloat16* act_ptr, float (&acc0)[Slots],
-                                            float (&acc1)[Slots]) {
+                                            const float (&scales)[Slots], const uint4* sm_act,
+                                            const __nv_bfloat16* act_ptr, int lane,
+                                            float (&acc0)[Slots], float (&acc1)[Slots]) {
     uint32_t act_words[Values / 2];
     if constexpr (Values == 8) {
-        const uint4 p = pdl_load_gpu_relaxed_u4(act_ptr);
+        const uint4 p = FromSmem ? sm_act[lane] : pdl_load_gpu_relaxed_u4(act_ptr);
         act_words[0] = p.x;
         act_words[1] = p.y;
         act_words[2] = p.z;
         act_words[3] = p.w;
     } else {
-        const uint4 p0 = pdl_load_gpu_relaxed_u4(act_ptr);
-        const uint4 p1 = pdl_load_gpu_relaxed_u4(act_ptr + 8);
+        const uint4 p0 =
+            FromSmem ? sm_act[swz_narrow_u4(lane * 2, 16)] : pdl_load_gpu_relaxed_u4(act_ptr);
+        const uint4 p1 =
+            FromSmem ? sm_act[swz_narrow_u4(lane * 2 + 1, 16)] : pdl_load_gpu_relaxed_u4(act_ptr + 8);
         act_words[0] = p0.x;
         act_words[1] = p0.y;
         act_words[2] = p0.z;
@@ -218,7 +224,15 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     constexpr int k_lane_blk_shift =
         k_is_nvfp4 ? ((ValuesPerLane == 16) ? 0 : 1) : ((ValuesPerLane == 16) ? 1 : 2);
     constexpr int k_rows_per_cta = RowWarps * RowsPerWarp;
+    constexpr int k_phase_u4 = k_phase_elems / 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr bool k_stage_act_smem = (RowWarps > 1);
+#else
+    constexpr bool k_stage_act_smem = false;
+#endif
 
+    __shared__ alignas(16) uint4 s_x[k_stage_act_smem ? 2 : 1][k_stage_act_smem ? KSplit : 1]
+                                    [k_stage_act_smem ? k_phase_u4 : 1];
     __shared__ float sm_red[KSplit > 1 ? KSplit : 1][RowWarps][k_slots];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -282,19 +296,64 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
     pdl_launch_dependents();
 
     const __nv_bfloat16* const act = pdl_coherent(x);
+    if constexpr (k_stage_act_smem) {
+        const int slice_tid = row_warp * 32 + lane;
+        const int sv = swz_narrow_u4(slice_tid, ValuesPerLane);
+        const int max_phases = (total_phases + KSplit - 1) / KSplit;
+        if (p_beg < p_end && slice_tid < k_phase_u4) {
+            const std::size_t col0 = static_cast<std::size_t>(p_beg) * k_phase_elems +
+                                     static_cast<std::size_t>(slice_tid) * 8u;
+            s_x[0][k_slice][sv] = pdl_load_gpu_relaxed_u4(act + col0);
+        }
+        __syncthreads();
 #pragma unroll 1
-    for (int phase = p_beg; phase < p_end; ++phase) {
-        Pack next_pack[k_slots];
-        float next_sc[k_slots];
-        if (phase + 1 < p_end) load_phase(phase + 1, next_pack, next_sc);
-        const std::size_t col = static_cast<std::size_t>(phase) * k_phase_elems +
-                                static_cast<std::size_t>(lane) * ValuesPerLane;
-        accum_mx_m1<k_fmt, ValuesPerLane, k_slots>(cur_pack, cur_sc, act + col, acc0, acc1);
-        if (phase + 1 < p_end) {
+        for (int pi = 0; pi < max_phases; ++pi) {
+            const int phase = p_beg + pi;
+            const int stage = pi & 1;
+            const int next_stage = stage ^ 1;
+            Pack next_pack[k_slots];
+            float next_sc[k_slots];
+            if (phase + 1 < p_end) {
+                load_phase(phase + 1, next_pack, next_sc);
+                if (slice_tid < k_phase_u4) {
+                    const std::size_t next_col =
+                        static_cast<std::size_t>(phase + 1) * k_phase_elems +
+                        static_cast<std::size_t>(slice_tid) * 8u;
+                    s_x[next_stage][k_slice][sv] = pdl_load_gpu_relaxed_u4(act + next_col);
+                }
+            }
+            if (phase < p_end) {
+                accum_mx_m1<k_fmt, ValuesPerLane, k_slots, true>(
+                    cur_pack, cur_sc, s_x[stage][k_slice], nullptr, lane, acc0, acc1);
+            }
+            if (pi + 1 < max_phases) {
+                __syncthreads();
+                if (phase + 1 < p_end) {
 #pragma unroll
-            for (int s = 0; s < k_slots; ++s) {
-                cur_pack[s] = next_pack[s];
-                cur_sc[s] = next_sc[s];
+                    for (int s = 0; s < k_slots; ++s) {
+                        cur_pack[s] = next_pack[s];
+                        cur_sc[s] = next_sc[s];
+                    }
+                }
+            }
+        }
+    } else {
+        (void)s_x;
+#pragma unroll 1
+        for (int phase = p_beg; phase < p_end; ++phase) {
+            Pack next_pack[k_slots];
+            float next_sc[k_slots];
+            if (phase + 1 < p_end) load_phase(phase + 1, next_pack, next_sc);
+            const std::size_t col = static_cast<std::size_t>(phase) * k_phase_elems +
+                                    static_cast<std::size_t>(lane) * ValuesPerLane;
+            accum_mx_m1<k_fmt, ValuesPerLane, k_slots, false>(cur_pack, cur_sc, nullptr, act + col,
+                                                              lane, acc0, acc1);
+            if (phase + 1 < p_end) {
+#pragma unroll
+                for (int s = 0; s < k_slots; ++s) {
+                    cur_pack[s] = next_pack[s];
+                    cur_sc[s] = next_sc[s];
+                }
             }
         }
     }
@@ -350,10 +409,6 @@ mx_gemv_m1_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict
             }
         }
     }
-}
-
-__device__ __forceinline__ int swz_narrow_u4(int v, int values_per_lane) {
-    return (values_per_lane == 16) ? (v ^ ((v >> 3) & 1)) : v;
 }
 
 template <QuantFormat k_fmt, int Values, int Slots, bool UseSmem>

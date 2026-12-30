@@ -10,7 +10,7 @@
 #include <cuda_fp16.h>
 #define SEPPIA_QUANT_HD __host__ __device__ __forceinline__
 #else
-#define SEPPIA_QUANT_HD inline
+#define SEPPIA_QUANT_HD static inline
 #endif
 
 namespace seppia::weights {

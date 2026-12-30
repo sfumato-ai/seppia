@@ -109,6 +109,7 @@ struct BatchSpec {
     int max_spec_verify_rows = 0;
     std::size_t spec_verify_row_bytes = 0;
     int packed_prefill_cap_tokens = 0;
+    std::array<int, 2> packed_prefill_regime_caps{};
     bool has_offloaded_experts = false;
     bool supports_device_drafts = false;
     bool supports_batch_trees = false;

@@ -274,6 +274,47 @@ int pick_chunk_tokens(const ChunkInput& in) noexcept {
     return std::max(1, end - in.start_pos);
 }
 
+std::vector<PackedPrefillPick> plan_packed_prefill(
+    PackedPrefillCandidate leader, std::span<const PackedPrefillCandidate> others,
+    int budget_tokens, std::array<int, 2> regime_caps) {
+    if (leader.remaining_tokens <= 0 || budget_tokens <= 0 || others.empty()) return {};
+    const int leader_regime = packed_prefill_regime(leader.remaining_tokens, regime_caps);
+    const int regime_cap = packed_prefill_regime_cap(leader_regime, regime_caps);
+    int budget = regime_cap > 0 ? std::min(budget_tokens, regime_cap) : budget_tokens;
+    if (regime_cap > 0 && leader.remaining_tokens > budget) return {};
+
+    std::vector<PackedPrefillCandidate> matched;
+    matched.reserve(others.size());
+    for (const PackedPrefillCandidate& c : others) {
+        if (c.remaining_tokens > 0 &&
+            packed_prefill_regime(c.remaining_tokens, regime_caps) == leader_regime) {
+            matched.push_back(c);
+        }
+    }
+    if (matched.empty()) return {};
+    std::stable_sort(matched.begin(), matched.end(),
+                     [](const PackedPrefillCandidate& a, const PackedPrefillCandidate& b) {
+                         return a.remaining_tokens < b.remaining_tokens;
+                     });
+
+    std::vector<PackedPrefillPick> picks;
+    picks.reserve(1 + matched.size());
+    const int leader_chunk = std::min(leader.remaining_tokens, budget);
+    if (leader_chunk <= 0) return {};
+    picks.push_back(PackedPrefillPick{leader.index, leader_chunk});
+    budget -= leader_chunk;
+    for (const PackedPrefillCandidate& c : matched) {
+        if (budget <= 0) break;
+        if (regime_cap > 0 && c.remaining_tokens > budget) continue;
+        const int chunk = std::min(c.remaining_tokens, budget);
+        if (chunk <= 0) continue;
+        picks.push_back(PackedPrefillPick{c.index, chunk});
+        budget -= chunk;
+    }
+    if (picks.size() < 2) picks.clear();
+    return picks;
+}
+
 int snap_split_before_images(int split_pos, int align_tokens,
                              std::span<const PromptImage> images,
                              const vision::GridSpec& vision_grid,

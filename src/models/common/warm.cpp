@@ -160,7 +160,8 @@ void prepare_verify(Model& runtime, const WarmVerifyConfig& cfg) {
     const bool fast_head = has_warm_flag(cfg.flags, k_warm_fast_head);
     const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
     const bool use_tree = has_warm_flag(cfg.flags, k_warm_trees);
-    const bool warm_dense = has_warm_flag(cfg.flags, k_warm_dense_decode);
+    const bool warm_dense =
+        has_warm_flag(cfg.flags, k_warm_dense_decode) && (cfg.slots >= 2 || !fast_head);
     const bool force_verify = (cfg.rows == cfg.slots);
     const auto warm_for = [&](bool rec_taps, bool with_tree, bool with_dense) {
         prepare_batch(runtime, {cfg.slots, cfg.rows, WarmHead::greedy, rec_taps, false, true, 0,
@@ -184,7 +185,7 @@ void prepare_verify(Model& runtime, const WarmVerifyConfig& cfg) {
     };
     if (record_taps) {
         warm_for(true, use_tree, warm_dense);
-        warm_for(false, false, false);
+        if (cfg.slots >= 2) warm_for(false, false, false);
     } else {
         warm_for(false, use_tree, warm_dense);
     }
@@ -246,7 +247,7 @@ void warm_runtime_graphs(Model& model, cuda::GraphCache<nn::StepKey>& cache,
                     };
                     if (record_taps) {
                         warm_plain(true, tree, !fast_head && warm_dense_slow);
-                        warm_plain(false, false, false);
+                        if (slots >= 2) warm_plain(false, false, false);
                     } else {
                         warm_plain(false, tree, !fast_head && warm_dense_slow);
                     }

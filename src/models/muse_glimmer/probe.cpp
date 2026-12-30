@@ -157,6 +157,7 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.prefill.minimum_bytes = mem::sat_add(fp.prefill.minimum_bytes, prefill_extra_bytes);
     fp.prefill.preferred_bytes = mem::sat_add(fp.prefill.preferred_bytes, prefill_extra_bytes);
     fp.decode_scratch_bytes = mem::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
+    fp.expected_warm_graph_count = in.has_drafter ? 48 : 16;
 
     return fp;
 }

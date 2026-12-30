@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -42,6 +43,16 @@ using weights::s8tc_supports_format;
 using weights::s8tc_tile_bytes;
 using weights::swizzled_scale_128x4_bytes;
 using weights::k_s8tc_repack_chunk_rows;
+
+inline bool any_s8tc_dense(std::initializer_list<const weights::Dense*> ws) noexcept {
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr &&
+            w->layout == weights::DenseLayout::s8tc_16x32) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;

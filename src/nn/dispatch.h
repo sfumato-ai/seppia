@@ -180,7 +180,13 @@ struct MlpDispatchArgs {
     bool prefer_a16_decode = true;
 };
 
+struct LinearStepPlan {
+    LinearPath path = LinearPath::bf16_dequant;
+    int step = 0;
+};
+
 LinearPath pick_linear_path(const LinearDispatchArgs& args) noexcept;
+LinearStepPlan pick_linear_step(const LinearDispatchArgs& args, int max_chunk_rows) noexcept;
 HeadPath pick_head_path(const HeadDispatchArgs& args) noexcept;
 PrefillGemmKind pick_moe_path(const MoeDispatchArgs& args) noexcept;
 SplitMlpPath pick_mlp_path(const MlpDispatchArgs& args) noexcept;

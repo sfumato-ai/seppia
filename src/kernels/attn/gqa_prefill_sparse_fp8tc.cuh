@@ -61,8 +61,6 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const int qi_base = qi_offset + static_cast<int>(blockIdx.x) * k_pf_u8_nw;
     const int n_q = min(k_pf_u8_nw, total_tokens - qi_base);
     const int g = static_cast<int>(blockIdx.y);
-    const int qg = static_cast<int>(blockIdx.z);
-    const int gqa = q_heads / kv_heads;
 
     auto* const s_k = reinterpret_cast<uint8_t*>(smc + S::k_k_off);
     auto* const s_v_raw = reinterpret_cast<uint8_t*>(smc + S::k_vraw_off);
@@ -78,13 +76,21 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const int cr_mask = compress_ratio - 1;
 
     // Quantize each warp's 8 Q heads to E4M3 inside aliased s_k (16 KiB), then hoist into qb[8][2].
+    // Stash gqa and g*gqa in unused s_bkt[24..25] so prologue/epilogue scalars stay out of main-loop regs.
     {
+        const int qg_pro = static_cast<int>(blockIdx.z);
+        const int gqa_pro = q_heads / kv_heads;
+        const int g_gqa_pro = g * gqa_pro;
+        if (tid == 0) {
+            s_bkt[24] = static_cast<uint32_t>(gqa_pro);
+            s_bkt[25] = static_cast<uint32_t>(g_gqa_pro);
+        }
         for (int r = 0; r < 8; ++r) {
-            const int q_local = qg * 8 + r;
+            const int q_local = qg_pro * 8 + r;
             const int row = warp * 8 + r;
-            if (warp < n_q && q_local < gqa) {
-                const int qi = qi_base + warp;
-                const int hq = g * gqa + q_local;
+            if (warp < n_q && q_local < gqa_pro) {
+                const uint32_t qi = static_cast<uint32_t>(qi_base + warp);
+                const uint32_t hq = static_cast<uint32_t>(g_gqa_pro + q_local);
                 const std::size_t q_off = (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
                 float q0[4], q1[4];
                 load_bf16x4(q + q_off + 4 * lane, q0);
@@ -135,18 +141,6 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     float l0 = 0.0f;
     float l1 = 0.0f;
 
-    const int blocks_per_tile = k_pf_u8_kv_tile >> cr_shift;
-    const int min_kv_end = min(pos0 + qi_base + 1, kv_len);
-    const int min_tail = min_kv_end & ~cr_mask;
-    const int max_kv_end = min(pos0 + qi_base + n_q, kv_len);
-    const int n_tail_tiles = (max_kv_end - min_tail + k_pf_u8_kv_tile - 1) >> 6;
-
-    const int ka_row = lane & 15;
-    const int ka_c_lo = lane >> 4;
-    const int src_t4 = gid >> 1;
-    const int g0_shfl = (t4 & 1) * 4;
-    const uint32_t byte_sh = static_cast<uint32_t>(((t4 & 2) | (gid & 1)) << 3);
-
     for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
         const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
         const bool is_last_chunk = (b_start + b_count >= top_blocks);
@@ -154,27 +148,42 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
                 reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q,
                 kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
-        const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
-        const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
-
-        auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
-            return resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift,
-                                          cr_mask, min_tail, max_kv_end, pos0, qi_base, n_q, kv_len,
-                                          u_list, qm);
-        };
+        if (tid == 0) {
+            const int blocks_per_tile = k_pf_u8_kv_tile >> cr_shift;
+            const int min_kv_end = min(pos0 + qi_base + 1, kv_len);
+            const int min_tail = min_kv_end & ~cr_mask;
+            const int max_kv_end = min(pos0 + qi_base + n_q, kv_len);
+            const int n_tail_tiles = (max_kv_end - min_tail + k_pf_u8_kv_tile - 1) >> 6;
+            const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
+            s_bkt[17] = static_cast<uint32_t>(n_u_tiles);
+            s_bkt[18] = static_cast<uint32_t>(n_unique);
+            s_bkt[19] = static_cast<uint32_t>(blocks_per_tile);
+            s_bkt[20] = static_cast<uint32_t>(min_tail);
+            s_bkt[21] = static_cast<uint32_t>(max_kv_end);
+            s_bkt[22] = static_cast<uint32_t>(n_u_tiles + (is_last_chunk ? n_tail_tiles : 0));
+        }
+        __syncthreads();
+        const int total_tiles = static_cast<int>(s_bkt[22]);
 
         // Resolve each row once per half-warp (16x fewer block_table loads) and cache ptok for V.
         auto stage_k_tile64 = [&](int tile) {
             const int r0 = tid >> 4;
             const int c = tid & 15;
             const int leader = lane & 16;
-#pragma unroll
+            const int nu_tiles_s = static_cast<int>(s_bkt[17]);
+            const int n_uniq_s = static_cast<int>(s_bkt[18]);
+            const int bpt_s = static_cast<int>(s_bkt[19]);
+            const int mt_s = static_cast<int>(s_bkt[20]);
+            const int mke_s = static_cast<int>(s_bkt[21]);
+#pragma unroll 1
             for (int p = 0; p < 4; ++p) {
                 const int row = r0 + p * 16;
                 int ptok = -1;
                 if (c == 0) {
                     uint32_t qm_row = 0u;
-                    const int tok = resolve_row(tile, row, qm_row);
+                    const int tok = resolve_grouped_tok_u8(
+                        tile, row, nu_tiles_s, n_uniq_s, bpt_s, cr_shift, cr_mask, mt_s, mke_s,
+                        pos0, qi_base, n_q, kv_len, u_list, qm_row);
                     ptok = (tok >= 0) ? gqa_map_tok_res<HasResTable>(block_table, max_pages,
                                                                      res_table, res_table_pages,
                                                                      tok)
@@ -271,17 +280,16 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const bool active = (warp < n_q) && (any_mask != 0u);
 
             float p[4][4];
-            float a0 = 1.0f;
-            float a1 = 1.0f;
             bool warp_skip_pv = !active;
             if (active) {
-                float sc[4][4];
+                const int ka_row = lane & 15;
+                const int ka_c_lo = lane >> 4;
                 float trm0 = -INFINITY;
                 float trm1 = -INFINITY;
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
                     if (rmask[sub] != 0u) {
-                        sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = 0.0f;
+                        p[sub][0] = p[sub][1] = p[sub][2] = p[sub][3] = 0.0f;
                         const uint8_t* const k_sub = s_k + sub * 16 * k_gqa_d;
                         uint32_t ka[4];
                         ldmatrix_x4(ka, k_sub + swz_u8_256(ka_row, ka_c_lo));
@@ -292,7 +300,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                                 ldmatrix_x4(ka_nxt,
                                             k_sub + swz_u8_256(ka_row, (kk + 1) * 2 + ka_c_lo));
                             }
-                            mma_m16n8k32_e4m3(sc[sub], ka, qb[kk][0], qb[kk][1]);
+                            mma_m16n8k32_e4m3(p[sub], ka, qb[kk][0], qb[kk][1]);
                             if (kk + 1 < 8) {
                                 ka[0] = ka_nxt[0];
                                 ka[1] = ka_nxt[1];
@@ -304,14 +312,14 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                         const float sk_hi = s_ksc[sub * 16 + gid + 8];
                         const bool v0 = ((rmask[sub] >> gid) & 1u) != 0u;
                         const bool v1 = ((rmask[sub] >> (gid + 8)) & 1u) != 0u;
-                        sc[sub][0] = v0 ? (sc[sub][0] * (sq0 * sk_lo)) : -INFINITY;
-                        sc[sub][1] = v0 ? (sc[sub][1] * (sq1 * sk_lo)) : -INFINITY;
-                        sc[sub][2] = v1 ? (sc[sub][2] * (sq0 * sk_hi)) : -INFINITY;
-                        sc[sub][3] = v1 ? (sc[sub][3] * (sq1 * sk_hi)) : -INFINITY;
-                        trm0 = fmaxf(trm0, fmaxf(sc[sub][0], sc[sub][2]));
-                        trm1 = fmaxf(trm1, fmaxf(sc[sub][1], sc[sub][3]));
+                        p[sub][0] = v0 ? (p[sub][0] * (sq0 * sk_lo)) : -INFINITY;
+                        p[sub][1] = v0 ? (p[sub][1] * (sq1 * sk_lo)) : -INFINITY;
+                        p[sub][2] = v1 ? (p[sub][2] * (sq0 * sk_hi)) : -INFINITY;
+                        p[sub][3] = v1 ? (p[sub][3] * (sq1 * sk_hi)) : -INFINITY;
+                        trm0 = fmaxf(trm0, fmaxf(p[sub][0], p[sub][2]));
+                        trm1 = fmaxf(trm1, fmaxf(p[sub][1], p[sub][3]));
                     } else {
-                        sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = -INFINITY;
+                        p[sub][0] = p[sub][1] = p[sub][2] = p[sub][3] = -INFINITY;
                     }
                 }
                 trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 4));
@@ -331,20 +339,29 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                     const float rm1 = fmaxf(m1, trm1);
                     const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
                     const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-                    a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-                    a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
+                    const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
+                    const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
                     m0 = rm0;
                     m1 = rm1;
                     l0 *= a0;
                     l1 *= a1;
+                    if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
+#pragma unroll
+                        for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
+                            o[dt][0] *= a0;
+                            o[dt][1] *= a1;
+                            o[dt][2] *= a0;
+                            o[dt][3] *= a1;
+                        }
+                    }
 
 #pragma unroll
                     for (int sub = 0; sub < 4; ++sub) {
                         if (rmask[sub] != 0u) {
-                            p[sub][0] = ex2_approx_ftz(sc[sub][0] - mref0);
-                            p[sub][1] = ex2_approx_ftz(sc[sub][1] - mref1);
-                            p[sub][2] = ex2_approx_ftz(sc[sub][2] - mref0);
-                            p[sub][3] = ex2_approx_ftz(sc[sub][3] - mref1);
+                            p[sub][0] = ex2_approx_ftz(p[sub][0] - mref0);
+                            p[sub][1] = ex2_approx_ftz(p[sub][1] - mref1);
+                            p[sub][2] = ex2_approx_ftz(p[sub][2] - mref0);
+                            p[sub][3] = ex2_approx_ftz(p[sub][3] - mref1);
                             l0 += p[sub][0] + p[sub][2];
                             l1 += p[sub][1] + p[sub][3];
                         } else {
@@ -391,6 +408,11 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                 const float ip0 = gqa_fp8_inv_scale(psc0);
                 const float ip1 = gqa_fp8_inv_scale(psc1);
 
+                const int src_t4 = gid >> 1;
+                const int g0_shfl = (t4 & 1) * 4;
+                const uint32_t byte_sh = static_cast<uint32_t>(((t4 & 2) | (gid & 1)) << 3);
+                const int ka_row = lane & 15;
+                const int ka_c_lo = lane >> 4;
                 uint32_t pb[2][2];
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
@@ -423,14 +445,16 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                     ldmatrix_x4(va1, s_vt + swz_u8_64((dt + 1) * 16 + ka_row, 2 + ka_c_lo));
                     mma_m16n8k32_e4m3(to0, va0, pb[1][0], pb[1][1]);
                     mma_m16n8k32_e4m3(to1, va1, pb[1][0], pb[1][1]);
-                    o[dt][0] = fmaf(to0[0], psc0, o[dt][0] * a0);
-                    o[dt][1] = fmaf(to0[1], psc1, o[dt][1] * a1);
-                    o[dt][2] = fmaf(to0[2], psc0, o[dt][2] * a0);
-                    o[dt][3] = fmaf(to0[3], psc1, o[dt][3] * a1);
-                    o[dt + 1][0] = fmaf(to1[0], psc0, o[dt + 1][0] * a0);
-                    o[dt + 1][1] = fmaf(to1[1], psc1, o[dt + 1][1] * a1);
-                    o[dt + 1][2] = fmaf(to1[2], psc0, o[dt + 1][2] * a0);
-                    o[dt + 1][3] = fmaf(to1[3], psc1, o[dt + 1][3] * a1);
+                    o[dt][0] = fmaf(to0[0], psc0, o[dt][0]);
+                    o[dt][1] = fmaf(to0[1], psc1, o[dt][1]);
+                    o[dt][2] = fmaf(to0[2], psc0, o[dt][2]);
+                    o[dt][3] = fmaf(to0[3], psc1, o[dt][3]);
+                    o[dt + 1][0] = fmaf(to1[0], psc0, o[dt + 1][0]);
+                    o[dt + 1][1] = fmaf(to1[1], psc1, o[dt + 1][1]);
+                    o[dt + 1][2] = fmaf(to1[2], psc0, o[dt + 1][2]);
+                    o[dt + 1][3] = fmaf(to1[3], psc1, o[dt + 1][3]);
+                    // Partition PV scheduling into 4-tile windows so ptxas does not hoist all 16 LDSM quads at once.
+                    if ((dt & 2) == 2 && dt < 14) __syncwarp();
                 }
             }
         }
@@ -439,6 +463,10 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 
     if (warp >= n_q) return;
 
+    const int qg = static_cast<int>(blockIdx.z);
+    const int gqa = static_cast<int>(s_bkt[24]);
+    const int g_gqa = static_cast<int>(s_bkt[25]);
+
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
@@ -446,7 +474,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
 
-    const int qi = qi_base + warp;
+    const uint32_t qi = static_cast<uint32_t>(qi_base + warp);
     float* const s_out_w = reinterpret_cast<float*>(s_k) + warp * 2 * k_gqa_d;
 #pragma unroll 1
     for (int pair = 0; pair < 4; ++pair) {
@@ -473,7 +501,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
             const float4 f1 = *reinterpret_cast<const float4*>(pw + 128 + 4 * lane);
             float o0[4] = {f0.x, f0.y, f0.z, f0.w};
             float o1[4] = {f1.x, f1.y, f1.z, f1.w};
-            const int hq = g * gqa + q_local;
+            const uint32_t hq = static_cast<uint32_t>(g_gqa + q_local);
             const uint16_t* const gate_ptr =
                 gate != nullptr
                     ? (gate + static_cast<std::size_t>(qi) * gate_row_stride +

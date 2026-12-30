@@ -16,24 +16,23 @@ using namespace detail;
 
 __global__ void __launch_bounds__(128)
 quantize_q8_mma_u4_rt_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
-                             int nslots, int inter, uint32_t* __restrict__ qs,
+                             int blks_per_slot, uint32_t* __restrict__ qs,
                              float2* __restrict__ ds) {
-    const int blks_per_slot = inter >> 5;
-    const int tid = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
-    const int blk = tid >> 2;
-    const int t = tid & 3;
-    if (blk >= nslots * blks_per_slot) return;
+    const int slot = static_cast<int>(blockIdx.x);
+    const int local_tid = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
+                          static_cast<int>(threadIdx.x);
+    const int local_blk = local_tid >> 2;
+    const int t = local_tid & 3;
     pdl_wait();
-    if (idx != nullptr) {
-        const int slot = blk / blks_per_slot;
-        if (pdl_load_dep_i32(idx + slot) < 0) {
-            pdl_trigger();
-            return;
-        }
+    const bool slot_active = (idx == nullptr) || (pdl_load_gpu_relaxed_i32(idx + slot) >= 0);
+    if (slot_active && local_blk < blks_per_slot) {
+        const std::size_t blk =
+            static_cast<std::size_t>(slot) * static_cast<std::size_t>(blks_per_slot) +
+            static_cast<std::size_t>(local_blk);
+        const uint32_t gmask = 0xFu << ((static_cast<int>(threadIdx.x) & 31) & ~3);
+        quantize_block32_q8<true>(act + blk * 32u, t, gmask, qs + blk * 8u, ds + blk);
     }
-    const uint32_t gmask = 0xFu << ((static_cast<int>(threadIdx.x) & 31) & ~3);
-    quantize_block32_q8<true>(act + static_cast<std::size_t>(blk) * 32u, t, gmask,
-                              qs + static_cast<std::size_t>(blk) * 8u, ds + blk);
+    __syncthreads();
     pdl_trigger();
 }
 
@@ -847,10 +846,16 @@ namespace detail {
 void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint32_t* q8_qs,
                                float2* q8_ds, bool enable_pdl, cudaStream_t stream,
                                const int32_t* idx) {
-    const std::size_t total_blks = static_cast<std::size_t>(nslots) * (inter >> 5);
-    const unsigned qgrid = static_cast<unsigned>((total_blks + 31u) / 32u);
-    CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel, dim3(qgrid), dim3(128), 0, stream,
-                          enable_pdl, act, idx, nslots, inter, q8_qs, q8_ds));
+    const int blks_per_slot = inter >> 5;
+    if (nslots <= 0 || blks_per_slot <= 0) return;
+    const unsigned threads =
+        static_cast<unsigned>(std::min(128, (blks_per_slot * 4 + 31) & ~31));
+    const unsigned blks_per_cta = threads >> 2;
+    const unsigned grid_y =
+        (static_cast<unsigned>(blks_per_slot) + blks_per_cta - 1u) / blks_per_cta;
+    CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_rt_kernel,
+                          dim3(static_cast<unsigned>(nslots), grid_y), dim3(threads), 0, stream,
+                          enable_pdl, act, idx, blks_per_slot, q8_qs, q8_ds));
 }
 
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,

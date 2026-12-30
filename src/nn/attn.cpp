@@ -51,16 +51,6 @@ void* offset_slot_bytes(void* base, int slot, std::int64_t stride) noexcept {
     return static_cast<std::byte*>(base) + static_cast<std::size_t>(slot) * static_cast<std::size_t>(stride);
 }
 
-int gqa_chunk_rows(const weights::Dense& w, const GqaLayerArgs& args, int rows) noexcept {
-    if (args.phase != GqaPhase::prefill && args.slots_dev != nullptr &&
-        args.nvfp4_batched_chunk_rows < 4096 &&
-        rows > kernels::dense::k_mx_mma_max_m && rows <= 64 &&
-        w.format == weights::QuantFormat::nvfp4) {
-        return args.nvfp4_batched_chunk_rows;
-    }
-    return 4096;
-}
-
 void run_gqa_linear(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const GqaLayerArgs& args, const gpu::Facts& f, const gpu::Paths& p,
                     bool x_q8_ready) {
@@ -68,7 +58,7 @@ void run_gqa_linear(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tenso
         run_dense_proj(c, x, w, out, f, p, x_q8_ready);
         return;
     }
-    Linear lin{w, nullptr, &f, &p, gqa_chunk_rows(w, args, x.rows)};
+    Linear lin{w, nullptr, &f, &p};
     lin.prefer_a16_decode = args.prefer_a16_decode;
     lin.forward(c, x, out);
 }

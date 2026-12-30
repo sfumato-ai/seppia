@@ -47,26 +47,43 @@ std::size_t estimate_balanced_slots(const Snapshot& snapshot,
                                     std::span<const DeviceSnapshot> devices,
                                     const ModelFootprint& footprint,
                                     const ExpertPlacement& placement) noexcept {
-    if (devices.empty() || placement.cache_indices.empty()) return 0;
-    const Account& primary =
-        find_account(snapshot, Resource{ResourceKind::device, devices.front().device_id});
+    if (devices.empty() || placement.cache_indices.empty() ||
+        placement.fixed.resident_bytes.empty()) {
+        return 0;
+    }
+    const auto found = std::ranges::find(
+        snapshot.limits, Resource{ResourceKind::device, devices.front().device_id},
+        &Limit::resource);
+    if (found == snapshot.limits.end()) return 0;
+    const Account& primary = found->account;
+    std::size_t usable_vram = sat_sub(primary.free_bytes, primary.floor_bytes);
+    if (primary.cap_bytes) {
+        usable_vram = std::min(usable_vram, sat_sub(*primary.cap_bytes, primary.owned_bytes));
+    }
+    const std::size_t scratch_bytes =
+        footprint.aliases_prefill_decode_scratch
+            ? std::max(footprint.prefill.minimum_bytes, footprint.decode_scratch_bytes)
+            : sat_add(footprint.prefill.minimum_bytes, footprint.decode_scratch_bytes);
     const std::size_t non_expert =
-        sat_add(sat_add(footprint.static_dense_bytes, footprint.lm_head_bytes),
-                footprint.decode_scratch_bytes);
-    const std::size_t fixed_vram = sat_add(non_expert, placement.fixed.resident_bytes.front());
-    const std::size_t spare_vram = sat_sub(primary.free_bytes, fixed_vram);
+        sat_add(sat_add(footprint.static_dense_bytes, footprint.lm_head_bytes), scratch_bytes);
     std::size_t total_slab_bytes = 0;
+    std::size_t floor_vram = 0;
     std::size_t min_floor = std::numeric_limits<std::size_t>::max();
     std::size_t max_cap = std::numeric_limits<std::size_t>::max();
     for (std::size_t idx = 0; idx < placement.cache_indices.size(); ++idx) {
         const LayerExpertFootprint& layer = footprint.moe_layers[placement.cache_indices[idx]];
+        const std::size_t floor_slots =
+            static_cast<std::size_t>(std::max(0, placement.cache_layers[idx].floor_slots));
         total_slab_bytes = sat_add(total_slab_bytes, layer.expert_slab_bytes);
-        min_floor =
-            std::min(min_floor, static_cast<std::size_t>(placement.cache_layers[idx].floor_slots));
+        floor_vram = sat_add(floor_vram, floor_slots * layer.expert_slab_bytes);
+        min_floor = std::min(min_floor, floor_slots);
         max_cap =
             std::min(max_cap, static_cast<std::size_t>(placement.cache_layers[idx].max_slots));
     }
     if (total_slab_bytes == 0 || min_floor == std::numeric_limits<std::size_t>::max()) return 0;
+    const std::size_t fixed_vram =
+        sat_add(sat_add(non_expert, placement.fixed.resident_bytes.front()), floor_vram);
+    const std::size_t spare_vram = sat_sub(usable_vram, fixed_vram);
     return std::min(max_cap, sat_add(min_floor, spare_vram / total_slab_bytes));
 }
 

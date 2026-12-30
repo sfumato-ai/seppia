@@ -528,6 +528,11 @@ void Cache::fill(int device, Stream stream, FunctionRef<void(bool, bool)> bind_d
         partial_fill = pass.partial;
         kept_min = pass.kept_min;
         req_min = pass.req_min;
+        if (!remap_only && !pass.ready_for_direct) {
+            remap_only = true;
+            if (bind_dispatch) bind_dispatch(false, false);
+            continue;
+        }
         if (pass.ready_for_direct && !remap_only) {
             try {
                 if (bind_dispatch) bind_dispatch(true, false);

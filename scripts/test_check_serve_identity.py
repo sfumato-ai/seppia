@@ -1374,6 +1374,7 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
         "math_max_tokens": [],
         "tool_calls_seen": 0,
         "det_calls": 0,
+        "logprobs_requests": 0,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -1404,6 +1405,8 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
             state["all_namespaces"].append(ns)
             if ns:
                 state["namespaces"].append(ns)
+            if req.get("logprobs"):
+                state["logprobs_requests"] += 1
             messages = req.get("messages") or []
             last_text = str(messages[-1].get("content") or "") if messages else ""
 
@@ -1416,6 +1419,9 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                 elif "grep_files" in last_text:
                     calls = [{"id": "c2", "type": "function", "function": {"name": "grep_files", "arguments": '{"path": "src/", "pattern": "max_batch"}'}}]
                 else:
+                    old_str = "int max_batch = 4;"
+                    if mode == "tools_repeat_near_tie" and state["tool_calls_seen"] >= 4:
+                        old_str = "        int max_batch = 4;"
                     edit_call = {
                         "id": "c3",
                         "type": "function",
@@ -1424,7 +1430,7 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                             "arguments": json.dumps(
                                 {
                                     "path": "src/config.h",
-                                    "old_string": "int max_batch = 4;",
+                                    "old_string": old_str,
                                     "new_string": "int max_batch = 8;" if mode != "tools_drift_ref" else "int max_batch = 16;",
                                 }
                             ),
@@ -1436,10 +1442,22 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                         calls = [{"id": "c3", "type": "function", "function": {"name": "edit_file", "arguments": "{not-json"}}]
                     else:
                         calls = [edit_call]
+                choice: dict[str, Any] = {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None, "tool_calls": calls},
+                    "finish_reason": "tool_calls",
+                }
+                if req.get("logprobs"):
+                    choice["logprobs"] = {
+                        "content": [
+                            {"token": '{"path": "src/config.h", "old_string": "', "logprob": -0.01, "top_logprobs": [{"token": '{"path": "src/config.h", "old_string": "', "logprob": -0.01}]},
+                            {"token": "int", "logprob": -0.69, "top_logprobs": [{"token": "int", "logprob": -0.69}, {"token": "        ", "logprob": -0.70}]},
+                        ]
+                    }
                 self._send_json(
                     200,
                     {
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": calls}, "finish_reason": "tool_calls"}],
+                        "choices": [choice],
                         "usage": {"prompt_tokens": 64, "completion_tokens": 24},
                     },
                 )
@@ -1455,10 +1473,27 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                     reason += " DRIFT"
                 elif mode == "det_cached_drift" and idx == 5:
                     content += " CACHED_DRIFT"
+                elif mode == "det_cold_near_tie" and idx == 2:
+                    content = "They arrive 137.5 minutes after Train A departs, at 171.875 km from Station X."
+                elif mode == "det_cached_near_tie" and idx == 5:
+                    content = "They arrive 137.5 minutes after Train A departs, at 171.875 km from Station X."
+                det_choice: dict[str, Any] = {
+                    "index": 0,
+                    "message": {"role": "assistant", "reasoning_content": reason, "content": content},
+                    "finish_reason": "stop",
+                }
+                if req.get("logprobs"):
+                    det_choice["logprobs"] = {
+                        "content": [
+                            {"token": "They", "logprob": -0.01, "top_logprobs": [{"token": "They", "logprob": -0.01}]},
+                            {"token": " meet", "logprob": -0.69, "top_logprobs": [{"token": " meet", "logprob": -0.69}, {"token": " arrive", "logprob": -0.70}]},
+                            {"token": " 137.5 minutes after Train A departs, at 171.875 km from Station X.", "logprob": -0.01, "top_logprobs": [{"token": " 137.5 minutes after Train A departs, at 171.875 km from Station X.", "logprob": -0.01}]},
+                        ]
+                    }
                 self._send_json(
                     200,
                     {
-                        "choices": [{"index": 0, "message": {"role": "assistant", "reasoning_content": reason, "content": content}, "finish_reason": "stop"}],
+                        "choices": [det_choice],
                         "usage": {"prompt_tokens": 90, "completion_tokens": 64},
                     },
                 )
@@ -1647,74 +1682,50 @@ def test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie() -> None:
         raise AssertionError("expected SystemExit(2) when both --strict-batch-exact and --allow-top2-tie are passed")
 
 
-def test_tool_call_near_tie_and_long_det_cold0_logprobs() -> None:
-    ref_tc = {
-        "tool_calls": [{
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "arguments": '{"path":"src/config.h","old_string":"int max_batch = 4;","new_string":"int max_batch = 8;"}',
-            },
-        }],
-    }
-    got_ws = {
-        "tool_calls": [{
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "arguments": '{"path":"src/config.h","old_string":"        int max_batch = 4;","new_string":"        int max_batch = 8;"}',
-            },
-        }],
-    }
-    got_bad = {
-        "tool_calls": [{
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "arguments": '{"path":"src/config.h","old_string":"struct max_batch = 4;","new_string":"int max_batch = 8;"}',
-            },
-        }],
-    }
+def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
+    srv_t, url_t, st_t = _start_wave5_mock("tools_repeat_near_tie")
+    srv_c, url_c, st_c = _start_wave5_mock("det_cold_near_tie")
+    srv_k, url_k, st_k = _start_wave5_mock("det_cached_near_tie")
+    try:
+        rep_t = csi.run_identity_suite(
+            url_t,
+            concurrency=2,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_tools=True,
+            strict_batch_exact=False,
+        )
+        assert not rep_t["passed"] and rep_t["checks"]["tools_ag_nested"] == "FAIL", rep_t
+        assert any("tools_ag_nested[repeat]" in f for f in rep_t["failures"]), rep_t["failures"]
+        assert st_t["logprobs_requests"] == 0, st_t
 
-    def make_lp(alt_lp: float) -> dict[str, Any]:
-        return {
-            **ref_tc,
-            "logprobs": [
-                {"token": '{"path":"src/config.h","old_string":"', "logprob": -0.01, "top_logprobs": [{"token": '{"path":"src/config.h","old_string":"', "logprob": -0.01}]},
-                {
-                    "token": "int",
-                    "logprob": -0.6331,
-                    "top_logprobs": [
-                        {"token": "int", "logprob": -0.6331},
-                        {"token": "       ", "logprob": alt_lp},
-                    ],
-                },
-                {"token": ' max_batch = 4;","new_string":"int max_batch = 8;"}', "logprob": -0.01, "top_logprobs": [{"token": ' max_batch = 4;","new_string":"int max_batch = 8;"}', "logprob": -0.01}]},
-            ],
-        }
+        rep_c = csi.run_identity_suite(
+            url_c,
+            concurrency=2,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_long_determinism=True,
+            strict_batch_exact=False,
+        )
+        assert not rep_c["passed"] and rep_c["checks"]["long_determinism"] == "FAIL", rep_c
+        assert any("long_determinism[cold[1]]" in f for f in rep_c["failures"]), rep_c["failures"]
+        assert st_c["logprobs_requests"] == 0, st_c
 
-    flip_ok = csi._tool_call_near_tie_flip(
-        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: make_lp(-0.7581), max_logprob_gap=0.15
-    )
-    assert flip_ok is not None and flip_ok["key"] == "old_string" and flip_ok["gap_nats"] <= 0.15, flip_ok
-
-    flip_gap = csi._tool_call_near_tie_flip(
-        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: make_lp(-1.85), max_logprob_gap=0.15
-    )
-    assert flip_gap is None, flip_gap
-
-    flip_oob = csi._tool_call_near_tie_flip(
-        "tools_ag_nested[repeat]", ref_tc, got_bad, lambda: make_lp(-0.7581), max_logprob_gap=0.15
-    )
-    assert flip_oob is None, flip_oob
-
-    flip_nolp = csi._tool_call_near_tie_flip(
-        "tools_ag_nested[repeat]", ref_tc, got_ws, lambda: ref_tc, max_logprob_gap=0.15
-    )
-    assert flip_nolp is None, flip_nolp
+        rep_k = csi.run_identity_suite(
+            url_k,
+            concurrency=2,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_long_determinism=True,
+            strict_batch_exact=False,
+        )
+        assert not rep_k["passed"] and rep_k["checks"]["long_determinism"] == "FAIL", rep_k
+        assert any("long_determinism[cached[1]]" in f for f in rep_k["failures"]), rep_k["failures"]
+        assert st_k["logprobs_requests"] == 0, st_k
+    finally:
+        for s in (srv_t, srv_c, srv_k):
+            s.shutdown()
+            s.server_close()
 
 
 def main() -> int:
@@ -1740,7 +1751,7 @@ def main() -> int:
     test_wave5f2_tools_determinism_and_long_ctx_math()
     test_multi_wave_namespace_isolation_and_1024_floors()
     test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie()
-    test_tool_call_near_tie_and_long_det_cold0_logprobs()
+    test_solo_repeats_hard_fail_even_under_allow_top2_tie()
     print("PASS test_check_serve_identity (23/23)")
     return 0
 

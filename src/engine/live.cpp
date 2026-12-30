@@ -651,13 +651,17 @@ class LiveEngine final : public Engine {
                          fill_plan.fill_ceilings.cap_bytes}});
                 const auto bind_after_fill = [&](bool direct, bool trim_inactive) {
                     if (direct) fill_budget.reset();
+                    if (trim_inactive) keep_dual_graphs = false;
                     if (auto* moe = runtime_->moe()) {
                         moe->bind_expert_dispatch(direct,
-                                                  (trim_inactive || direct) && !keep_dual_graphs);
+                                                  trim_inactive || (direct && !keep_dual_graphs));
                     }
-                    prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
+                    if (direct || trim_inactive) {
+                        prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
+                    }
                     if (direct) prepared_after_fill = true;
-                    if (!direct && !fill_budget) {
+                    if (!direct) {
+                        fill_budget.reset();
                         charges.refresh(cuda::observe_memory);
                         const auto dev_retry =
                             charges.probe({mem::ResourceKind::device, device_index_});

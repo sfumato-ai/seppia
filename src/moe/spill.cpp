@@ -1082,6 +1082,27 @@ struct Spill::Impl final : weights::PrefillWaveSource {
         prefill.reset_tracking(layers.size());
     }
 
+    void try_init_prefill_io_stage_ring(bool note_on_failure) {
+        if (prefill.io_stage_ring) return;
+        const bool has_file_backed = std::ranges::any_of(cfg.layers, [](const SpillLayerSpec& d) {
+            if (d.is_drafter_layer || !d.is_host_unpinned) return false;
+            for (std::size_t p = 0; p < k_spill_planes; ++p) {
+                if (d.plane_strides[p] > 0u && d.plane_files[p] != nullptr) return true;
+            }
+            return false;
+        });
+        if (!has_file_backed) return;
+        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
+            prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
+                2, stage_bytes, cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
+            if (prefill.io_stage_ring) return;
+        }
+        if (note_on_failure) {
+            perf::state().note("spill_prefill_io_stage_unpinned",
+                               "host pin budget insufficient for prefill file staging; using mmap");
+        }
+    }
+
     void teardown() noexcept {
         cuda::NothrowDeviceScope dev_guard(cfg.device_id);
         end_prefill();
@@ -1355,20 +1376,7 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         }
     }
 
-    const bool has_file_backed = std::ranges::any_of(impl.cfg.layers, [](const SpillLayerSpec& d) {
-        if (d.is_drafter_layer || !d.is_host_unpinned) return false;
-        for (std::size_t p = 0; p < k_spill_planes; ++p) {
-            if (d.plane_strides[p] > 0u && d.plane_files[p] != nullptr) return true;
-        }
-        return false;
-    });
-    if (has_file_backed) {
-        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
-            impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
-                2, stage_bytes, cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
-            if (impl.prefill.io_stage_ring) break;
-        }
-    }
+    impl.try_init_prefill_io_stage_ring(false);
 
     impl.layers.resize(impl.cfg.layers.size());
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
@@ -1705,6 +1713,8 @@ void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
             if (r >= 0 && r < max_rows) valid_rows.push_back(r);
         }
     }
+    const bool has_row0 =
+        std::find(valid_rows.begin(), valid_rows.end(), int32_t{0}) != valid_rows.end();
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;
     uint64_t win_misses = 0;
@@ -1713,15 +1723,21 @@ void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         Impl::LayerRuntime& lr = impl.layers[i];
         const int top_k = lr.desc.shape.top_k;
-        const int eff_rows =
-            lr.desc.is_drafter_layer ? std::min<int>(static_cast<int>(valid_rows.size()), 1)
-                                     : static_cast<int>(valid_rows.size());
+        int eff_rows = 0;
         gathered_ids.clear();
-        for (int ri = 0; ri < eff_rows; ++ri) {
-            const int32_t r = valid_rows[static_cast<std::size_t>(ri)];
-            const int32_t* row_ptr =
-                h_log + lr.log_offset + static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k);
-            gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+        if (lr.desc.is_drafter_layer) {
+            if (has_row0) {
+                eff_rows = 1;
+                const int32_t* row_ptr = h_log + lr.log_offset;
+                gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+            }
+        } else {
+            eff_rows = static_cast<int>(valid_rows.size());
+            for (int32_t r : valid_rows) {
+                const int32_t* row_ptr = h_log + lr.log_offset +
+                                         static_cast<std::size_t>(r) * static_cast<std::size_t>(top_k);
+                gathered_ids.insert(gathered_ids.end(), row_ptr, row_ptr + top_k);
+            }
         }
         const std::span<const int32_t> ids(gathered_ids);
         if (!lr.desc.is_drafter_layer) {
@@ -1871,24 +1887,7 @@ Spill::PrefillScope Spill::start_prefill(int prompt_tokens, std::size_t need_scr
     impl.prefill.bank_wave.fill(-1);
     impl.prefill.bank_used.fill(false);
     impl.prefill.bank_done_recorded.fill(false);
-    const bool has_file_backed = std::ranges::any_of(impl.layers, [](const Impl::LayerRuntime& lr) {
-        if (lr.desc.is_drafter_layer || !lr.desc.is_host_unpinned) return false;
-        for (std::size_t p = 0; p < k_spill_planes; ++p) {
-            if (lr.desc.plane_strides[p] > 0u && lr.desc.plane_files[p] != nullptr) return true;
-        }
-        return false;
-    });
-    if (has_file_backed && !impl.prefill.io_stage_ring) {
-        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
-            impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
-                2, stage_bytes, impl.cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
-            if (impl.prefill.io_stage_ring) break;
-        }
-        if (!impl.prefill.io_stage_ring) {
-            perf::state().note("spill_prefill_io_stage_unpinned",
-                               "host pin budget insufficient for prefill file staging; using mmap");
-        }
-    }
+    impl.try_init_prefill_io_stage_ring(true);
     impl.prefill.active_layer = -1;
     impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);

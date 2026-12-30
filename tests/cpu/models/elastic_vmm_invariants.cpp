@@ -3126,6 +3126,21 @@ void test_m2_apply_elastic_step_matrix() {
         SEPPIA_TEST_CHECK(env.returned_release_all_pool);
         SEPPIA_TEST_EQ(env.before_remap_calls, 1);
         SEPPIA_TEST_EQ(env.transfer_calls, 1);
+
+        env.pool.push_back({k_gran, 0});
+        in.current_mapped_pages = 24;
+        in.target_pages = 16;
+        in.init_mapped_pages = 8;
+        in.release_to_driver = true;
+        std::array<models::KvPlaneSpec, 1> kv_hi = kv_base;
+        const std::array<std::size_t, 3> hi_chunks{k_gran, k_gran, k_gran};
+        kv_hi[0].mapped_bytes = 3u * k_gran;
+        kv_hi[0].chunks = hi_chunks;
+        const auto partial_shrink_res = env.run(in, kv_hi, {});
+        SEPPIA_TEST_CHECK(partial_shrink_res.applied);
+        SEPPIA_TEST_CHECK(env.returned_release_donated);
+        SEPPIA_TEST_CHECK(env.returned_release_all_pool);
+        SEPPIA_TEST_EQ(env.pool.size(), std::size_t{0});
     }
 }
 
@@ -3627,7 +3642,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
         const std::size_t expected_planned =
             16 * k_mib + 32 * k_mib +
-            std::size_t{40} * std::size_t{13} * mem::k_prepare_graph_per_layer_per_graph_bytes;
+            std::size_t{40} * std::size_t{9} * mem::k_prepare_graph_per_layer_per_graph_bytes;
         SEPPIA_TEST_EQ(planned_graph, expected_planned);
         const std::size_t fill_headroom_floor =
             mem::elastic_fill_headroom_bytes(planned_graph, planned_graph, true);

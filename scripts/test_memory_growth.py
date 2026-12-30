@@ -571,6 +571,36 @@ class AutoMaxCtxTests(unittest.TestCase):
                 sleep_fn=lambda _s: None,
             )
 
+    def test_vram_probe_prefers_process_vram_over_whole_card_desktop_noise(self):
+        def desktop_fluctuation(kind, call_idx, stats):
+            if kind != "stats":
+                return
+            stats["gpu"] = {
+                "vram_used_bytes": 24_000_000_000 + (164 * 1024 * 1024 if call_idx >= 3 else 0),
+                "process_vram_bytes": 23_390 * 1024 * 1024,
+            }
+
+        res = growth.exercise_auto_max_ctx(
+            "http://test",
+            {"kv": {"max_tokens": 512}},
+            AutoMaxCtxRecords(512, desktop_fluctuation),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res["fitted_ctx_tokens"], 512)
+
+        def process_leak(kind, call_idx, stats):
+            desktop_fluctuation(kind, call_idx, stats)
+            if kind == "stats" and call_idx >= 3:
+                stats["gpu"]["process_vram_bytes"] += 2 * 1024 * 1024
+
+        with self.assertRaisesRegex(ValueError, "VRAM grew across auto_max_ctx probe"):
+            growth.exercise_auto_max_ctx(
+                "http://test",
+                {"kv": {"max_tokens": 512}},
+                AutoMaxCtxRecords(512, process_leak),
+                sleep_fn=lambda _s: None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

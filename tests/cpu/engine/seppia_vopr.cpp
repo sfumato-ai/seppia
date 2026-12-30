@@ -1437,6 +1437,73 @@ void test_issue_683_wddm_deep_seal_chunk_cap_and_tdr_non_terminating() {
     loop.stop();
 }
 
+void test_packed_prefill_no_leader_starvation_and_regime_caps() {
+    constexpr std::array<int, 2> k_s8tc_caps{16, 256};
+    constexpr std::array<int, 2> k_no_caps{0, 0};
+
+    {
+        const std::array<engine::PackedPrefillCandidate, 2> others{
+            engine::PackedPrefillCandidate{1, 30},
+            engine::PackedPrefillCandidate{2, 30},
+        };
+        const auto picks = engine::plan_packed_prefill(
+            engine::PackedPrefillCandidate{0, 100}, others, 64, k_s8tc_caps);
+        SEPPIA_TEST_CHECK(picks.empty());
+    }
+
+    {
+        const std::array<engine::PackedPrefillCandidate, 2> others{
+            engine::PackedPrefillCandidate{1, 120},
+            engine::PackedPrefillCandidate{2, 80},
+        };
+        const auto picks = engine::plan_packed_prefill(
+            engine::PackedPrefillCandidate{0, 100}, others, 512, k_s8tc_caps);
+        SEPPIA_TEST_EQ(picks.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(picks[0].index, std::size_t{0});
+        SEPPIA_TEST_EQ(picks[0].max_chunk_tokens, 100);
+        SEPPIA_TEST_EQ(picks[1].index, std::size_t{2});
+        SEPPIA_TEST_EQ(picks[1].max_chunk_tokens, 80);
+    }
+
+    {
+        const std::array<engine::PackedPrefillCandidate, 2> others{
+            engine::PackedPrefillCandidate{1, 8},
+            engine::PackedPrefillCandidate{2, 8},
+        };
+        const auto picks = engine::plan_packed_prefill(
+            engine::PackedPrefillCandidate{0, 8}, others, 64, k_s8tc_caps);
+        SEPPIA_TEST_EQ(picks.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(picks[0].index, std::size_t{0});
+        SEPPIA_TEST_EQ(picks[0].max_chunk_tokens, 8);
+        SEPPIA_TEST_EQ(picks[1].index, std::size_t{1});
+        SEPPIA_TEST_EQ(picks[1].max_chunk_tokens, 8);
+    }
+
+    {
+        const std::array<engine::PackedPrefillCandidate, 2> others{
+            engine::PackedPrefillCandidate{1, 100},
+            engine::PackedPrefillCandidate{2, 100},
+        };
+        const auto picks = engine::plan_packed_prefill(
+            engine::PackedPrefillCandidate{0, 100}, others, 512, k_no_caps);
+        SEPPIA_TEST_EQ(picks.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(picks[0].index, std::size_t{0});
+        SEPPIA_TEST_EQ(picks[0].max_chunk_tokens, 100);
+        SEPPIA_TEST_EQ(picks[1].max_chunk_tokens, 100);
+        SEPPIA_TEST_EQ(picks[2].max_chunk_tokens, 100);
+    }
+
+    {
+        const std::array<engine::PackedPrefillCandidate, 2> others{
+            engine::PackedPrefillCandidate{1, 30},
+            engine::PackedPrefillCandidate{2, 30},
+        };
+        const auto picks = engine::plan_packed_prefill(
+            engine::PackedPrefillCandidate{0, 100}, others, 64, k_no_caps);
+        SEPPIA_TEST_CHECK(picks.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1452,5 +1519,6 @@ int main() {
         test_all_12_fault_points_m10();
         test_real_hardware_vram_tier_planner_matrix();
         test_issue_683_wddm_deep_seal_chunk_cap_and_tdr_non_terminating();
+        test_packed_prefill_no_leader_starvation_and_regime_caps();
     });
 }

@@ -360,11 +360,19 @@ __device__ __forceinline__ void convert_tc_dense_v_bf16_to_f16_smem(uint16_t* ds
     }
 }
 
-template <int HeadDim = k_gqa_head_dim>
+template <int HeadDim = k_gqa_head_dim, bool Pdl = true>
 __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
     uint16_t* s_dst, const char* __restrict__ blk0, const char* __restrict__ blk1,
     const char* __restrict__ aux0, const char* __restrict__ aux1, int kv_slot, int slot0,
     int row_base, uint32_t w0, uint32_t w1, const uint16_t* s_lut, int lane) {
+    const auto* const sc0_ptr = reinterpret_cast<const uint16_t*>(blk0 + 512) + slot0;
+    const auto* const sc1_ptr =
+        (HeadDim == 256) ? (reinterpret_cast<const uint16_t*>(blk1 + 512) + slot0) : nullptr;
+    const uint16_t sc0_lane = (lane < 4) ? gqa_pdl_ldg<Pdl>(sc0_ptr + lane) : 0u;
+    uint16_t sc1_lane = 0u;
+    if constexpr (HeadDim == 256) {
+        sc1_lane = (lane < 4) ? gqa_pdl_ldg<Pdl>(sc1_ptr + lane) : 0u;
+    }
     float mu0[4];
     float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     decode_seal_half_aux(aux0, kv_slot, lane, mu0);
@@ -378,15 +386,13 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
     const int wi0 = lane >> 2;
     const int wi1 = (wi0 + 1) & 7;
     const int rel0 = (lane & 3) * 8;
-    const auto* const sc0_ptr = reinterpret_cast<const uint16_t*>(blk0 + 512) + slot0;
-    const auto* const sc1_ptr =
-        (HeadDim == 256) ? (reinterpret_cast<const uint16_t*>(blk1 + 512) + slot0) : nullptr;
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int base_lane = r * 8;
         const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + wi0);
         const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + wi1);
-        const float sc0 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(sc0_ptr + r));
+        const float sc0 =
+            bf16_bits_to_f32(static_cast<uint16_t>(__shfl_sync(0xFFFFFFFFu, sc0_lane, r)));
         float x0[4];
         float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t b0 = 0u, b1 = 0u;
@@ -394,7 +400,7 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
         if constexpr (HeadDim == 256) {
             b0 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + wi0);
             b1 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + wi1);
-            sc1 = bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(sc1_ptr + r));
+            sc1 = bf16_bits_to_f32(static_cast<uint16_t>(__shfl_sync(0xFFFFFFFFu, sc1_lane, r)));
         }
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -579,16 +585,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                     (HeadDim == 256)
                         ? __ldg(reinterpret_cast<const uint32_t*>(k1 + slot0 * 32) + lane)
                         : 0u;
-                stage_tc_coop_seal2_quad_kv<HeadDim>(s_k, k0, k1, a0, a1, 0, slot0, row_base, wk0,
-                                                     wk1, s_lut, lane);
+                stage_tc_coop_seal2_quad_kv<HeadDim, false>(s_k, k0, k1, a0, a1, 0, slot0, row_base,
+                                                            wk0, wk1, s_lut, lane);
                 const uint32_t wv0 =
                     __ldg(reinterpret_cast<const uint32_t*>(v0 + slot0 * 32) + lane);
                 const uint32_t wv1 =
                     (HeadDim == 256)
                         ? __ldg(reinterpret_cast<const uint32_t*>(v1 + slot0 * 32) + lane)
                         : 0u;
-                stage_tc_coop_seal2_quad_kv<HeadDim>(s_v, v0, v1, a0, a1, 1, slot0, row_base, wv0,
-                                                     wv1, s_lut, lane);
+                stage_tc_coop_seal2_quad_kv<HeadDim, false>(s_v, v0, v1, a0, a1, 1, slot0, row_base,
+                                                            wv0, wv1, s_lut, lane);
                 return;
             }
         }
@@ -634,20 +640,20 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
                 float x0[4];
                 float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                decode_seal_half_token<Tag::k_bk>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
-                                                  slot, s_lut, lane, x0);
+                decode_seal_half_token<Tag::k_bk, false>(
+                    kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0, slot, s_lut, lane, x0);
                 if constexpr (HeadDim == 256) {
-                    decode_seal_half_token<Tag::k_bk>(kc + (hb0 + 1) * k_kb,
-                                                      ac + (hb0 + 1) * k_seal_aux_bytes, 0, slot,
-                                                      s_lut, lane, x1);
+                    decode_seal_half_token<Tag::k_bk, false>(kc + (hb0 + 1) * k_kb,
+                                                             ac + (hb0 + 1) * k_seal_aux_bytes, 0,
+                                                             slot, s_lut, lane, x1);
                 }
                 gqa_tc_store_f32x8_f16<HeadDim>(s_k, row, x0, x1, lane);
-                decode_seal_half_token<Tag::k_bv>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
-                                                  slot, s_lut, lane, x0);
+                decode_seal_half_token<Tag::k_bv, false>(
+                    vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1, slot, s_lut, lane, x0);
                 if constexpr (HeadDim == 256) {
-                    decode_seal_half_token<Tag::k_bv>(vc + (hb0 + 1) * k_vb,
-                                                      ac + (hb0 + 1) * k_seal_aux_bytes, 1, slot,
-                                                      s_lut, lane, x1);
+                    decode_seal_half_token<Tag::k_bv, false>(vc + (hb0 + 1) * k_vb,
+                                                             ac + (hb0 + 1) * k_seal_aux_bytes, 1,
+                                                             slot, s_lut, lane, x1);
                 }
                 gqa_tc_store_f32x8_f16<HeadDim>(s_v, row, x0, x1, lane);
             }

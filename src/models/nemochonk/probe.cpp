@@ -524,6 +524,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
+    fp.expected_warm_graph_count = in.has_drafter ? 36 : 12;
     return fp;
 }
 

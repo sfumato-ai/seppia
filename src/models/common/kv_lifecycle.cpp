@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "cuda/check.h"
+#include "cuda/graph.h"
 #include "seppia/mem.h"
 #include "seppia/spec.h"
 #include "weights/layout.h"
@@ -152,6 +153,10 @@ ElasticVmmOutcome PagedKv::shrink_pages(int target_pages, bool release_to_driver
     }
     const int clamped = std::clamp(target_pages, std::max(1, init_mapped_pages), max_pages);
     if (clamped >= mapped_pages && !is_moe_degraded(args)) {
+        if (release_to_driver && reservoir.cached_bytes() > 0) {
+            reservoir.clear();
+            cuda::trim_device_mem_pools(args.stream);
+        }
         return ElasticVmmOutcome{.mapped_pages = mapped_pages};
     }
     return run_paged_kv_elastic(*this, clamped, 0, false, release_to_driver, args);

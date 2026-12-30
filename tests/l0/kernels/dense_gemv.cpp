@@ -4475,7 +4475,6 @@ int main(int argc, char** argv) {
 
         {
             const Stream s = ctx.stream.get();
-            TestQ8Workspace q8_ws(s);
             DeviceArray<uint8_t> blas_ws(kq::blas::k_default_workspace_bytes);
             auto is_bf16_rounded = [](float v) {
                 uint32_t bits = 0;

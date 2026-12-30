@@ -3632,7 +3632,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
 
     constexpr std::size_t k_per_graph_bytes =
         std::size_t{40} * mem::k_prepare_graph_per_layer_per_graph_bytes;
-    constexpr std::size_t k_base_graph_bytes = 16 * k_mib + std::size_t{4} * k_per_graph_bytes;
+    constexpr std::size_t k_base_graph_bytes = 16 * k_mib + std::size_t{3} * k_per_graph_bytes;
 
     const mem::MemoryPlan no_graph_1 = plan_for(1, false, false);
     const mem::MemoryPlan graph_1 = plan_for(1, true, false);
@@ -3651,7 +3651,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         const std::size_t graph_delta =
             with_g.cards[0].scratch_and_graph_bytes - without_g.cards[0].scratch_and_graph_bytes;
         const std::size_t extra_graphs =
-            extra_buckets > 0 ? (std::size_t{3} + extra_buckets * std::size_t{3}) : std::size_t{0};
+            extra_buckets > 0 ? (std::size_t{2} + extra_buckets * std::size_t{2}) : std::size_t{0};
         const std::size_t expected_graph_bytes =
             k_base_graph_bytes + extra_graphs * k_per_graph_bytes;
         SEPPIA_TEST_EQ(graph_delta, expected_graph_bytes);
@@ -3690,7 +3690,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n7_g.pool.neural_slots, 7);
     SEPPIA_TEST_EQ(pool_n7_g.cards[0].scratch_and_graph_bytes -
                        pool_n7_ng.cards[0].scratch_and_graph_bytes,
-                   k_base_graph_bytes + std::size_t{15} * k_per_graph_bytes + 32 * k_mib);
+                   k_base_graph_bytes + std::size_t{10} * k_per_graph_bytes + 32 * k_mib);
 
     const mem::MemoryPlan pool_n12_g = plan_pool(12, 12, true);
     const mem::MemoryPlan pool_n12_ng = plan_pool(12, 12, false);
@@ -3698,7 +3698,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     SEPPIA_TEST_EQ(pool_n12_g.pool.neural_slots, 12);
     SEPPIA_TEST_EQ(pool_n12_g.cards[0].scratch_and_graph_bytes -
                        pool_n12_ng.cards[0].scratch_and_graph_bytes,
-                   k_base_graph_bytes + std::size_t{15} * k_per_graph_bytes + 32 * k_mib +
+                   k_base_graph_bytes + std::size_t{10} * k_per_graph_bytes + 32 * k_mib +
                        12 * k_mib);
 
     const auto& card12 = pool_n12_g.cards[0];
@@ -4736,10 +4736,10 @@ void test_expected_warm_graph_count_scales_with_slot_buckets() {
 
     SEPPIA_TEST_EQ(b1_exp, b1_def);
     SEPPIA_TEST_CHECK(b2_exp > b2_def);
-    SEPPIA_TEST_EQ(b2_exp - b2_def, (16 - 12) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
+    SEPPIA_TEST_EQ(b2_exp - b2_def, (14 - 8) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
     SEPPIA_TEST_CHECK(b20_exp > b20_def);
     SEPPIA_TEST_EQ(b20_exp - b20_def,
-                   (40 - 32) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
+                   (40 - 20) * 40 * mem::k_prepare_graph_per_layer_per_graph_bytes);
     SEPPIA_TEST_CHECK(b1_exp < b2_exp);
     SEPPIA_TEST_CHECK(b2_exp < b20_exp);
 }
@@ -5275,8 +5275,8 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
         const std::size_t e114_64 = mem::prepare_graph_bytes(40, true, true, p64, 114, false);
         const std::size_t e114_128 = mem::prepare_graph_bytes(40, true, true, p128, 114, false);
         if (slots == 1) {
-            SEPPIA_TEST_EQ(e114_32, k_base + k_draft + 57u * k_per_graph);
-            SEPPIA_TEST_EQ(e114_48, k_base + k_draft + 60u * k_per_graph);
+            SEPPIA_TEST_EQ(e114_32, k_base + k_draft + 36u * k_per_graph);
+            SEPPIA_TEST_EQ(e114_48, k_base + k_draft + 38u * k_per_graph);
             SEPPIA_TEST_EQ(e114_128, e114_48);
         } else {
             SEPPIA_TEST_EQ(e114_48, e114_32);
@@ -6403,6 +6403,93 @@ void test_systemic_class_law3_four_tier_utilization_floors() {
 
 }  // namespace
 
+void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
+    mem::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2400 * k_mib, 480 * k_mib);
+    fp.embed_bytes = 512 * k_mib;
+    fp.supports_embed_host = true;
+    fp.supports_cpu_miss_compute = true;
+    fp.supports_nvme_experts = false;
+    fp.supports_tier_parking = true;
+    fp.num_layers = 40;
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.expected_warm_graph_count = 148;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)] = {16, 48 * k_kib, 16 * k_mib};
+    fp.default_kv_format = kv::Format::fp8;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.cuda_free_bytes = 22 * k_gib + 512 * k_mib;
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::PlanRequest req{};
+    req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+    req.kv_format = kv::Format::seal2;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.has_drafter = true;
+    req.is_embed_host = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::gpu;
+    req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 128,
+        .max_neural_slots = 4,
+        .auto_expand_slots = true,
+    });
+
+    int prev_slots = 0;
+    for (const double gb : {18.0, 19.0, 20.0, 21.0, 21.5, 22.0, 22.5, 23.0, 23.5, 24.0}) {
+        mem::PlanRequest r = req;
+        r.vram_budget_bytes = static_cast<std::size_t>(gb * static_cast<double>(k_gib));
+        const mem::MemoryPlan p = mem::plan(devs24, host, fp, r);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_CHECK(p.cards[0].expert_slots_total >= prev_slots);
+        prev_slots = p.cards[0].expert_slots_total;
+        if (gb >= 23.5) {
+            SEPPIA_TEST_EQ(p.cards[0].expert_slots_total, 40 * 256);
+            SEPPIA_TEST_CHECK(!p.has_spilled_experts);
+        }
+    }
+
+    for (const std::size_t vram_gib : {std::size_t{80}, std::size_t{96}}) {
+        mem::DeviceSnapshot dev_hi = make_dev(0, vram_gib, vram_gib - 2, false, false, true);
+        dev_hi.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs_hi{dev_hi};
+        const mem::MemoryPlan p_hi = mem::plan(devs_hi, host, fp, req);
+        SEPPIA_TEST_CHECK(p_hi.is_feasible);
+        SEPPIA_TEST_EQ(p_hi.cards[0].expert_slots_total, 40 * 256);
+        SEPPIA_TEST_CHECK(!p_hi.has_spilled_experts);
+        SEPPIA_TEST_EQ(p_hi.pool.max_slots, 4);
+        SEPPIA_TEST_CHECK(!p_hi.expert_layers[0].is_elastic);
+        const std::size_t single_g =
+            mem::prepare_graph_bytes(40, true, true, p_hi.pool, fp.expected_warm_graph_count, false);
+        SEPPIA_TEST_CHECK(p_hi.cards[0].scratch_and_graph_bytes >= single_g);
+    }
+
+    mem::PoolConfig b2_pool{};
+    b2_pool.max_slots = 2;
+    b2_pool.max_spec_verify_rows = 48;
+    b2_pool.neural_slots = 2;
+    const std::size_t b2_graph_bytes = mem::prepare_graph_bytes(40, true, true, b2_pool, 148, false);
+    SEPPIA_TEST_CHECK(b2_graph_bytes <= 512 * k_mib);
+
+    mem::PoolConfig a5_pool{};
+    a5_pool.max_slots = 15;
+    a5_pool.max_spec_verify_rows = 48;
+    a5_pool.neural_slots = 15;
+    const std::size_t a5_graph_bytes = mem::prepare_graph_bytes(16, true, true, a5_pool, 80, false);
+    SEPPIA_TEST_CHECK(a5_graph_bytes >= 220 * k_mib);
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -6460,5 +6547,6 @@ int main() {
         test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec();
         test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds();
         test_systemic_class_law3_four_tier_utilization_floors();
+        test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity();
     });
 }

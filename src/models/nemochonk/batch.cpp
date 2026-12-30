@@ -248,15 +248,22 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         const auto warm_sparse_batch = [&](int slots, int rows, models::WarmHead head,
                                            bool rec_taps, bool force_verify = false) {
             if (!warm_sparse_dsa || slots < 1 || slots > slots_.max_slots) return;
+            if (kv_.page_tokens <= 0 || kv_.mapped_pages <= 0) return;
             const int active_slots =
                 (force_verify && rows == slots && slots >= 2) ? (slots - 1) : slots;
             const int seq_tokens = model_.indexer_budget;
             const int max_count = rows / active_slots + (rows % active_slots != 0 ? 1 : 0);
-            const int shared_pages = seq_tokens / kv_.page_tokens;
-            const int total_need = math::ceil_div(seq_tokens + max_count, kv_.page_tokens);
-            const int tail_pages = std::max(1, total_need - shared_pages);
-            if (kv_.mapped_pages <= 0) return;
             if (seq_tokens + max_count > kv_.max_ctx) return;
+            const int shared_pages = seq_tokens / kv_.page_tokens;
+            int total_write_pages = 0;
+            for (int i = 0; i < active_slots; ++i) {
+                const int count = rows / active_slots + (i < rows % active_slots ? 1 : 0);
+                const int slot_pages_n = math::ceil_div(seq_tokens + count, kv_.page_tokens);
+                total_write_pages += std::max(0, slot_pages_n - shared_pages);
+            }
+            if (total_write_pages <= 0 || total_write_pages > kv_.mapped_pages) return;
+            const int read_pool = kv_.mapped_pages - total_write_pages;
+            const int read_mod = read_pool > 0 ? read_pool : kv_.mapped_pages;
 
             const auto clear = [&] {
                 for (int i = 0; i < active_slots; ++i) reset_slot(i);
@@ -264,16 +271,16 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             try {
                 std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(active_slots));
                 int offset = 0;
+                int write_page_cursor = read_pool;
                 for (int i = 0; i < active_slots; ++i) {
                     const int count = rows / active_slots + (i < rows % active_slots ? 1 : 0);
                     const int slot_pages_n = math::ceil_div(seq_tokens + count, kv_.page_tokens);
                     std::vector<int32_t> pages(static_cast<std::size_t>(slot_pages_n));
                     for (int p = 0; p < std::min(shared_pages, slot_pages_n); ++p) {
-                        pages[static_cast<std::size_t>(p)] = p % kv_.mapped_pages;
+                        pages[static_cast<std::size_t>(p)] = p % read_mod;
                     }
                     for (int p = shared_pages; p < slot_pages_n; ++p) {
-                        pages[static_cast<std::size_t>(p)] =
-                            (shared_pages + i * tail_pages + (p - shared_pages)) % kv_.mapped_pages;
+                        pages[static_cast<std::size_t>(p)] = write_page_cursor++;
                     }
                     reset_slot(i);
                     set_slot_pages(i, pages);
@@ -373,10 +380,15 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         const auto warm_solo = [&](int rows, nn::HeadSamplePath head_path, bool sparse_dsa,
                                    bool rec_taps, bool device_handoff) {
             if (rows < 1 || rows > kv_.max_ctx) return;
+            if (kv_.page_tokens <= 0 || kv_.mapped_pages <= 0) return;
             const int pos = sparse_dsa ? model_.indexer_budget : 0;
             if (pos + rows > kv_.max_ctx) return;
+            const int shared_pages = pos / kv_.page_tokens;
             const int need_pages = math::ceil_div(pos + rows, kv_.page_tokens);
-            if (kv_.mapped_pages <= 0) return;
+            const int write_pages = need_pages - shared_pages;
+            if (write_pages <= 0 || write_pages > kv_.mapped_pages) return;
+            const int read_pool = kv_.mapped_pages - write_pages;
+            const int read_mod = read_pool > 0 ? read_pool : kv_.mapped_pages;
             uint8_t flags = k_step_paged_kv;
             if (sparse_dsa) flags |= k_step_sparse_dsa;
             if (edit_plan_.is_active()) flags |= k_step_has_edit;
@@ -393,8 +405,11 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             try {
                 reset_slot(0);
                 std::vector<int32_t> pages(static_cast<std::size_t>(need_pages));
-                for (int p = 0; p < need_pages; ++p) {
-                    pages[static_cast<std::size_t>(p)] = p % kv_.mapped_pages;
+                for (int p = 0; p < std::min(shared_pages, need_pages); ++p) {
+                    pages[static_cast<std::size_t>(p)] = p % read_mod;
+                }
+                for (int p = shared_pages; p < need_pages; ++p) {
+                    pages[static_cast<std::size_t>(p)] = read_pool + (p - shared_pages);
                 }
                 set_slot_pages(0, pages);
                 const std::vector<int32_t> tokens(static_cast<std::size_t>(rows), 0);

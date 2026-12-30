@@ -242,14 +242,12 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     void* __restrict__ dst_aux = nullptr, kv::Format dst_fmt = kv::Format::bf16,
     float post_scale = 1.0f, bool interleaved_rope = false) {
     const int tid = static_cast<int>(threadIdx.x);
-    auto load_src_f32 = [&](int d) -> float {
-        return __bfloat162float(__ushort_as_bfloat16(seppia::kernels::pdl_load_gpu_relaxed_u16(
-            reinterpret_cast<const uint16_t*>(src + d))));
-    };
     float ss = 0.0f;
     float local_max = 0.0f;
     for (int d = tid; d < head_dim; d += k_nt) {
-        const float v = load_src_f32(d);
+        const float v = __bfloat162float(__ushort_as_bfloat16(
+            seppia::kernels::pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(src + d))));
+        s_rot[d] = v;
         ss += v * v;
         local_max = fmaxf(local_max, fabsf(v));
     }
@@ -264,7 +262,7 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
             inv_m = 1.0f / amax;
             float sss = 0.0f;
             for (int d = tid; d < head_dim; d += k_nt) {
-                const float vs = load_src_f32(d) * inv_m;
+                const float vs = s_rot[d] * inv_m;
                 sss += vs * vs;
             }
             const float total_sss = seppia::kernels::block_reduce_sum<k_nt>(sss, smem);
@@ -275,7 +273,7 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
 
     for (int d = tid; d < head_dim; d += k_nt) {
         const float w = (norm_w != nullptr ? norm_w[d] : 1.0f) * post_scale;
-        s_rot[d] = __bfloat162float(__float2bfloat16_rn((load_src_f32(d) * inv_m) * inv_rms * w));
+        s_rot[d] = __bfloat162float(__float2bfloat16_rn((s_rot[d] * inv_m) * inv_rms * w));
     }
     __syncthreads();
 

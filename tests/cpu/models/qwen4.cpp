@@ -1797,7 +1797,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const mem::ModelFootprint q4_fp_draft = q4_fam->probe_footprint(pin_drafter);
     SEPPIA_TEST_EQ(q4_fp_draft.decode_scratch_bytes - q4_fp.decode_scratch_bytes,
                    static_cast<std::size_t>(q4::k_max_decode_m + 1) * sampler_logits_extra);
-    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 185);
+    SEPPIA_TEST_EQ(q4_fp_draft.expected_warm_graph_count, 148);
     SEPPIA_TEST_EQ(q4_fp_draft.min_verify_rows, q4::k_tight_gdn_stash_rows);
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
@@ -1811,7 +1811,7 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     SEPPIA_TEST_EQ(q35_fp.expected_warm_graph_count, 24);
     models::FootprintProbeInput q35_draft_in = q35_in;
     q35_draft_in.has_drafter = true;
-    SEPPIA_TEST_EQ(q35_fam->probe_footprint(q35_draft_in).expected_warm_graph_count, 160);
+    SEPPIA_TEST_EQ(q35_fam->probe_footprint(q35_draft_in).expected_warm_graph_count, 128);
 
     const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_CHECK(mg_fam != nullptr);
@@ -1821,6 +1821,26 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     const mem::ModelFootprint mg_fp = mg_fam->probe_footprint(mg_in);
     SEPPIA_TEST_CHECK(mg_fp.aliases_prefill_decode_scratch);
     SEPPIA_TEST_CHECK(mg_fp.prefill.minimum_bytes >= (std::size_t{128} << 20) + q8_ws);
+    SEPPIA_TEST_CHECK(mg_fp.expected_warm_graph_count > 0);
+    models::FootprintProbeInput mg_draft_in = mg_in;
+    mg_draft_in.has_drafter = true;
+    SEPPIA_TEST_CHECK(mg_fam->probe_footprint(mg_draft_in).expected_warm_graph_count >
+                      mg_fp.expected_warm_graph_count);
+
+    for (models::ArchFamily fam_id :
+         {models::ArchFamily::inkling2, models::ArchFamily::nemochonk,
+          models::ArchFamily::deepseek}) {
+        const models::Family* fam = models::find_family(fam_id);
+        SEPPIA_TEST_CHECK(fam != nullptr);
+        models::FootprintProbeInput fin{};
+        fin.config = fam->default_config();
+        fin.profile.prefill_chunk_tokens = 2048;
+        const mem::ModelFootprint fp_base = fam->probe_footprint(fin);
+        SEPPIA_TEST_CHECK(fp_base.expected_warm_graph_count > 0);
+        fin.has_drafter = true;
+        const mem::ModelFootprint fp_draft = fam->probe_footprint(fin);
+        SEPPIA_TEST_CHECK(fp_draft.expected_warm_graph_count > fp_base.expected_warm_graph_count);
+    }
 }
 
 void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {

@@ -242,7 +242,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         std::max<std::size_t>(fp.decode_scratch_bytes,
                               mem::sat_add(decode_base,
                                             mem::sat_add(fixed.total_bytes, sampler_single_logits)));
-    fp.expected_warm_graph_count = in.has_drafter ? 160 : 24;
+    fp.expected_warm_graph_count = in.has_drafter ? 128 : 24;
     return fp;
 }
 

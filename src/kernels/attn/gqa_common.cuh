@@ -53,11 +53,32 @@ inline int64_t resolve_aux_stride(kv::Format fmt, int kv_heads, int head_dim, in
                  : static_cast<int64_t>(gqa_aux_bytes(fmt, k_kv_page_tokens, kv_heads, head_dim));
 }
 
+template <bool Pdl = true, class T>
+__device__ __forceinline__ T gqa_pdl_ldg(const T* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (Pdl) {
+        if constexpr (std::is_same_v<T, int32_t>) {
+            return pdl_load_gpu_relaxed_i32(ptr);
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            return pdl_load_gpu_relaxed_u32(ptr);
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            return pdl_load_gpu_relaxed_u16(ptr);
+        } else if constexpr (std::is_same_v<T, uint2>) {
+            return pdl_load_gpu_relaxed_u2(ptr);
+        } else {
+            static_assert(std::is_same_v<T, uint4>);
+            return pdl_load_gpu_relaxed_u4(ptr);
+        }
+    }
+#endif
+    return __ldg(ptr);
+}
+
 __device__ __forceinline__ int gqa_map_tok(const int32_t* __restrict__ bt, int max_pages,
                                            int tok) {
     if (bt == nullptr) return tok;
     const int lp = tok >> 4;
-    const int pp = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
+    const int pp = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : 0;
     return (pp << 4) | (tok & 15);
 }
 
@@ -65,14 +86,14 @@ __device__ __forceinline__ int64_t gqa_map_tok64(const int32_t* __restrict__ bt,
                                                  int64_t tok) {
     if (bt == nullptr) return tok;
     const int lp = static_cast<int>(tok >> 4);
-    const int pp = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : 0;
+    const int pp = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : 0;
     return (static_cast<int64_t>(pp) << 4) | (tok & 15);
 }
 
 __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int max_pages,
                                              int bi) {
     if (bt == nullptr) return bi;
-    return (bi >= 0 && bi < max_pages) ? pdl_load_gpu_relaxed_i32(bt + bi) : 0;
+    return (bi >= 0 && bi < max_pages) ? gqa_pdl_ldg(bt + bi) : 0;
 }
 
 template <bool HasResTable>
@@ -86,7 +107,7 @@ __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, i
     } else {
         const int lp = tok >> 4;
         const int hpid = (bt != nullptr)
-                             ? ((lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : -1)
+                             ? ((lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : -1)
                              : lp;
         if (hpid < 0 || hpid >= res_table_pages) return -1;
         const int vslot = pdl_load_res_table(res_table, hpid);
@@ -99,7 +120,7 @@ template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, int max_pages,
                                                 const int32_t* __restrict__ res_table,
                                                 int res_table_pages, int lp) {
-    const int hpid = (lp >= 0 && lp < max_pages) ? pdl_load_gpu_relaxed_i32(bt + lp) : -1;
+    const int hpid = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : -1;
     if constexpr (!HasResTable) {
         (void)res_table;
         (void)res_table_pages;
@@ -111,7 +132,7 @@ __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, 
 }
 
 __device__ __forceinline__ void pdl_load_bf16x4(const uint16_t* p, float (&f)[4]) {
-    const uint2 u = pdl_load_gpu_relaxed_u2(p);
+    const uint2 u = gqa_pdl_ldg(reinterpret_cast<const uint2*>(p));
     f[0] = bf16_lo_to_f32(u.x);
     f[1] = bf16_hi_to_f32(u.x);
     f[2] = bf16_lo_to_f32(u.y);
@@ -140,14 +161,14 @@ struct GqaSmem {
 static_assert(GqaSmem<true, 256>::k_bytes <= 49152);
 static_assert(GqaSmem<true, 128>::k_bytes <= 49152);
 
-template <int B>
+template <int B, bool Pdl = true>
 __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ blk_half, int slot,
                                                      const uint16_t* s_lut, int lane,
                                                      const float (&mu)[4], float (&out)[4]) {
     constexpr int k_nw_tok = 4 * B;
     const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
     // Warp-shuffle circular word broadcast avoids local-memory array indexing spills.
-    const uint32_t w_lane = (lane < k_nw_tok) ? pdl_load_gpu_relaxed_u32(words + lane) : 0u;
+    const uint32_t w_lane = (lane < k_nw_tok) ? gqa_pdl_ldg<Pdl>(words + lane) : 0u;
     const int bit0 = B * 4 * lane;
     const int wi0 = bit0 >> 5;
     const int rel0 = bit0 & 31;
@@ -161,7 +182,7 @@ __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ bl
     }
 
     const float a_sc = bf16_bits_to_f32(
-        pdl_load_gpu_relaxed_u16(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
+        gqa_pdl_ldg<Pdl>(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
@@ -170,14 +191,14 @@ __device__ __forceinline__ void decode_seal_half_lut(const char* __restrict__ bl
     }
 }
 
-template <int B>
+template <int B, bool Pdl = true>
 __device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ blk_half,
                                                        const char* __restrict__ aux_half, int kv,
                                                        int slot, const uint16_t* s_lut, int lane,
                                                        float (&out)[4]) {
     float mu[4];
     decode_seal_half_aux(aux_half, kv, lane, mu);
-    decode_seal_half_lut<B>(blk_half, slot, s_lut, lane, mu, out);
+    decode_seal_half_lut<B, Pdl>(blk_half, slot, s_lut, lane, mu, out);
 }
 
 template <int HeadDim = k_gqa_head_dim>
@@ -237,10 +258,10 @@ __device__ __forceinline__ void gqa_tc_stage_bf16_q_row_as_f16(uint16_t* dst, in
                                                                const uint16_t* __restrict__ src,
                                                                int lane) {
     if constexpr (HeadDim == 256) {
-        const uint4 raw = pdl_load_gpu_relaxed_u4(src + 8 * lane);
+        const uint4 raw = gqa_pdl_ldg(reinterpret_cast<const uint4*>(src + 8 * lane));
         gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane, raw);
     } else {
-        const uint2 raw = pdl_load_gpu_relaxed_u2(src + 4 * lane);
+        const uint2 raw = gqa_pdl_ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
         const int c0 = lane >> 1;
         const int h0 = (lane & 1) << 2;
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<HeadDim / 8>(row, c0) + h0) =
@@ -608,9 +629,10 @@ __device__ __forceinline__ void gqa_tc_load_seal_row(
     }
     float x0[4];
     float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    decode_seal_half_lut<k_bits>(cptr + hb0 * k_blk_bytes, slot, s_lut, lane, mu0, x0);
+    decode_seal_half_lut<k_bits, false>(cptr + hb0 * k_blk_bytes, slot, s_lut, lane, mu0, x0);
     if constexpr (HeadDim == 256) {
-        decode_seal_half_lut<k_bits>(cptr + (hb0 + 1) * k_blk_bytes, slot, s_lut, lane, mu1, x1);
+        decode_seal_half_lut<k_bits, false>(cptr + (hb0 + 1) * k_blk_bytes, slot, s_lut, lane, mu1,
+                                            x1);
     }
     gqa_tc_store_f32x8_f16<HeadDim>(dst, row, x0, x1, lane);
 }

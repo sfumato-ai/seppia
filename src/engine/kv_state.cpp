@@ -501,7 +501,7 @@ void KvState::restore_expert_cache(int mapped_pages) {
         return;
     }
     fence_park_reads();
-    if (runtime_.shrink_kv_pages(mapped_pages) != mapped_pages ||
+    if (runtime_.shrink_kv_pages(mapped_pages, true) != mapped_pages ||
         runtime_.batch_spec().mapped_kv_pages != mapped_pages) {
         throw std::logic_error("expert restoration changed the committed KV mapping");
     }

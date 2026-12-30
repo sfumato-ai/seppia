@@ -379,6 +379,8 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
         mem::sat_add(decode_base_est, seppia::kernels::dense::q8_workspace_bytes()));
+    const int visit_mult = std::max(1, visits / std::max(1, cfg.num_layers));
+    fp.expected_warm_graph_count = (in.has_drafter ? 40 : 14) * visit_mult;
     return fp;
 }
 

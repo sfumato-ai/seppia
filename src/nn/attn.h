@@ -155,7 +155,6 @@ struct GqaLayerArgs {
     bool allow_direct_kv_store = true;
     bool want_post_q8 = false;
     bool prefer_a16_decode = true;
-    int nvfp4_batched_chunk_rows = 4096;
 
     std::int64_t pos0 = 0;
     const std::int64_t* pos_dev = nullptr;

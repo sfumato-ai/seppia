@@ -1049,6 +1049,7 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
     fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
+    fp.expected_warm_graph_count = in.has_drafter ? 32 : 12;
     return fp;
 }
 

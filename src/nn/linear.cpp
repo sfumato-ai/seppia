@@ -105,7 +105,6 @@ bool uses_prequant_act(LinearPath path, const weights::Dense& w,
             return prefill_act->kind == weights::ActMode::q8_tc;
         case LinearPath::small_gemm_q8:
             return prefill_act->kind == weights::ActMode::q8_small &&
-                   prefill_act->rows <= kernels::dense::k_small_gemm_max_m &&
                    (!kernels::dense::q8_1_needs_sum(w.format) || prefill_act->has_sum);
         case LinearPath::bf16_row1:
         case LinearPath::block_gemm_120a:
@@ -233,21 +232,24 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
 
     const gpu::Facts& facts = detail::resolve_facts(lin.facts);
     const gpu::Paths& paths = detail::resolve_paths(lin.paths);
-    const int step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
+    const int init_step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
     const bool allow_block_scaled_lt =
-        c.is_measuring() ? true : can_block_scaled_lt(lin.w, step, facts);
-    const LinearPath path =
-        pick_linear_path({.w = lin.w,
-                          .rows = step,
+        c.is_measuring() ? true : can_block_scaled_lt(lin.w, init_step, facts);
+    const LinearStepPlan plan =
+        pick_linear_step({.w = lin.w,
+                          .rows = rows,
                           .facts = facts,
                           .paths = paths,
                           .x_aligned16 = x_aligned16,
                           .prefill_act = has_prefill_act ? prefill_act : nullptr,
                           .allow_block_scaled_lt = allow_block_scaled_lt,
                           .allow_native_wide = lin.allow_native_wide,
-                          .prefer_a16_decode = lin.prefer_a16_decode});
+                          .prefer_a16_decode = lin.prefer_a16_decode},
+                         lin.chunk_rows);
+    const int step = plan.step;
+    const LinearPath path = plan.path;
 
     const bool reuse_prequant = uses_prequant_act(path, lin.w, has_prefill_act ? prefill_act : nullptr);
     if (has_prefill_act && !reuse_prequant) {
@@ -454,10 +456,9 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
             return;
         }
         case LinearPath::small_gemm_q8: {
-            const int strip = std::min(step, kernels::dense::k_small_gemm_max_m);
-            for (int r0 = 0; r0 < rows; r0 += strip) {
+            for (int r0 = 0; r0 < rows; r0 += step) {
                 auto tmp = c.scope();
-                const int n = std::min(strip, rows - r0);
+                const int n = std::min(step, rows - r0);
                 auto norm_tmp = norm.active() ? c.alloc<Bf16>(n, in_cols) : Tensor<Bf16>{};
                 auto y_tmp = need_y_tmp ? c.alloc<Bf16>(n, out_cols) : Tensor<Bf16>{};
                 auto qws = reuse_prequant

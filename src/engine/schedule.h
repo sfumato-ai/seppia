@@ -9,6 +9,7 @@
 #include "seppia/kv.h"
 #include "seppia/vision.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,34 @@ struct ChunkInput {
 };
 
 int pick_chunk_tokens(const ChunkInput& in) noexcept;
+
+struct PackedPrefillCandidate {
+    std::size_t index = 0;
+    int remaining_tokens = 0;
+};
+
+struct PackedPrefillPick {
+    std::size_t index = 0;
+    int max_chunk_tokens = 0;
+};
+
+constexpr int packed_prefill_regime(int rem_tokens,
+                                    std::array<int, 2> regime_caps) noexcept {
+    if (regime_caps[0] > 0 && rem_tokens <= regime_caps[0]) return 0;
+    if (regime_caps[1] > 0 && rem_tokens <= regime_caps[1]) return 1;
+    return 2;
+}
+
+constexpr int packed_prefill_regime_cap(int regime,
+                                        std::array<int, 2> regime_caps) noexcept {
+    if (regime == 0) return regime_caps[0];
+    if (regime == 1) return regime_caps[1];
+    return 0;
+}
+
+std::vector<PackedPrefillPick> plan_packed_prefill(
+    PackedPrefillCandidate leader, std::span<const PackedPrefillCandidate> others,
+    int budget_tokens, std::array<int, 2> regime_caps);
 
 int snap_split_before_images(int split_pos, int align_tokens,
                              std::span<const PromptImage> images,

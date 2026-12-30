@@ -783,6 +783,11 @@ struct Planner {
                 : std::size_t{0};
         const std::size_t fixed_prepare_bytes = add(park_bounce_bytes, prepare_blas_bytes);
 
+        const bool can_dual_dispatch =
+            placement.is_elastic && placement.mode == SpillMode::gpu && !placement.uses_tier &&
+            total_moe_experts > 0 && inventory.capacity.resident_experts == total_moe_experts;
+        bool allow_dual_dispatch = can_dual_dispatch;
+
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             if (uses_kv_resident &&
                 resident_pages <
@@ -850,10 +855,7 @@ struct Planner {
                           solo_verify_rows, footprint.min_verify_rows});
             const bool keep_dual_graphs =
                 pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
-            const bool dual_dispatch_graphs =
-                placement.is_elastic && placement.mode == SpillMode::gpu && !placement.uses_tier &&
-                keep_dual_graphs && total_moe_experts > 0 &&
-                inventory.capacity.resident_experts == total_moe_experts;
+            const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
                 footprint.expected_warm_graph_count, dual_dispatch_graphs);
@@ -970,38 +972,51 @@ struct Planner {
             return true;
         };
 
-        PoolConfig pool{
-            .max_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1,
-            .kv = fmt_has_checkpoints ? default_geom : base_geom,
-            .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
-            .prefill_chunk_tokens = prefill_chunk,
-        };
-        if (fixed_pool) {
-            pool = *fixed_pool;
-        } else if (request.pool_limits) {
-            PoolLimits eff_limits = *request.pool_limits;
-            if (!fmt_has_checkpoints) {
-                eff_limits.checkpoint_slots = 0;
-                eff_limits.target_checkpoint_slots = 0;
+        auto try_fit_pool = [&]() -> std::optional<PoolConfig> {
+            PoolConfig pool{
+                .max_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1,
+                .kv = fmt_has_checkpoints ? default_geom : base_geom,
+                .checkpoint_slots = fmt_has_checkpoints ? 1 : 0,
+                .prefill_chunk_tokens = prefill_chunk,
+            };
+            if (fixed_pool) {
+                pool = *fixed_pool;
+                return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
             }
-            const bool suppress_auto_expand =
-                eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
-            pool = fit_pool_config(
-                eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
-                [&](const PoolConfig& candidate) {
-                    if (minimum_only &&
-                        (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
-                         candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
-                         candidate.suffix_slots > 1)) {
-                        return false;
-                    }
-                    return score_pool(candidate, false);
-                },
-                prepare_only || suppress_auto_expand);
-            if (!pool.max_slots) return false;
+            if (request.pool_limits) {
+                PoolLimits eff_limits = *request.pool_limits;
+                if (!fmt_has_checkpoints) {
+                    eff_limits.checkpoint_slots = 0;
+                    eff_limits.target_checkpoint_slots = 0;
+                }
+                const bool suppress_auto_expand =
+                    eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
+                pool = fit_pool_config(
+                    eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
+                    [&](const PoolConfig& candidate) {
+                        if (minimum_only &&
+                            (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
+                             candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
+                             candidate.suffix_slots > 1)) {
+                            return false;
+                        }
+                        return score_pool(candidate, false);
+                    },
+                    prepare_only || suppress_auto_expand);
+                if (!pool.max_slots) return std::nullopt;
+                return pool;
+            }
+            return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
+        };
+
+        std::optional<PoolConfig> chosen_pool = try_fit_pool();
+        if (!chosen_pool && allow_dual_dispatch) {
+            allow_dual_dispatch = false;
+            chosen_pool = try_fit_pool();
         }
-        const bool accepted = score_pool(pool, publish_winner);
-        if (accepted && chosen_pool_out) *chosen_pool_out = pool;
+        if (!chosen_pool) return false;
+        const bool accepted = publish_winner ? score_pool(*chosen_pool, true) : true;
+        if (accepted && chosen_pool_out) *chosen_pool_out = *chosen_pool;
         return accepted;
     }
 

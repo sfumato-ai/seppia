@@ -199,6 +199,19 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         dev_batch_logits_ != nullptr && prefill_tok_ring_.is_ready()) {
         s.packed_prefill_cap_tokens =
             std::min(prefill_chunk_cap(), prefill_tok_ring_.capacity_tokens());
+        if (weights_ != nullptr) {
+            bool has_s8tc = kernels::dense::any_s8tc_dense({&weights_->lm_head});
+            for (const LayerWeights& lw : weights_->layers) {
+                if (has_s8tc) break;
+                has_s8tc = kernels::dense::any_s8tc_dense(
+                    {&lw.attn.q, &lw.attn.qkv, &lw.attn.o, &lw.gdn.qkv, &lw.gdn.qkv_z, &lw.gdn.out,
+                     &lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_down});
+            }
+            if (has_s8tc) {
+                s.packed_prefill_regime_caps = {kernels::dense::k_max_decode_m,
+                                                kernels::dense::k_small_gemm_max_m};
+            }
+        }
     }
     s.has_offloaded_experts =
         (weights_ != nullptr &&

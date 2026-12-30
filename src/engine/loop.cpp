@@ -1505,8 +1505,7 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
             (void)sync_shrink_kv_pages(desired, {.park_before_evict = store_ != nullptr,
                                                  .protected_id = source ? source->id : 0,
                                                  .force_evict_unparked = true,
-                                                 .release_to_driver =
-                                                     desired <= init_mapped_pages_});
+                                                 .release_to_driver = true});
             tried_restore = true;
             const KvPoolStats post_shrink = kv_pool_.stats();
             if (l1_reused == 0 && post_shrink.mapped_pages <= desired &&
@@ -2187,29 +2186,31 @@ void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
     std::vector<PrefillItem> items;
 
     if (allow_packed && leader->req->images.empty()) {
-        std::vector<ActiveReq*> candidates;
-        candidates.reserve(active_.size());
-        candidates.push_back(leader);
-        std::vector<ActiveReq*> others;
-        others.reserve(active_.size());
-        for (const auto& entry : active_) {
-            if (entry.get() != leader && entry->is_prefilling && entry->req->images.empty()) {
-                others.push_back(entry.get());
+        const auto regime_caps = batch_spec_.packed_prefill_regime_caps;
+        const int leader_rem = std::max(0, leader->target_prefill_tokens - leader->prefill_pos);
+        const int leader_regime = packed_prefill_regime(leader_rem, regime_caps);
+        std::size_t cur_leader_idx = active_.size();
+        std::vector<PackedPrefillCandidate> other_candidates;
+        other_candidates.reserve(active_.size());
+        int total_rem = leader_rem;
+        int max_start = leader->prefill_pos;
+        for (std::size_t i = 0; i < active_.size(); ++i) {
+            const ActiveReq* entry = active_[i].get();
+            if (entry == leader) {
+                cur_leader_idx = i;
+                continue;
+            }
+            if (entry->is_prefilling && entry->req->images.empty()) {
+                const int rem = std::max(0, entry->target_prefill_tokens - entry->prefill_pos);
+                if (rem > 0 && packed_prefill_regime(rem, regime_caps) == leader_regime) {
+                    other_candidates.push_back(PackedPrefillCandidate{i, rem});
+                    total_rem += rem;
+                    max_start = std::max(max_start, entry->prefill_pos);
+                }
             }
         }
-        std::stable_sort(others.begin(), others.end(), [](const ActiveReq* a, const ActiveReq* b) {
-            return (a->target_prefill_tokens - a->prefill_pos) <
-                   (b->target_prefill_tokens - b->prefill_pos);
-        });
-        candidates.insert(candidates.end(), others.begin(), others.end());
-        if (candidates.size() >= 2) {
-            int total_rem = 0;
-            int max_start = 0;
-            for (const ActiveReq* ar : candidates) {
-                total_rem += std::max(0, ar->target_prefill_tokens - ar->prefill_pos);
-                max_start = std::max(max_start, ar->prefill_pos);
-            }
-            int budget = std::min(
+        if (cur_leader_idx < active_.size() && !other_candidates.empty()) {
+            const int budget = std::min(
                 pick_chunk_tokens(ChunkInput{
                     .start_pos = max_start,
                     .prompt_tokens = max_start + total_rem,
@@ -2223,17 +2224,23 @@ void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
                     .is_sealed_kv = kv::is_sealed(runtime_.kv_format()),
                 }),
                 batch_spec_.packed_prefill_cap_tokens);
-            items.reserve(candidates.size());
-            for (ActiveReq* ar : candidates) {
-                if (budget <= 0) break;
-                const int rem = ar->target_prefill_tokens - ar->prefill_pos;
-                if (rem <= 0) continue;
-                const SplitPlan split = plan_prefill_split(*ar, std::min(rem, budget));
-                if (split.chunk <= 0) continue;
+            const std::vector<PackedPrefillPick> picks = plan_packed_prefill(
+                PackedPrefillCandidate{cur_leader_idx, leader_rem}, other_candidates, budget,
+                regime_caps);
+            items.reserve(picks.size());
+            for (const PackedPrefillPick& pick : picks) {
+                ActiveReq* ar = active_[pick.index].get();
+                const SplitPlan split = plan_prefill_split(*ar, pick.max_chunk_tokens);
+                if (split.chunk <= 0) {
+                    if (ar == leader) {
+                        items.clear();
+                        break;
+                    }
+                    continue;
+                }
                 const int need_pages = math::ceil_div(split.next_pos, page_tokens);
                 const int cur_pages = static_cast<int>(kv_pool_.slot_pages(ar->slot_id).size());
                 items.push_back(PrefillItem{ar, split, std::max(0, need_pages - cur_pages), {}, {}});
-                budget -= split.chunk;
             }
             if (items.size() < 2) items.clear();
         }
