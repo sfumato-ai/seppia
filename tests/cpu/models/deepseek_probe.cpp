@@ -7,7 +7,7 @@
 #include "kernels/dense/dense.h"
 #include "moe/cache_plan.h"
 #include "models/common/registry.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/names.h"
 #include "models/deepseek/probe.h"

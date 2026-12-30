@@ -385,7 +385,7 @@ PrefillGemmKind pick_moe_path(const MoeDispatchArgs& a) noexcept {
     if (tokens >= k_w4a4_min_tokens && policy.block_scaled_mma &&
         fmt == weights::QuantFormat::nvfp4 &&
         (!is_gate_up ||
-         (layout == weights::GateUpLayout::interleaved && shape.act == Activation::swiglu)) &&
+         (layout == weights::GateUpLayout::interleaved && weights::is_gated_moe_act(shape.act))) &&
         k > 0 && n > 0 && (k % 128) == 0 && (n % k_wgemm_tn) == 0 &&
         fast_smem_fits(policy, k_block_nvfp4_128_smem)) {
         return PrefillGemmKind::nvfp4;
@@ -400,7 +400,7 @@ PrefillGemmKind pick_moe_path(const MoeDispatchArgs& a) noexcept {
     if (!a.has_non_nvfp4_factor && tokens > kernels::moe::k_max_decode_m &&
         policy.block_scaled_mma &&
         (!is_gate_up ||
-         (layout != weights::GateUpLayout::nongated && shape.act == Activation::swiglu)) &&
+         (layout != weights::GateUpLayout::nongated && weights::is_gated_moe_act(shape.act))) &&
         (fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::mxfp8_block32 ||
          fmt == weights::QuantFormat::fp8_block) &&
         (!is_gate_up ||
@@ -437,7 +437,7 @@ PrefillGemmKind pick_moe_path(const MoeDispatchArgs& a) noexcept {
     if (policy.cc >= 80 &&
         (!is_gate_up || weights::is_supported_moe_act_layout(layout, shape.act)) &&
         weights::wgemm_q8_supported_shape(fmt, layout, is_gate_up, 1, n, k,
-                                          shape.act == Activation::swiglu)) {
+                                          weights::is_gated_moe_act(shape.act))) {
         const int max_tile_m = (fmt == weights::QuantFormat::q8_0) ? 32 : 64;
         if (fast_smem_fits(policy, wgemm_q8_smem_bytes(max_tile_m, fmt))) {
             return PrefillGemmKind::q8;

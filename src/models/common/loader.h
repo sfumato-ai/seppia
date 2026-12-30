@@ -13,9 +13,8 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 #include "weights/io/checkpoint.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "weights/repack.h"
-#include "weights/layout.h"
 
 #include <array>
 #include <cstddef>

@@ -905,7 +905,7 @@ void run_wgemm_mxfp4(const void* codes, QuantFormat fmt, GateUpLayout layout,
         }
     }
     const bool split = k_is_up && (layout == GateUpLayout::split);
-    const bool soft = k_is_up && work.shape.softcap_act;
+    const bool soft = k_is_up && work.shape.act == Activation::swiglu && work.shape.softcap_act;
     for_bools(
         [&](auto sp_c, auto tr32_c, auto sf_c) {
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;

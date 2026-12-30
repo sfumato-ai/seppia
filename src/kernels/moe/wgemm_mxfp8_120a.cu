@@ -431,7 +431,7 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, QuantFormat fmt, Gat
     const WgemmMxArgs g{static_cast<const uint8_t*>(codes), scales, a_codes, a_scales, work,
                         out_bf16, nullptr, nullptr, work.shape.hidden, work.shape.inter, k_val};
     const bool split = k_is_up && (layout == GateUpLayout::split);
-    const bool soft = k_is_up && work.shape.softcap_act;
+    const bool soft = k_is_up && work.shape.act == Activation::swiglu && work.shape.softcap_act;
     if (fmt == QuantFormat::mxfp8) {
         launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8, k_mode>(split, tr, soft, grid, stream, g);
     } else if (fmt == QuantFormat::mxfp8_block32) {
@@ -447,7 +447,9 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, QuantFormat fmt, Gat
 bool wgemm_mxfp8_120a_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                                 const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
-    if (is_up && (layout == GateUpLayout::nongated || shape.act != Activation::swiglu)) return false;
+    if (is_up && (layout == GateUpLayout::nongated || !weights::is_gated_moe_act(shape.act))) {
+        return false;
+    }
     if (format != QuantFormat::mxfp8 && format != QuantFormat::mxfp8_block32 &&
         format != QuantFormat::fp8_block) {
         return false;

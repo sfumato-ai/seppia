@@ -17,8 +17,7 @@
 #include "lora/lora.h"
 #include "weights/host_table.h"
 #include "models/common/loader.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>

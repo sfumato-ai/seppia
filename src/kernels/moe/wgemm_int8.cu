@@ -680,7 +680,8 @@ void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x
         return;
     }
     if (expert.gate_up == GateUpLayout::split) {
-        dispatch_bool(work.shape.softcap_act, [&](auto soft_c) {
+        const bool softcap = work.shape.act == Activation::swiglu && work.shape.softcap_act;
+        dispatch_bool(softcap, [&](auto soft_c) {
             run_wgemm_int8<0, 0, WgemmMode::up, std::decay_t<decltype(soft_c)>::value, true, false>(
                 expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
                 x_i8, x_scales, tokens, work, act_bf16, policy, stream,

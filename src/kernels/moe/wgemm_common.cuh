@@ -146,7 +146,8 @@ template <WgemmMode k_mode, class Fn>
 inline void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
     auto invoke = [&](auto h_c, auto i_c) {
         if constexpr (k_mode == WgemmMode::up) {
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) { fn(h_c, i_c, soft_c); });
+            const bool softcap = shape.act == Activation::swiglu && shape.softcap_act;
+            dispatch_bool(softcap, [&](auto soft_c) { fn(h_c, i_c, soft_c); });
         } else {
             fn(h_c, i_c, std::false_type{});
         }
@@ -299,8 +300,8 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                 const int col = (n0 >> 1) + warp * 8 + c * 2;
                 *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(pb + row) * inter +
                                              col) =
-                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
-                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
+                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act),
+                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit, w.shape.act));
             } else if constexpr (k_mode == WgemmMode::up && k_nongated) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
@@ -320,7 +321,8 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                     const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                     if constexpr (k_mode == WgemmMode::up) {
                         out[static_cast<std::size_t>(pb + row) * inter + (n0 + cl) / 2] =
-                            f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, w.shape.swiglu_limit));
+                            f32_to_bf16_bits(
+                                swiglu_act<k_softcap>(c0, c1, w.shape.swiglu_limit, w.shape.act));
                     } else {
                         *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(dst) * hidden +
                                                      n0 + cl) = pack_bf16x2(c0, c1);
@@ -376,8 +378,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 const float g1 = maybe_scale<k_apply_scale>(acc[mt][0][2 * half + 1], xs);
                 const float u1 = maybe_scale<k_apply_scale>(acc[mt][1][2 * half + 1], xs);
                 const uint32_t packed =
-                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
-                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
+                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act),
+                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit, w.shape.act));
                 *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + warp * 8 + c * 2) = packed;
             } else if constexpr (k_is_up && k_nongated) {
 #pragma unroll
@@ -394,8 +396,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 for (int nt = 0; nt < 2; ++nt) {
                     const float g0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half], xs);
                     const float u0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half + 1], xs);
-                    epi[row * k_epi_stride + warp * 8 + nt * 4 + c] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit));
+                    epi[row * k_epi_stride + warp * 8 + nt * 4 + c] = f32_to_bf16_bits(
+                        swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act));
                 }
             } else {
 #pragma unroll

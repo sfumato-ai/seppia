@@ -1,7 +1,6 @@
 #include "models/common/schema.h"
 
-#include "weights/layout.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 
 #include <charconv>
 #include <stdexcept>

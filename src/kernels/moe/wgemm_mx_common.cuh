@@ -84,8 +84,8 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                         squared_relu_tanh_act(c0, g.w.shape.act_clamp),
                         squared_relu_tanh_act(c1, g.w.shape.act_clamp));
                 } else if constexpr (k_is_up) {
-                    epi[row * k_epi_stride + (cl >> 1)] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
+                    epi[row * k_epi_stride + (cl >> 1)] = f32_to_bf16_bits(
+                        swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit, g.w.shape.act));
                 } else {
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);

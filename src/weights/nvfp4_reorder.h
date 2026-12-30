@@ -1,10 +1,10 @@
 #pragma once
 
-#include "weights/io/checkpoint.h"
 #include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
 #include "seppia/weights.h"
+#include "weights/io/wire_type.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace seppia::weights {
 
@@ -60,8 +59,6 @@ constexpr Nvfp4ExpertPlanes nvfp4_expert_planes(int num_experts, int inter, int 
     p.factor_total_bytes = e * sizeof(float);
     return p;
 }
-
-bool has_modelopt_nvfp4_experts(const checkpoint::Bundle& bundle, std::string_view experts_prefix);
 
 struct BlockNvfp4Ggml {
     uint8_t d[4];
@@ -122,10 +119,6 @@ void reorder_nvfp4_separate_gate_up_experts(const void* gate_ggml,
 void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, int inter,
                                 uint8_t* out_codes, uint8_t* out_scales);
 std::string gguf_nvfp4_scale_name(std::string_view weight_name);
-float read_gguf_nvfp4_dense_scale(const checkpoint::Bundle& bundle, std::string_view weight_name);
-std::vector<float> read_gguf_nvfp4_expert_scales(const checkpoint::Bundle& bundle,
-                                                 std::string_view weight_name, int num_experts,
-                                                 bool required = false);
 float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_t* gate_scales,
                                          float gate_scale_2, const uint8_t* up_codes,
                                          const uint8_t* up_scales, float up_scale_2, int inter,
@@ -141,13 +134,5 @@ void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::
 void dequant_row_f32(Storage type, const void* src, int cols, float* out, float global_scale = 1.0f);
 void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, int cols, float* out,
                                   float global_scale = 1.0f);
-std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
-                                   const checkpoint::TensorInfo& info,
-                                   float global_scale = 1.0f);
-std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
-                                   std::string_view name,
-                                   float global_scale = 1.0f);
-std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
-                                 std::size_t count, bool add_one);
 
 }  // namespace seppia::weights

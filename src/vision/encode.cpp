@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 
 #include <cuda_runtime.h>
 

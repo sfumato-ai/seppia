@@ -2,8 +2,7 @@
 #include "gguf_writer.h"
 #include "weights/iq_grids.h"
 #include "models/common/footprint.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "test_support.h"
 
 #include <bit>

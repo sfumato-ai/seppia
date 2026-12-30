@@ -339,7 +339,8 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
                         fwht128(uv, lane);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            act[j] = exl3_swiglu<Softcap>(gv[j] * sg[j], uv[j] * su[j]);
+                            act[j] =
+                                exl3_swiglu<Softcap>(gv[j] * sg[j], uv[j] * su[j], work.shape.act);
                         }
                     }
                     const __nv_bfloat162 b01 = __floats2bfloat162_rn(act[0], act[1]);
@@ -608,15 +609,16 @@ void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tok
     auto* out_xh = reinterpret_cast<__half*>(act_xh_f16);
     auto* out_bf = reinterpret_cast<__nv_bfloat16*>(opt_act_bf16);
     const bool nongated = (expert.gate_up == GateUpLayout::nongated);
+    const bool softcap = (s.act == Activation::swiglu) && s.softcap_act;
     const bool shared_suh = (expert.exl3_flags & k_exl3_flag_shared_w13_suh) != 0u;
     detail::dispatch_exl3_moe_bits(expert.exl3_w13_bits, [&](auto k_tag) {
         constexpr int K = decltype(k_tag)::value;
         if (shared_suh) {
-            launch_exl3_prefill_gu_mode<K, true>(nongated, s.softcap_act, grid, w13, xh_f16,
+            launch_exl3_prefill_gu_mode<K, true>(nongated, softcap, grid, w13, xh_f16,
                                                  w13_suh, svh, w2_suh, work, out_xh, out_bf,
                                                  s.hidden, s.inter, s.act_clamp, stream);
         } else {
-            launch_exl3_prefill_gu_mode<K, false>(nongated, s.softcap_act, grid, w13, xh_f16,
+            launch_exl3_prefill_gu_mode<K, false>(nongated, softcap, grid, w13, xh_f16,
                                                   w13_suh, svh, w2_suh, work, out_xh, out_bf,
                                                   s.hidden, s.inter, s.act_clamp, stream);
         }

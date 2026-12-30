@@ -14,8 +14,7 @@
 #include "cuda/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "seppia/mem.h"
 
 #include <cuda_runtime_api.h>

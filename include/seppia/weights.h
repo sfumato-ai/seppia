@@ -223,9 +223,13 @@ struct ActConfig {
 };
 static_assert(std::is_trivially_copyable_v<ActConfig>);
 
+constexpr bool is_gated_moe_act(Activation act) noexcept {
+    return act == Activation::swiglu || act == Activation::swiglu7;
+}
+
 constexpr bool is_supported_moe_act_layout(GateUpLayout layout, Activation act) noexcept {
     return (layout == GateUpLayout::nongated && act == Activation::squared_relu_tanh) ||
-           (layout != GateUpLayout::nongated && act == Activation::swiglu);
+           (layout != GateUpLayout::nongated && is_gated_moe_act(act));
 }
 
 struct MoeShape {

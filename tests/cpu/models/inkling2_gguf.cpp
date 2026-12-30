@@ -5,7 +5,7 @@
 #include "inkling2_chat_fixture.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/probe.h"

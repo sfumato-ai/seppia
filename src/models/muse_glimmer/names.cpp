@@ -1,8 +1,7 @@
 #include "models/muse_glimmer/names.h"
 
 #include "models/common/schema.h"
-#include "weights/layout.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 
 #include <algorithm>
 #include <array>

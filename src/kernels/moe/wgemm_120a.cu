@@ -111,8 +111,8 @@ __device__ __forceinline__ void store_wgemm_2x4_smem_epilogue(
                 const float c0 = acc[mt][nt][2 * half] * row_scale;
                 const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                 if constexpr (k_is_up) {
-                    epi[row * k_epi_stride + (cl >> 1)] =
-                        f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit));
+                    epi[row * k_epi_stride + (cl >> 1)] = f32_to_bf16_bits(
+                        swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit, g.w.shape.act));
                 } else {
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);
@@ -676,7 +676,7 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
                            k_val};
 
     if constexpr (k_is_up) {
-        if (work.shape.softcap_act) {
+        if (work.shape.act == Activation::swiglu && work.shape.softcap_act) {
             launch_wgemm_nvfp4_tile<k_mode, true>(tr, grid, policy, stream, g);
         } else {
             launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, policy, stream, g);
@@ -692,7 +692,9 @@ bool wgemm_nvfp4_supported(QuantFormat format, GateUpLayout layout, bool is_up,
                            const LaunchConfig& policy, const Shape& shape) noexcept {
     if (!policy.block_scaled_mma) return false;
     if (format != QuantFormat::nvfp4) return false;
-    if (is_up && (layout != GateUpLayout::interleaved || shape.act != Activation::swiglu)) return false;
+    if (is_up && (layout != GateUpLayout::interleaved || !weights::is_gated_moe_act(shape.act))) {
+        return false;
+    }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;

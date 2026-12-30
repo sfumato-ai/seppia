@@ -10,7 +10,7 @@
 #include "kernels/moe/moe.h"
 #include "l0_q8.h"
 #include "l0_harness.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "models/common/loader.h"
 #include "nn/linear.h"
 #include "nn/moe.h"

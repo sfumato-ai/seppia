@@ -661,7 +661,7 @@ void run_wgemm_q8(const void* codes, const float* factors, QuantFormat fmt, Gate
     const int grid = (ne / k_tn) * row_tiles;
     const bool split = k_is_up && layout == GateUpLayout::split;
     const bool nongated = k_is_up && layout == GateUpLayout::nongated;
-    const bool softcap = k_is_up && !nongated && s.softcap_act;
+    const bool softcap = k_is_up && !nongated && s.act == Activation::swiglu && s.softcap_act;
 
     const int tile_m = (tr == 32 || fmt == QuantFormat::q8_0) ? 32 : 64;
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
@@ -746,7 +746,8 @@ bool wgemm_q8_supported(QuantFormat format, GateUpLayout layout, bool is_up,
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
-    if (!wgemm_q8_supported_shape(format, layout, is_up, 1, n, k, shape.act == Activation::swiglu)) {
+    if (!wgemm_q8_supported_shape(format, layout, is_up, 1, n, k,
+                                  weights::is_gated_moe_act(shape.act))) {
         return false;
     }
     const int max_tile_m = (format == QuantFormat::q8_0) ? 32 : 64;

@@ -3,8 +3,7 @@
 #include "lora/fold_layout.h"
 #include "lora/lora.h"
 #include "weights/exl3.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <cstdint>
 #include <string>

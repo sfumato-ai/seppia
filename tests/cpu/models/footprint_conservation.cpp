@@ -3,7 +3,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/footprint.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
 #include "models/qwen4/ple.h"

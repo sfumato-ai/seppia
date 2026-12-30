@@ -190,7 +190,7 @@ constexpr bool gate_up_is_gated(weights::GateUpLayout layout) noexcept {
 }
 
 constexpr bool moe_act_is_gated(Activation act) noexcept {
-    return act == Activation::swiglu;
+    return act == Activation::swiglu || act == Activation::swiglu7;
 }
 
 constexpr uint8_t exl3_codebook_id(weights::Exl3Codebook cb) noexcept {
@@ -587,7 +587,8 @@ void verify_storage_and_layout_enums(MatrixLedger& ledger) {
     SEPPIA_TEST_CHECK(!weights::parse_gate_up_layout("fused_invalid").has_value());
     ledger.record_negative("M2", "gate_up_layout", "parse_invalid", "exception", 1);
 
-    for (const Activation act : {Activation::swiglu, Activation::squared_relu_tanh}) {
+    for (const Activation act :
+         {Activation::swiglu, Activation::swiglu7, Activation::squared_relu_tanh}) {
         const std::string_view name =
             k_activation_names[static_cast<std::size_t>(act)].first;
         const bool ok_split =

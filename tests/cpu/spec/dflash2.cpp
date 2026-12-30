@@ -8,7 +8,7 @@
 #include "models/common/footprint.h"
 #include "spec/gate.h"
 #include "spec/round.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "spec/dflash2/dflash2.h"

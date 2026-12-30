@@ -3,7 +3,7 @@
 #include "weights/io/gguf.h"
 #include "models/common/registry.h"
 #include "vision/probe.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <nlohmann/json.hpp>
 

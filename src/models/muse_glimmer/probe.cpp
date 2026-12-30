@@ -10,7 +10,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/schema.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 

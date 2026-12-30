@@ -3,8 +3,7 @@
 #include "core/checked.h"
 #include "models/common/schema.h"
 #include "models/inkling2/prompt.h"
-#include "weights/layout.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 
 #include <array>
 #include <charconv>

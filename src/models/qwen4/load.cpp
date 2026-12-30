@@ -20,7 +20,7 @@
 #include "lora/lora.h"
 #include "weights/exl3.h"
 #include "models/common/loader.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "nn/moe.h"
 #include "seppia/kv.h"
 #include "seppia/mem.h"

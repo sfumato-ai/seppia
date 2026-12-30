@@ -654,8 +654,8 @@ void MoE::decode(Ctx& c, const MoeDecodeArgs& args) const {
     const kernels::moe::Workspace& ws = args.ws;
     const Event down_ready = args.down_ready;
     const std::int32_t* const lora_idx = args.lora_idx;
-    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
-        (shape.act == Activation::squared_relu_tanh)) {
+    if (!weights::is_supported_moe_act_layout(experts.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
         throw std::invalid_argument("MoE::decode: gate_up layout and activation mismatch");
     }
     if (x.rows <= 0) return;
@@ -817,8 +817,7 @@ void MoE::prefill_routed(Ctx& c, const MoePrefillArgs& args) const {
         args.wts_out.cols != shape.top_k) {
         throw std::invalid_argument("MoE::prefill_routed: shape mismatch");
     }
-    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
-        (shape.act == Activation::squared_relu_tanh)) {
+    if (!weights::is_supported_moe_act_layout(experts.gate_up, shape.act)) {
         throw std::invalid_argument("MoE::prefill_routed: gate_up layout and activation mismatch");
     }
     if (x.empty()) return;
@@ -843,8 +842,7 @@ void MoE::prefill(Ctx& c, const MoePrefillArgs& args) const {
     if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden) {
         throw std::invalid_argument("MoE::prefill: shape mismatch");
     }
-    if ((experts.gate_up == weights::GateUpLayout::nongated) !=
-        (shape.act == Activation::squared_relu_tanh)) {
+    if (!weights::is_supported_moe_act_layout(experts.gate_up, shape.act)) {
         throw std::invalid_argument("MoE::prefill: gate_up layout and activation mismatch");
     }
     if (x.empty()) return;

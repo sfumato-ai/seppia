@@ -12,8 +12,7 @@
 #include "core/parse.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>

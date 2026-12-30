@@ -7,7 +7,7 @@
 #include "cuda/check.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>

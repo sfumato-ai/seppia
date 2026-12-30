@@ -8,7 +8,7 @@
 #include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "weights/io/checkpoint.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <array>
 #include <cstddef>

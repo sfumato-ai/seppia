@@ -395,7 +395,10 @@ constexpr bool is_supported_exl3_moe_bits(int bits) noexcept {
 
 constexpr bool supports_nvfp4_bf16tc_decode_shape(const Expert& expert,
                                                   const MoeShape& shape) noexcept {
-    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
+        return false;
+    }
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }
@@ -404,7 +407,10 @@ constexpr bool supports_nvfp4_bf16tc_decode_shape(const Expert& expert,
 }
 
 constexpr bool supports_mxfp4_decode_shape(const Expert& expert, const MoeShape& shape) noexcept {
-    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
+        return false;
+    }
     if (expert.w13_format != QuantFormat::mxfp4 || expert.w2_format != QuantFormat::mxfp4) {
         return false;
     }
@@ -420,7 +426,10 @@ constexpr bool supports_mxfp4_decode_shape(const Expert& expert, const MoeShape&
 
 constexpr bool supports_exl3_v2_decode_shape(const Expert& expert, const MoeShape& shape) noexcept {
     if (shape.swiglu_limit > 0.0f) return false;
-    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
+        return false;
+    }
     if (expert.w13_format != QuantFormat::exl3 || expert.w2_format != QuantFormat::exl3) {
         return false;
     }

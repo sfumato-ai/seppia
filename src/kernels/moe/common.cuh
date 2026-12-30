@@ -146,17 +146,21 @@ using kernels::squared_relu_tanh_act;
 
 template <bool k_softcap = true>
 __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
-                                            float swiglu_limit = 0.0f) {
+                                            float swiglu_limit = 0.0f,
+                                            Activation act = Activation::swiglu) {
     const float gate = round_bf16(gate_f32);
     const float up = round_bf16(up_f32);
     if constexpr (k_softcap) {
         const float sig = 1.0f / (1.0f + expf(-gate));
         return __fmul_rn(__fmul_rn(tanhf(gate * 0.25f) * 4.0f, sig), tanhf(up * 0.04f) * 25.0f);
     } else {
-        const float g = swiglu_limit > 0.0f ? fminf(gate, swiglu_limit) : gate;
-        const float u =
-            swiglu_limit > 0.0f ? fmaxf(-swiglu_limit, fminf(up, swiglu_limit)) : up;
-        const float sig = 1.0f / (1.0f + expf(-g));
+        const bool is_s7 = (act == Activation::swiglu7);
+        const float lim = is_s7 ? 7.0f : swiglu_limit;
+        const float g = lim > 0.0f ? fminf(gate, lim) : gate;
+        const float u_clamped = lim > 0.0f ? fminf(fmaxf(up, -lim), lim) : up;
+        const float u = is_s7 ? (u_clamped + 1.0f) : u_clamped;
+        const float xg = is_s7 ? __fmul_rn(1.702f, g) : g;
+        const float sig = (is_s7 && xg < -50.0f) ? 0.0f : (1.0f / (1.0f + expf(-xg)));
         return __fmul_rn(__fmul_rn(g, sig), u);
     }
 }
@@ -215,13 +219,19 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(QuantFormat fmt,
 
 
 template <bool Softcap>
-__device__ __forceinline__ float exl3_swiglu(float g, float u) {
+__device__ __forceinline__ float exl3_swiglu(float g, float u,
+                                             Activation act = Activation::swiglu) {
     if constexpr (Softcap) {
         constexpr float k_cap = 30.0f;
         const float gs = (k_cap * tanhf(g / k_cap)) / (1.0f + expf(-g));
         return gs * (k_cap * tanhf(u / k_cap));
     } else {
-        return (g / (1.0f + expf(-g))) * u;
+        const bool is_s7 = (act == Activation::swiglu7);
+        const float gc = is_s7 ? fminf(g, 7.0f) : g;
+        const float uc = is_s7 ? (fminf(fmaxf(u, -7.0f), 7.0f) + 1.0f) : u;
+        const float xg = is_s7 ? __fmul_rn(1.702f, gc) : gc;
+        const float sig = (is_s7 && xg < -50.0f) ? 0.0f : (1.0f / (1.0f + expf(-xg)));
+        return __fmul_rn(__fmul_rn(gc, sig), uc);
     }
 }
 

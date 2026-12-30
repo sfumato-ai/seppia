@@ -116,7 +116,8 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
                       const uint16_t* out_bf16, const Shape& shape, const float2* delta_gu) {
     SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
                  "moe::up: invalid MoE shape");
-    SEPPIA_CHECK(is_supported_moe_act_layout(expert.gate_up, shape.act),
+    SEPPIA_CHECK(is_supported_moe_act_layout(expert.gate_up, shape.act) &&
+                     shape.act != Activation::swiglu7,
                  "moe::up: unsupported gate_up layout / activation combination");
     if (expert.gate_up == GateUpLayout::nongated) {
         SEPPIA_CHECK(delta_gu == nullptr, "moe::up: nongated MoE does not support gate_up delta");
@@ -497,7 +498,8 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const Float2* delta_gu,
                     const Workspace* ws) noexcept {
     const float2* delta_f2 = as_float2(delta_gu);
-    const bool valid_act = is_supported_moe_act_layout(expert.gate_up, shape.act);
+    const bool valid_act =
+        is_supported_moe_act_layout(expert.gate_up, shape.act) && shape.act != Activation::swiglu7;
     const bool gated_swiglu =
         (expert.gate_up != GateUpLayout::nongated && shape.act == Activation::swiglu);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
