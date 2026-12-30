@@ -526,9 +526,9 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
         cuda::Event ev_done = cuda::Event::create();
         cuda::Event empty_ev;
         SEPPIA_TEST_THROWS(
-            cuda::StreamFork(ctx.stream.get(), ctx.stream.get(), ev_start, ev_done),
+            (void)cuda::StreamFork(ctx.stream.get(), ctx.stream.get(), ev_start, ev_done),
             std::invalid_argument);
-        SEPPIA_TEST_THROWS(cuda::StreamFork(ctx.stream.get(), side.get(), ev_start, empty_ev),
+        SEPPIA_TEST_THROWS((void)cuda::StreamFork(ctx.stream.get(), side.get(), ev_start, empty_ev),
                            std::invalid_argument);
         DeviceArray<uint8_t> mark_a(1);
         DeviceArray<uint8_t> mark_b(1);
