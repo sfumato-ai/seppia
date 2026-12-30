@@ -9,6 +9,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
+#include "moe/cache_plan.h"
 #include "moe/spill.h"
 #include "models/common/reclaim.h"
 #include "nn/ctx.h"
@@ -719,15 +720,20 @@ void test_protected_spill_fill(GpuCtx& ctx) {
         SEPPIA_TEST_EQ(spill->max_slots(i), backed);
         SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, backed);
     }
+    const auto expected_slots = [&](int i) {
+        const auto& d = cfg.layers[i];
+        return moe::spill_vmm_cap_slots(d.vram_slots, d.shape.experts, !spill->is_fallback_vmm());
+    };
     bank.fill(0, ctx.stream.get(), {});
     bank.report(placement);
     for (int i = 0; i < 2; ++i) {
         const auto& d = cfg.layers[i];
-        SEPPIA_TEST_EQ(spill->live_slots(i), d.vram_slots);
-        SEPPIA_TEST_EQ(spill->max_slots(i), d.vram_slots);
-        SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, d.vram_slots);
+        const int cap = expected_slots(i);
+        SEPPIA_TEST_EQ(spill->live_slots(i), cap);
+        SEPPIA_TEST_EQ(spill->max_slots(i), cap);
+        SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, cap);
         const auto check = [&](const void* host, const void* device, std::size_t stride) {
-            std::vector<std::byte> bytes(stride * static_cast<std::size_t>(d.vram_slots));
+            std::vector<std::byte> bytes(stride * static_cast<std::size_t>(cap));
             CUDA_CHECK(cudaMemcpy(bytes.data(), device, bytes.size(), cudaMemcpyDeviceToHost));
             SEPPIA_TEST_EQ(std::memcmp(host, bytes.data(), bytes.size()), 0);
         };
@@ -762,7 +768,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
         }
         SEPPIA_TEST_EQ(ledger.probe(device).value().account.owned_bytes, owned);
         SEPPIA_TEST_EQ(spill->lent_bytes(), std::size_t{0});
-        for (int i = 0; i < 2; ++i) SEPPIA_TEST_EQ(spill->live_slots(i), cfg.layers[i].vram_slots);
+        for (int i = 0; i < 2; ++i) SEPPIA_TEST_EQ(spill->live_slots(i), expected_slots(i));
     }
     SEPPIA_TEST_THROWS(spill->start_prefill(tokens, 0, ctx.stream.get(), 1,
                                            std::numeric_limits<std::size_t>::max()),
@@ -1344,9 +1350,10 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get(), 2048, 1024, 16, 4, 12);
     auto spill = Spill::create(syn.make_config(/*use_vmm=*/true), ctx.facts, ctx.stream.get());
     if (spill->is_fallback_vmm()) return;
+    const int expected_slots = moe::spill_vmm_cap_slots(syn.vram_slots, syn.experts, true);
     spill->fill(ctx.stream.get());
-    SEPPIA_TEST_EQ(spill->live_slots(0), 12);
-    SEPPIA_TEST_EQ(spill->live_slots(1), 12);
+    SEPPIA_TEST_EQ(spill->live_slots(0), expected_slots);
+    SEPPIA_TEST_EQ(spill->live_slots(1), expected_slots);
 
     const int tokens = 32;
     auto h_x = make_random_bf16_matrix(tokens, syn.hidden, 7771u);
@@ -1473,7 +1480,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
         scratch_loan = reclaim_vram(targets, std::size_t{36} << 20);
         SEPPIA_TEST_CHECK(scratch_loan.is_armed());
         SEPPIA_TEST_CHECK(spill->lent_bytes() > 0);
-        SEPPIA_TEST_CHECK(spill->live_slots(0) < 12);
+        SEPPIA_TEST_CHECK(spill->live_slots(0) < expected_slots);
 
         verify_partition_and_parity(spill_guard, 0, moe_sp0, f_ref0);
 
@@ -1485,7 +1492,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
 
         const std::size_t rem_mid = spill->set_kv_lend_bytes(0, ctx.stream.get());
         SEPPIA_TEST_EQ(rem_mid, std::size_t{0});
-        SEPPIA_TEST_EQ(spill->live_slots(0), 12);
+        SEPPIA_TEST_EQ(spill->live_slots(0), expected_slots);
         verify_partition_and_parity(spill_guard, 0, moe_sp0, f_ref0);
 
         const std::size_t relend =

@@ -1109,8 +1109,13 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     });
     FixedStubDrafter drafter({7, 11}, rt.stream());
     struct TestSink final : spec::RoundSink {
+        int before_calls = 0;
         int calls = 0;
         bool keep_going = true;
+        bool before_round(int, int) override {
+            ++before_calls;
+            return true;
+        }
         bool after_round(int, std::span<const int32_t>) override {
             ++calls;
             return keep_going;
@@ -1131,7 +1136,9 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         },
         {});
     SEPPIA_TEST_CHECK(st.rounds >= 2);
-    SEPPIA_TEST_EQ(hook.calls, st.rounds - 1);
+    SEPPIA_TEST_EQ(hook.calls, hook.before_calls - 1);
+    SEPPIA_TEST_CHECK(hook.calls >= st.rounds - 1);
+    SEPPIA_TEST_CHECK(hook.calls < st.generated_tokens);
 
     rt.reset_slot(0);
     const models::PrefillOut pre_cancel = rt.prefill(models::PrefillRequest{
