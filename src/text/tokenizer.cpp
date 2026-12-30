@@ -1,8 +1,12 @@
 #include "text/tokenizer.h"
 
 #include "core/check.h"
+#ifndef SEPPIA_TEXT_NO_LOADER
 #include "weights/io/checkpoint.h"
+#endif
+#ifndef SEPPIA_TEXT_NO_GGUF
 #include "weights/io/gguf.h"
+#endif
 #include "core/math.h"
 #include "core/os.h"
 #include "core/json.h"
@@ -918,6 +922,7 @@ std::string byte_level_to_bytes(std::string_view token, const std::unordered_map
     return bytes;
 }
 
+#ifndef SEPPIA_TEXT_NO_GGUF
 std::optional<std::int32_t> read_gguf_token_id(const weights::gguf::File& file, std::string_view key, std::size_t vocab_size) {
     if (const auto u = file.kv_u64(key)) {
         if (*u >= vocab_size) throw std::invalid_argument("gguf: out-of-range " + std::string(key));
@@ -952,6 +957,7 @@ std::vector<std::int32_t> read_gguf_token_types(const weights::gguf::File& file,
     }
     return {};
 }
+#endif
 
 void append_raw_merge(std::vector<RawMerge>& out, const StringIdMap& by_symbol, std::string_view left,
                       std::string_view right, std::string& merged, const char* prefix) {
@@ -1673,11 +1679,19 @@ std::int32_t parse_checked_json_token_id(const Json& val, std::string_view conte
 Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 Tokenizer::~Tokenizer() = default;
 
+#ifndef SEPPIA_TEXT_NO_LOADER
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
     auto try_load_sidecar = [&]() -> std::optional<Tokenizer> {
         if (const auto tok_json = weights::checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
             return from_json(*tok_json);
+        }
+        if (const auto vocab_json = weights::checkpoint::read_optional_meta_text(resolved, "vocab.json")) {
+            if (const auto merges_txt = weights::checkpoint::read_optional_meta_text(resolved, "merges.txt")) {
+                const std::string cfg =
+                    weights::checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
+                return from_vocab_merges(*vocab_json, *merges_txt, cfg);
+            }
         }
         if (const auto tekken = weights::checkpoint::read_optional_meta_text(resolved, "tekken.json")) {
             return from_tekken(*tekken);
@@ -1770,6 +1784,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     }
     return tok;
 }
+#endif
 
 Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
     const Json root = parse::json_checked<Json>(tekken_json);
@@ -2007,7 +2022,9 @@ Tokenizer Tokenizer::from_tiktoken(std::string_view tiktoken_model,
     return Tokenizer(std::move(impl));
 }
 
-Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
+Tokenizer Tokenizer::from_json(
+    std::string_view tokenizer_json,
+    std::span<const std::pair<std::string_view, std::int32_t>> extra_added) {
     const Json root = parse::json_checked<Json>(tokenizer_json);
     const Json& model = root.at("model");
     const PipelineSpec spec = validate_pipeline(root, model);
@@ -2043,6 +2060,12 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
             parse_checked_json_token_id(a.at("id"), "tokenizer.json: added_tokens");
         max_id = std::max(max_id, id);
     }
+    for (const auto& [tok, id] : extra_added) {
+        if (tok.empty() || id < 0 || id >= k_max_vocab_id) {
+            throw std::invalid_argument("tokenizer.json: invalid extra added token");
+        }
+        max_id = std::max(max_id, id);
+    }
     const auto size = static_cast<std::size_t>(max_id + 1);
     impl->special.assign(size, false);
     impl->added.assign(size, false);
@@ -2058,16 +2081,9 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         raw_tokens[idx] = byte_level_to_bytes(symbol, byte_decoder);
     }
 
-    for (const Json& a : added_arr) {
-        AddedToken t;
-        t.id = parse_checked_json_token_id(a.at("id"), "tokenizer.json: added_tokens");
-        t.content = a.at("content").get<std::string>();
-        t.special = a.at("special").get<bool>();
-        if (t.content.empty() || a.value("single_word", false) || a.value("lstrip", false) ||
-            a.value("rstrip", false) || a.value("normalized", false)) {
-            throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);
-        }
+    auto register_added = [&](AddedToken t, bool allow_existing_added) {
         const auto index = static_cast<std::size_t>(t.id);
+        if (allow_existing_added && impl->added[index]) return;
         if (present[index]) {
             if (raw_tokens[index] != t.content) {
                 throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
@@ -2080,6 +2096,21 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         impl->added[index] = true;
         impl->max_added_bytes = std::max(impl->max_added_bytes, t.content.size());
         impl->added_tokens.push_back(std::move(t));
+    };
+
+    for (const Json& a : added_arr) {
+        AddedToken t;
+        t.id = parse_checked_json_token_id(a.at("id"), "tokenizer.json: added_tokens");
+        t.content = a.at("content").get<std::string>();
+        t.special = a.at("special").get<bool>();
+        if (t.content.empty() || a.value("single_word", false) || a.value("lstrip", false) ||
+            a.value("rstrip", false) || a.value("normalized", false)) {
+            throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);
+        }
+        register_added(std::move(t), false);
+    }
+    for (const auto& [tok, id] : extra_added) {
+        register_added(AddedToken{id, std::string(tok), true}, true);
     }
     impl->build_vocab_storage(raw_tokens, in_vocab, false, "");
     impl->added_buckets.build(impl->added_tokens);
@@ -2108,6 +2139,120 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     return Tokenizer(std::move(impl));
 }
 
+Tokenizer Tokenizer::from_vocab_merges(
+    std::string_view vocab_json, std::string_view merges_txt,
+    std::string_view tokenizer_config_json,
+    std::span<const std::pair<std::string_view, std::int32_t>> extra_added) {
+    const Json vocab = parse::json_checked<Json>(vocab_json);
+    if (!vocab.is_object() || vocab.empty()) {
+        throw std::invalid_argument("vocab.json: expected non-empty object");
+    }
+    const auto b2c = byte_to_codepoint();
+    const auto byte_decoder = build_byte_decoder(b2c);
+
+    auto impl = std::make_shared<Impl>();
+    impl->split_rule = SplitRule::cl100k_digit1;
+    impl->nfc_normalize = true;
+
+    StringIdMap by_symbol;
+    by_symbol.reserve(vocab.size());
+    std::int32_t max_id = -1;
+    for (const auto& item : vocab.items()) {
+        const std::int32_t id = parse_checked_json_token_id(item.value(), "vocab.json");
+        if (!by_symbol.emplace(item.key(), id).second) {
+            throw std::invalid_argument("vocab.json: duplicate token");
+        }
+        max_id = std::max(max_id, id);
+    }
+
+    std::vector<AddedToken> parsed_added;
+    if (!tokenizer_config_json.empty()) {
+        const Json cfg = parse::json_checked<Json>(tokenizer_config_json);
+        if (cfg.is_object() && cfg.contains("added_tokens_decoder") && cfg["added_tokens_decoder"].is_object()) {
+            for (const auto& [id_str, entry] : cfg["added_tokens_decoder"].items()) {
+                if (!entry.is_object() || !entry.contains("content") || !entry["content"].is_string()) continue;
+                std::int64_t parsed_id = -1;
+                try {
+                    std::size_t pos = 0;
+                    parsed_id = std::stoll(id_str, &pos);
+                    if (pos != id_str.size()) continue;
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (parsed_id < 0 || parsed_id >= k_max_vocab_id) {
+                    throw std::invalid_argument("tokenizer_config.json: added_tokens_decoder id out of range");
+                }
+                const std::string content = entry["content"].get<std::string>();
+                if (content.empty()) continue;
+                const bool special = entry.value("special", false);
+                const auto id = static_cast<std::int32_t>(parsed_id);
+                max_id = std::max(max_id, id);
+                parsed_added.push_back(AddedToken{id, content, special});
+            }
+        }
+    }
+    for (const auto& [tok, id] : extra_added) {
+        if (tok.empty() || id < 0 || id >= k_max_vocab_id) {
+            throw std::invalid_argument("vocab.json: invalid extra added token");
+        }
+        max_id = std::max(max_id, id);
+        parsed_added.push_back(AddedToken{id, std::string(tok), true});
+    }
+
+    const auto size = static_cast<std::size_t>(max_id + 1);
+    impl->special.assign(size, false);
+    impl->added.assign(size, false);
+    std::vector<std::string> raw_tokens(size);
+    std::vector<bool> present(size, false);
+    std::vector<bool> in_vocab(size, false);
+    for (const auto& [symbol, id] : by_symbol) {
+        if (symbol.empty()) throw std::invalid_argument("vocab.json: empty vocabulary token");
+        const auto idx = static_cast<std::size_t>(id);
+        if (present[idx]) throw std::invalid_argument("vocab.json: duplicate vocabulary id");
+        present[idx] = true;
+        in_vocab[idx] = true;
+        raw_tokens[idx] = byte_level_to_bytes(symbol, byte_decoder);
+    }
+    for (AddedToken& t : parsed_added) {
+        const auto idx = static_cast<std::size_t>(t.id);
+        if (impl->added[idx]) continue;
+        if (present[idx] && raw_tokens[idx] != t.content) {
+            throw std::invalid_argument("vocab.json: added token overlaps vocabulary");
+        }
+        in_vocab[idx] = false;
+        present[idx] = true;
+        raw_tokens[idx] = t.content;
+        impl->special[idx] = t.special;
+        impl->added[idx] = true;
+        impl->max_added_bytes = std::max(impl->max_added_bytes, t.content.size());
+        impl->added_tokens.push_back(std::move(t));
+    }
+    impl->build_vocab_storage(raw_tokens, in_vocab, false, "");
+    impl->added_buckets.build(impl->added_tokens);
+
+    std::vector<RawMerge> raw_merges;
+    std::string merged;
+    std::size_t pos = 0;
+    while (pos < merges_txt.size()) {
+        std::size_t nl = merges_txt.find('\n', pos);
+        if (nl == std::string_view::npos) nl = merges_txt.size();
+        std::string_view line = merges_txt.substr(pos, nl - pos);
+        pos = nl + (nl < merges_txt.size() ? 1u : 0u);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+        if (line.empty() || line.starts_with('#')) continue;
+        const std::size_t space = line.find(' ');
+        if (space == std::string_view::npos) {
+            throw std::invalid_argument("merges.txt: malformed merge line");
+        }
+        append_raw_merge(raw_merges, by_symbol, line.substr(0, space), line.substr(space + 1), merged,
+                         "merges.txt: ");
+    }
+    populate_byte_ids(impl->byte_ids, by_symbol, b2c, "vocab.json: ");
+    impl->bpe.build(raw_merges, impl->byte_ids, impl->vocab_count, "merges.txt: ");
+    return Tokenizer(std::move(impl));
+}
+
+#ifndef SEPPIA_TEXT_NO_GGUF
 Tokenizer Tokenizer::from_gguf(const weights::gguf::File& file) {
     if (const auto model_kind = file.kv_string("tokenizer.ggml.model")) {
         const std::string low = parse::ascii_lower(*model_kind);
@@ -2221,6 +2366,7 @@ Tokenizer Tokenizer::from_gguf(const weights::gguf::File& file) {
     impl->bpe.build(raw_merges, impl->byte_ids, impl->vocab_count, "gguf: ");
     return Tokenizer(std::move(impl));
 }
+#endif
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool special) const {
     std::vector<int32_t> ids;

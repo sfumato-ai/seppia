@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -189,6 +191,78 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         ):
             res2 = mod.run_one("/fake/compute-sanitizer", direct, "memcheck", False, 30)
         self.assertEqual(res2.status, "FAIL")
+
+    def test_scoped_sanitizer_fast_env_and_scrubbing(self) -> None:
+        direct = mod.DiscoveredTest(
+            name="kernels_attn_seal",
+            command=("/build/test_kernels_attn_seal",),
+            tier="kernel",
+        )
+        for full in (False, True):
+            for tool in ("memcheck", "synccheck", "racecheck", "initcheck"):
+                captured_env: dict[str, str] = {}
+
+                def fake_run(cmd, **kwargs):
+                    captured_env.clear()
+                    captured_env.update(kwargs.get("env") or {})
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="========= ERROR SUMMARY: 0 errors\n", stderr=""
+                    )
+
+                with mock.patch.dict(
+                    os.environ, {"SEPPIA_SANITIZER_FAST": "1"}, clear=False
+                ), mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    res = mod.run_one("/fake/compute-sanitizer", direct, tool, full, 30)
+
+                expect_fast = (not full) and (tool in ("racecheck", "initcheck"))
+                self.assertEqual(res.sanitizer_fast_env, expect_fast, f"tool={tool}, full={full}")
+                if expect_fast:
+                    self.assertEqual(captured_env.get("SEPPIA_SANITIZER_FAST"), "1")
+                else:
+                    self.assertNotIn("SEPPIA_SANITIZER_FAST", captured_env)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_kern = _make_exec(root / "test_kernels_attn_seal", "#!/bin/sh\nexit 0\n")
+            json_out = root / "san.json"
+
+            def fake_main_run(cmd, **kwargs):
+                if cmd[0] == "ctest":
+                    payload = {
+                        "tests": [
+                            {
+                                "name": "kernels_attn_seal",
+                                "command": [str(bin_kern)],
+                                "properties": [{"name": "LABELS", "value": ["l0", "sanitizer_kernel"]}],
+                            }
+                        ]
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="========= ERROR SUMMARY: 0 errors\n", stderr=""
+                )
+
+            buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"SEPPIA_SANITIZER_FAST": "1"}, clear=False
+            ), mock.patch.object(mod, "find_sanitizer", return_value="/fake/compute-sanitizer"), mock.patch.object(
+                mod.subprocess, "run", side_effect=fake_main_run
+            ), mock.patch.object(sys, "stdout", buf):
+                rc = mod.main(["--build", str(root), "--json", str(json_out)])
+            self.assertEqual(rc, 0)
+            stdout_text = buf.getvalue()
+            self.assertIn("[fast-env]", stdout_text)
+            doc = json.loads(json_out.read_text(encoding="utf-8"))
+            by_tool = {r["tool"]: r["sanitizer_fast_env"] for r in doc["results"]}
+            self.assertEqual(
+                by_tool,
+                {
+                    "memcheck": False,
+                    "synccheck": False,
+                    "racecheck": True,
+                    "initcheck": True,
+                },
+            )
 
 
 if __name__ == "__main__":

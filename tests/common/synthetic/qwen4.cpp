@@ -31,8 +31,17 @@ constexpr int k_q_heads = 2;
 constexpr int k_kv_heads = 1;
 constexpr int k_head_dim = 256;
 constexpr int k_rotary_dim = 64;
-constexpr int k_hc_count = 2;
-constexpr int k_hc_lowrank = 32;
+constexpr int k_hc_count = 4;
+constexpr int k_hc_lowrank = q4::k_hc_lowrank;
+constexpr int k_ple_layer_idx = 1;
+constexpr int k_ple_ngram_size = 3;
+constexpr int k_ple_heads_per_ngram = 2;
+constexpr int k_ple_n_heads = (k_ple_ngram_size - 1) * k_ple_heads_per_ngram;
+constexpr int k_ple_head_dim = 32;
+constexpr int k_ple_embed_dim = k_ple_n_heads * k_ple_head_dim;
+constexpr int k_ple_conv_k = 4;
+constexpr int k_ple_head_vocab = 61;
+constexpr int k_ple_total_rows = k_ple_n_heads * k_ple_head_vocab;
 constexpr int k_gdn_k_heads = 1;
 constexpr int k_gdn_v_heads = 2;
 constexpr int k_gdn_head_dim = q4::k_gdn_head_dim;
@@ -135,6 +144,57 @@ void add_gdn_layer_tensors(GgufWriter& w, int layer_idx, uint64_t& seed) {
     add_moe_tensors(w, bp, seed);
 }
 
+void add_ple_layer_tensors(GgufWriter& w, int layer_idx, uint64_t& seed) {
+    const std::string bp = "blk." + std::to_string(layer_idx) + ".";
+    const uint64_t h = static_cast<uint64_t>(k_hidden);
+    const uint64_t hc_dim = static_cast<uint64_t>(k_hc_count) * h;
+    const uint64_t ple_dim = static_cast<uint64_t>(k_ple_embed_dim);
+    w.add_det_bf16_tensor(bp + "ple_key.weight", {ple_dim, hc_dim}, seed, 0.04f);
+    w.add_det_bf16_tensor(bp + "ple_value.weight", {ple_dim, h}, seed, 0.04f);
+    w.add_det_f32_tensor(bp + "ple_norm_key.weight", {hc_dim}, seed, 0.1f, 1.0f);
+    w.add_det_f32_tensor(bp + "ple_norm_query.weight", {hc_dim}, seed, 0.1f, 1.0f);
+    w.add_det_f32_tensor(bp + "ple_norm_conv.weight", {hc_dim}, seed, 0.1f, 1.0f);
+    w.add_det_f32_tensor(bp + "ple_conv1d.weight",
+                         {static_cast<uint64_t>(k_ple_conv_k), hc_dim}, seed, 0.1f);
+}
+
+void add_token_embd_bf16(GgufWriter& w, uint64_t& seed) {
+    std::vector<uint16_t> vals(static_cast<std::size_t>(k_vocab) * k_hidden);
+    for (int r = 0; r < k_vocab; ++r) {
+        const int grp = (r * 7 + 3) % 64;
+        for (int c = 0; c < k_hidden; ++c) {
+            float v = GgufWriter::det_unit_f32(seed) * 0.08f;
+            if (c >= grp * 4 && c < grp * 4 + 4) v += 0.85f;
+            vals[static_cast<std::size_t>(r) * k_hidden + static_cast<std::size_t>(c)] =
+                f32_to_bf16(v);
+        }
+    }
+    w.add_bf16_tensor("token_embd.weight",
+                      {static_cast<uint64_t>(k_hidden), static_cast<uint64_t>(k_vocab)}, vals);
+}
+
+void add_lm_head_bf16(GgufWriter& w, uint64_t& seed) {
+    std::vector<uint16_t> vals(static_cast<std::size_t>(k_vocab) * k_hidden);
+    for (int r = 0; r < k_vocab; ++r) {
+        for (int c = 0; c < k_hidden; ++c) {
+            vals[static_cast<std::size_t>(r) * k_hidden + static_cast<std::size_t>(c)] =
+                f32_to_bf16(GgufWriter::det_unit_f32(seed) * 0.02f);
+        }
+    }
+    for (int k = 0; k < 64; ++k) {
+        const int row = 16 + k * 15;
+        const float boost = 0.75f + 0.01f * static_cast<float>(k);
+        for (int j = 0; j < 4; ++j) {
+            const int col = (k * 4 + j) % k_hidden;
+            const std::size_t idx =
+                static_cast<std::size_t>(row) * k_hidden + static_cast<std::size_t>(col);
+            vals[idx] = f32_to_bf16(bf16_to_f32(vals[idx]) + boost);
+        }
+    }
+    w.add_bf16_tensor("output.weight",
+                      {static_cast<uint64_t>(k_hidden), static_cast<uint64_t>(k_vocab)}, vals);
+}
+
 void add_mtp_layer_tensors(GgufWriter& w, int layer_idx, bool quantized_eh, uint64_t& seed) {
     const std::string mp = "blk." + std::to_string(layer_idx) + ".";
     const uint64_t h = static_cast<uint64_t>(k_hidden);
@@ -175,6 +235,10 @@ void write_qwen4_model_gguf(const std::filesystem::path& path, bool with_mtp, bo
 
     const uint32_t nextn = with_mtp ? 1u : 0u;
     const std::array<uint64_t, 1> compress_ratios = {static_cast<uint64_t>(k_idx_compress)};
+    const std::array<uint64_t, 1> ple_layers = {static_cast<uint64_t>(k_ple_layer_idx)};
+    const std::array<uint64_t, 3> ple_multipliers = {131u, 257u, 521u};
+    const std::array<uint64_t, 4> ple_head_offsets = {0u, 61u, 122u, 183u};
+    const std::array<uint64_t, 4> ple_head_vocab_sizes = {61u, 61u, 61u, 61u};
     kv_str("general.architecture", k_arch_name);
     kv_u32(pfx + "embedding_length", static_cast<uint32_t>(k_hidden));
     kv_u32(pfx + "block_count", static_cast<uint32_t>(k_num_layers) + nextn);
@@ -202,21 +266,36 @@ void write_qwen4_model_gguf(const std::filesystem::path& path, bool with_mtp, bo
     kv_u32(pfx + "attention.indexer.key_length", static_cast<uint32_t>(k_idx_head_dim));
     kv_u32(pfx + "attention.indexer.top_k", static_cast<uint32_t>(k_idx_budget));
     kv_u64_arr(pfx + "attention.compress_ratios", compress_ratios);
+    kv_u64_arr(pfx + "ple.layers", ple_layers);
+    kv_u32(pfx + "ple.ngram_size", static_cast<uint32_t>(k_ple_ngram_size));
+    kv_u32(pfx + "ple.heads_per_ngram", static_cast<uint32_t>(k_ple_heads_per_ngram));
+    kv_u32(pfx + "ple.conv_kernel", static_cast<uint32_t>(k_ple_conv_k));
+    kv_u32(pfx + "ple.eos_token_id", static_cast<uint32_t>(k_eos_token_id));
+    kv_u32(pfx + "ple.image_token_id", static_cast<uint32_t>(k_image_pad_token_id));
+    kv_u32(pfx + "embedding_length_per_layer_input", static_cast<uint32_t>(k_ple_head_dim));
+    kv_u64_arr(pfx + "ple.layer_multipliers", ple_multipliers);
+    kv_u64_arr(pfx + "ple.head_offsets", ple_head_offsets);
+    kv_u64_arr(pfx + "ple.head_vocab_sizes", ple_head_vocab_sizes);
     kv_u32(pfx + "context_length", static_cast<uint32_t>(k_ctx_len));
     if (with_mtp) kv_u32(pfx + "nextn_predict_layers", nextn);
     patch_kv_count(w, kv_count);
 
-    const uint64_t h = static_cast<uint64_t>(k_hidden);
-    const uint64_t v = static_cast<uint64_t>(k_vocab);
-    w.add_det_bf16_tensor("token_embd.weight", {h, v}, seed, 0.12f);
-    w.add_det_q8_0_tensor("output.weight", {h, v}, seed, 0.12f);
+    add_token_embd_bf16(w, seed);
+    add_lm_head_bf16(w, seed);
     add_hc_tensors(w, "output_hc", false, seed);
+    w.add_det_bf16_tensor(
+        "per_layer_token_embd.weight",
+        {static_cast<uint64_t>(k_ple_head_dim), static_cast<uint64_t>(k_ple_total_rows)}, seed,
+        0.08f);
 
     for (int l = 0; l < k_num_layers; ++l) {
         if (q4::is_full_attn(l, k_full_interval)) {
             add_full_layer_tensors(w, l, true, seed);
         } else {
             add_gdn_layer_tensors(w, l, seed);
+        }
+        if (l == k_ple_layer_idx) {
+            add_ple_layer_tensors(w, l, seed);
         }
     }
     if (with_mtp) {

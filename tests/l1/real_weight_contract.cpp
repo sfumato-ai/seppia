@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
         lcfg.long_prompt_tokens = cli.long_prompt_tokens;
         lcfg.decode_steps = cli.decode_steps;
         lcfg.enforce_vram_budget = false;
+        lcfg.batch_sizes = test::laws::k_real_weight_batch_sweep;
+        lcfg.chunk_sizes = test::laws::k_real_weight_chunk_sweep;
 
         test::laws::run_all_laws(lcfg, ledger);
         SEPPIA_TEST_CHECK(ledger.recorded_count() > 0);

@@ -187,14 +187,23 @@ void run_u1_solo_batch_graph_parity(const LawConfig& cfg, MatrixLedger& ledger) 
     const kv::Format kv_fmt = default_safe_kv(fam->caps, facts);
     const int vocab = std::max(det.config.vocab_size, 256);
 
-    const std::array<int, 5> lengths = {7, 19, 63, 129, std::min(521, cfg.max_ctx_tokens - 64)};
+    int max_req_batch = 1;
+    for (int b : cfg.batch_sizes) max_req_batch = std::max(max_req_batch, b);
+    const int target_slots = std::min(max_req_batch, std::max(1, fam->caps.batch.max_slots));
+    const int cap_len = std::max(16, cfg.max_ctx_tokens - 64);
+    constexpr std::array<int, 16> k_prompt_lens = {
+        7, 19, 63, 129, 521, 11, 25, 37, 49, 73, 95, 113, 145, 197, 263, 389};
     std::vector<std::vector<int32_t>> prompts;
-    prompts.reserve(lengths.size());
-    for (std::size_t i = 0; i < lengths.size(); ++i) {
-        prompts.push_back(make_tokens(cfg, vocab, lengths[i], cfg.seed + i * 17u));
+    prompts.reserve(static_cast<std::size_t>(target_slots));
+    for (int i = 0; i < target_slots; ++i) {
+        const int base_len = k_prompt_lens[static_cast<std::size_t>(i) % k_prompt_lens.size()];
+        const int len = std::min(base_len + (i >= 16 ? (i - 15) * 3 : 0), cap_len);
+        prompts.push_back(
+            make_tokens(cfg, vocab, len, cfg.seed + static_cast<uint64_t>(i) * 17u + 1u));
     }
 
     std::vector<GenResult> eager_solo;
+    eager_solo.reserve(prompts.size());
     {
         Options opt_eager = make_options(cfg, kv_fmt, false);
         opt_eager.max_batch_slots = 1;
@@ -207,9 +216,11 @@ void run_u1_solo_batch_graph_parity(const LawConfig& cfg, MatrixLedger& ledger) 
     int assertions = 0;
     {
         Options opt_graph = make_options(cfg, kv_fmt, true);
-        opt_graph.max_batch_slots = std::min(8, std::max(1, fam->caps.batch.max_slots));
+        opt_graph.max_batch_slots = target_slots;
         auto eng = open_engine(opt_graph);
         assert_vram_within_budget(cfg);
+        SEPPIA_TEST_EQ(eng->max_batch_slots(), target_slots);
+        ++assertions;
 
         for (int replay = 0; replay < 4; ++replay) {
             const GenResult g = run_gen(*eng, Prompt{prompts[0], {}}, cfg.decode_steps, greedy());
@@ -220,17 +231,14 @@ void run_u1_solo_batch_graph_parity(const LawConfig& cfg, MatrixLedger& ledger) 
         SEPPIA_TEST_CHECK(st.perf_gates.decode_graph.find("ON") != std::string::npos);
         ++assertions;
 
-        for (int batch_size : std::array<int, 3>{2, 4, 8}) {
-            if (batch_size > eng->max_batch_slots()) continue;
-            std::vector<std::vector<int32_t>> batch_prompts;
-            batch_prompts.reserve(static_cast<std::size_t>(batch_size));
-            for (int b = 0; b < batch_size; ++b) {
-                batch_prompts.push_back(prompts[static_cast<std::size_t>(b) % prompts.size()]);
-            }
+        for (int batch_size : cfg.batch_sizes) {
+            if (batch_size <= 0 || batch_size > target_slots) continue;
+            std::vector<std::vector<int32_t>> batch_prompts(
+                prompts.begin(), prompts.begin() + static_cast<std::ptrdiff_t>(batch_size));
             const auto batch_out = run_concurrent(*eng, batch_prompts, cfg.decode_steps, greedy());
             for (int b = 0; b < batch_size; ++b) {
-                const auto& ref = eager_solo[static_cast<std::size_t>(b) % prompts.size()];
-                SEPPIA_TEST_EQ(batch_out[static_cast<std::size_t>(b)].tokens, ref.tokens);
+                const auto idx = static_cast<std::size_t>(b);
+                SEPPIA_TEST_EQ(batch_out[idx].tokens, eager_solo[idx].tokens);
                 ++assertions;
             }
         }
@@ -261,9 +269,10 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
     const kv::Format kv_fmt = default_safe_kv(fam->caps, facts);
     const int vocab = std::max(det.config.vocab_size, 256);
 
-    const int base_len = std::min(cfg.long_prompt_tokens, cfg.max_ctx_tokens - 64);
+    int base_len = std::min(cfg.long_prompt_tokens, cfg.max_ctx_tokens - 64);
+    if ((base_len % 16) == 0) base_len = std::min(base_len + 13, cfg.max_ctx_tokens - 64);
     const std::vector<int32_t> long_prompt = make_tokens(cfg, vocab, base_len, cfg.seed + 101u);
-    const std::vector<int32_t> ext_suffix = make_tokens(cfg, vocab, 32, cfg.seed + 202u);
+    const std::vector<int32_t> ext_suffix = make_tokens(cfg, vocab, 37, cfg.seed + 202u);
     std::vector<int32_t> extended = long_prompt;
     extended.insert(extended.end(), ext_suffix.begin(), ext_suffix.end());
 
@@ -281,7 +290,8 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
 
     int assertions = 0;
 
-    for (int chunk : std::array<int, 6>{1, 10, 16, 64, 128, 512}) {
+    for (int chunk : cfg.chunk_sizes) {
+        if (chunk <= 0 || chunk >= base_len) continue;
         Options opt = make_options(cfg, kv_fmt, true);
         opt.overrides.prefill_chunk_tokens = chunk;
         opt.max_batch_slots = 1;
@@ -289,6 +299,31 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
         const GenResult got = run_gen(*eng, Prompt{long_prompt, {}}, cfg.decode_steps, greedy());
         SEPPIA_TEST_EQ(got.tokens, unchunked_long.tokens);
         ++assertions;
+    }
+
+    if (det.config.ple_layer_idx >= 0) {
+        {
+            Options opt = make_options(cfg, kv_fmt, true);
+            opt.ple_io = PleIoPreference::ram;
+            opt.overrides.prefill_chunk_tokens = 1;
+            opt.max_batch_slots = 1;
+            auto eng = open_engine(opt);
+            const GenResult got =
+                run_gen(*eng, Prompt{long_prompt, {}}, cfg.decode_steps, greedy());
+            SEPPIA_TEST_EQ(got.tokens, unchunked_long.tokens);
+            ++assertions;
+        }
+        {
+            Options opt = make_options(cfg, kv_fmt, true);
+            opt.ple_io = PleIoPreference::mmap;
+            opt.overrides.prefill_chunk_tokens = 256;
+            opt.max_batch_slots = 1;
+            auto eng = open_engine(opt);
+            const GenResult got =
+                run_gen(*eng, Prompt{long_prompt, {}}, cfg.decode_steps, greedy());
+            SEPPIA_TEST_EQ(got.tokens, unchunked_long.tokens);
+            ++assertions;
+        }
     }
 
     {

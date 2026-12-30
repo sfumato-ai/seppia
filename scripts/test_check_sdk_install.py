@@ -18,8 +18,21 @@ class CheckSdkInstallTest(unittest.TestCase):
     def test_repo_public_headers_and_config_pass(self) -> None:
         self.assertEqual(gc.scan_public_headers(gc.ROOT / "include" / "seppia"), [])
         self.assertEqual(gc.verify_sdk_config_crt_guard(gc.ROOT / "cmake" / "SeppiaConfig.cmake.in"), [])
-        ver = mod.read_project_version(gc.ROOT)
+        self.assertFalse(hasattr(mod, "read_project_version"))
+        ver = gc.verify_project_version(gc.ROOT)
         self.assertRegex(ver, r"^\d+\.\d+\.\d+$")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "include" / "seppia").mkdir(parents=True)
+            (root / "CMakeLists.txt").write_text(
+                "project(seppia VERSION 0.9.0 LANGUAGES C CXX)\n", encoding="utf-8"
+            )
+            (root / "include" / "seppia" / "types.h").write_text(
+                'inline constexpr std::string_view k_version = "0.8.7";\n', encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                gc.verify_project_version(root)
 
     def test_scan_public_headers_catches_all_abi_traps(self) -> None:
         with tempfile.TemporaryDirectory() as td:

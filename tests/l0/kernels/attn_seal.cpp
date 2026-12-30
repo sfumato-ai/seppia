@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "cuda/probe.h"
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
@@ -190,10 +191,11 @@ void pack_sealed_chunk(const GpuContext& ctx, kv::Format fmt, const void* k_in, 
     attn::pack_kv(pk, ctx.stream.get());
 }
 
-bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
-    const int total = 600;
-    const int chunk0 = 237;
+bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng, bool fast) {
+    const int total = fast ? 176 : 600;
+    const int chunk0 = fast ? 135 : 237;
     const int chunk1 = total - chunk0;
+    const int test_bi = fast ? 8 : 24;
     std::vector<float> kh(static_cast<std::size_t>(total) * k_hkv * k_d);
     std::vector<float> vh(static_cast<std::size_t>(total) * k_hkv * k_d);
     for (int t = 0; t < total; ++t) {
@@ -293,13 +295,15 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
         da_step.zero(ctx.stream.get());
         DeviceArray<int64_t> dpos(1);
         for (int s = 0; s < 16; s += 4) {
-            const int64_t p0_step = 384 + kv::k_seal_distance_tokens + s;
+            const int64_t p0_step =
+                static_cast<int64_t>(test_bi) * k_blk + kv::k_seal_distance_tokens + s;
             dpos.upload(std::vector<int64_t>{p0_step});
             attn::SealStep ss{};
             ss.format = fmt;
             ss.pos = dpos.get();
             ss.m = 4;
-            for (int fi = 0; fi < seppia::models::inkling2::k_full_visits; ++fi) {
+            ss.full_visits = fast ? 1 : seppia::models::inkling2::k_full_visits;
+            for (int fi = 0; fi < ss.full_visits; ++fi) {
                 ss.k_cache[fi] = dk_step.get();
                 ss.v_cache[fi] = dv_step.get();
                 ss.aux_cache[fi] = da_step.get();
@@ -312,7 +316,7 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
         const auto hks_step = dk_step.download();
         const auto hvs_step = dv_step.download();
         const auto has_step = da_step.download();
-        const int bi = 24;
+        const int bi = test_bi;
         const std::size_t k_off = static_cast<std::size_t>(bi) * k_hkv * sp.k_block_bytes;
         const std::size_t v_off = static_cast<std::size_t>(bi) * k_hkv * sp.v_block_bytes;
         const std::size_t a_off = static_cast<std::size_t>(bi) * k_hkv * sp.aux_block_bytes;
@@ -390,9 +394,57 @@ bool test_compact_seal(const GpuContext& ctx) {
     return true;
 }
 
+struct PackedDecodeCache {
+    kv::Format fmt = kv::Format::seal4;
+    int sealed_tokens = 0;
+    int cap = 0;
+    DeviceArray<uint8_t> dk;
+    DeviceArray<uint8_t> dv;
+    DeviceArray<uint8_t> da;
+    DeviceArray<uint16_t> dks;
+    DeviceArray<uint16_t> dvs;
+    DeviceArray<uint16_t> dkw;
+    DeviceArray<uint16_t> dvw;
+
+    PackedDecodeCache(const GpuContext& ctx, Rng& rng, kv::Format format, int seal_toks,
+                      int cap_tokens)
+        : fmt(format),
+          sealed_tokens(seal_toks),
+          cap(cap_tokens),
+          dk(kv::blocks(format, cap_tokens) * k_hkv * kv::spec(format).k_block_bytes),
+          dv(kv::blocks(format, cap_tokens) * k_hkv * kv::spec(format).v_block_bytes),
+          da(kv::blocks(format, cap_tokens) * k_hkv * kv::spec(format).aux_block_bytes),
+          dks(static_cast<std::size_t>(k_hkv) * k_p * k_d),
+          dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d),
+          dkw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d),
+          dvw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d) {
+        dk.zero(ctx.stream.get());
+        dv.zero(ctx.stream.get());
+        da.zero(ctx.stream.get());
+        dks.zero(ctx.stream.get());
+        dvs.zero(ctx.stream.get());
+        const std::vector<float> kh =
+            randn_bf16(rng, static_cast<std::size_t>(sealed_tokens) * k_hkv * k_d, 0.5);
+        const std::vector<float> vh =
+            randn_bf16(rng, static_cast<std::size_t>(sealed_tokens) * k_hkv * k_d, 0.5);
+        DeviceArray<uint16_t> dk_in(to_bf16(kh));
+        DeviceArray<uint16_t> dv_in(to_bf16(vh));
+        pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), sealed_tokens, 0, dk.get(), dv.get(),
+                          da.get(), dks.get(), dvs.get(), dkw.get(), dvw.get());
+        const std::vector<float> wk =
+            randn_bf16(rng, static_cast<std::size_t>(k_hkv) * k_w_ring * k_d, 0.5);
+        const std::vector<float> wv =
+            randn_bf16(rng, static_cast<std::size_t>(k_hkv) * k_w_ring * k_d, 0.5);
+        dkw.upload(to_bf16(wk));
+        dvw.upload(to_bf16(wv));
+        ctx.sync();
+    }
+};
+
 bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, int m, bool tree,
-                     bool poison_straddle_win = false) {
-    const int cap = p0 + m + 32;
+                     bool poison_straddle_win = false,
+                     const PackedDecodeCache* prepacked = nullptr) {
+    const int cap = (prepacked != nullptr) ? prepacked->cap : (p0 + m + 32);
     const kv::Spec sp = kv::spec(fmt);
     const std::size_t nblks = kv::blocks(fmt, cap);
     DeviceArray<uint8_t> dk(nblks * k_hkv * sp.k_block_bytes);
@@ -402,39 +454,60 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     DeviceArray<uint16_t> dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d);
     DeviceArray<uint16_t> dkw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
     DeviceArray<uint16_t> dvw(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
-    dk.zero(ctx.stream.get());
-    dv.zero(ctx.stream.get());
-    da.zero(ctx.stream.get());
-    dks.zero(ctx.stream.get());
-    dvs.zero(ctx.stream.get());
-    dkw.zero(ctx.stream.get());
-    dvw.zero(ctx.stream.get());
 
-    if (p0 > 0) {
-        std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
-        std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
-        DeviceArray<uint16_t> dk_in(to_bf16(kh));
-        DeviceArray<uint16_t> dv_in(to_bf16(vh));
-        pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), p0, 0, dk.get(), dv.get(), da.get(),
-                          dks.get(), dvs.get(), dkw.get(), dvw.get());
+    if (prepacked != nullptr) {
+        SEPPIA_TEST_CHECK(prepacked->fmt == fmt);
+        SEPPIA_TEST_CHECK(prepacked->cap >= p0 + m + 32);
+        SEPPIA_TEST_CHECK(kv::seal_boundary(p0 + m) <= (prepacked->sealed_tokens / k_blk) * k_blk);
+        CUDA_CHECK(cudaMemcpyAsync(dk.get(), prepacked->dk.get(), dk.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dv.get(), prepacked->dv.get(), dv.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(da.get(), prepacked->da.get(), da.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dks.get(), prepacked->dks.get(), dks.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dvs.get(), prepacked->dvs.get(), dvs.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dkw.get(), prepacked->dkw.get(), dkw.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dvw.get(), prepacked->dvw.get(), dvw.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
         ctx.sync();
-        if (poison_straddle_win && p0 >= k_p + k_blk) {
-            const int cut0 = kv::seal_boundary(p0);
-            auto hkw_p = dkw.download();
-            auto hvw_p = dvw.download();
-            for (int g = 0; g < k_hkv; ++g) {
-                for (int t = cut0; t < std::min(p0, cut0 + k_blk); ++t) {
-                    const int rslot = (t - k_p) & (k_w_ring - 1);
-                    const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
-                    for (int d = 0; d < k_d; ++d) {
-                        hkw_p[off + d] ^= 0x8000u;
-                        hvw_p[off + d] ^= 0x8000u;
-                    }
+    } else {
+        dk.zero(ctx.stream.get());
+        dv.zero(ctx.stream.get());
+        da.zero(ctx.stream.get());
+        dks.zero(ctx.stream.get());
+        dvs.zero(ctx.stream.get());
+        dkw.zero(ctx.stream.get());
+        dvw.zero(ctx.stream.get());
+        if (p0 > 0) {
+            std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
+            std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
+            DeviceArray<uint16_t> dk_in(to_bf16(kh));
+            DeviceArray<uint16_t> dv_in(to_bf16(vh));
+            pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), p0, 0, dk.get(), dv.get(), da.get(),
+                              dks.get(), dvs.get(), dkw.get(), dvw.get());
+            ctx.sync();
+        }
+    }
+    if (p0 > 0 && poison_straddle_win && p0 >= k_p + k_blk) {
+        const int cut0 = kv::seal_boundary(p0);
+        auto hkw_p = dkw.download();
+        auto hvw_p = dvw.download();
+        for (int g = 0; g < k_hkv; ++g) {
+            for (int t = cut0; t < std::min(p0, cut0 + k_blk); ++t) {
+                const int rslot = (t - k_p) & (k_w_ring - 1);
+                const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
+                for (int d = 0; d < k_d; ++d) {
+                    hkw_p[off + d] ^= 0x8000u;
+                    hvw_p[off + d] ^= 0x8000u;
                 }
             }
-            dkw.upload(hkw_p);
-            dvw.upload(hvw_p);
         }
+        dkw.upload(hkw_p);
+        dvw.upload(hvw_p);
     }
 
     const auto hk_before = dk.download();
@@ -638,7 +711,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
 }
 
 bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0, int t_len,
-                      bool fused_rel) {
+                      bool fused_rel, const PackedDecodeCache* prepacked_base = nullptr) {
     const int n_total = pos0 + t_len;
     const kv::Spec sp = kv::spec(fmt);
     const std::size_t nblks = kv::blocks(fmt, n_total);
@@ -657,26 +730,70 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
     dkw.zero(ctx.stream.get());
     dvw.zero(ctx.stream.get());
 
-    const std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);
-    const std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);
-    const std::vector<uint16_t> k_bf16 = to_bf16(kh);
-    const std::vector<uint16_t> v_bf16 = to_bf16(vh);
-
-    if (pos0 > 0) {
-        const std::size_t n0 = static_cast<std::size_t>(pos0) * k_hkv * k_d;
-        DeviceArray<uint16_t> dk0(std::span<const uint16_t>(k_bf16.data(), n0));
-        DeviceArray<uint16_t> dv0(std::span<const uint16_t>(v_bf16.data(), n0));
-        pack_sealed_chunk(ctx, fmt, dk0.get(), dv0.get(), pos0, 0, dk.get(), dv.get(), da.get(),
-                          dks.get(), dvs.get(), dkw.get(), dvw.get());
-    }
-    {
-        const std::size_t off = static_cast<std::size_t>(pos0) * k_hkv * k_d;
-        const std::size_t n1 = static_cast<std::size_t>(t_len) * k_hkv * k_d;
-        DeviceArray<uint16_t> dk1(std::span<const uint16_t>(k_bf16.data() + off, n1));
-        DeviceArray<uint16_t> dv1(std::span<const uint16_t>(v_bf16.data() + off, n1));
-        pack_sealed_chunk(ctx, fmt, dk1.get(), dv1.get(), t_len, pos0, dk.get(), dv.get(), da.get(),
-                          dks.get(), dvs.get(), dkw.get(), dvw.get());
+    if (prepacked_base != nullptr) {
+        SEPPIA_TEST_CHECK(prepacked_base->fmt == fmt);
+        const int sink_blks = k_p / k_blk;
+        const int base_seal_blks = prepacked_base->sealed_tokens / k_blk - sink_blks;
+        SEPPIA_TEST_CHECK(base_seal_blks > 0);
+        const std::size_t k_blk_stride = static_cast<std::size_t>(k_hkv) * sp.k_block_bytes;
+        const std::size_t v_blk_stride = static_cast<std::size_t>(k_hkv) * sp.v_block_bytes;
+        const std::size_t a_blk_stride = static_cast<std::size_t>(k_hkv) * sp.aux_block_bytes;
+        const int copy_blks = std::min(static_cast<int>(nblks), sink_blks + base_seal_blks);
+        CUDA_CHECK(cudaMemcpyAsync(dk.get(), prepacked_base->dk.get(),
+                                   static_cast<std::size_t>(copy_blks) * k_blk_stride,
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dv.get(), prepacked_base->dv.get(),
+                                   static_cast<std::size_t>(copy_blks) * v_blk_stride,
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(da.get(), prepacked_base->da.get(),
+                                   static_cast<std::size_t>(copy_blks) * a_blk_stride,
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dks.get(), prepacked_base->dks.get(), dks.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dvs.get(), prepacked_base->dvs.get(), dvs.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dkw.get(), prepacked_base->dkw.get(), dkw.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(dvw.get(), prepacked_base->dvw.get(), dvw.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        const int cut_blks = kv::seal_boundary(n_total) / k_blk;
+        for (int b = sink_blks + base_seal_blks; b < cut_blks; ++b) {
+            const int src_b = sink_blks + ((b - sink_blks) % base_seal_blks);
+            CUDA_CHECK(cudaMemcpyAsync(dk.get() + static_cast<std::size_t>(b) * k_blk_stride,
+                                       dk.get() + static_cast<std::size_t>(src_b) * k_blk_stride,
+                                       k_blk_stride, cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(dv.get() + static_cast<std::size_t>(b) * v_blk_stride,
+                                       dv.get() + static_cast<std::size_t>(src_b) * v_blk_stride,
+                                       v_blk_stride, cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(da.get() + static_cast<std::size_t>(b) * a_blk_stride,
+                                       da.get() + static_cast<std::size_t>(src_b) * a_blk_stride,
+                                       a_blk_stride, cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        }
         ctx.sync();
+    } else {
+        const std::vector<float> kh =
+            randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);
+        const std::vector<float> vh =
+            randn_bf16(rng, static_cast<std::size_t>(n_total) * k_hkv * k_d, 0.5);
+        const std::vector<uint16_t> k_bf16 = to_bf16(kh);
+        const std::vector<uint16_t> v_bf16 = to_bf16(vh);
+
+        if (pos0 > 0) {
+            const std::size_t n0 = static_cast<std::size_t>(pos0) * k_hkv * k_d;
+            DeviceArray<uint16_t> dk0(std::span<const uint16_t>(k_bf16.data(), n0));
+            DeviceArray<uint16_t> dv0(std::span<const uint16_t>(v_bf16.data(), n0));
+            pack_sealed_chunk(ctx, fmt, dk0.get(), dv0.get(), pos0, 0, dk.get(), dv.get(), da.get(),
+                              dks.get(), dvs.get(), dkw.get(), dvw.get());
+        }
+        {
+            const std::size_t off = static_cast<std::size_t>(pos0) * k_hkv * k_d;
+            const std::size_t n1 = static_cast<std::size_t>(t_len) * k_hkv * k_d;
+            DeviceArray<uint16_t> dk1(std::span<const uint16_t>(k_bf16.data() + off, n1));
+            DeviceArray<uint16_t> dv1(std::span<const uint16_t>(v_bf16.data() + off, n1));
+            pack_sealed_chunk(ctx, fmt, dk1.get(), dv1.get(), t_len, pos0, dk.get(), dv.get(),
+                              da.get(), dks.get(), dvs.get(), dkw.get(), dvw.get());
+            ctx.sync();
+        }
     }
 
     const auto hk = dk.download();
@@ -992,48 +1109,50 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
     VramScope vram;
     bool ok = true;
     {
-        constexpr attn::GqaShape k_shape{16, 2, 256};
-        constexpr int k_phys_pages = 256;
-        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        const attn::GqaShape k_shape =
+            fast ? attn::GqaShape{2, 1, 256} : attn::GqaShape{16, 2, 256};
+        const int phys_pages = fast ? 25 : 256;
+        const int phys_tokens = phys_pages * attn::k_kv_page_tokens;
         constexpr int k_cr = 4;
-        constexpr int k_top_blocks = 512;
-        constexpr int k_budget = k_top_blocks * k_cr;
-        constexpr int k_q_tokens = 16;
-        const int kv_len = fast ? 8192 : 1048576;
-        const int pos0 = kv_len - k_q_tokens;
+        const int top_blocks = fast ? 32 : 512;
+        const int budget = top_blocks * k_cr;
+        const int q_tokens = fast ? 16 : 64;
+        const int kv_len = fast ? 16640 : 1048576;
+        const int pos0 = kv_len - q_tokens;
         const int max_pages = kv_len / attn::k_kv_page_tokens;
         const int n_pool_blocks = pos0 / k_cr;
 
-        DeviceArray<int32_t> d_bt(make_aliased_sealed_block_table(max_pages, k_phys_tokens));
+        DeviceArray<int32_t> d_bt(make_aliased_sealed_block_table(max_pages, phys_tokens));
 
         const std::vector<float> kh =
-            randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
+            randn_bf16(rng, static_cast<std::size_t>(phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
         const std::vector<float> vh =
-            randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
+            randn_bf16(rng, static_cast<std::size_t>(phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
         const std::vector<float> qh =
-            randn_bf16(rng, static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim, 0.4);
+            randn_bf16(rng, static_cast<std::size_t>(q_tokens) * k_shape.q_heads * k_shape.head_dim, 0.4);
         DeviceArray<uint16_t> d_k_in(to_bf16(kh));
         DeviceArray<uint16_t> d_v_in(to_bf16(vh));
         DeviceArray<uint16_t> d_q(to_bf16(qh));
 
-        std::vector<int32_t> h_sel(static_cast<std::size_t>(k_q_tokens) * k_top_blocks);
-        const int stride = std::max(1, n_pool_blocks / (k_top_blocks + 32));
-        for (int q_i = 0; q_i < k_q_tokens; ++q_i) {
+        std::vector<int32_t> h_sel(static_cast<std::size_t>(q_tokens) * top_blocks);
+        const int stride = std::max(1, n_pool_blocks / (top_blocks + 32));
+        for (int q_i = 0; q_i < q_tokens; ++q_i) {
             const int base = (q_i * 7) % stride;
-            for (int b = 0; b < k_top_blocks; ++b) {
+            for (int b = 0; b < top_blocks; ++b) {
                 const int blk = std::min(n_pool_blocks - 1, base + b * stride);
-                h_sel[static_cast<std::size_t>(q_i) * k_top_blocks + b] = blk;
+                h_sel[static_cast<std::size_t>(q_i) * top_blocks + b] = blk;
             }
         }
         DeviceArray<int32_t> d_sel(h_sel);
 
-        for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal4}) {
+        for (kv::Format fmt :
+             {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             const std::size_t k_bytes =
-                attn::gqa_k_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+                attn::gqa_k_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim);
             const std::size_t v_bytes =
-                attn::gqa_v_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+                attn::gqa_v_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim);
             const std::size_t a_bytes =
-                attn::gqa_aux_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+                attn::gqa_aux_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim);
             DeviceArray<uint8_t> dk(k_bytes);
             DeviceArray<uint8_t> dv(v_bytes);
             DeviceArray<uint8_t> da(a_bytes);
@@ -1046,7 +1165,7 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
             pk.format = fmt;
             pk.k = d_k_in.get();
             pk.v = d_v_in.get();
-            pk.tokens = k_phys_tokens;
+            pk.tokens = phys_tokens;
             pk.pos0 = 0;
             pk.k_cache = dk.get();
             pk.v_cache = dv.get();
@@ -1062,7 +1181,8 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
             SEPPIA_TEST_CHECK(ws_bytes > 0);
             DeviceArray<uint8_t> d_ws(ws_bytes);
             DeviceArray<uint16_t> d_out_planned(
-                static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim);
+                static_cast<std::size_t>(q_tokens) * k_shape.q_heads * k_shape.head_dim);
+            DeviceArray<uint16_t> d_out_tight(d_out_planned.count());
             DeviceArray<uint16_t> d_out_inline(d_out_planned.count());
 
             attn::GqaPrefill pf{};
@@ -1075,13 +1195,13 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
             pf.v_sink = dvs.get();
             pf.k_win = dkw.get();
             pf.v_win = dvw.get();
-            pf.tokens = k_q_tokens;
+            pf.tokens = q_tokens;
             pf.pos0 = pos0;
             pf.kv_len = kv_len;
             pf.selected_blocks = d_sel.get();
-            pf.top_blocks = k_top_blocks;
+            pf.top_blocks = top_blocks;
             pf.compress_ratio = k_cr;
-            pf.budget_tokens = k_budget;
+            pf.budget_tokens = budget;
             pf.shape = k_shape;
             pf.block_table = d_bt.get();
             pf.max_pages = max_pages;
@@ -1095,11 +1215,11 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
                 }
             }
 
-            {
+            auto run_planned = [&](std::size_t scratch_b, uint16_t* out_ptr) {
                 perf::RequestScope req_scope;
                 pf.scratch = d_ws.get();
-                pf.scratch_bytes = ws_bytes;
-                pf.out = d_out_planned.get();
+                pf.scratch_bytes = scratch_b;
+                pf.out = out_ptr;
                 attn::gqa_prefill(pf, ctx.stream.get());
                 ctx.sync();
                 int fallback_hits = 0;
@@ -1109,7 +1229,12 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
                     }
                 }
                 SEPPIA_TEST_EQ(fallback_hits, 0);
-            }
+            };
+
+            run_planned(ws_bytes, d_out_planned.get());
+            constexpr std::size_t k_path_b_bytes = std::size_t{8} << 20;
+            const std::size_t tight_bytes = std::min(ws_bytes, k_path_b_bytes);
+            run_planned(tight_bytes, d_out_tight.get());
 
             vram_pressure.reset();
             {
@@ -1121,19 +1246,26 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
                 ctx.sync();
             }
 
-            const auto got = bf16_download(d_out_planned);
+            const auto got_a = bf16_download(d_out_planned);
+            const auto got_b = bf16_download(d_out_tight);
             const auto ref_f32 = bf16_download(d_out_inline);
             const auto ref = to_f64(ref_f32);
-            const double rl2 = rel_l2(got, ref);
-            const double mabs = max_abs(got, ref);
-            const bool pass = (rl2 < 1e-2 && mabs < 2e-2);
-            std::printf("%s seal_sparse_planned %s kv_len=%d ws=%.1fMiB rel_l2=%.5f max_abs=%.5f\n",
-                        pass ? "PASS" : "FAIL", std::string(kv::name_of(fmt)).c_str(), kv_len,
-                        static_cast<double>(ws_bytes) / (1024.0 * 1024.0), rl2, mabs);
+            const double rl2_a = rel_l2(got_a, ref);
+            const double mabs_a = max_abs(got_a, ref);
+            const double rl2_b = rel_l2(got_b, ref);
+            const double mabs_b = max_abs(got_b, ref);
+            const bool pass =
+                (rl2_a < 1e-2 && mabs_a < 2e-2 && rl2_b < 1e-2 && mabs_b < 2e-2);
+            std::printf(
+                "%s seal_sparse_planned %s kv_len=%d ws=%.1fMiB/%.1fMiB "
+                "rel_l2=%.5f/%.5f max_abs=%.5f/%.5f\n",
+                pass ? "PASS" : "FAIL", std::string(kv::name_of(fmt)).c_str(), kv_len,
+                static_cast<double>(ws_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(tight_bytes) / (1024.0 * 1024.0), rl2_a, rl2_b, mabs_a, mabs_b);
             ok &= pass;
         }
     }
-    vram.check_clean("seal_sparse_tight_vram_planned_scratch");
+    if (!fast) vram.check_clean("seal_sparse_tight_vram_planned_scratch");
     return ok;
 }
 
@@ -1141,16 +1273,21 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
     VramScope vram;
     bool ok = true;
     {
-        const int phys_pages = fast ? 32 : 256;
+        const int phys_pages = fast ? 25 : 256;
         const int phys_tokens = phys_pages * attn::k_kv_page_tokens;
-        const int kv_len = fast ? 20480 : 32768;
-        const int q_tokens = fast ? 32 : 256;
+        const int kv_len = fast ? 16640 : 32768;
+        const int q_tokens = fast ? 16 : 256;
         const int pos0 = kv_len - q_tokens;
         const int max_pages = kv_len / attn::k_kv_page_tokens;
 
         DeviceArray<int32_t> d_bt(make_aliased_sealed_block_table(max_pages, phys_tokens));
 
-        for (const attn::GqaShape shape : {attn::GqaShape{16, 2, 256}, attn::GqaShape{16, 4, 128}}) {
+        const std::array<attn::GqaShape, 2> shapes =
+            fast ? std::array<attn::GqaShape, 2>{attn::GqaShape{2, 1, 256},
+                                                 attn::GqaShape{2, 1, 128}}
+                 : std::array<attn::GqaShape, 2>{attn::GqaShape{16, 2, 256},
+                                                 attn::GqaShape{16, 4, 128}};
+        for (const attn::GqaShape shape : shapes) {
             const std::vector<float> kh = randn_bf16(
                 rng, static_cast<std::size_t>(phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
             const std::vector<float> vh = randn_bf16(
@@ -1161,10 +1298,8 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
             DeviceArray<uint16_t> d_v_in(to_bf16(vh));
             DeviceArray<uint16_t> d_q(to_bf16(qh));
 
-            const std::vector<kv::Format> strip_fmts =
-                fast ? std::vector<kv::Format>{kv::Format::seal42}
-                     : std::vector<kv::Format>{kv::Format::seal42, kv::Format::seal2};
-            for (kv::Format fmt : strip_fmts) {
+            for (kv::Format fmt :
+                 {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
                 DeviceArray<uint8_t> dk(attn::gqa_k_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
                 DeviceArray<uint8_t> dv(attn::gqa_v_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
                 DeviceArray<uint8_t> da(attn::gqa_aux_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
@@ -1252,7 +1387,7 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
             }
         }
     }
-    vram.check_clean("seal_dense_strip_unpack_over_16k");
+    if (!fast) vram.check_clean("seal_dense_strip_unpack_over_16k");
     return ok;
 }
 
@@ -1260,12 +1395,12 @@ bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, b
     VramScope vram;
     bool ok = true;
     {
-        const attn::GqaShape shape{16, 2, 256};
-        const int kv_len = fast ? 512 : 8192;
-        const int q_tail = fast ? 32 : 64;
+        const attn::GqaShape shape = fast ? attn::GqaShape{2, 1, 256} : attn::GqaShape{16, 2, 256};
+        const int kv_len = fast ? 400 : 8192;
+        const int q_tail = fast ? 16 : 64;
         const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
         const std::array<int, 4> needles =
-            fast ? std::array<int, 4>{37, 179, 341, 511} : std::array<int, 4>{37, 1029, 3911, 4095};
+            fast ? std::array<int, 4>{37, 135, 250, 399} : std::array<int, 4>{37, 1029, 3911, 4095};
         const std::array<int, 4> needle_channels = {19, 83, 147, 211};
 
         auto sample_student_t3 = [&]() -> float {
@@ -1411,7 +1546,7 @@ bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, b
             const auto out_one_d = to_f64(out_one_f);
 
             const std::vector<int> chunks =
-                fast ? std::vector<int>{256, 240} : std::vector<int>{512, 2048, 500};
+                fast ? std::vector<int>{176} : std::vector<int>{512, 2048, 500};
             for (const int chunk : chunks) {
                 DeviceArray<uint8_t> dk_c(kb), dv_c(vb), da_c(ab);
                 DeviceArray<uint16_t> dks_c(sb), dvs_c(sb), dkw_c(wb), dvw_c(wb);
@@ -1457,14 +1592,18 @@ bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, b
 
                 dec.out = d_out_a.get();
                 attn::gqa_decode(dec, ctx.stream.get());
-                dec.out = d_out_b.get();
-                attn::gqa_decode(dec, ctx.stream.get());
+                const bool check_det = !fast || (ni == 1u);
+                if (check_det) {
+                    dec.out = d_out_b.get();
+                    attn::gqa_decode(dec, ctx.stream.get());
+                }
                 ctx.sync();
 
-                const auto raw_a = d_out_a.download();
-                const auto raw_b = d_out_b.download();
-                const bool det_ok = (std::memcmp(raw_a.data(), raw_b.data(), raw_a.size() * 2) == 0);
-                ok &= det_ok;
+                if (check_det) {
+                    const auto raw_a = d_out_a.download();
+                    const auto raw_b = d_out_b.download();
+                    ok &= (std::memcmp(raw_a.data(), raw_b.data(), raw_a.size() * 2) == 0);
+                }
 
                 const auto out_f = bf16_download(d_out_a);
                 bool all_heads_hit = true;
@@ -1524,7 +1663,162 @@ bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, b
                         needles.size(), batch_det_ok ? 1 : 0);
         }
 
-        if (!fast) {
+        if (fast) {
+            constexpr int k_strip_kv = 16640;
+            constexpr int k_strip_q = 16;
+            constexpr int k_base_pages = 25;
+            constexpr int k_base_tokens = 352;
+            constexpr int k_split_start = 16560;
+            constexpr int k_tail_start_page = kv::seal_pack_block_begin(k_split_start);
+            constexpr int k_split_tokens = k_strip_kv - k_split_start;
+            constexpr int k_max_pages = k_strip_kv / attn::k_kv_page_tokens;
+            constexpr int k_tail_pages = k_max_pages - k_tail_start_page;
+            constexpr int k_phys_pages = k_base_pages + k_tail_pages;
+
+            std::vector<int32_t> h_bt =
+                make_aliased_sealed_block_table(k_max_pages, k_base_pages * attn::k_kv_page_tokens);
+            for (int p = 0; p < k_tail_pages; ++p) {
+                h_bt[static_cast<std::size_t>(k_tail_start_page + p)] = k_base_pages + p;
+            }
+            DeviceArray<int32_t> d_bt(h_bt);
+
+            std::vector<float> h_ks(
+                static_cast<std::size_t>(k_split_tokens) * shape.kv_heads * shape.head_dim);
+            std::vector<float> h_vs(h_ks.size());
+            for (int t = 0; t < k_split_tokens; ++t) {
+                for (int g = 0; g < shape.kv_heads; ++g) {
+                    for (int d = 0; d < shape.head_dim; ++d) {
+                        const std::size_t idx =
+                            (static_cast<std::size_t>(t) * shape.kv_heads + g) * shape.head_dim + d;
+                        h_ks[idx] = round_bf16_f32(std::clamp(sample_student_t3(), -60.0f, 60.0f));
+                        h_vs[idx] = round_bf16_f32(std::clamp(sample_student_t3(), -30.0f, 30.0f));
+                    }
+                }
+            }
+            DeviceArray<uint16_t> d_ks_in(to_bf16(h_ks));
+            DeviceArray<uint16_t> d_vs_in(to_bf16(h_vs));
+            const std::size_t win_elems =
+                attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2;
+            const std::vector<uint16_t> h_win_k = to_bf16(randn_bf16(rng, win_elems, 0.4));
+            const std::vector<uint16_t> h_win_v = to_bf16(randn_bf16(rng, win_elems, 0.4));
+
+            for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal2}) {
+                const std::size_t k_pb =
+                    attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+                const std::size_t v_pb =
+                    attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+                const std::size_t a_pb =
+                    attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+                const std::size_t sb = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2;
+                const std::size_t ws_b = attn::gqa_prefill_scratch_bytes(fmt, k_strip_kv, shape);
+                DeviceArray<uint8_t> d_ws(ws_b);
+
+                DeviceArray<uint8_t> dk0(k_phys_pages * k_pb), dv0(k_phys_pages * v_pb),
+                    da0(k_phys_pages * a_pb);
+                DeviceArray<uint16_t> dks0(sb), dvs0(sb), dkw0(win_elems), dvw0(win_elems);
+                dk0.zero(ctx.stream.get());
+                dv0.zero(ctx.stream.get());
+                da0.zero(ctx.stream.get());
+                dks0.zero(ctx.stream.get());
+                dvs0.zero(ctx.stream.get());
+                auto pack_into = [&](int p0, int len, const uint16_t* k_src,
+                                     const uint16_t* v_src, DeviceArray<uint8_t>& dk,
+                                     DeviceArray<uint8_t>& dv, DeviceArray<uint8_t>& da,
+                                     DeviceArray<uint16_t>& dks, DeviceArray<uint16_t>& dvs,
+                                     DeviceArray<uint16_t>& dkw, DeviceArray<uint16_t>& dvw) {
+                    attn::GqaPackKvPaged pk{};
+                    pk.format = fmt;
+                    pk.k = k_src;
+                    pk.v = v_src;
+                    pk.tokens = len;
+                    pk.pos0 = p0;
+                    pk.block_table = d_bt.get();
+                    pk.max_pages = k_max_pages;
+                    pk.k_cache = dk.get();
+                    pk.v_cache = dv.get();
+                    pk.aux_cache = da.get();
+                    pk.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                    pk.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                    pk.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                    pk.k_sink = dks.get();
+                    pk.v_sink = dvs.get();
+                    pk.k_win = dkw.get();
+                    pk.v_win = dvw.get();
+                    pk.shape = shape;
+                    attn::gqa_pack_kv_paged(pk, ctx.stream.get());
+                };
+                pack_into(0, k_base_tokens, d_k_in.get(), d_v_in.get(), dk0, dv0, da0, dks0, dvs0,
+                          dkw0, dvw0);
+                dkw0.upload(h_win_k);
+                dvw0.upload(h_win_v);
+
+                auto run_strip_pack_prefill = [&](int chunk) -> std::vector<float> {
+                    DeviceArray<uint8_t> dk(k_phys_pages * k_pb), dv(k_phys_pages * v_pb),
+                        da(k_phys_pages * a_pb);
+                    DeviceArray<uint16_t> dks(sb), dvs(sb), dkw(win_elems), dvw(win_elems);
+                    CUDA_CHECK(cudaMemcpyAsync(dk.get(), dk0.get(), dk.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dv.get(), dv0.get(), dv.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(da.get(), da0.get(), da.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dks.get(), dks0.get(), dks.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dvs.get(), dvs0.get(), dvs.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dkw.get(), dkw0.get(), dkw.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(dvw.get(), dvw0.get(), dvw.bytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    for (int p0 = k_split_start; p0 < k_strip_kv; p0 += chunk) {
+                        const int len = std::min(chunk, k_strip_kv - p0);
+                        const std::size_t off =
+                            static_cast<std::size_t>(p0 - k_split_start) * shape.kv_heads *
+                            shape.head_dim;
+                        pack_into(p0, len, d_ks_in.get() + off, d_vs_in.get() + off, dk, dv, da,
+                                  dks, dvs, dkw, dvw);
+                    }
+                    DeviceArray<uint16_t> d_out(
+                        static_cast<std::size_t>(k_strip_q) * shape.q_heads * shape.head_dim);
+                    attn::GqaPrefill pf{};
+                    pf.q = d_q_tail.get();
+                    pf.format = fmt;
+                    pf.k_cache = dk.get();
+                    pf.v_cache = dv.get();
+                    pf.aux_cache = da.get();
+                    pf.k_sink = dks.get();
+                    pf.v_sink = dvs.get();
+                    pf.k_win = dkw.get();
+                    pf.v_win = dvw.get();
+                    pf.tokens = k_strip_q;
+                    pf.pos0 = k_strip_kv - k_strip_q;
+                    pf.kv_len = k_strip_kv;
+                    pf.scale = scale;
+                    pf.scratch = d_ws.get();
+                    pf.scratch_bytes = ws_b;
+                    pf.block_table = d_bt.get();
+                    pf.max_pages = k_max_pages;
+                    pf.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                    pf.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                    pf.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                    pf.out = d_out.get();
+                    pf.shape = shape;
+                    attn::gqa_prefill(pf, ctx.stream.get());
+                    ctx.sync();
+                    return bf16_download(d_out);
+                };
+
+                const auto ref_f = run_strip_pack_prefill(48);
+                const auto got_split = run_strip_pack_prefill(16);
+                const auto ref_d = to_f64(ref_f);
+                const double rl2 = rel_l2(got_split, ref_d);
+                const double mabs = max_abs(got_split, ref_d);
+                const bool s_ok = (std::isfinite(rl2) && rl2 < 1e-3 && mabs < 2e-2);
+                ok &= s_ok;
+                std::printf("%s seal_4k_16k_boundary %s kv_len=%d rel_l2=%.6f max_abs=%.6f\n",
+                            s_ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), k_strip_kv, rl2, mabs);
+            }
+        } else {
             constexpr int k_strip_kv = 20480;
             constexpr int k_strip_q = 64;
             std::vector<float> h_ks(
@@ -1616,7 +1910,7 @@ bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, b
             }
         }
     }
-    vram.check_clean("seal_heavy_tailed_outliers_and_multichunk");
+    if (!fast) vram.check_clean("seal_heavy_tailed_outliers_and_multichunk");
     return ok;
 }
 
@@ -1624,7 +1918,8 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
     VramScope vram;
     bool ok = true;
     {
-        const attn::GqaShape shape{16, 2, 256};
+        const attn::GqaShape shape =
+            fast ? attn::GqaShape{2, 1, 256} : attn::GqaShape{16, 2, 256};
         constexpr int k_pos0 = 260;
         constexpr int k_max_m = 64;
         constexpr int k_total = k_pos0 + k_max_m;
@@ -1648,9 +1943,10 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
         for (int p = 0; p < k_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_pages - 1 - p;
         DeviceArray<int32_t> d_bt(h_bt);
 
-        const std::vector<int> wide_ms = fast ? std::vector<int>{9, 17, 64}
+        const std::vector<int> wide_ms = fast ? std::vector<int>{9, 17}
                                               : std::vector<int>{9, 16, 32, 64};
-        for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42}) {
+        for (kv::Format fmt :
+             {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             const std::size_t k_pb =
                 attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
             const std::size_t v_pb =
@@ -1660,35 +1956,125 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
             const std::size_t sink_b = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim);
             const std::size_t win_b = attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim);
 
+            constexpr int k_accepted = 7;
+            DeviceArray<uint8_t> dk_base(k_pages * k_pb), dv_base(k_pages * v_pb),
+                da_base(k_pages * a_pb);
+            DeviceArray<uint16_t> dks_base(sink_b / 2), dvs_base(sink_b / 2);
+            DeviceArray<uint16_t> dkw_base(win_b / 2), dvw_base(win_b / 2);
+            dk_base.zero(ctx.stream.get());
+            dv_base.zero(ctx.stream.get());
+            da_base.zero(ctx.stream.get());
+            dks_base.zero(ctx.stream.get());
+            dvs_base.zero(ctx.stream.get());
+            dkw_base.zero(ctx.stream.get());
+            dvw_base.zero(ctx.stream.get());
+            attn::gqa_pack_kv_paged(
+                {.format = fmt,
+                 .k = d_k_in.get(),
+                 .v = d_v_in.get(),
+                 .tokens = k_pos0,
+                 .pos0 = 0,
+                 .block_table = d_bt.get(),
+                 .max_pages = k_pages,
+                 .k_cache = dk_base.get(),
+                 .v_cache = dv_base.get(),
+                 .aux_cache = da_base.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                 .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                 .k_sink = dks_base.get(),
+                 .v_sink = dvs_base.get(),
+                 .k_win = dkw_base.get(),
+                 .v_win = dvw_base.get(),
+                 .shape = shape},
+                ctx.stream.get());
+
+            DeviceArray<uint8_t> dk_r(k_pages * k_pb), dv_r(k_pages * v_pb), da_r(k_pages * a_pb);
+            DeviceArray<uint16_t> dks_r(sink_b / 2), dvs_r(sink_b / 2);
+            DeviceArray<uint16_t> dkw_r(win_b / 2), dvw_r(win_b / 2);
+            attn::gqa_pack_kv_paged(
+                {.format = fmt,
+                 .k = d_k_in.get(),
+                 .v = d_v_in.get(),
+                 .tokens = k_pos0 + k_accepted,
+                 .pos0 = 0,
+                 .block_table = d_bt.get(),
+                 .max_pages = k_pages,
+                 .k_cache = dk_r.get(),
+                 .v_cache = dv_r.get(),
+                 .aux_cache = da_r.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                 .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                 .k_sink = dks_r.get(),
+                 .v_sink = dvs_r.get(),
+                 .k_win = dkw_r.get(),
+                 .v_win = dvw_r.get(),
+                 .shape = shape},
+                ctx.stream.get());
+
+            kernels::SlotInput next_slot{};
+            next_slot.slot_id = 0;
+            next_slot.seq_tokens = k_pos0 + k_accepted - 1;
+            next_slot.offset_rows = 0;
+            next_slot.draft_tokens = 0;
+            DeviceArray<kernels::SlotInput> d_next_slots(std::vector<kernels::SlotInput>{next_slot});
+            DeviceArray<uint8_t> d_ws_ref(attn::gqa_decode_paged_scratch_bytes(1, shape));
+            DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+            attn::GqaDecodePaged dec_ref{};
+            dec_ref.q = d_q_next.get();
+            dec_ref.format = fmt;
+            dec_ref.k_cache = dk_r.get();
+            dec_ref.v_cache = dv_r.get();
+            dec_ref.aux_cache = da_r.get();
+            dec_ref.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+            dec_ref.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+            dec_ref.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+            dec_ref.k_sink_base = dks_r.get();
+            dec_ref.v_sink_base = dvs_r.get();
+            dec_ref.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+            dec_ref.k_win_base = dkw_r.get();
+            dec_ref.v_win_base = dvw_r.get();
+            dec_ref.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+            dec_ref.block_tables = d_bt.get();
+            dec_ref.max_pages_per_slot = k_pages;
+            dec_ref.slots_dev = d_next_slots.get();
+            dec_ref.bucket_slots = 1;
+            dec_ref.max_rows = 1;
+            dec_ref.max_slot_m = 1;
+            dec_ref.scale = scale;
+            dec_ref.scratch = d_ws_ref.get();
+            dec_ref.scratch_bytes = d_ws_ref.bytes();
+            dec_ref.out = d_out_ref.get();
+            dec_ref.shape = shape;
+            dec_ref.sms = 128;
+            attn::gqa_decode_paged(dec_ref, ctx.stream.get());
+            ctx.sync();
+            const auto ref = bf16_download(d_out_ref);
+            const auto ref_d = to_f64(ref);
+
             for (const int m : wide_ms) {
-                const int accepted = std::min(m, 7);
+                const int accepted = std::min(m, k_accepted);
                 DeviceArray<uint8_t> dk(k_pages * k_pb), dv(k_pages * v_pb), da(k_pages * a_pb);
                 DeviceArray<uint16_t> dks(sink_b / 2), dvs(sink_b / 2);
                 DeviceArray<uint16_t> dkw(win_b / 2), dvw(win_b / 2);
+                CUDA_CHECK(cudaMemcpyAsync(dk.get(), dk_base.get(), dk.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dv.get(), dv_base.get(), dv.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(da.get(), da_base.get(), da.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dks.get(), dks_base.get(), dks.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dvs.get(), dvs_base.get(), dvs.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dkw.get(), dkw_base.get(), dkw.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dvw.get(), dvw_base.get(), dvw.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
                 DeviceArray<uint16_t> d_stash(
                     static_cast<std::size_t>(m) * 2u * shape.kv_heads * shape.head_dim);
                 d_stash.poison(0x7Fu, ctx.stream.get());
-
-                attn::gqa_pack_kv_paged(
-                    {.format = fmt,
-                     .k = d_k_in.get(),
-                     .v = d_v_in.get(),
-                     .tokens = k_pos0,
-                     .pos0 = 0,
-                     .block_table = d_bt.get(),
-                     .max_pages = k_pages,
-                     .k_cache = dk.get(),
-                     .v_cache = dv.get(),
-                     .aux_cache = da.get(),
-                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
-                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
-                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
-                     .k_sink = dks.get(),
-                     .v_sink = dvs.get(),
-                     .k_win = dkw.get(),
-                     .v_win = dvw.get(),
-                     .shape = shape},
-                    ctx.stream.get());
 
                 kernels::SlotInput slot{};
                 slot.slot_id = 0;
@@ -1793,42 +2179,8 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
                 ss.shape = shape;
                 attn::gqa_seal_step_slots(ss, ctx.stream.get());
 
-                DeviceArray<uint8_t> dk_r(k_pages * k_pb), dv_r(k_pages * v_pb),
-                    da_r(k_pages * a_pb);
-                DeviceArray<uint16_t> dks_r(sink_b / 2), dvs_r(sink_b / 2);
-                DeviceArray<uint16_t> dkw_r(win_b / 2), dvw_r(win_b / 2);
-                attn::gqa_pack_kv_paged(
-                    {.format = fmt,
-                     .k = d_k_in.get(),
-                     .v = d_v_in.get(),
-                     .tokens = k_pos0 + accepted,
-                     .pos0 = 0,
-                     .block_table = d_bt.get(),
-                     .max_pages = k_pages,
-                     .k_cache = dk_r.get(),
-                     .v_cache = dv_r.get(),
-                     .aux_cache = da_r.get(),
-                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
-                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
-                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
-                     .k_sink = dks_r.get(),
-                     .v_sink = dvs_r.get(),
-                     .k_win = dkw_r.get(),
-                     .v_win = dvw_r.get(),
-                     .shape = shape},
-                    ctx.stream.get());
-
                 DeviceArray<uint16_t> d_out_got(
                     static_cast<std::size_t>(shape.q_heads * shape.head_dim));
-                DeviceArray<uint16_t> d_out_ref(d_out_got.count());
-                kernels::SlotInput next_slot{};
-                next_slot.slot_id = 0;
-                next_slot.seq_tokens = k_pos0 + accepted - 1;
-                next_slot.offset_rows = 0;
-                next_slot.draft_tokens = 0;
-                DeviceArray<kernels::SlotInput> d_next_slots(
-                    std::vector<kernels::SlotInput>{next_slot});
-
                 attn::GqaDecodePaged dec_next = dec;
                 dec_next.q = d_q_next.get();
                 dec_next.seal_kv_stash = nullptr;
@@ -1837,24 +2189,13 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
                 dec_next.max_slot_m = 1;
                 dec_next.out = d_out_got.get();
                 attn::gqa_decode_paged(dec_next, ctx.stream.get());
-
-                dec_next.k_cache = dk_r.get();
-                dec_next.v_cache = dv_r.get();
-                dec_next.aux_cache = da_r.get();
-                dec_next.k_sink_base = dks_r.get();
-                dec_next.v_sink_base = dvs_r.get();
-                dec_next.k_win_base = dkw_r.get();
-                dec_next.v_win_base = dvw_r.get();
-                dec_next.out = d_out_ref.get();
-                attn::gqa_decode_paged(dec_next, ctx.stream.get());
                 ctx.sync();
 
                 const auto ver_f = bf16_download(d_ver_out);
                 bool finite_ver = true;
                 for (float v : ver_f) finite_ver &= std::isfinite(v);
                 const auto got = bf16_download(d_out_got);
-                const auto ref = bf16_download(d_out_ref);
-                const double rl2 = rel_l2(got, to_f64(ref));
+                const double rl2 = rel_l2(got, ref_d);
                 const bool pass = finite_ver && std::isfinite(rl2) && rl2 < 2e-3;
                 ok &= pass;
                 std::printf("%s seal_solo_wide_stash_commit %s m=%d acc=%d rel_l2=%.6f\n",
@@ -1862,7 +2203,7 @@ bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fas
             }
         }
     }
-    vram.check_clean("seal_solo_wide_stash_commit_parity");
+    if (!fast) vram.check_clean("seal_solo_wide_stash_commit_parity");
     return ok;
 }
 
@@ -1870,19 +2211,20 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
     VramScope vram;
     bool ok = true;
     {
-        constexpr attn::GqaShape k_shape{16, 2, 256};
-        const int q_tokens = fast ? 128 : 2048;
-        constexpr int k_top_blocks = 128;
+        const attn::GqaShape k_shape =
+            fast ? attn::GqaShape{2, 1, 256} : attn::GqaShape{16, 2, 256};
+        const int q_tokens = fast ? 32 : 2048;
+        const int top_blocks = fast ? 32 : 128;
         constexpr int k_cr = 16;
-        constexpr int k_budget = 2048;
-        constexpr int k_phys_pages = 256;
-        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        const int budget = top_blocks * k_cr;
+        const int phys_pages = fast ? 25 : 256;
+        const int phys_tokens = phys_pages * attn::k_kv_page_tokens;
 
         const auto kh = randn_bf16(
-            rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim,
+            rng, static_cast<std::size_t>(phys_tokens) * k_shape.kv_heads * k_shape.head_dim,
             0.35);
         const auto vh = randn_bf16(
-            rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim,
+            rng, static_cast<std::size_t>(phys_tokens) * k_shape.kv_heads * k_shape.head_dim,
             0.35);
         const auto qh = randn_bf16(
             rng, static_cast<std::size_t>(q_tokens) * k_shape.q_heads * k_shape.head_dim, 0.35);
@@ -1909,19 +2251,17 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
             return ms / static_cast<float>(iters);
         };
 
-        const std::vector<int> kv_lens = fast ? std::vector<int>{42000}
+        const std::vector<int> kv_lens = fast ? std::vector<int>{16640}
                                               : std::vector<int>{42000, 104339};
-        const std::vector<kv::Format> fmts =
-            fast ? std::vector<kv::Format>{kv::Format::seal42}
-                 : std::vector<kv::Format>{kv::Format::seal42, kv::Format::seal2};
+        const std::vector<kv::Format> fmts = {kv::Format::seal42, kv::Format::seal2};
 
         for (const kv::Format fmt : fmts) {
             DeviceArray<uint8_t> dk(
-                attn::gqa_k_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim));
+                attn::gqa_k_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim));
             DeviceArray<uint8_t> dv(
-                attn::gqa_v_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim));
+                attn::gqa_v_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim));
             DeviceArray<uint8_t> da(
-                attn::gqa_aux_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim));
+                attn::gqa_aux_bytes(fmt, phys_tokens, k_shape.kv_heads, k_shape.head_dim));
             DeviceArray<uint16_t> dks(
                 attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
             DeviceArray<uint16_t> dvs(
@@ -1935,7 +2275,7 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
             pk.format = fmt;
             pk.k = d_k_in.get();
             pk.v = d_v_in.get();
-            pk.tokens = k_phys_tokens;
+            pk.tokens = phys_tokens;
             pk.pos0 = 0;
             pk.k_cache = dk.get();
             pk.v_cache = dv.get();
@@ -1955,7 +2295,7 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                 const int pos0 = kv_len - q_tokens;
                 const int max_pages = (kv_len + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
                 DeviceArray<int32_t> d_bt(
-                    make_aliased_sealed_block_table(max_pages, k_phys_tokens));
+                    make_aliased_sealed_block_table(max_pages, phys_tokens));
 
                 const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, k_shape);
                 DeviceArray<uint8_t> d_ws(ws_bytes);
@@ -1979,9 +2319,9 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                     pf.max_pages = max_pages;
                     if (sel != nullptr) {
                         pf.selected_blocks = sel;
-                        pf.top_blocks = k_top_blocks;
+                        pf.top_blocks = top_blocks;
                         pf.compress_ratio = k_cr;
-                        pf.budget_tokens = k_budget;
+                        pf.budget_tokens = budget;
                     }
 
                     int fallback_hits = 0;
@@ -2027,20 +2367,22 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                 };
 
                 const int n_blks = pos0 / k_cr;
+                const int q1 = top_blocks / 4;
+                const int q2 = top_blocks / 2;
                 for (const int mode : {0, 1}) {
                     std::vector<int32_t> h_sel(
-                        static_cast<std::size_t>(q_tokens) * k_top_blocks, 0);
+                        static_cast<std::size_t>(q_tokens) * top_blocks, 0);
                     for (int qi = 0; qi < q_tokens; ++qi) {
                         const int max_b = (pos0 + qi) / k_cr;
-                        for (int b = 0; b < k_top_blocks; ++b) {
+                        for (int b = 0; b < top_blocks; ++b) {
                             int blk = 0;
                             if (mode == 0) {
-                                if (b < 32) {
+                                if (b < q1) {
                                     blk = b;
-                                } else if (b < 64) {
-                                    blk = std::max(0, max_b - 1 - (b - 32));
+                                } else if (b < q2) {
+                                    blk = std::max(0, max_b - 1 - (b - q1));
                                 } else {
-                                    blk = ((qi / 32) * 17 + (b - 64) * 31) % std::max(1, max_b);
+                                    blk = ((qi / 32) * 17 + (b - q2) * 31) % std::max(1, max_b);
                                 }
                             } else {
                                 blk = static_cast<int>(
@@ -2048,28 +2390,28 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                                      static_cast<uint64_t>(b) * 977u) %
                                     static_cast<uint64_t>(std::max(1, n_blks)));
                             }
-                            h_sel[static_cast<std::size_t>(qi) * k_top_blocks + b] = blk;
+                            h_sel[static_cast<std::size_t>(qi) * top_blocks + b] = blk;
                         }
                     }
                     DeviceArray<int32_t> d_sel(h_sel);
                     run_and_verify(
                         mode == 0 ? "seal_sparse_longctx(corr)" : "seal_sparse_longctx(spread)",
-                        d_sel.get(), 3);
+                        d_sel.get(), fast ? 1 : 3);
                 }
 
-                if (!fast) run_and_verify("seal_dense_longctx", nullptr, 2);
+                run_and_verify("seal_dense_longctx", nullptr, fast ? 1 : 2);
             }
         }
     }
-    vram.check_clean("seal_long_context_prefill_perf_and_parity");
+    if (!fast) vram.check_clean("seal_long_context_prefill_perf_and_parity");
     return ok;
 }
 
-bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng) {
+bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng, bool fast) {
     VramScope vram;
-    const attn::GqaShape shape{16, 2, 256};
-    constexpr int k_kv_len = 640;
-    constexpr int k_needle = 200;
+    const attn::GqaShape shape = fast ? attn::GqaShape{2, 1, 256} : attn::GqaShape{16, 2, 256};
+    const int k_kv_len = fast ? 400 : 640;
+    const int k_needle = fast ? 135 : 200;
     const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
     const std::size_t kv_elems =
         static_cast<std::size_t>(k_kv_len) * shape.kv_heads * shape.head_dim;
@@ -2350,7 +2692,7 @@ bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng
         std::printf("%s seal_fp16_pav_clamp_no_nan\n", no_nan ? "PASS" : "FAIL");
     }
 
-    vram.check_clean("seal_dc_channel_rank2_outlier_and_fp16_clamp");
+    if (!fast) vram.check_clean("seal_dc_channel_rank2_outlier_and_fp16_clamp");
     return ok;
 }
 
@@ -2358,37 +2700,50 @@ bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool fast = false;
+    bool has_flag = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--fast") fast = true;
+        if (std::string_view(argv[i]) == "--fast") has_flag = true;
     }
+    const bool fast = has_flag || seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     return seppia::test::run("kernels_attn_seal", [fast] {
         GpuContext ctx;
         Rng rng(261202036ULL);
         bool ok = true;
         ok &= test_seal_lut_exact(ctx);
         ok &= test_seal_viterbi_b2_parity(ctx);
-        ok &= test_pack_and_seal_step(ctx, rng);
+        ok &= test_pack_and_seal_step(ctx, rng, fast);
         ok &= test_compact_seal(ctx);
         ok &= test_seal_sparse_tight_vram_planned_scratch(ctx, rng, fast);
         ok &= test_seal_dense_strip_unpack_over_16k(ctx, rng, fast);
         ok &= test_seal_long_context_prefill_perf_and_parity(ctx, rng, fast);
         ok &= test_seal_heavy_tailed_outliers_and_multichunk(ctx, rng, fast);
         ok &= test_seal_solo_wide_stash_commit_parity(ctx, rng, fast);
-        ok &= test_seal_dc_channel_rank2_outlier_and_fp16_clamp(ctx, rng);
+        ok &= test_seal_dc_channel_rank2_outlier_and_fp16_clamp(ctx, rng, fast);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
-            if (!fast || fmt == kv::Format::seal42 || fmt == kv::Format::seal2) {
+            if (fast) {
+                PackedDecodeCache pre(ctx, rng, fmt, 176, 440);
+                ok &= run_decode_case(ctx, rng, fmt, 368, 2, false, false, &pre);
+                ok &= run_decode_case(ctx, rng, fmt, 368, 8, false, false, &pre);
+                ok &= run_decode_case(ctx, rng, fmt, 368, 8, true, false, &pre);
+                ok &= run_decode_case(ctx, rng, fmt, 368, 4, true, false, &pre);
+                ok &= run_decode_case(ctx, rng, fmt, 400, 1, false, false, &pre);
+                if (fmt == kv::Format::seal42 || fmt == kv::Format::seal2) {
+                    ok &= run_decode_case(ctx, rng, fmt, 368, 8, false, true);
+                    ok &= run_decode_case(ctx, rng, fmt, 368, 8, true, true);
+                }
+                ok &= run_prefill_case(ctx, rng, fmt, 0, 400, true, &pre);
+                ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false, &pre);
+                ok &= run_prefill_case(ctx, rng, fmt, 1100, 32, true, &pre);
+            } else {
+                ok &= run_decode_case(ctx, rng, fmt, 368, 2, false, true);
                 ok &= run_decode_case(ctx, rng, fmt, 368, 8, false, true);
                 ok &= run_decode_case(ctx, rng, fmt, 368, 8, true, true);
-            }
-            ok &= run_decode_case(ctx, rng, fmt, 500, 4, true);
-            ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
-            ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
-            if (!fast) {
-                ok &= run_decode_case(ctx, rng, fmt, 368, 2, false, true);
                 ok &= run_decode_case(ctx, rng, fmt, 384, 8, false, true);
+                ok &= run_decode_case(ctx, rng, fmt, 500, 4, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
+                ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
                 ok &= run_decode_case(ctx, rng, fmt, 300, 1, false);
                 ok &= run_decode_case(ctx, rng, fmt, 500, 1, false);
                 ok &= run_decode_case(ctx, rng, fmt, 1500, 1, false);

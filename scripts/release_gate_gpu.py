@@ -68,7 +68,58 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
 
 FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS
 M6_MIN_FITTED_CTX_TOKENS: int = 900_000
+BATCH_TORTURE_LADDER: tuple[int, ...] = (2, 3, 4, 8, 16)
+BATCH_TORTURE_SERVE_IDENTITY_FLAGS: tuple[str, ...] = (
+    "--long-prompt",
+    "--tools",
+    "--long-determinism",
+    "--long-ctx-math",
+    "--strict-perf",
+)
+BATCH_MATRIX_CASE_IDS: frozenset[str] = frozenset({
+    "C2_batch_matrix_nemochonk",
+    "C3_batch_matrix_qwen",
+})
+_SERVE_IDENTITY_FLAG_TO_CHECK_KEY: dict[str, str] = {
+    "--strict-perf": "strict_perf",
+    "--long-prompt": "long_prompt",
+    "--tools": "tools",
+    "--long-determinism": "long_determinism",
+    "--long-ctx-math": "long_ctx_math",
+}
+
+
+def batch_matrix_concurrency_levels(
+    admissible_slots: int,
+    *,
+    max_cap: int = 16,
+    min_floor: int = 4,
+) -> tuple[int, ...]:
+    if type(admissible_slots) is not int or admissible_slots < min_floor:
+        raise RuntimeError(f"planned admissible_slots={admissible_slots!r} < min_floor={min_floor}")
+    cap = min(admissible_slots, max_cap)
+    return tuple(c for c in BATCH_TORTURE_LADDER if c <= cap)
+
+
 _CASE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "C2_batch_matrix_nemochonk": (
+        "concurrency_levels",
+        "serve_identity_checks",
+        "requested_slots",
+        "actual_slots",
+        "serve_identity_pass",
+        "c2_accept_rate",
+        "post_c4_c2_accept_rate",
+    ),
+    "C3_batch_matrix_qwen": (
+        "concurrency_levels",
+        "serve_identity_checks",
+        "requested_slots",
+        "actual_slots",
+        "serve_identity_pass",
+        "c2_accept_rate",
+        "post_c4_c2_accept_rate",
+    ),
     "M1_auto_ctx_near_max_admit": (
         "fitted_ctx_tokens",
         "rejected_exact_max_tokens",
@@ -388,14 +439,16 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "tiers": ("pr", "release"),
         "required_slots": ("mistral5_mxfp4",),
         "optional_slots": ("mistral5_q4kxl",),
-        "description": "NemoChonk 95B seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
+        "serve_identity_flags": BATCH_TORTURE_SERVE_IDENTITY_FLAGS,
+        "description": "NemoChonk 95B plan-driven multi-C serve torture + MTP matrix",
     },
     {
         "id": "C3_batch_matrix_qwen",
         "tiers": ("pr", "release"),
         "required_slots": ("qwen4_iq4xs",),
         "optional_slots": ("qwen36_fp8_or_nvfp4",),
-        "description": "Qwen4/Qwen3.6 seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
+        "serve_identity_flags": BATCH_TORTURE_SERVE_IDENTITY_FLAGS,
+        "description": "Qwen4/Qwen3.6 plan-driven multi-C serve torture + MTP matrix",
     },
     {
         "id": "D1_quant_lora_ctrlvec",
@@ -1738,6 +1791,42 @@ def evaluate_case_floors(
         id_fails = metrics.get("serve_identity_failures") or []
         suffix = f" ({'; '.join(str(x) for x in id_fails[:3])})" if id_fails else ""
         failures.append(f"{case_id}: check_serve_identity.py failed{suffix}")
+    if case_id in BATCH_MATRIX_CASE_IDS:
+        levels = metrics.get("concurrency_levels")
+        if levels is not None:
+            if (
+                not isinstance(levels, (list, tuple))
+                or not levels
+                or not all(type(c) is int and c > 0 for c in levels)
+            ):
+                failures.append(f"{case_id}: invalid concurrency_levels={levels!r}")
+            else:
+                if (
+                    "requested_slots" in metrics
+                    and type(metrics["requested_slots"]) is int
+                    and max(levels) != metrics["requested_slots"]
+                ):
+                    failures.append(
+                        f"{case_id}: max(concurrency_levels)={max(levels)} != requested_slots={metrics['requested_slots']}"
+                    )
+                checks = metrics.get("serve_identity_checks")
+                if checks is not None:
+                    if not isinstance(checks, dict):
+                        failures.append(f"{case_id}: invalid serve_identity_checks={checks!r}")
+                    else:
+                        spec = next((s for s in CASE_SPECS if s["id"] == case_id), {})
+                        expected_keys = ["repeat", "post_batch_solo"]
+                        for flag in spec.get("serve_identity_flags", ()):
+                            mapped = _SERVE_IDENTITY_FLAG_TO_CHECK_KEY.get(flag)
+                            if mapped:
+                                expected_keys.append(mapped)
+                        for c in levels:
+                            expected_keys.append(f"batch_c{c}")
+                        for key in expected_keys:
+                            if checks.get(key) != "PASS":
+                                failures.append(
+                                    f"{case_id}: serve_identity_checks[{key!r}]={checks.get(key)!r} (expected 'PASS')"
+                                )
     if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
         bad_arches = [
             arch
@@ -2196,7 +2285,14 @@ def _compare_row(
     if failures:
         return failures
     for key in WORKLOAD_KEYS:
-        if key in b and cur.get(key) != b[key]:
+        if key not in b:
+            continue
+        if key == "requested_slots" and cid in BATCH_MATRIX_CASE_IDS:
+            cur_val = cur.get(key)
+            if type(cur_val) is not int or cur_val < b[key]:
+                failures.append(f"{cid}: {key}={cur_val!r} regressed below baseline {b[key]!r}")
+            continue
+        if cur.get(key) != b[key]:
             failures.append(f"{cid}: {key}={cur.get(key)!r} differs from baseline {b[key]!r}")
     exempt_verify = _verify_rate_exempt_plain_baseline(b, cur)
     floors = {
@@ -3488,7 +3584,56 @@ def _run_batch_matrix_case(
     port: int,
     model_id: str,
     case_id: str = "",
+    *,
+    vram_gib: float = 0.0,
+    backing_tier: str | None = None,
+    serve_identity_flags: tuple[str, ...] = BATCH_TORTURE_SERVE_IDENTITY_FLAGS,
 ) -> dict[str, Any]:
+    plan_proc = subprocess.run(
+        [
+            str(seppia_bin),
+            "plan",
+            str(model_path),
+            "--max-batch", "auto",
+            "--kv-grow", "on",
+            *extra_args,
+            "--json",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
+        raise RuntimeError(
+            f"{case_id or model_id}: seppia plan --json failed (rc={plan_proc.returncode}): "
+            f"{(plan_proc.stderr or '')[-400:]}"
+        )
+    try:
+        plan_doc = json.loads(plan_proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{case_id or model_id}: invalid seppia plan --json output: {exc}") from exc
+    if not isinstance(plan_doc, dict) or plan_doc.get("is_feasible") is False:
+        raise RuntimeError(
+            f"{case_id or model_id}: seppia plan reported is_feasible="
+            f"{plan_doc.get('is_feasible') if isinstance(plan_doc, dict) else None!r}"
+        )
+    admissible_slots = plan_doc.get("recommended_max_slots")
+    if type(admissible_slots) is not int:
+        raise RuntimeError(
+            f"{case_id or model_id}: seppia plan missing integer recommended_max_slots "
+            f"(got {admissible_slots!r})"
+        )
+    min_floor = 8 if float(vram_gib) >= 80.0 else 4
+    levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
+    requested_slots = max(levels)
+
+    resolved_backing = (
+        backing_tier
+        if backing_tier is not None
+        else (str(detect_backing_tier(model_path).get("tier") or "") if model_path.exists() else "")
+    )
+    slow_mmap = resolved_backing in ("nvme_mmap", "nfs_mmap")
+
     c2_prompts_before = (
         "Write a concise deterministic checklist of 8 numbered steps for verifying a CUDA graph capture.",
         "Explain in 6 short bullet points how paged KV cache reuse works across multi-turn prompts.",
@@ -3497,8 +3642,13 @@ def _run_batch_matrix_case(
         "List 8 distinct prime numbers above 100 and state their sum in one final sentence.",
         "Summarize in 6 concise sentences how speculative decoding verifies draft tokens in parallel.",
     )
-    extra = ["--max-batch", "4", "--kv-grow", "on", *extra_args]
-    with managed_server(seppia_bin, model_path, extra, port) as (url, log_path):
+    extra = ["--max-batch", str(requested_slots), "--kv-grow", "on", *extra_args]
+    serve_identity_checks: dict[str, str] = {}
+    with (
+        managed_server(seppia_bin, model_path, extra, port) as (url, log_path),
+        tempfile.TemporaryDirectory(prefix="seppia_batch_matrix_id_") as id_tmp,
+    ):
+        id_json_path = Path(id_tmp) / "serve_identity.json"
         before_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
         _run_concurrent_c2_probe(url, c2_prompts_before, max_tokens=96)
         after_c2_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
@@ -3508,17 +3658,28 @@ def _run_batch_matrix_case(
             sys.executable,
             str(ROOT / "scripts" / "check_serve_identity.py"),
             "--url", url,
-            "--concurrency", "4",
-            "--long-prompt",
-            "--strict-perf",
+            "--concurrency-levels", ",".join(str(c) for c in levels),
+            *serve_identity_flags,
+            "--timeout-s", "600.0" if slow_mmap else "300.0",
+            "--json", str(id_json_path),
             *_allow_fallback_note_args(case_id),
         ]
+        if slow_mmap:
+            id_cmd += ["--max-overlap-ratio", "1.15"]
         id_rc = subprocess.run(
             id_cmd,
             cwd=ROOT,
             capture_output=True,
             text=True,
         )
+        if id_json_path.is_file():
+            try:
+                id_doc = json.loads(id_json_path.read_text(encoding="utf-8"))
+                raw_checks = id_doc.get("checks") if isinstance(id_doc, dict) else None
+                if isinstance(raw_checks, dict):
+                    serve_identity_checks = {str(k): str(v) for k, v in raw_checks.items()}
+            except (OSError, json.JSONDecodeError):
+                serve_identity_checks = {}
 
         before_post_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
         _run_concurrent_c2_probe(url, c2_prompts_after, max_tokens=96)
@@ -3534,9 +3695,11 @@ def _run_batch_matrix_case(
 
     return {
         "model_id": model_id,
-        "requested_slots": 4,
+        "requested_slots": requested_slots,
         "actual_slots": sstats["actual_slots"],
+        "concurrency_levels": list(levels),
         "serve_identity_pass": id_rc.returncode == 0,
+        "serve_identity_checks": serve_identity_checks,
         "serve_identity_failures": _extract_serve_identity_failures(id_rc),
         "require_spec_graph": True,
         "decode_graph": sstats["decode_graph"],
@@ -3618,6 +3781,8 @@ def _run_case(
     quality_out: Path | None = None,
     check_growth: bool = False,
     tier: str = "release",
+    vram_gib: float = 0.0,
+    backing_tier: str | None = None,
 ) -> dict[str, Any]:
     cid = spec["id"]
 
@@ -3919,6 +4084,9 @@ def _run_case(
             port,
             "mistral5_mxfp4",
             cid,
+            vram_gib=vram_gib,
+            backing_tier=backing_tier,
+            serve_identity_flags=tuple(spec.get("serve_identity_flags", BATCH_TORTURE_SERVE_IDENTITY_FLAGS)),
         )
 
     if cid == "C3_batch_matrix_qwen":
@@ -3929,6 +4097,9 @@ def _run_case(
             port,
             "qwen4_iq4xs",
             cid,
+            vram_gib=vram_gib,
+            backing_tier=backing_tier,
+            serve_identity_flags=tuple(spec.get("serve_identity_flags", BATCH_TORTURE_SERVE_IDENTITY_FLAGS)),
         )
 
     if cid == "D1_quant_lora_ctrlvec":
@@ -5743,6 +5914,8 @@ def main(argv: list[str] | None = None) -> int:
                 quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
                              if args.out or args.record_baseline else None),
                 tier=args.tier,
+                vram_gib=float(hw_meta.get("vram_gib") or 0.0),
+                backing_tier=_case_backing(spec),
             )
             res["status"] = "RUN"
         except Exception as exc:  # noqa: BLE001

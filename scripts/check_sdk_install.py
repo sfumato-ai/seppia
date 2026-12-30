@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import subprocess
 import sys
@@ -17,22 +16,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 import gate_contract  # noqa: E402
 
 ROOT = gate_contract.ROOT
-
-
-def read_project_version(repo_root: Path | None = None) -> str:
-    root = repo_root or ROOT
-    cmake_text = (root / "CMakeLists.txt").read_text(encoding="utf-8")
-    m_cmake = re.search(r"project\s*\(\s*seppia\b[^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_text)
-    if not m_cmake:
-        raise RuntimeError("CMakeLists.txt missing project(seppia VERSION X.Y.Z ...)")
-    ver = m_cmake.group(1)
-    ver_text = (root / "include" / "seppia" / "version.h").read_text(encoding="utf-8")
-    m_hdr = re.search(r'k_version\s*=\s*"([^"]+)"', ver_text)
-    if not m_hdr or m_hdr.group(1) != ver:
-        raise RuntimeError(
-            f"version mismatch: CMakeLists.txt={ver!r} vs include/seppia/version.h={m_hdr.group(1) if m_hdr else None!r}"
-        )
-    return ver
 
 
 def consumer_cmake(version: str, *, include_nominmax_tu: bool = True) -> str:
@@ -210,9 +193,10 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
         (source / "main.cpp").write_text(
             f'#include "{include_hdr}"\nusing namespace {ns};\n'
             f"int main() {{ return {call}; }}\n", encoding="utf-8")
+        sdk_ver = gate_contract.verify_project_version()
         (source / "CMakeLists.txt").write_text(
-            consumer_cmake(read_project_version(), include_nominmax_tu=False).replace(
-                f"Seppia {read_project_version()} EXACT REQUIRED", "Seppia REQUIRED"
+            consumer_cmake(sdk_ver, include_nominmax_tu=False).replace(
+                f"Seppia {sdk_ver} EXACT REQUIRED", "Seppia REQUIRED"
             ) +
             f'target_include_directories(consumer BEFORE PRIVATE "{headers.as_posix()}/include")\n',
             encoding="utf-8")
@@ -307,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {err}", file=sys.stderr)
             return 1
 
-        sdk_version = read_project_version()
+        sdk_version = gate_contract.verify_project_version()
         (consumer_src / "CMakeLists.txt").write_text(consumer_cmake(sdk_version), encoding="utf-8")
         (consumer_src / "main.cpp").write_text(build_consumer_cpp(installed_headers), encoding="utf-8")
         (consumer_src / "nominmax_abi.cpp").write_text(build_nominmax_cpp(installed_headers), encoding="utf-8")

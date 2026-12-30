@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(seppia VERSION 0.8.7 LANGUAGES C CXX)
+project(seppia VERSION 0.8.8 LANGUAGES C CXX)
 
 option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)

@@ -3,13 +3,21 @@
 #include "matrix_ledger.h"
 #include "synthetic/synthetic_api.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace seppia::test::laws {
+
+inline constexpr std::array<int, 5> k_synthetic_batch_sweep = {2, 3, 4, 8, 16};
+inline constexpr std::array<int, 19> k_synthetic_chunk_sweep = {
+    1, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65, 128, 255, 256, 257, 512};
+inline constexpr std::array<int, 3> k_real_weight_batch_sweep = {2, 3, 4};
+inline constexpr std::array<int, 4> k_real_weight_chunk_sweep = {1, 32, 33, 65};
 
 struct LawConfig {
     std::filesystem::path model_path;
@@ -31,6 +39,8 @@ struct LawConfig {
     bool enforce_vram_budget = true;
     std::size_t vram_budget_bytes = synthetic::k_max_synthetic_vram_bytes;
     uint64_t seed = 0x5E991A42ULL;
+    std::span<const int> batch_sizes = k_synthetic_batch_sweep;
+    std::span<const int> chunk_sizes = k_synthetic_chunk_sweep;
 };
 
 void run_u1_solo_batch_graph_parity(const LawConfig& cfg, MatrixLedger& ledger);

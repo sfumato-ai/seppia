@@ -276,7 +276,9 @@ CheckpointPaths qwen35_write_checkpoint(const std::filesystem::path& out_dir,
     if (opts.with_quantized_drafter) {
         const std::filesystem::path qpath = out_dir / "quant_drafter" / "qwen35_dflash2_q8_0.gguf";
         write_qwen35_dflash2_q8_gguf(qpath, math::splitmix64(s ^ 0xD7A542001ULL));
+        cp.dflash2_drafter_path = qpath;
         cp.quantized_drafter_path = qpath;
+        cp.quantized_drafter_kind = spec::Kind::dflash2;
     }
 
     if (opts.with_lora) {

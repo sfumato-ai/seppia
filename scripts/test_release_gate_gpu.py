@@ -1749,7 +1749,20 @@ while True:
             "model_id": "mistral5_mxfp4",
             "requested_slots": 4,
             "actual_slots": 4,
+            "concurrency_levels": [2, 3, 4],
             "serve_identity_pass": True,
+            "serve_identity_checks": {
+                "repeat": "PASS",
+                "post_batch_solo": "PASS",
+                "long_prompt": "PASS",
+                "tools": "PASS",
+                "long_determinism": "PASS",
+                "long_ctx_math": "PASS",
+                "strict_perf": "PASS",
+                "batch_c2": "PASS",
+                "batch_c3": "PASS",
+                "batch_c4": "PASS",
+            },
             "require_spec_graph": True,
             "decode_graph": "ON(replays=96)",
             "spec_graph": "ON(replays=48)",
@@ -1833,9 +1846,36 @@ while True:
                 return "deterministic reply"
 
             def fake_run(cmd: list[str], **_kwargs):
+                if len(cmd) >= 2 and cmd[1] == "plan":
+                    events.append("plan")
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"is_feasible": True, "recommended_max_slots": 4}),
+                        stderr="",
+                    )
                 events.append("check_serve_identity_c4")
-                self.assertIn("--concurrency", cmd)
-                self.assertEqual(cmd[cmd.index("--concurrency") + 1], "4")
+                self.assertIn("--concurrency-levels", cmd)
+                self.assertEqual(cmd[cmd.index("--concurrency-levels") + 1], "2,3,4")
+                json_out = Path(cmd[cmd.index("--json") + 1])
+                json_out.write_text(
+                    json.dumps(
+                        {
+                            "checks": {
+                                "repeat": "PASS",
+                                "post_batch_solo": "PASS",
+                                "long_prompt": "PASS",
+                                "tools": "PASS",
+                                "long_determinism": "PASS",
+                                "long_ctx_math": "PASS",
+                                "strict_perf": "PASS",
+                                "batch_c2": "PASS",
+                                "batch_c3": "PASS",
+                                "batch_c4": "PASS",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
@@ -1868,7 +1908,7 @@ while True:
 
             self.assertEqual(
                 events,
-                ["c2_chat", "c2_chat", "check_serve_identity_c4", "c2_chat", "c2_chat", "get:stats"],
+                ["plan", "c2_chat", "c2_chat", "check_serve_identity_c4", "c2_chat", "c2_chat", "get:stats"],
             )
             self.assertEqual(res["actual_slots"], 4)
             self.assertAlmostEqual(res["c2_accept_rate"], 1.72, places=2)
@@ -1953,6 +1993,16 @@ while True:
 
             def fake_run(cmd: list[str], **_kwargs):
                 seen_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[1] == "plan":
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"is_feasible": True, "recommended_max_slots": 4}),
+                        stderr="",
+                    )
+                if "--json" in cmd:
+                    Path(cmd[cmd.index("--json") + 1]).write_text(
+                        json.dumps({"checks": {"repeat": "PASS"}}), encoding="utf-8"
+                    )
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
@@ -1984,6 +2034,212 @@ while True:
             id_cmd = next(c for c in seen_cmds if any("check_serve_identity.py" in str(a) for a in c))
             self.assertIn("--allow-fallback-note", id_cmd)
             self.assertIn("auto_embed_host", id_cmd)
+
+    def test_batch_matrix_concurrency_levels(self) -> None:
+        self.assertEqual(gate.batch_matrix_concurrency_levels(4), (2, 3, 4))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(6), (2, 3, 4))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(8), (2, 3, 4, 8))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(15), (2, 3, 4, 8))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(16), (2, 3, 4, 8, 16))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(64), (2, 3, 4, 8, 16))
+        self.assertEqual(gate.batch_matrix_concurrency_levels(12, min_floor=8), (2, 3, 4, 8))
+
+        for bad in (0, 2, 3):
+            with self.assertRaises(RuntimeError):
+                gate.batch_matrix_concurrency_levels(bad, min_floor=4)
+        for bad_hi in (4, 7):
+            with self.assertRaises(RuntimeError):
+                gate.batch_matrix_concurrency_levels(bad_hi, min_floor=8)
+
+    def test_batch_matrix_baseline_upgrade_requested_slots(self) -> None:
+        pol = gate.merge_ratchet_policy()
+        for cid in ("C2_batch_matrix_nemochonk", "C3_batch_matrix_qwen"):
+            base_4 = {"status": "RUN", "model_id": "m", "requested_slots": 4}
+            cur_16 = {"status": "RUN", "model_id": "m", "requested_slots": 16}
+            self.assertEqual(gate._compare_row(cid, base_4, cur_16, pol, require_rates=False), [])
+
+            base_16 = {"status": "RUN", "model_id": "m", "requested_slots": 16}
+            cur_8 = {"status": "RUN", "model_id": "m", "requested_slots": 8}
+            fails = gate._compare_row(cid, base_16, cur_8, pol, require_rates=False)
+            self.assertTrue(any("requested_slots" in f for f in fails), fails)
+
+        c1_base = {"status": "RUN", "model_id": "qwen4_iq4xs", "requested_slots": 3}
+        c1_cur = {"status": "RUN", "model_id": "qwen4_iq4xs", "requested_slots": 4}
+        c1_fails = gate._compare_row("C1_batch3_kvgrow_identity", c1_base, c1_cur, pol, require_rates=False)
+        self.assertTrue(any("requested_slots" in f for f in c1_fails), c1_fails)
+
+    def test_run_batch_matrix_case_plan_flags_nvme_and_floors(self) -> None:
+        c2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C2_batch_matrix_nemochonk")
+        c3_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C3_batch_matrix_qwen")
+        for spec in (c2_spec, c3_spec):
+            self.assertNotIn("enable_tools", spec)
+            self.assertEqual(
+                spec["serve_identity_flags"],
+                ("--long-prompt", "--tools", "--long-determinism", "--long-ctx-math", "--strict-perf"),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_bm_full_") as tmp_s:
+            log_path = Path(tmp_s) / "srv.log"
+
+            def run_mocked(
+                *,
+                spec: dict,
+                manifest: dict,
+                plan_doc: dict,
+                vram_gib: float,
+                backing_tier: str,
+                actual_slots: int,
+            ):
+                log_path.write_text("", encoding="utf-8")
+                seen_server_extra: list[str] = []
+                seen_cmds: list[list[str]] = []
+
+                @contextlib.contextmanager
+                def fake_server(_bin: Path, _model: Path, extra: list[str], _port: int):
+                    seen_server_extra[:] = list(extra)
+                    yield "http://127.0.0.1:19996", log_path
+
+                def fake_chat(_url: str, _prompt: str, max_tokens: int = 96) -> str:
+                    with log_path.open("a", encoding="utf-8") as f:
+                        f.write(
+                            "[seppia:perf] decode_graph=ON(replays=40) spec_graph=ON(replays=38) "
+                            "kv_format=fp8 reuse=none reused=0 prefilled=40 generated=96 "
+                            "accept=0.72/rnd prefill=0.050s decode=1.200s ttft=0.060s total=1.250s\n"
+                        )
+                    return "ok"
+
+                def fake_run(cmd: list[str], **_kwargs):
+                    seen_cmds.append(list(cmd))
+                    if len(cmd) >= 2 and cmd[1] == "plan":
+                        return mock.Mock(returncode=0, stdout=json.dumps(plan_doc), stderr="")
+                    levels_csv = cmd[cmd.index("--concurrency-levels") + 1]
+                    lvls = [int(x) for x in levels_csv.split(",")]
+                    checks = {
+                        "repeat": "PASS",
+                        "post_batch_solo": "PASS",
+                        "long_prompt": "PASS",
+                        "tools": "PASS",
+                        "long_determinism": "PASS",
+                        "long_ctx_math": "PASS",
+                        "strict_perf": "PASS",
+                    }
+                    for c in lvls:
+                        checks[f"batch_c{c}"] = "PASS"
+                    Path(cmd[cmd.index("--json") + 1]).write_text(
+                        json.dumps({"checks": checks}), encoding="utf-8"
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
+                    return {
+                        "batch": {"current": 0, "max": actual_slots},
+                        "perf_gates": {
+                            "decode_graph": "ON(replays=120)",
+                            "spec_graph": "ON(replays=80)",
+                            "fallback_notes": [],
+                        },
+                    }
+
+                with (
+                    mock.patch.object(gate, "managed_server", fake_server),
+                    mock.patch.object(gate, "_chat_completion", fake_chat),
+                    mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(gate, "_http_json", fake_http_json),
+                ):
+                    res = gate._run_case(
+                        spec,
+                        seppia_bin=Path("seppia"),
+                        manifest=manifest,
+                        port=19996,
+                        with_nsys=False,
+                        with_truetok=False,
+                        vram_gib=vram_gib,
+                        backing_tier=backing_tier,
+                    )
+                return res, seen_server_extra, seen_cmds
+
+            # 1) High-VRAM PRO 6000 (96 GiB) + nvme_mmap -> C=2,3,4,8,16 + timeout 600 + overlap 1.15
+            res_nvme, srv_extra, cmds_nvme = run_mocked(
+                spec=c2_spec,
+                manifest={"mistral5_mxfp4": Path("nemochonk")},
+                plan_doc={"is_feasible": True, "recommended_max_slots": 24},
+                vram_gib=96.0,
+                backing_tier="nvme_mmap",
+                actual_slots=16,
+            )
+            self.assertEqual(srv_extra[srv_extra.index("--max-batch") + 1], "16")
+            plan_cmd = cmds_nvme[0]
+            self.assertEqual(plan_cmd[1], "plan")
+            self.assertIn("--max-batch", plan_cmd)
+            self.assertEqual(plan_cmd[plan_cmd.index("--max-batch") + 1], "auto")
+            self.assertIn("--kv-grow", plan_cmd)
+            self.assertIn("--json", plan_cmd)
+            id_cmd = cmds_nvme[1]
+            self.assertEqual(id_cmd[id_cmd.index("--concurrency-levels") + 1], "2,3,4,8,16")
+            for flag in c2_spec["serve_identity_flags"]:
+                self.assertIn(flag, id_cmd)
+            self.assertEqual(id_cmd[id_cmd.index("--timeout-s") + 1], "600.0")
+            self.assertEqual(id_cmd[id_cmd.index("--max-overlap-ratio") + 1], "1.15")
+            self.assertEqual(res_nvme["concurrency_levels"], [2, 3, 4, 8, 16])
+            self.assertEqual(res_nvme["requested_slots"], 16)
+            self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", res_nvme), [])
+
+            # 2) RAM backing -> timeout 300, no --max-overlap-ratio override
+            res_ram, srv_ram, cmds_ram = run_mocked(
+                spec=c3_spec,
+                manifest={"qwen4_iq4xs": Path("qwen4")},
+                plan_doc={"is_feasible": True, "recommended_max_slots": 8},
+                vram_gib=32.0,
+                backing_tier="ram",
+                actual_slots=8,
+            )
+            self.assertEqual(srv_ram[srv_ram.index("--max-batch") + 1], "8")
+            id_cmd_ram = cmds_ram[1]
+            self.assertEqual(id_cmd_ram[id_cmd_ram.index("--concurrency-levels") + 1], "2,3,4,8")
+            self.assertEqual(id_cmd_ram[id_cmd_ram.index("--timeout-s") + 1], "300.0")
+            self.assertNotIn("--max-overlap-ratio", id_cmd_ram)
+            self.assertEqual(gate.evaluate_case_floors("C3_batch_matrix_qwen", res_ram), [])
+
+            # 3) Fail-closed on infeasible plan, non-int recommended_max_slots, or < min_floor on >=80 GiB
+            for bad_plan, vram in (
+                ({"is_feasible": False, "recommended_max_slots": 8}, 24.0),
+                ({"is_feasible": True, "recommended_max_slots": "8"}, 24.0),
+                ({"is_feasible": True, "recommended_max_slots": 4}, 96.0),
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_mocked(
+                        spec=c2_spec,
+                        manifest={"mistral5_mxfp4": Path("nemochonk")},
+                        plan_doc=bad_plan,
+                        vram_gib=vram,
+                        backing_tier="ram",
+                        actual_slots=4,
+                    )
+
+            # 4) evaluate_case_floors fails closed if any check or concurrency wave is dropped or FAIL
+            for dropped_key in (
+                "repeat",
+                "post_batch_solo",
+                "long_prompt",
+                "tools",
+                "long_determinism",
+                "long_ctx_math",
+                "strict_perf",
+                "batch_c8",
+                "batch_c16",
+            ):
+                bad_checks = dict(res_nvme["serve_identity_checks"])
+                bad_checks.pop(dropped_key)
+                bad_row = dict(res_nvme, serve_identity_checks=bad_checks)
+                fails = gate.evaluate_case_floors("C2_batch_matrix_nemochonk", bad_row)
+                self.assertTrue(
+                    any(dropped_key in f for f in fails),
+                    f"expected floor failure when {dropped_key!r} is missing, got {fails}",
+                )
+
+            bad_max = dict(res_nvme, concurrency_levels=[2, 3, 4, 8])
+            fails_max = gate.evaluate_case_floors("C2_batch_matrix_nemochonk", bad_max)
+            self.assertTrue(any("max(concurrency_levels)" in f for f in fails_max), fails_max)
 
     def test_auto_baseline_discovery_fail_closed_and_comparison_table(self) -> None:
         self.assertTrue(hasattr(gate, "detect_gpu_tag"))

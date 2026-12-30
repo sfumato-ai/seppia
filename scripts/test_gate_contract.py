@@ -171,6 +171,157 @@ class GateContractTest(unittest.TestCase):
             self.assertEqual(entry["oracle_kind"], "state_conservation")
             self.assertEqual(entry["assertions_passed"], pml.EXPECTED_CLAIMS)
 
+    def test_verify_project_version_comments_tags_and_mismatches(self) -> None:
+        repo_ver = gc.verify_project_version(gc.ROOT)
+        self.assertRegex(repo_ver, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(gc.verify_project_version(gc.ROOT, expected_tag=f"v{repo_ver}"), repo_ver)
+        self.assertEqual(
+            gc.verify_project_version(gc.ROOT, expected_tag=f"refs/tags/v{repo_ver}"),
+            repo_ver,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "include" / "seppia").mkdir(parents=True)
+            (root / "CMakeLists.txt").write_text(
+                "# project(seppia VERSION 9.9.9 LANGUAGES C CXX)\n"
+                "cmake_minimum_required(VERSION 3.28)\n"
+                "project(seppia # inline comment\n"
+                "  VERSION 0.9.0 LANGUAGES C CXX)\n",
+                encoding="utf-8",
+            )
+            (root / "include" / "seppia" / "version.h").write_text(
+                "#pragma once\n"
+                '// inline constexpr std::string_view k_version = "8.8.8";\n'
+                '/* inline constexpr std::string_view k_version = "7.7.7"; */\n'
+                'inline constexpr const char* k_url = "https://example.com//not-a-comment/*nope*/";\n'
+                'inline constexpr std::string_view k_version = "0.9.0";\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(gc.verify_project_version(root), "0.9.0")
+            self.assertEqual(gc.verify_project_version(root, expected_tag="v0.9.0"), "0.9.0")
+            self.assertEqual(gc.verify_project_version(root, expected_tag="refs/tags/v0.9.0"), "0.9.0")
+
+            for bad_tag in (
+                "v0.9.0-rc1",
+                "0.9.0",
+                "v0.9",
+                "v0.9.0.1",
+                " v0.9.0",
+                "v0.9.0 ",
+                "v0.9.0\n",
+                "v0.9.1",
+                "refs/tags/0.9.0",
+                "refs/tags/v0.9.0-rc1",
+            ):
+                with self.assertRaises(ValueError, msg=f"expected rejection for tag {bad_tag!r}"):
+                    gc.verify_project_version(root, expected_tag=bad_tag)
+
+            (root / "include" / "seppia" / "version.h").write_text(
+                'inline constexpr std::string_view k_version = "0.8.9";\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                gc.verify_project_version(root)
+
+            (root / "include" / "seppia" / "version.h").unlink()
+            with self.assertRaises(ValueError):
+                gc.verify_project_version(root)
+
+        cli_ok = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "gate_contract.py"), "--check-version"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
+        self.assertEqual(cli_ok.stdout.strip(), repo_ver)
+
+        cli_tag_ok = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "gate_contract.py"),
+                "--check-version",
+                "--tag",
+                f"refs/tags/v{repo_ver}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cli_tag_ok.returncode, 0, cli_tag_ok.stderr)
+        self.assertEqual(cli_tag_ok.stdout.strip(), repo_ver)
+
+        for bad_tag in ("v0.0.0", f"v{repo_ver}-rc1", repo_ver):
+            cli_bad = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "gate_contract.py"), "--check-version", "--tag", bad_tag],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_bad.returncode, 1)
+
+    def test_ctest_zero_skip_scrubs_sanitizer_fast_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            captured_envs: list[dict[str, str]] = []
+
+            class _FakeProc:
+                def __init__(self, lines: list[str]) -> None:
+                    self.stdout = iter(lines)
+
+                def wait(self) -> int:
+                    return 0
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="Total Tests: 1\n", stderr="")
+
+            def fake_popen(cmd, **kwargs):
+                captured_envs.append(dict(kwargs.get("env") or {}))
+                return _FakeProc([
+                    "1/1 Test #1: core_parse_math ..................   Passed    0.01 sec\n",
+                    "100% tests passed, 0 tests failed out of 1\n",
+                ])
+
+            with mock.patch.dict(os.environ, {"SEPPIA_SANITIZER_FAST": "1"}, clear=False), mock.patch.object(
+                gc.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(gc.subprocess, "Popen", side_effect=fake_popen):
+                gc.ctest_zero_skip(build_dir, "l0", jobs=1, cwd=root)
+                gc.ctest_zero_skip(
+                    build_dir, "l0", jobs=1, env_extra={"SEPPIA_SANITIZER_FAST": "1"}, cwd=root
+                )
+
+            self.assertEqual(len(captured_envs), 2)
+            self.assertNotIn("SEPPIA_SANITIZER_FAST", captured_envs[0])
+            self.assertEqual(captured_envs[1].get("SEPPIA_SANITIZER_FAST"), "1")
+
+    def test_premerge_and_release_workflow_wire_version_parity(self) -> None:
+        import premerge_gate as pg
+
+        with mock.patch.object(
+            pg.gate_contract, "verify_project_version", side_effect=ValueError("forced drift")
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                pg.step_lint()
+            self.assertEqual(ctx.exception.code, 1)
+
+        with mock.patch.object(
+            pg.gate_contract, "verify_project_version", return_value="0.9.0"
+        ) as mock_ver, mock.patch.object(pg, "_detect_dead_wiring_base", return_value=None), mock.patch.object(
+            pg, "_run"
+        ), mock.patch.object(pg, "_run_parallel"):
+            pg.step_lint()
+            mock_ver.assert_called_once_with(pg.ROOT)
+
+        wf_text = (gc.ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(wf_text, r"(?m)^  preflight:\s*$")
+        self.assertRegex(wf_text, r"(?m)^  build:\s*\n(?:    [^\n]+\n)*?    needs:\s*preflight\b")
+        self.assertIn("scripts/gate_contract.py --check-version --tag", wf_text)
+        self.assertIn("./stage/bin/seppia --version", wf_text)
+        self.assertIn('d["version"] == sys.argv[1]', wf_text)
+        self.assertIn(r".\stage\bin\seppia.exe --version", wf_text)
+        self.assertIn("ConvertFrom-Json", wf_text)
+        self.assertIn("needs.preflight.outputs.version", wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()

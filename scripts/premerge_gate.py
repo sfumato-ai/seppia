@@ -126,6 +126,12 @@ def _detect_dead_wiring_base() -> str | None:
 
 
 def step_lint(base: str | None = None) -> None:
+    try:
+        project_ver = gate_contract.verify_project_version(ROOT)
+    except ValueError as exc:
+        print(f"\nPREMERGE GATE FAILED (version parity): {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+    print(f"OK version parity: {project_ver}", flush=True)
     py = sys.executable
     dw_base = base or _detect_dead_wiring_base()
     style_cmd = [py, "scripts/style_scan.py", ".", "--include-tests", "--strict"]

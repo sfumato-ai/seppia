@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -47,6 +48,7 @@ class RunResult:
     seconds: float
     summary: str
     output: str = ""
+    sanitizer_fast_env: bool = False
 
 
 def find_sanitizer() -> str | None:
@@ -169,11 +171,18 @@ def run_one(
 ) -> RunResult:
     cmd = build_sanitizer_cmd(sanitizer, test, tool, full)
     bin_name = Path(test.command[0]).name if test.command else test.name
+    fast_env = (not full) and (tool in ("racecheck", "initcheck"))
+    run_env = os.environ.copy()
+    if fast_env:
+        run_env["SEPPIA_SANITIZER_FAST"] = "1"
+    else:
+        run_env.pop("SEPPIA_SANITIZER_FAST", None)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
             cmd,
             cwd=test.working_directory,
+            env=run_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -193,6 +202,7 @@ def run_one(
             dt,
             summary,
             "" if status == "PASS" else out,
+            sanitizer_fast_env=fast_env,
         )
     except subprocess.TimeoutExpired as exc:
         dt = time.monotonic() - t0
@@ -202,7 +212,17 @@ def run_one(
             out = exc.stdout
         else:
             out = ""
-        return RunResult(test.name, bin_name, tool, "TIMEOUT", 124, dt, f"timed out after {timeout_s}s", out)
+        return RunResult(
+            test.name,
+            bin_name,
+            tool,
+            "TIMEOUT",
+            124,
+            dt,
+            f"timed out after {timeout_s}s",
+            out,
+            sanitizer_fast_env=fast_env,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -286,20 +306,21 @@ def main(argv: list[str] | None = None) -> int:
         for tool in run_tools:
             res = run_one(sanitizer, t, tool, args.full, args.timeout)
             results.append(res)
+            env_tag = " [fast-env]" if res.sanitizer_fast_env else ""
             if res.status == "PASS":
                 passed += 1
-                print(f"PASS  {label:<44s} {tool:<10s} {res.seconds:6.2f}s  {res.summary}", flush=True)
+                print(f"PASS  {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  {res.summary}", flush=True)
             elif res.status == "SKIP":
                 skipped += 1
                 print(
-                    f"SKIP  {label:<44s} {tool:<10s} {res.seconds:6.2f}s  {res.summary}",
+                    f"SKIP  {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  {res.summary}",
                     file=sys.stderr,
                     flush=True,
                 )
             else:
                 failed += 1
                 print(
-                    f"{res.status:<5s} {label:<44s} {tool:<10s} {res.seconds:6.2f}s  rc={res.returncode}  {res.summary}",
+                    f"{res.status:<5s} {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  rc={res.returncode}  {res.summary}",
                     file=sys.stderr,
                     flush=True,
                 )

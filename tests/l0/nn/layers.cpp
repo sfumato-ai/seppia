@@ -1983,6 +1983,106 @@ void test_lm_head_measure_and_unaligned_x(Rng& rng, const GpuContext& gpu,
     }
 }
 
+void test_fp8_linear_small_m_row_parity(Rng& rng, const GpuContext& gpu,
+                                       weights::Q8WorkspaceView q8_ws) {
+    if (!gpu.facts.has_fp8) return;
+    constexpr int k_max_m = 17;
+    constexpr int k_n = 256;
+    constexpr int k_k = 512;
+
+    const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.2);
+    const auto x_all = rand_bf16(rng, std::size_t(k_max_m) * k_k, 0.25);
+    const auto h0_all = rand_bf16(rng, std::size_t(k_max_m) * k_n, 0.2);
+    DeviceArray<__nv_bfloat16> d_w_bf16(w), d_x_all(x_all);
+    DeviceArray<uint8_t> d_w_fp8(std::size_t(k_n) * k_k);
+    DeviceArray<float> d_w_scales(k_n);
+    kernels::dense::quantize_fp8_rows(d_w_bf16.get(), k_n, k_k, d_w_fp8.get(), d_w_scales.get(),
+                                      gpu.stream.get());
+    gpu.sync();
+
+    nn::Linear lin{};
+    lin.w = {.data = d_w_fp8.get(),
+             .scales = d_w_scales.get(),
+             .rows = k_n,
+             .cols = k_k,
+             .format = weights::QuantFormat::fp8};
+    lin.facts = &gpu.facts;
+    lin.paths = &gpu.paths;
+    lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+    std::vector<std::vector<double>> m1_rows(k_max_m);
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, {nullptr, 1, k_k}, {nullptr, 1, k_n});
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+        DeviceArray<__nv_bfloat16> d_y1(k_n);
+        for (int r = 0; r < k_max_m; ++r) {
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
+                                      q8_ws);
+            lin.forward(c, {d_x_all.get() + std::size_t(r) * k_k, 1, k_k}, {d_y1.get(), 1, k_n});
+            gpu.sync();
+            const auto row = d_y1.download();
+            m1_rows[std::size_t(r)].resize(k_n);
+            for (int col = 0; col < k_n; ++col) {
+                m1_rows[std::size_t(r)][std::size_t(col)] = to_f64(row[std::size_t(col)]);
+            }
+        }
+    }
+
+    const auto cpu_ref = cpu_gemm_ref(x_all, w, k_max_m, k_n, k_k);
+
+    for (const int m : {1, 2, 3, 4, 8, 16, 17}) {
+        const std::size_t out_n = std::size_t(m) * k_n;
+        std::vector<__nv_bfloat16> h0(h0_all.begin(),
+                                      h0_all.begin() + static_cast<std::ptrdiff_t>(out_n));
+        DeviceArray<__nv_bfloat16> d_y1(out_n), d_y2(out_n), d_h(h0);
+
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, {nullptr, m, k_k}, {nullptr, m, k_n});
+        lin.add_to(mc, {nullptr, m, k_k}, {nullptr, m, k_n});
+        cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
+                                      q8_ws);
+            lin.forward(c, {d_x_all.get(), m, k_k}, {d_y1.get(), m, k_n});
+        }
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
+                                      q8_ws);
+            lin.forward(c, {d_x_all.get(), m, k_k}, {d_y2.get(), m, k_n});
+        }
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {},
+                                      q8_ws);
+            lin.add_to(c, {d_x_all.get(), m, k_k}, {d_h.get(), m, k_n});
+        }
+        gpu.sync();
+
+        const auto y1 = d_y1.download();
+        const auto y2 = d_y2.download();
+        const auto yh = d_h.download();
+        SEPPIA_TEST_EQ(std::memcmp(y1.data(), y2.data(), out_n * sizeof(__nv_bfloat16)), 0);
+
+        std::vector<double> ref_slice(cpu_ref.begin(),
+                                      cpu_ref.begin() + static_cast<std::ptrdiff_t>(out_n));
+        SEPPIA_TEST_CHECK(rel_l2(y1, ref_slice) < 6e-2);
+
+        std::vector<double> ref_h(out_n);
+        for (int r = 0; r < m; ++r) {
+            const std::size_t off = std::size_t(r) * k_n;
+            std::vector<__nv_bfloat16> got_row(y1.begin() + static_cast<std::ptrdiff_t>(off),
+                                               y1.begin() + static_cast<std::ptrdiff_t>(off + k_n));
+            SEPPIA_TEST_CHECK(rel_l2(got_row, m1_rows[std::size_t(r)]) < 5e-2);
+            for (int col = 0; col < k_n; ++col) {
+                ref_h[off + std::size_t(col)] =
+                    to_f64(h0[off + std::size_t(col)]) + m1_rows[std::size_t(r)][std::size_t(col)];
+            }
+        }
+        SEPPIA_TEST_CHECK(rel_l2(yh, ref_h) < 5e-2);
+    }
+}
+
 }
 
 int main() {
@@ -1994,6 +2094,7 @@ int main() {
         test_rms_and_layer_norm(rng, gpu, q8_ws.view());
         test_add_inplace_and_activations(rng, gpu, q8_ws.view());
         test_linear(rng, gpu, q8_ws.view());
+        test_fp8_linear_small_m_row_parity(rng, gpu, q8_ws.view());
         test_dense_quant_and_scale_prefill_shapes(rng, gpu);
         test_bf16_gemm_odd_m_shapes(rng, gpu);
         test_large_int8_linear(rng, gpu, q8_ws.view());

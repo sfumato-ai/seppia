@@ -1369,6 +1369,9 @@ def test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs() -> None:
 def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, Any]]:
     state: dict[str, Any] = {
         "namespaces": [],
+        "all_namespaces": [],
+        "tool_max_tokens": [],
+        "math_max_tokens": [],
         "tool_calls_seen": 0,
         "det_calls": 0,
     }
@@ -1398,6 +1401,7 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(n).decode("utf-8"))
             ns = self.headers.get("X-Seppia-Cache-Namespace")
+            state["all_namespaces"].append(ns)
             if ns:
                 state["namespaces"].append(ns)
             messages = req.get("messages") or []
@@ -1406,6 +1410,7 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
             # Tool-calling checks
             if req.get("tools"):
                 state["tool_calls_seen"] += 1
+                state["tool_max_tokens"].append(int(req.get("max_tokens") or 0))
                 if "src/main.cpp" in last_text:
                     calls = [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "src/main.cpp"}'}}]
                 elif "grep_files" in last_text:
@@ -1461,6 +1466,7 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
 
             # Long-ctx-math check
             if "Capital Equipment Pricing Schedule" in last_text:
+                state["math_max_tokens"].append(int(req.get("max_tokens") or 0))
                 if mode == "math_225k_bug":
                     content = "Microscope $45,000 + Spectrometer $90,000 + Ultracentrifuge $90,000 = $225,000."
                 elif mode == "math_missing":
@@ -1600,6 +1606,45 @@ def test_wave5f2_tools_determinism_and_long_ctx_math() -> None:
             s.server_close()
 
 
+def test_multi_wave_namespace_isolation_and_1024_floors() -> None:
+    srv, url, st = _start_wave5_mock("clean")
+    try:
+        rep = csi.run_identity_suite(
+            url,
+            concurrency_levels=[2, 3],
+            max_tokens=64,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_tools=True,
+            run_long_ctx_math=True,
+        )
+        assert rep["passed"], rep["failures"]
+        assert rep["checks"]["batch_c2"] == "PASS"
+        assert rep["checks"]["batch_c3"] == "PASS"
+        assert st["tool_max_tokens"] and all(m >= 1024 for m in st["tool_max_tokens"]), st["tool_max_tokens"]
+        assert st["math_max_tokens"] and all(m >= 1024 for m in st["math_max_tokens"]), st["math_max_tokens"]
+        # 3 solo + 1 repeat = 4 default-namespace calls, then 2 batch_c2 + 3 batch_c3 with distinct per-wave namespaces,
+        # then 1 post_batch_solo on default namespace (None).
+        all_ns = st["all_namespaces"]
+        assert all_ns[:4] == [None, None, None, None], all_ns[:10]
+        c2_ns = all_ns[4:6]
+        c3_ns = all_ns[6:9]
+        assert len(set(c2_ns)) == 1 and c2_ns[0] and c2_ns[0].startswith("batch-c2-"), c2_ns
+        assert len(set(c3_ns)) == 1 and c3_ns[0] and c3_ns[0].startswith("batch-c3-"), c3_ns
+        assert c2_ns[0] != c3_ns[0]
+        assert all_ns[9] is None, all_ns[:11]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie() -> None:
+    try:
+        csi.main(["--url", "http://127.0.0.1:1", "--strict-batch-exact", "--allow-top2-tie"])
+    except SystemExit as exc:
+        assert exc.code == 2, f"expected argparse exit code 2, got {exc.code}"
+    else:
+        raise AssertionError("expected SystemExit(2) when both --strict-batch-exact and --allow-top2-tie are passed")
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1621,7 +1666,9 @@ def main() -> int:
     test_recipient_header_think_logprob_alignment()
     test_solo_lp_earlier_tie_branch_verified_via_batch_logprobs()
     test_wave5f2_tools_determinism_and_long_ctx_math()
-    print("PASS test_check_serve_identity (20/20)")
+    test_multi_wave_namespace_isolation_and_1024_floors()
+    test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie()
+    print("PASS test_check_serve_identity (22/22)")
     return 0
 
 

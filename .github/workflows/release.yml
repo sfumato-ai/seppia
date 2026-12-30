@@ -15,8 +15,30 @@ permissions:
   contents: write
 
 jobs:
+  preflight:
+    name: Preflight (Version Parity)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify CMakeLists.txt, include/seppia/types.h, and release tag version parity
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ver="$(python3 scripts/gate_contract.py --check-version --tag "${GITHUB_REF}")"
+          else
+            ver="$(python3 scripts/gate_contract.py --check-version)"
+          fi
+          echo "Verified release version: ${ver}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
+    needs: preflight
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     strategy:
@@ -199,6 +221,11 @@ jobs:
           cp -L "${cuda_lib}/libcudart.so.${{ matrix.cuda_major }}" stage/lib/
           cp -L "${cuda_lib}/libcublasLt.so.${{ matrix.cuda_major }}" stage/lib/
           env -u LD_LIBRARY_PATH ./stage/bin/seppia --help 2>&1 | grep -qi "usage:"
+          ver_out="$(env -u LD_LIBRARY_PATH ./stage/bin/seppia --version)"
+          if [[ "${ver_out}" != "seppia v${{ needs.preflight.outputs.version }}" ]]; then
+            echo "ERROR: expected 'seppia v${{ needs.preflight.outputs.version }}' from --version, got '${ver_out}'" >&2
+            exit 1
+          fi
           ldd ./stage/bin/seppia
           if ldd ./stage/bin/seppia | grep -E "not found|/usr/local/cuda|libcuda\.so"; then
             echo "ERROR: seppia binary leaks host CUDA libs or has unresolved shared libraries" >&2
@@ -213,6 +240,7 @@ jobs:
             echo "ERROR: seppia doctor --json failed unexpectedly (exit ${doctor_rc})" >&2
             exit 1
           fi
+          python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["version"] == sys.argv[1], f"expected version {sys.argv[1]!r}, got {d.get(\"version\")!r}"' "${{ needs.preflight.outputs.version }}" <<< "$doctor_json"
           if ! grep -q '"cuda_toolkit": "${{ matrix.cuda_ver }}"' <<< "$doctor_json"; then
             echo "ERROR: expected cuda_toolkit=${{ matrix.cuda_ver }} in seppia doctor --json" >&2
             exit 1
@@ -259,6 +287,10 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
               throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
             }
+            $verOut = (& .\stage\bin\seppia.exe --version 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $verOut -ne "seppia v${{ needs.preflight.outputs.version }}") {
+              throw "seppia.exe --version failed (exit $LASTEXITCODE): expected 'seppia v${{ needs.preflight.outputs.version }}', got '$verOut'"
+            }
             $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
             $doctorRc = $LASTEXITCODE
             $global:LASTEXITCODE = 0
@@ -268,6 +300,10 @@ jobs:
           Write-Host $doctorJson
           if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
             throw "seppia.exe doctor --json failed (exit $doctorRc): $doctorJson"
+          }
+          $doctorObj = ($doctorJson | ConvertFrom-Json)
+          if ($doctorObj.version -ne "${{ needs.preflight.outputs.version }}") {
+            throw "Expected version=${{ needs.preflight.outputs.version }} in seppia.exe doctor --json, got '$($doctorObj.version)'"
           }
           if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"') {
             throw "Expected cuda_toolkit=${{ matrix.cuda_ver }} in seppia.exe doctor --json"

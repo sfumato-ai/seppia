@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -180,6 +181,7 @@ def ctest_zero_skip(
         cmd += ["--repeat", f"until-fail:{repeat}"]
 
     env = os.environ.copy()
+    env.pop("SEPPIA_SANITIZER_FAST", None)
     if env_extra:
         env.update(env_extra)
     if "LSAN_OPTIONS" in env:
@@ -286,6 +288,76 @@ def write_ledger_record(ledger_dir: Path, test_name: str, record: dict) -> Path:
 _CPP_COMMENT_OR_STR_RE = re.compile(
     r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/)'
 )
+_STRICT_SEMVER_RE = re.compile(r"\A\d+\.\d+\.\d+\Z")
+_STRICT_RELEASE_TAG_RE = re.compile(r"\Av(\d+\.\d+\.\d+)\Z")
+_CMAKE_PROJECT_VERSION_RE = re.compile(
+    r"\bproject\s*\(\s*seppia\b[^)]*\bVERSION\s+([^\s)]+)",
+    re.DOTALL,
+)
+_HEADER_K_VERSION_RE = re.compile(r'\bk_version\s*=\s*"([^"\n]*)"')
+
+
+def _strip_cpp_comments(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        return tok
+
+    return _CPP_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def verify_project_version(
+    repo_root: Path | None = None,
+    *,
+    expected_tag: str | None = None,
+) -> str:
+    """Verify exact version parity across CMakeLists.txt, include/seppia/version.h, and an optional release tag."""
+    root = repo_root or ROOT
+    cmake_path = root / "CMakeLists.txt"
+    version_path = root / "include" / "seppia" / "version.h"
+    if not cmake_path.is_file():
+        raise ValueError(f"CMakeLists.txt not found at {cmake_path}")
+    if not version_path.is_file():
+        raise ValueError(f"include/seppia/version.h not found at {version_path}")
+
+    cmake_clean = re.sub(r"#[^\n]*", "", cmake_path.read_text(encoding="utf-8", errors="replace"))
+    m_cmake = _CMAKE_PROJECT_VERSION_RE.search(cmake_clean)
+    if not m_cmake:
+        raise ValueError(f"CMakeLists.txt missing project(seppia VERSION X.Y.Z ...): {cmake_path}")
+    cmake_ver = m_cmake.group(1)
+    if not _STRICT_SEMVER_RE.fullmatch(cmake_ver):
+        raise ValueError(f"CMakeLists.txt has invalid VERSION {cmake_ver!r} (expected X.Y.Z)")
+
+    version_clean = _strip_cpp_comments(version_path.read_text(encoding="utf-8", errors="replace"))
+    m_hdr = _HEADER_K_VERSION_RE.search(version_clean)
+    if not m_hdr:
+        raise ValueError(f'include/seppia/version.h missing k_version = "X.Y.Z": {version_path}')
+    header_ver = m_hdr.group(1)
+    if not _STRICT_SEMVER_RE.fullmatch(header_ver):
+        raise ValueError(f"include/seppia/version.h has invalid k_version {header_ver!r} (expected X.Y.Z)")
+
+    if cmake_ver != header_ver:
+        raise ValueError(
+            f"version mismatch: CMakeLists.txt={cmake_ver!r} vs include/seppia/version.h={header_ver!r}"
+        )
+
+    if expected_tag is not None:
+        tag = expected_tag[len("refs/tags/"):] if expected_tag.startswith("refs/tags/") else expected_tag
+        m_tag = _STRICT_RELEASE_TAG_RE.fullmatch(tag)
+        if not m_tag:
+            raise ValueError(
+                f"invalid release tag {expected_tag!r}: expected strict 'vX.Y.Z' or 'refs/tags/vX.Y.Z'"
+            )
+        tag_ver = m_tag.group(1)
+        if tag_ver != cmake_ver:
+            raise ValueError(
+                f"release tag mismatch: tag={expected_tag!r} ({tag_ver}) != project version {cmake_ver!r}"
+            )
+
+    return cmake_ver
 _UNPAREN_MINMAX_RE = re.compile(r"\b(?:min|max)\s*\(")
 _CUDA_HEADER_INC_RE = re.compile(r'^\s*#\s*include\s*[<"]cuda', re.IGNORECASE)
 _CUDA_ODR_MACRO_RE = re.compile(
@@ -392,3 +464,31 @@ def verify_sdk_config_crt_guard(config_path: Path) -> list[str]:
             f'{config_path.name}: installed SDK config must declare set(SEPPIA_STATIC_CRT "OFF")'
         )
     return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Shared fail-closed verification gate primitives for seppia")
+    ap.add_argument(
+        "--check-version",
+        action="store_true",
+        help="Verify CMakeLists.txt == include/seppia/version.h (and optional --tag) and print X.Y.Z",
+    )
+    ap.add_argument(
+        "--tag",
+        default=None,
+        help="Optional release tag or refs/tags/vX.Y.Z ref to verify with --check-version",
+    )
+    args = ap.parse_args(argv)
+    if not args.check_version:
+        ap.error("specify --check-version")
+    try:
+        ver = verify_project_version(ROOT, expected_tag=args.tag)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(ver)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

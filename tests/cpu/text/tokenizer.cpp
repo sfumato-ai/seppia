@@ -918,6 +918,57 @@ int main() {
                            m.find("unsupported") != std::string::npos;
             }
             SEPPIA_TEST_CHECK(sp_threw);
+
+            // from_vocab_merges + extra_added + Tokenizer::load(dir) vocab.json/merges.txt fallback
+            {
+                Json vm_vocab = base_byte_vocab();
+                vm_vocab["he"] = 256;
+                vm_vocab["ll"] = 257;
+                vm_vocab["hell"] = 258;
+                vm_vocab["hello"] = 259;
+                const std::string merges = "#version: 0.2\nh e\nl l\nhe ll\nhell o\n";
+                const std::string cfg =
+                    R"({"added_tokens_decoder":{"260":{"content":"<|im_start|>","special":true}},"eos_token":"<|im_end|>"})";
+                const std::array<std::pair<std::string_view, int32_t>, 1> extra = {
+                    std::pair<std::string_view, int32_t>{"<|im_end|>", 261},
+                };
+                const Tokenizer vm_tok =
+                    Tokenizer::from_vocab_merges(vm_vocab.dump(), merges, cfg, extra);
+                const auto ids = vm_tok.encode("<|im_start|>hello<|im_end|>", true);
+                SEPPIA_TEST_EQ(ids.size(), std::size_t{3});
+                SEPPIA_TEST_EQ(ids[0], 260);
+                SEPPIA_TEST_EQ(ids[1], 259);
+                SEPPIA_TEST_EQ(ids[2], 261);
+                SEPPIA_TEST_EQ(vm_tok.decode(ids), "<|im_start|>hello<|im_end|>");
+
+                const Tokenizer json_extra = Tokenizer::from_json(
+                    make_tok_json(base_byte_vocab(), Json::array()), extra);
+                SEPPIA_TEST_CHECK(json_extra.token_id("<|im_end|>").has_value() &&
+                                  *json_extra.token_id("<|im_end|>") == 261);
+
+                const std::filesystem::path vm_dir = btmp.child("vocab_merges_dir");
+                std::filesystem::create_directories(vm_dir);
+                seppia::test::write_text_file(vm_dir / "vocab.json", vm_vocab.dump());
+                seppia::test::write_text_file(vm_dir / "merges.txt", merges);
+                seppia::test::write_text_file(
+                    vm_dir / "tokenizer_config.json",
+                    R"({"added_tokens_decoder":{"260":{"content":"<|im_start|>","special":true},"261":{"content":"<|im_end|>","special":true}},"eos_token":"<|im_end|>"})");
+                const Tokenizer loaded_vm = Tokenizer::load(vm_dir);
+                SEPPIA_TEST_CHECK(loaded_vm.eos_token_id().has_value() &&
+                                  *loaded_vm.eos_token_id() == 261);
+                SEPPIA_TEST_EQ(loaded_vm.encode("hello", false), std::vector<int32_t>{259});
+
+                SEPPIA_TEST_THROWS((void)Tokenizer::from_vocab_merges("{}", merges),
+                                   std::invalid_argument);
+                SEPPIA_TEST_THROWS((void)Tokenizer::from_vocab_merges(vm_vocab.dump(), "badline\n"),
+                                   std::invalid_argument);
+                const std::array<std::pair<std::string_view, int32_t>, 1> bad_extra = {
+                    std::pair<std::string_view, int32_t>{"<bad>", -1},
+                };
+                SEPPIA_TEST_THROWS(
+                    (void)Tokenizer::from_vocab_merges(vm_vocab.dump(), merges, "", bad_extra),
+                    std::invalid_argument);
+            }
         }
     });
 }

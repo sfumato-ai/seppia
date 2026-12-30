@@ -557,6 +557,7 @@ def _complete_content(
     timeout_s: float,
     want_logprobs: bool = False,
     top_logprobs: int = 5,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     return _complete_messages(
         base_url,
@@ -568,6 +569,7 @@ def _complete_content(
         timeout_s=timeout_s,
         want_logprobs=want_logprobs,
         top_logprobs=top_logprobs,
+        extra_headers=extra_headers,
     )
 
 
@@ -582,6 +584,7 @@ def complete_one(
     timeout_s: float,
     want_logprobs: bool = False,
     top_logprobs: int = 5,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     return _complete_content(
         base_url,
@@ -593,6 +596,7 @@ def complete_one(
         timeout_s=timeout_s,
         want_logprobs=want_logprobs,
         top_logprobs=top_logprobs,
+        extra_headers=extra_headers,
     )
 
 
@@ -1362,7 +1366,7 @@ def _run_tools_checks(
     checks: dict[str, str],
     failures: list[str],
 ) -> dict[str, Any]:
-    tool_max_tokens = max(256, int(max_tokens))
+    tool_max_tokens = max(1024, int(max_tokens))
 
     def send_tools(messages: list[dict[str, Any]], *, ns: str | None = None) -> dict[str, Any]:
         hdrs = {"X-Seppia-Cache-Namespace": ns} if ns else None
@@ -1516,7 +1520,7 @@ def _run_long_ctx_math_checks(
     failures: list[str],
 ) -> dict[str, Any]:
     prompt = make_long_ctx_math_prompt(target_tokens)
-    math_max_tokens = max(512, int(max_tokens))
+    math_max_tokens = max(1024, int(max_tokens))
     out = _complete_messages(
         base_url,
         model,
@@ -1591,7 +1595,12 @@ def run_identity_suite(
     checks: dict[str, str] = {}
     solo_lp_cache: dict[str, dict[str, Any] | None] = {}
 
-    def call(p: str, *, with_logprobs: bool = False) -> dict[str, Any]:
+    def call(
+        p: str,
+        *,
+        with_logprobs: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         return complete_one(
             base_url,
             resolved_model,
@@ -1602,6 +1611,7 @@ def run_identity_suite(
             timeout_s=timeout_s,
             want_logprobs=with_logprobs,
             top_logprobs=5,
+            extra_headers=extra_headers,
         )
 
     def fetch_solo_logprobs_for(name: str, prompt: str) -> dict[str, Any] | None:
@@ -1673,20 +1683,32 @@ def run_identity_suite(
     first_toks = 0
     first_tps = 0.0
     concurrency_ok = True
+    wave_nonce = f"{int(time.time() * 1000)}"
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]
         label = "batch" if len(levels) == 1 else f"batch_c{c}"
+        wave_headers = (
+            {"X-Seppia-Cache-Namespace": f"batch-c{c}-{wave_nonce}"}
+            if len(levels) > 1
+            else None
+        )
+        wave_call = lambda p, h=wave_headers: call(p, extra_headers=h)
+        wave_call_lp = (
+            None
+            if strict_batch_exact
+            else (lambda p, h=wave_headers: call(p, with_logprobs=True, extra_headers=h))
+        )
         ok, wave_batch, wall_s, toks, tps, wave_near_ties = _run_concurrent_wave(
             wave_prompts,
             solo,
-            call,
+            wave_call,
             label,
             all_tags,
             failures,
             strict_batch_exact=strict_batch_exact,
             max_logprob_gap=max_logprob_gap,
             fetch_solo_logprobs_for=None if strict_batch_exact else fetch_solo_logprobs_for,
-            call_with_logprobs=None if strict_batch_exact else (lambda p: call(p, with_logprobs=True)),
+            call_with_logprobs=wave_call_lp,
         )
         total_near_ties.extend(wave_near_ties)
         solo_sum_s = sum(float(solo[name]["elapsed_s"]) for name, _ in wave_prompts)
@@ -2071,13 +2093,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--expect-mega-graph", action="store_true", help="With /v1/stats, assert mega_graph=ON")
     ap.add_argument("--expect-l2-persist", action="store_true", help="With /v1/stats, assert l2_persist=ON")
-    ap.add_argument(
+    batch_match_grp = ap.add_mutually_exclusive_group()
+    batch_match_grp.add_argument(
         "--strict-batch-exact",
         action="store_true",
-        default=True,
-        help="Require exact text/finish_reason match on C=N batch waves (ON by default; kept for CLI compatibility)",
+        help="Require exact text/finish_reason match on C=N batch waves (ON by default; mutually exclusive with --allow-top2-tie)",
     )
-    ap.add_argument(
+    batch_match_grp.add_argument(
         "--allow-top2-tie",
         action="store_true",
         help="Explicit opt-out from default strict exact batch matching: allow top-2 logprob-margin near-tie equivalence for debugging",

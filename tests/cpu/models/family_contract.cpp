@@ -2,9 +2,13 @@
 #include "gguf_writer.h"
 #include "matrix_ledger.h"
 #include "models/common/registry.h"
+#include "models/qwen4/arch.h"
+#include "models/qwen4/ple.h"
 #include "synthetic/synthetic_api.h"
 #include "test_support.h"
+#include "weights/io/checkpoint.h"
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace {
@@ -55,11 +59,43 @@ void run_inkling2_invalid_head_dim_reject(test::MatrixLedger& ledger) {
                            test::RejectionKind::exception, 1);
 }
 
+void run_qwen4_synthetic_hc4_ple_contract(test::MatrixLedger& ledger) {
+    namespace q4 = models::qwen4;
+    const test::synthetic::SyntheticFamily* sf =
+        test::synthetic::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(sf != nullptr && sf->write_checkpoint != nullptr);
+
+    const test::TempDir tmp("qwen4_synthetic_hc4_ple");
+    const test::synthetic::CheckpointPaths cp =
+        sf->write_checkpoint(tmp.path(), test::synthetic::BuildOptions{});
+    const models::DetectedModel det = models::detect_model(cp.model_path);
+    SEPPIA_TEST_EQ(det.family, models::ArchFamily::qwen4);
+    SEPPIA_TEST_EQ(det.config.hc_count, 4);
+    SEPPIA_TEST_EQ(det.config.hc_lowrank, q4::k_hc_lowrank);
+    SEPPIA_TEST_EQ(det.config.ple_layer_idx, 1);
+    SEPPIA_TEST_EQ(det.config.ple_embed_dim, 128);
+
+    const weights::checkpoint::Bundle bundle(cp.model_path);
+    const q4::PleTableSource src = q4::PleTableSource::find(bundle, det.config.ple_layer_idx);
+    SEPPIA_TEST_CHECK(!src.shards.empty());
+    const q4::PleParams dims = q4::PleParams::dimensions(det.config);
+    SEPPIA_TEST_EQ(dims.head_dim, 32);
+    SEPPIA_TEST_CHECK(q4::can_map_ple(src.shards.front()->storage, dims.head_dim));
+    const auto table_rows = src.rows(dims.head_dim);
+    SEPPIA_TEST_CHECK(table_rows.has_value());
+    SEPPIA_TEST_EQ(*table_rows, uint64_t{244});
+    const q4::PleParams pp = q4::PleParams::from_bundle(det.config, bundle);
+    SEPPIA_TEST_EQ(pp.total_rows, uint64_t{244});
+    ledger.record_positive("M1", "qwen4", "synthetic_hc4_ple_contract",
+                           test::OracleKind::state_conservation, 10);
+}
+
 void run_all_host_contracts() {
     test::MatrixLedger ledger("family_host_contract");
     test::laws::run_family_caps_contract(ledger);
     test::laws::run_non_runtime_reject_contract(ledger);
     run_inkling2_invalid_head_dim_reject(ledger);
+    run_qwen4_synthetic_hc4_ple_contract(ledger);
     for (const models::Family& fam : models::families()) {
         if (!fam.caps.has_runtime) continue;
         const test::synthetic::SyntheticFamily* sf = test::synthetic::find_family(fam.id);
