@@ -57,7 +57,8 @@ Job::Job(JobSpec spec)
       max_new_tokens(spec.max_new_tokens),
       sampling(std::move(spec.sampling)),
       submitted_at(Clock::now()),
-      cache_prompt(spec.cache_prompt) {}
+      cache_prompt(spec.cache_prompt),
+      lora(spec.lora) {}
 
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in)
     : Job(make_simple_spec(std::move(prompt_ids_in), max_new_tokens_in, std::move(sampling_in))) {}
@@ -625,7 +626,7 @@ void Scheduler::run_job(Job& job) {
     try {
         const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_splits,
                             job.checkpoint_split_count, job.tenant_ns, job.cache_parkable,
-                            job.cache_prompt};
+                            job.cache_prompt, job.lora};
         GenerateStats st = engine_.generate(prompt, job.max_new_tokens, job.sampling, stop_list_,
                                             stream, job.cancel_token());
         st.queue_wait_s = queue_wait_s;

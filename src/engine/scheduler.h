@@ -49,6 +49,7 @@ struct JobSpec {
     std::string span_id;
     std::string model_id;
     bool cache_prompt = true;
+    int32_t lora = k_no_lora;
 };
 
 struct JobSnapshot {
@@ -94,6 +95,7 @@ class Job {
     const Sampling sampling;
     const Clock::time_point submitted_at;
     const bool cache_prompt;
+    const int32_t lora;
 
     void cancel(CancelReason reason = CancelReason::client_disconnect) noexcept {
         CancelToken::request(cancel_reason_, reason);

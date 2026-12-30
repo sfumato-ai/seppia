@@ -120,6 +120,7 @@ void append_lora_alias_pairs(lora::AliasTable& table, std::span<const AliasPairS
                 .fuse_on_gguf = fuse,
                 .fuse_on_hf = false,
                 .layer_mask_bit = sp.layer_mask_bit,
+                .fused_rows = sp.fused_rows,
             });
         }
     }

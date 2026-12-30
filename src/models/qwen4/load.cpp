@@ -207,7 +207,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     auto w = std::make_unique<Weights>();
 
     std::unique_ptr<lora::Stack> lora_stack;
-    if (!cfg.loras.empty()) {
+    if (!cfg.loras.empty() && !cfg.use_dynamic_lora) {
         lora_stack = std::make_unique<lora::Stack>(
             open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
     }
@@ -583,6 +583,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     }
     ld.release_scratch();
     build_caches(*w, cfg, model, stream);
+    if (cfg.use_dynamic_lora) w->loras = load_loras(*w, cfg, model, bundle, stream);
     w->heap.trim();
 
     if (model.ple_layer_idx >= 0) {
@@ -608,7 +609,8 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
         seed = math::hash_combine(seed, static_cast<std::uint64_t>(w->hc_head.down.format));
         seed = math::hash_combine(seed, static_cast<std::uint64_t>(w->hc_head.up.format));
     }
-    w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, extra, seed,
+    const auto folded = cfg.use_dynamic_lora ? decltype(cfg.loras){} : cfg.loras;
+    w->hash = models::compute_model_hash(bundle, w->resolved_policy, folded, extra, seed,
                                          has_ple_override);
     return w;
 }

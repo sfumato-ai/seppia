@@ -675,7 +675,7 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger) {
 
     if (cfg.lora_a_path.has_value()) {
         Options opt_a = make_options(cfg, kv_fmt, true);
-        opt_a.loras.push_back(LoraAdapterSpec{"lora_a", *cfg.lora_a_path, 1.0f, LoraMode::folded});
+        opt_a.loras.push_back(LoraAdapterSpec{"lora_a", *cfg.lora_a_path, 1.0f});
         auto eng_a = open_engine(opt_a);
         const GenResult ra = run_gen(*eng_a, Prompt{prompt, {}}, 8, greedy());
         SEPPIA_TEST_CHECK(!ra.tokens.empty());
@@ -685,7 +685,7 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger) {
             Options opt_b = make_options(cfg, kv_fmt, true);
             opt_b.overrides.dense = weights::QuantFormat::bf16;
             opt_b.loras.push_back(
-                LoraAdapterSpec{"lora_b", *cfg.lora_b_path, 1.0f, LoraMode::folded});
+                LoraAdapterSpec{"lora_b", *cfg.lora_b_path, 1.0f});
             auto eng_b = open_engine(opt_b);
             const GenResult rb = run_gen(*eng_b, Prompt{prompt, {}}, 8, greedy());
             SEPPIA_TEST_CHECK(!rb.tokens.empty());
@@ -696,8 +696,7 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger) {
                 opt_l.max_batch_slots = 1;
                 opt_l.use_pruned_unembed = false;
                 opt_l.overrides.dense = dfmt;
-                opt_l.loras.push_back(
-                    LoraAdapterSpec{"lora_b_logits", *cfg.lora_b_path, 1.0f, LoraMode::folded});
+                opt_l.loras.push_back(LoraAdapterSpec{"lora_b_logits", *cfg.lora_b_path, 1.0f});
                 const engine::PlannedMemory sel = engine::plan_engine_memory(opt_l, false);
                 SEPPIA_TEST_CHECK(sel.plan.is_feasible);
                 const models::RuntimeConfig rc = engine::plan_runtime_config(sel, false, false);
@@ -922,8 +921,7 @@ void run_u8_lethal_intersection(const LawConfig& cfg, MatrixLedger& ledger) {
         opt.max_batch_slots = std::min(4, std::max(1, fam->caps.batch.max_slots));
         opt.checkpoint_slots = std::min(2, std::max(0, fam->caps.batch.checkpoint_slots));
         if (fam->caps.supports_lora && cfg.lora_a_path.has_value()) {
-            opt.loras.push_back(LoraAdapterSpec{"lethal_lora", *cfg.lora_a_path, 0.5f,
-                                                LoraMode::folded});
+            opt.loras.push_back(LoraAdapterSpec{"lethal_lora", *cfg.lora_a_path, 0.5f});
         }
         auto eng = open_engine(opt);
         assert_vram_within_budget(cfg);

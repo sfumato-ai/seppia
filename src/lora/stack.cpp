@@ -495,6 +495,18 @@ std::vector<Factors> pack_dense(const Stack& stack, const std::vector<PlannedIte
     return out;
 }
 
+HostFactors pack_host(const Stack& stack, const std::vector<PlannedItem>& items) {
+    HostFactors hf;
+    FactorPack measured;
+    pack_dense(stack, items, measured);
+    if (measured.bytes() == 0) return hf;
+    hf.storage.resize(measured.bytes());
+    FactorPack target{Bump::over(hf.storage.data(), hf.storage.size()),
+                      reinterpret_cast<std::uintptr_t>(hf.storage.data())};
+    hf.items = pack_dense(stack, items, target);
+    return hf;
+}
+
 std::vector<MoeFactors> pack_experts(const Stack& stack, std::string_view key, FactorPack& pack) {
     std::vector<MoeFactors> out;
     if (!stack.impl) return out;
@@ -518,8 +530,9 @@ std::vector<MoeFactors> pack_experts(const Stack& stack, std::string_view key, F
 }  // namespace
 
 Stack open(std::span<const File> files, std::span<const Linear> linears,
-           const AliasTable* aliases) {
+           const AliasTable* aliases, bool is_dynamic) {
     Stack stack;
+    stack.is_dynamic = is_dynamic;
     stack.files.assign(files.begin(), files.end());
     stack.stats.resize(files.size());
     stack.impl->sources.reserve(files.size());
@@ -531,9 +544,13 @@ Stack open(std::span<const File> files, std::span<const Linear> linears,
         if (!std::isfinite(file.strength)) {
             throw std::runtime_error(os::path_utf8(file.path) + ": non-finite LoRA strength");
         }
-        detail::ParsedAdapter parsed = detail::parse_adapter_file(file_idx, file, by_key, aliases);
+        detail::ParsedAdapter parsed =
+            detail::parse_adapter_file(file_idx, file, by_key, aliases, is_dynamic);
         for (auto& [target, entry] : parsed.entries) {
-            if (auto* d = std::get_if<DenseAdapter>(&entry)) {
+            auto* d = std::get_if<DenseAdapter>(&entry);
+            SEPPIA_CHECK(!is_dynamic || (d && d->kind == AdapterKind::lora && d->dora_name.empty()),
+                         "dynamic LoRA must be plain LoRA: " + target);
+            if (d) {
                 if (d->dora_name.empty() && d->scale != 0.0f &&
                     is_zero_delta_dense(parsed.source, *d)) {
                     d->scale = 0.0f;
@@ -583,6 +600,13 @@ FactorLayout factor_layout(const Stack& stack) {
             const std::size_t bytes = moe_factor_bytes(stack, target);
             layout.resident_bytes = checked::add(layout.resident_bytes, bytes);
             if (bytes > 0) layout.has_moe_adapters = true;
+        } else if (stack.is_dynamic) {
+            for (const PlannedItem& item : plan_target(stack, target)) {
+                const auto elems = checked::mul(
+                    item.pad_rank, checked::add(group.linear.rows, group.linear.cols));
+                layout.resident_bytes =
+                    checked::add(layout.resident_bytes, checked::mul(elems, sizeof(uint16_t)));
+            }
         } else {
             layout.stage_bytes = std::max(layout.stage_bytes, factor_bytes(stack, target));
         }
@@ -644,7 +668,7 @@ void verify_all_applied(const Stack& stack, const std::unordered_set<std::string
         if (miss_count++ < 8) missed += " " + t;
     }
     SEPPIA_CHECK(miss_count == 0, std::string(context) + ": " + std::to_string(miss_count) +
-                                      " matched LoRA target(s) were not folded:" + missed);
+                                      " matched LoRA target(s) were not applied:" + missed);
 }
 
 FoldLayout fold_layout(const Stack& stack, std::string_view key, std::size_t supplied_scratch) {
@@ -674,13 +698,38 @@ std::vector<Factors> read_factors_host(const Stack& stack, std::string_view key,
 }
 
 HostFactors read_host(const Stack& stack, std::string_view key) {
-    HostFactors hf;
-    const std::size_t bytes = factor_bytes(stack, key);
-    if (bytes == 0) return hf;
-    hf.storage.resize(bytes);
-    hf.items = read_factors_host(stack, key, hf.storage.data(),
-                                 reinterpret_cast<std::uintptr_t>(hf.storage.data()));
-    return hf;
+    return pack_host(stack, plan_target(stack, key));
+}
+
+HostLowRank read_low_rank(const Stack& stack, std::size_t file_idx, std::string_view key, int rows) {
+    HostLowRank out;
+    auto items = plan_target(stack, key);
+    std::erase_if(items, [&](const PlannedItem& item) { return item.entry->file_idx != file_idx; });
+    const HostFactors factors = pack_host(stack, items);
+    for (const Factors& f : factors.items) {
+        SEPPIA_CHECK(f.row_offset >= 0 && f.out_rows <= rows - f.row_offset,
+                     "dynamic LoRA rows are outside the base matrix: " + std::string(key));
+        out.rank += f.lora.rank;
+    }
+    if (out.rank == 0) return out;
+    const auto cols = static_cast<std::size_t>(items.front().in_cols);
+    const auto rank = static_cast<std::size_t>(out.rank);
+    out.up.resize(checked::mul(rows, rank));
+    std::size_t rank_begin = 0;
+    for (const Factors& f : factors.items) {
+        const auto item_rank = static_cast<std::size_t>(f.lora.rank);
+        for (std::size_t i = 0; i < item_rank * cols; ++i) {
+            out.down.push_back(bf16_to_f32(f.lora.a[i]));
+        }
+        for (std::size_t row = 0; row < static_cast<std::size_t>(f.out_rows); ++row) {
+            const std::size_t dst = (static_cast<std::size_t>(f.row_offset) + row) * rank + rank_begin;
+            for (std::size_t r = 0; r < item_rank; ++r) {
+                out.up[dst + r] = bf16_to_f32(f.lora.b[row * item_rank + r]) * f.scale;
+            }
+        }
+        rank_begin += item_rank;
+    }
+    return out;
 }
 
 std::size_t moe_factor_bytes(const Stack& stack, std::string_view key) {

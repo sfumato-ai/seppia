@@ -7,6 +7,7 @@
 #include "models/common/registry.h"
 #include "weights/bundle.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/lora.h"
 #include "models/qwen4/names.h"
 #include "nn/dispatch.h"
 #include "spec/window.h"
@@ -1811,6 +1812,16 @@ void test_q8_workspace_and_gdn_stash_footprint_accounting() {
     SEPPIA_TEST_CHECK(mem::count_warm_graphs(q4_fp_draft.warm_graphs, batch_pool, true) >
                       mem::count_warm_graphs(q4_fp.warm_graphs, batch_pool, false));
     SEPPIA_TEST_EQ(q4_fp_draft.min_verify_rows, q4::k_tight_gdn_stash_rows);
+    models::FootprintProbeInput pin_dynamic = pin_drafter;
+    pin_dynamic.use_dynamic_lora = true;
+    SEPPIA_TEST_EQ(q4_fam->probe_footprint(pin_dynamic).warm_graphs, q4_fp_draft.warm_graphs);
+    mem::WarmGraphProfile lora_graphs = q4_fp_draft.warm_graphs;
+    lora_graphs.dynamic_loras = 1;
+    for (const auto& [pool, wide_strips] : {std::pair{solo_pool, 6}, std::pair{batch_pool, 66}}) {
+        SEPPIA_TEST_EQ(mem::count_warm_graphs(lora_graphs, pool, true),
+                       2 * (mem::count_warm_graphs(q4_fp_draft.warm_graphs, pool, true) +
+                            static_cast<std::size_t>(wide_strips)));
+    }
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
     SEPPIA_TEST_CHECK(q35_fam != nullptr);
@@ -2166,7 +2177,6 @@ void test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora() {
     req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 2048};
     req.max_batch_slots = 1;
     req.kv_format = kv::Format::fp8;
-    req.has_dynamic_moe_lora = false;
 
     req.spill_mode = SpillMode::auto_pick;
     const mem::MemoryPlan p_auto_moe = mem::plan(gpus, host, fp_moe, req);
@@ -2578,10 +2588,101 @@ void test_qwen4_solo_tree_capability_seam_and_embed_host_parity() {
     }
 }
 
+void test_bind_step_loras() {
+    using Table = float[models::k_max_dynamic_loras][8];
+    const std::array<int32_t, 3> slot_loras{1, k_no_lora, 0};
+    const std::array<nn::SlotInput, 3> slots{{
+        {.slot_id = 2, .draft_tokens = 1, .offset_rows = 0},
+        {.slot_id = 1, .draft_tokens = 0, .offset_rows = 2},
+        {.slot_id = 0, .draft_tokens = 2, .offset_rows = 3},
+    }};
+    nn::BatchRequest batch{};
+    batch.active_slots = 3;
+    batch.slots = slots;
+    Table mixed{};
+    SEPPIA_TEST_CHECK(models::qwen4::bind_step_loras(slot_loras, &batch, 0, mixed));
+    const Table want{{1, 1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 1, 1, 1, 0, 0}};
+    SEPPIA_TEST_CHECK(std::ranges::equal(std::span(&mixed[0][0], 32), std::span(&want[0][0], 32)));
+
+    Table solo{{1, 1, 1, 1, 1, 1, 1, 1}};
+    SEPPIA_TEST_CHECK(!models::qwen4::bind_step_loras(slot_loras, nullptr, 1, solo));
+    SEPPIA_TEST_CHECK(std::ranges::count(std::span(&solo[0][0], 32), 0.0f) == 32);
+    SEPPIA_TEST_CHECK(models::qwen4::bind_step_loras(slot_loras, nullptr, 0, solo));
+    SEPPIA_TEST_CHECK(std::ranges::count(solo[1], 1.0f) == 8 && std::ranges::count(solo[0], 0.0f) == 8);
+    SEPPIA_TEST_THROWS((void)models::qwen4::bind_step_loras(slot_loras, nullptr, 3, solo), std::runtime_error);
+}
+
+void test_dynamic_lora_needs_fused_projections() {
+    constexpr uint32_t k_f16 = 1, k_q8_0 = 8, k_q6_k = 14;
+    ModelConfig model{};
+    model.hidden = 256;
+    model.vocab_size = 32;
+    model.num_layers = model.full_attn_interval = 1;
+    model.q_heads = model.kv_heads = 1;
+    model.head_dim = 32;
+    const test::TempDir tmp("seppia_qwen4_dynamic_lora");
+    const auto open = [&](const std::array<uint32_t, 3>& types) {
+        test::GgufWriter w;
+        w.header(0, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        for (std::size_t i = 0; i < types.size(); ++i) {
+            const std::array<uint64_t, 2> ne{256, i == 0 ? 64u : 32u};
+            const std::size_t row_bytes = types[i] == k_f16 ? 512 : types[i] == k_q8_0 ? 272 : 210;
+            const std::vector<std::byte> data(ne[1] * row_bytes);
+            w.add_tensor(std::array{"blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                    "blk.0.attn_v.weight"}[i], ne, types[i], data);
+        }
+        w.emit_tensors();
+        const auto path = tmp.child("model.gguf");
+        w.write_to(path);
+        const weights::checkpoint::Bundle bundle(path);
+        (void)q4::open_adapters(bundle, model, {}, false, true);
+    };
+    open({k_q8_0, k_q8_0, k_q8_0});
+    SEPPIA_TEST_THROWS(open({k_q8_0, k_q8_0, k_q6_k}), std::runtime_error);
+    SEPPIA_TEST_THROWS(open({k_f16, k_f16, k_f16}), std::runtime_error);
+}
+
+void test_dynamic_lora_rejects_peft_head_order() {
+    constexpr uint32_t k_q8_0 = 8;
+    ModelConfig model{};
+    model.hidden = 256;
+    model.vocab_size = 32;
+    model.num_layers = 1;
+    model.full_attn_interval = 4;
+    model.gdn_k_heads = 1;
+    model.gdn_v_heads = 2;
+    model.gdn_head_dim = 32;
+    const test::TempDir tmp("seppia_qwen4_peft_lora");
+    test::GgufWriter w;
+    w.header(0, 1);
+    w.kv_str("general.architecture", "qwen4exp");
+    w.add_tensor("blk.0.attn_qkv_gate.weight", std::array<uint64_t, 2>{256, 192}, k_q8_0,
+                 std::vector<std::byte>(192 * 272));
+    w.emit_tensors();
+    w.write_to(tmp.child("model.gguf"));
+    const weights::checkpoint::Bundle bundle(tmp.child("model.gguf"));
+    const std::vector<float> down(256, 0.5f), up(64, 0.5f);
+    const auto open = [&](const std::string& key) {
+        const std::array<weights::safetensors::WriteTensor, 2> tensors{{
+            {key + ".lora_A.weight", weights::Storage::f32, {1, 256}, std::as_bytes(std::span(down))},
+            {key + ".lora_B.weight", weights::Storage::f32, {64, 1}, std::as_bytes(std::span(up))},
+        }};
+        const lora::File file{tmp.child("adapter.safetensors"), 1.0f};
+        weights::safetensors::write_file(file.path, tensors);
+        (void)q4::open_adapters(bundle, model, {&file, 1}, false, true);
+    };
+    open("blk.0.attn_gate");
+    SEPPIA_TEST_THROWS(open("layers.0.linear_attn.in_proj_z"), std::runtime_error);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("models_qwen4", [] {
+        test_bind_step_loras();
+        test_dynamic_lora_needs_fused_projections();
+        test_dynamic_lora_rejects_peft_head_order();
         test_classify_and_detect();
         test_layer_pattern();
         test_ple_hash_parity();

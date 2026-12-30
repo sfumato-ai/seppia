@@ -318,7 +318,7 @@ footer{margin-top:auto;padding-top:7px;border-top:1px solid var(--ln);display:fl
     const r = await api('/v1/models'); if (!r.ok) return; const j = await r.json(), tb = $('models-body'); tb.textContent = '';
     for (const m of (j.data || [])) {
       const tr = addRow(tb, [m.id, m.state || 'ready', `${m.running || 0}/${m.waiting || 0}`]), c = mk('td');
-      for (const op of ['load', 'unload', 'sleep', 'wake']) { const b = mk('button', '', op); b.style.marginRight = '4px'; b.onclick = async () => { await act(`/admin/models/${op}`, { model: m.id }, `${m.id}: ${op} ok`); refreshModels(); }; c.appendChild(b); }
+      for (const op of m.parent ? [] : ['load', 'unload', 'sleep', 'wake']) { const b = mk('button', '', op); b.style.marginRight = '4px'; b.onclick = async () => { await act(`/admin/models/${op}`, { model: m.id }, `${m.id}: ${op} ok`); refreshModels(); }; c.appendChild(b); }
       tr.appendChild(c);
     }
   }

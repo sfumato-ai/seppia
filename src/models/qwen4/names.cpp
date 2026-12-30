@@ -1,5 +1,6 @@
 #include "models/qwen4/names.h"
 
+#include "core/check.h"
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/footprint.h"
@@ -8,8 +9,10 @@
 #include "weights/exl3.h"
 #include "weights/bundle.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,8 +41,10 @@ struct AdapterDims {
 
 lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bool is_gguf,
                                    const std::string& hf_prefix, const std::string& embed_name,
-                                   const std::string& head_name, const AdapterDims& d) {
+                                   const std::string& head_name, const AdapterDims& d,
+                                   bool fuse_attn) {
     lora::AliasTable t{};
+    t.always_fuse = fuse_attn;
     t.bundle = &bundle;
     t.is_gguf = is_gguf;
     t.hf_prefix = hf_prefix;
@@ -69,19 +74,19 @@ lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bo
 
     const std::array<models::AliasPairSpec, 20> pairs = {{
         {"attn_q", "self_attn.q_proj", "attn_q.weight", "self_attn.q_proj.weight",
-         "attn_qkv.weight", 0, k_layer_full},
+         "attn_qkv.weight", 0, k_layer_full, d.q_rows},
         {"attn_k", "self_attn.k_proj", "attn_k.weight", "self_attn.k_proj.weight",
-         "attn_qkv.weight", d.q_rows, k_layer_full},
+         "attn_qkv.weight", d.q_rows, k_layer_full, d.kv_rows},
         {"attn_v", "self_attn.v_proj", "attn_v.weight", "self_attn.v_proj.weight",
-         "attn_qkv.weight", d.q_rows + d.kv_rows, k_layer_full},
+         "attn_qkv.weight", d.q_rows + d.kv_rows, k_layer_full, d.kv_rows},
         {"attn_output", "self_attn.o_proj", "attn_output.weight", "self_attn.o_proj.weight", {}, 0,
          k_layer_full},
         {"indexer.q_proj", "self_attn.indexer.q_proj", "indexer.q_proj.weight",
          "self_attn.indexer.index_qk_proj.weight", {}, 0, k_layer_full},
         {"attn_qkv", "linear_attn.in_proj_qkv", "attn_qkv.weight",
-         "linear_attn.in_proj_qkv.weight", "attn_qkv_gate.weight", 0, k_layer_gdn},
+         "linear_attn.in_proj_qkv.weight", "attn_qkv_gate.weight", 0, k_layer_gdn, d.gdn_qkv_dim},
         {"attn_gate", "linear_attn.in_proj_z", "attn_gate.weight", "linear_attn.in_proj_z.weight",
-         "attn_qkv_gate.weight", d.gdn_qkv_dim, k_layer_gdn},
+         "attn_qkv_gate.weight", d.gdn_qkv_dim, k_layer_gdn, d.gdn_val_dim},
         {"ssm_beta", "linear_attn.in_proj_b", "ssm_beta.weight", "linear_attn.in_proj_b.weight",
          "ssm_beta_alpha.weight", 0, k_layer_gdn},
         {"ssm_alpha", "linear_attn.in_proj_a", "ssm_alpha.weight", "linear_attn.in_proj_a.weight",
@@ -155,6 +160,11 @@ lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bo
         {"mlp.experts.w2", "ffn_down_exps.weight"},
     }};
     models::append_lora_expert_aliases(t, k_expert_aliases);
+    if (fuse_attn) {
+        std::erase_if(t.layer_rules, [](const lora::LayerAliasRule& rule) {
+            return rule.alias.starts_with("linear_attn.");
+        });
+    }
     return t;
 }
 
@@ -162,7 +172,8 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
                                                 const std::string& hf_prefix,
                                                 const std::string& embed_name,
                                                 const std::string& head_name, const AdapterDims& d,
-                                                const ModelConfig& model, bool is_embed_host) {
+                                                const ModelConfig& model, bool is_embed_host,
+                                                bool fuse_attn) {
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
@@ -217,7 +228,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
 
         if (is_full_attn(il, d.full_iv)) {
             if (is_gguf) {
-                if (bundle.contains(gp + "attn_qkv.weight")) {
+                if (fuse_attn || bundle.contains(gp + "attn_qkv.weight")) {
                     out.push_back({gp + "attn_qkv.weight", d.q_rows + 2 * d.kv_rows, hidden});
                 } else {
                     out.push_back({gp + "attn_q.weight", d.q_rows, hidden});
@@ -239,8 +250,10 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
         } else {
             if (is_gguf) {
                 if (bundle.contains(gp + "attn_qkv_gate.weight")) {
-                    out.push_back(
-                        {gp + "attn_qkv_gate.weight", d.gdn_qkv_dim + d.gdn_val_dim, hidden});
+                    const int qkvz_rows = d.gdn_qkv_dim + d.gdn_val_dim;
+                    const int stacked_ba_rows = fuse_attn ? 2 * d.gdn_v_heads : 0;
+                    out.push_back({gp + "attn_qkv_gate.weight", qkvz_rows + stacked_ba_rows, hidden,
+                                   qkvz_rows});
                 } else {
                     out.push_back({gp + "attn_qkv.weight", d.gdn_qkv_dim, hidden});
                     out.push_back({gp + "attn_gate.weight", d.gdn_val_dim, hidden});
@@ -297,7 +310,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
 }  // namespace
 
 lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const ModelConfig& model,
-                          std::span<const lora::File> files, bool embed_host) {
+                          std::span<const lora::File> files, bool embed_host, bool is_dynamic) {
     const bool gguf = bundle.container() == weights::Container::gguf;
     std::string prefix = gguf ? std::string{} : weights::probe_hf_prefix(bundle);
     if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
@@ -325,13 +338,45 @@ lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const Model
         .hc_lowrank = model.hc_lowrank > 0 ? model.hc_lowrank : k_hc_lowrank,
     };
     lora::AliasTable aliases =
-        build_alias_table(bundle, gguf, prefix, embed, head, dims);
+        build_alias_table(bundle, gguf, prefix, embed, head, dims, is_dynamic);
+    auto linears = collect_dense_linears(bundle, gguf, prefix, embed, head, dims, model, embed_host,
+                                         is_dynamic);
+    if (is_dynamic) {
+        for (int il = 0; il < model.num_layers; ++il) {
+            const std::string gp = "blk." + std::to_string(il) + ".";
+            const std::array<weights::QuantizedProjection::Part, 3> qkv{{
+                {bundle.find(gp + "attn_q.weight"), dims.q_rows},
+                {bundle.find(gp + "attn_k.weight"), dims.kv_rows},
+                {bundle.find(gp + "attn_v.weight"), dims.kv_rows},
+            }};
+            const bool is_fused =
+                is_full_attn(il, dims.full_iv)
+                    ? bundle.contains(gp + "attn_qkv.weight") ||
+                          weights::QuantizedProjection::pick(qkv, model.hidden, {}).has_value()
+                    : bundle.contains(gp + "attn_qkv_gate.weight");
+            SEPPIA_CHECK(gguf && is_fused,
+                         "qwen4: dynamic LoRA needs a GGUF with attn_qkv_gate, and with attn_qkv or "
+                         "attn_q/k/v in one quantized type; layer " + std::to_string(il) +
+                             " has neither");
+        }
+        std::erase_if(linears, [](const lora::Linear& linear) {
+            return std::ranges::none_of(
+                std::array{".attn_qkv.weight", ".attn_qkv_gate.weight", ".attn_output.weight",
+                           ".ssm_out.weight"},
+                [&](std::string_view suffix) { return linear.key.ends_with(suffix); });
+        });
+    }
     if (const auto* file = bundle.gguf()) {
         aliases.expected_arch = file->kv_string("general.architecture").value_or("");
     }
-    const auto linears =
-        collect_dense_linears(bundle, gguf, prefix, embed, head, dims, model, embed_host);
-    return lora::open(files, linears, &aliases);
+    lora::Stack stack = lora::open(files, linears, &aliases, is_dynamic);
+    for (const lora::FileStats& stats : stack.stats) {
+        SEPPIA_CHECK(!is_dynamic || stats.skipped_tensors == 0,
+                     "qwen4: dynamic LoRA covers the attention projections only, and linear_attn.* only from "
+                     "a GGUF adapter, which orders the value heads as the base does; the adapter has " +
+                         stats.skipped_samples.front());
+    }
+    return stack;
 }
 
 }  // namespace seppia::models::qwen4

@@ -136,6 +136,7 @@ struct FamilyCaps {
     bool supports_native_hybrid = false;
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
+    bool supports_dynamic_lora = false;
     bool supports_vision_resident = false;
     bool supports_tier_parking = true;
     bool supports_per_layer_policy = false;
@@ -160,6 +161,8 @@ struct FamilyCaps {
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);
 
+inline constexpr int k_max_dynamic_loras = 4;
+
 struct DetectedModel {
     ArchFamily family = ArchFamily::unknown;
     std::string arch_name;
@@ -174,6 +177,7 @@ struct RuntimeConfig {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<lora::File> loras;
+    bool use_dynamic_lora = false;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     bool is_vision_explicit = false;
     std::optional<vision::Layout> vision_layout;
@@ -467,6 +471,10 @@ class Model {
     }
     virtual void reset_slot(int32_t slot_id) = 0;
     virtual void copy_slot(nn::SlotRef dst, nn::SlotRef src) = 0;
+    virtual void set_slot_lora(int32_t slot_id, int32_t lora) {
+        (void)slot_id;
+        (void)lora;
+    }
     virtual void update_kv_pages(const KvPageOp& op) { (void)op; }
     virtual bool describe_state_bundle(std::span<const int32_t> page_ids,
                                        std::optional<nn::SlotRef> state_slot,

@@ -977,7 +977,7 @@ inline mem::ModelFootprint probe_standard_footprint(
             adapters.emplace(open_adapters(bundle));
         }
     }
-    const auto* stack = adapters ? &*adapters : nullptr;
+    const auto* stack = adapters && !adapters->is_dynamic ? &*adapters : nullptr;
     const auto measure = [&](DenseTensor& tensor) {
         const auto planes = [&] {
             if (const auto* target = tensor.folded_linear()) {
@@ -1083,7 +1083,7 @@ inline mem::ModelFootprint probe_standard_footprint(
 
     fp.embed_bytes = embed.used_bytes();
     fp.lm_head_bytes = head.used_bytes();
-    const auto factors = stack ? lora::factor_layout(*stack) : lora::FactorLayout{};
+    const auto factors = adapters ? lora::factor_layout(*adapters) : lora::FactorLayout{};
     fp.static_dense_bytes = checked::add(dense.used_bytes(), factors.resident_bytes);
     fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
     fp.has_moe_lora = factors.has_moe_adapters;

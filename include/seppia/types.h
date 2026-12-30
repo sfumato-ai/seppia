@@ -21,6 +21,8 @@ struct CUevent_st;
 
 namespace seppia {
 
+inline constexpr int32_t k_no_lora = -1;
+
 using Stream = CUstream_st*;
 using Event = CUevent_st*;
 

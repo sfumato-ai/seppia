@@ -733,6 +733,14 @@ void scale_bf16_unpad(const void* src, int src_ld, void* dst, int dst_ld, const 
 void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const float* col_scales,
                           int rows, int cols, Stream stream);
 
+inline constexpr bool supports_low_rank_up(const weights::Dense& up, int m) noexcept {
+    return up.format == weights::QuantFormat::bf16 && up.rows > 0 && up.cols > 0 &&
+           up.cols % 8 == 0 && m > 0 && m <= k_native_wide_bf16_max_m;
+}
+
+void add_low_rank_up(const void* z_bf16, int m, const weights::Dense& up, const float* row_scales,
+                     void* y_bf16, Stream stream);
+
 void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,
                       const float* col_scales, int rows, int cols, Stream stream);
 

@@ -87,6 +87,7 @@ struct TargetMatch {
     int row_offset = 0;
     bool swap_up_halves = false;
     bool from_alias = false;
+    int rows = 0;
 };
 
 struct StemGroup {
@@ -99,9 +100,14 @@ struct StemGroup {
     const std::string& at(KeyRole r) const noexcept { return tensors[role_idx(r)]; }
 };
 
-void check_out_rows(const std::string& where, int actual, const Linear& lin, int row_offset,
-                    bool from_alias) {
-    if (from_alias) {
+void check_out_rows(const std::string& where, int actual, const Linear& lin,
+                    const TargetMatch& target) {
+    const int row_offset = target.row_offset;
+    if (target.rows > 0 && actual != target.rows) {
+        throw std::runtime_error(where + "adapter has " + std::to_string(actual) +
+                                 " output rows, the model has " + std::to_string(target.rows));
+    }
+    if (target.from_alias) {
         if (row_offset < 0 || actual < 1 || static_cast<int64_t>(row_offset) + actual > lin.rows) {
             throw std::runtime_error(where + "sliced rows " + std::to_string(actual) +
                                      " at row_offset " + std::to_string(row_offset) +
@@ -179,7 +185,7 @@ TargetMatch resolve_target(std::string_view raw_stem,
         if (!alias && canonical != raw_stem) alias = aliases->resolve(raw_stem);
         if (alias) {
             if (const Linear* lin = lookup_linear(by_key, alias->target_key)) {
-                return {lin, alias->row_offset, alias->swap_up_halves, true};
+                return {lin, alias->row_offset, alias->swap_up_halves, true, alias->rows};
             }
         }
     }
@@ -267,7 +273,7 @@ MoeAdapter parse_moe_lora_entry(const std::string& where, const weights::safeten
     const int rank_in = static_cast<int>(va.shape[1]);
     const int out_rows = static_cast<int>(vb.shape[1]);
     const int rank_out = static_cast<int>(vb.shape[2]);
-    check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
+    check_out_rows(where, out_rows, lin, g.target);
     if (rank_in != rank_out) {
         throw std::runtime_error(where + "lora_B rank " + std::to_string(rank_out) +
                                  " != lora_A rank " + std::to_string(rank_in));
@@ -314,7 +320,7 @@ void parse_lora_entry(const std::string& where, const weights::safetensors::File
     const int rank_out = static_cast<int>(vb.shape[1]);
 
     LoraNames names{};
-    check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
+    check_out_rows(where, out_rows, lin, g.target);
     if (g.has(KeyRole::lora_mid)) {
         const weights::safetensors::TensorInfo& vm = map.require(g.at(KeyRole::lora_mid));
         check_tucker_1x1(where, g.at(KeyRole::lora_mid), vm);
@@ -416,8 +422,7 @@ void parse_kron_entry(const std::string& where, const weights::safetensors::File
     if (kron_rows <= 0 || kron_rows > lin.rows) {
         throw std::runtime_error(where + "LoKr output rows exceed linear");
     }
-    check_out_rows(where, static_cast<int>(kron_rows), lin, g.target.row_offset,
-                   g.target.from_alias);
+    check_out_rows(where, static_cast<int>(kron_rows), lin, g.target);
     if (e.swap_up_halves && (kron_rows % 2 != 0)) {
         throw std::runtime_error(where + "LoKr swap_up_halves requires even output rows");
     }
@@ -473,7 +478,7 @@ void parse_loha_entry(const std::string& where, const weights::safetensors::File
         e.loha_r1 = static_cast<int>(w1b.shape[0]);
         e.loha_r2 = static_cast<int>(w2b.shape[0]);
     }
-    check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
+    check_out_rows(where, out_rows, lin, g.target);
     const double alpha_sc = tensor_alpha ? (*tensor_alpha / static_cast<double>(e.loha_r1)) : 1.0;
     e.kind = AdapterKind::loha;
     e.out_rows = out_rows;
@@ -515,7 +520,7 @@ double read_gguf_alpha(const weights::gguf::File& gf, const std::filesystem::pat
 ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                               const std::filesystem::path& resolved_path,
                               const std::unordered_map<std::string, const Linear*>& by_key,
-                              const AliasTable* aliases) {
+                              const AliasTable* aliases, bool is_dynamic) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
     out.source.gf = std::make_unique<weights::gguf::File>(resolved_path);
@@ -547,7 +552,7 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
             stem = nm.substr(0, nm.size() - 7);
             role = KeyRole::lora_up;
         } else {
-            if (is_overlay_tensor(nm, by_key)) {
+            if (!is_dynamic && is_overlay_tensor(nm, by_key)) {
                 claimed_by_overlay = true;
                 continue;
             }
@@ -632,7 +637,7 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                      where + "LoRA shape mismatch: lora_a=" + format_shape(ta.ne) +
                          " lora_b=" + format_shape(tb.ne) + " target=[" +
                          std::to_string(lin.rows) + ", " + std::to_string(lin.cols) + "]");
-        check_out_rows(where, rows, lin, g.target.row_offset, g.target.from_alias);
+        check_out_rows(where, rows, lin, g.target);
         check_finite_raw(where, ta.name, ta.data, static_cast<std::size_t>(ta.numel()), ta.storage);
         check_finite_raw(where, tb.name, tb.data, static_cast<std::size_t>(tb.numel()), tb.storage);
 
@@ -687,7 +692,7 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
 ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                                      const std::filesystem::path& resolved_path,
                                      const std::unordered_map<std::string, const Linear*>& by_key,
-                                     const AliasTable* aliases) {
+                                     const AliasTable* aliases, bool is_dynamic) {
     ParsedAdapter out{};
     out.resolved_path = resolved_path;
     out.source.st = std::make_unique<weights::safetensors::File>(resolved_path);
@@ -705,7 +710,7 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
         const std::string& name = ti.name;
         const std::optional<ParsedKey> pk = parse_adapter_key(name);
         if (!pk) {
-            if (is_overlay_tensor(name, by_key)) {
+            if (!is_dynamic && is_overlay_tensor(name, by_key)) {
                 claimed_by_overlay = true;
                 continue;
             }
@@ -842,8 +847,7 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                     if (vd.shape[1] != lin.cols) {
                         throw std::runtime_error(where + "diff cols mismatch");
                     }
-                    check_out_rows(where, static_cast<int>(vd.shape[0]), lin, g.target.row_offset,
-                                   g.target.from_alias);
+                    check_out_rows(where, static_cast<int>(vd.shape[0]), lin, g.target);
                     e.kind = AdapterKind::diff;
                     e.out_rows = static_cast<int>(vd.shape[0]);
                     e.scale = file.strength;
@@ -900,8 +904,7 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                     vb.shape.size() != 1 || vb.shape[0] < 1) {
                     throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
                 }
-                check_out_rows(where, static_cast<int>(vb.shape[0]), lin, g.target.row_offset,
-                               g.target.from_alias);
+                check_out_rows(where, static_cast<int>(vb.shape[0]), lin, g.target);
                 if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0)) {
                     throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
                 }
@@ -960,15 +963,15 @@ std::unordered_map<std::string, const Linear*> index_linears(std::span<const Lin
 
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const AliasTable* aliases) {
+                                 const AliasTable* aliases, bool is_dynamic) {
     if (fault::should_fail(fault::Point::lora_load_oom)) {
         throw std::bad_alloc();
     }
     const std::filesystem::path resolved = resolve_adapter_path(file.path);
     if (weights::checkpoint::is_gguf_file(resolved)) {
-        return parse_gguf_file(file_idx, file, resolved, by_key, aliases);
+        return parse_gguf_file(file_idx, file, resolved, by_key, aliases, is_dynamic);
     }
-    return parse_safetensors_file(file_idx, file, resolved, by_key, aliases);
+    return parse_safetensors_file(file_idx, file, resolved, by_key, aliases, is_dynamic);
 }
 
 }  // namespace seppia::lora::detail

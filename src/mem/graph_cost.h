@@ -15,6 +15,7 @@ inline constexpr int k_initial_auto_expand_verify_rows = 48;
 inline constexpr int k_max_batch_tree_slots = 32;
 inline constexpr int k_batch_suffix_burst_tokens = 12;
 inline constexpr int k_max_pruned_batch_rows = 32;
+inline constexpr int k_wide_step_strip_rows = 8;
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
 inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{144} << 10;
 inline constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{192} << 20;
@@ -93,6 +94,7 @@ struct WarmGraphProfile {
     int extra_solo_graphs = 0;
     int extra_verify_solo_graphs = 0;
     int extra_verify_solo_gpu_embed_graphs = 0;
+    int dynamic_loras = 0;
     std::array<std::uint8_t, 24> step_row_buckets{};
     std::uint8_t step_row_bucket_count = 0;
     bool doubles_sparse_batches = false;
@@ -101,8 +103,8 @@ struct WarmGraphProfile {
     constexpr bool empty() const noexcept {
         return flags == k_warm_none && max_decode_m == 0 && max_verify_rows_cap == -1 &&
                graph_layers == 0 && extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
-               extra_verify_solo_gpu_embed_graphs == 0 && step_row_bucket_count == 0 &&
-               !doubles_sparse_batches && !solo_requires_unsealed_kv;
+               extra_verify_solo_gpu_embed_graphs == 0 && dynamic_loras == 0 &&
+               step_row_bucket_count == 0 && !doubles_sparse_batches && !solo_requires_unsealed_kv;
     }
 
     constexpr bool operator==(const WarmGraphProfile&) const noexcept = default;

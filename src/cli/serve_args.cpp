@@ -52,7 +52,7 @@ void add_admin_and_obs_flags(ArgParser& ap, ServeFlags& f) {
                      &f.unsafe_admin_no_auth);
     ap.option("--stats-history", "N", "rolling telemetry history samples [0..4096] (default: 240)",
               &f.stats_history);
-    ap.option("--lora-dir", "DIR", "jailed base directory for dynamic /admin/lora/load adapters",
+    ap.option("--lora-dir", "DIR", "jailed base directory for /admin/lora/load adapters",
               &f.lora_dir);
     ap.option("--log-format", "FMT", "stderr log format: text or json (default: text)",
               &f.log_format, {"text", "json"});

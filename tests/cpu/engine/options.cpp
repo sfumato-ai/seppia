@@ -527,6 +527,30 @@ void test_arg_parser() {
             SEPPIA_TEST_NEAR(lo.loras[i].strength, want[i].second, 1e-6f);
         }
         SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--lora", "/tmp/a.gguf:nan"}), std::invalid_argument);
+        SEPPIA_TEST_CHECK(lo.lora_mode == LoraMode::folded);
+        const Options named = parse({"seppia", "model", "--lora", "poet=/tmp/a.gguf:0.5", "--lora", "./r=16.gguf"});
+        SEPPIA_TEST_EQ(named.loras[0].id, std::string("poet"));
+        SEPPIA_TEST_CHECK(named.loras[0].path == std::filesystem::path("/tmp/a.gguf"));
+        SEPPIA_TEST_EQ(named.loras[1].id, std::string("r=16"));
+        const test::TempDir peft("poet-v1.0");
+        const std::string dir = peft.path().string();
+        for (const std::string& path : {dir, dir + "/"}) {
+            SEPPIA_TEST_EQ(parse({"seppia", "model", "--lora", path.c_str()}).loras[0].id,
+                           peft.path().filename().string());
+        }
+        Options dynamic = parse({"seppia", "model", "--lora", "/tmp/a.gguf", "--lora-mode", "dynamic"});
+        SEPPIA_TEST_CHECK(dynamic.lora_mode == LoraMode::dynamic);
+        cli::use_offline_lora(dynamic);
+        SEPPIA_TEST_EQ(dynamic.default_lora, 0);
+        dynamic.loras.push_back(dynamic.loras[0]);
+        SEPPIA_TEST_THROWS(validate_options(dynamic), std::invalid_argument);
+        dynamic.loras[1].id.clear();
+        SEPPIA_TEST_THROWS(validate_options(dynamic), std::invalid_argument);
+        dynamic.loras[1].id = "second";
+        validate_options(dynamic);
+        SEPPIA_TEST_THROWS(cli::use_offline_lora(dynamic), cli::ArgError);
+        dynamic.loras.resize(models::k_max_dynamic_loras + 1, dynamic.loras[0]);
+        SEPPIA_TEST_THROWS(validate_options(dynamic), std::invalid_argument);
     }
     {
         SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--drafter", "auto"}).overrides.drafter.has_value());
@@ -2164,6 +2188,11 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         options.model_path = model;
         options.overrides.ctx = parse_ctx_limit("1024");
         options.max_batch_slots = 1;
+        Options dynamic_lora = options;
+        dynamic_lora.lora_mode = LoraMode::dynamic;
+        SEPPIA_TEST_CHECK(plan_model_memory(dynamic_lora, det, hw).plan.is_feasible);
+        dynamic_lora.loras = {{"poet", tmp.child("poet.gguf")}};
+        SEPPIA_TEST_THROWS((void)plan_model_memory(dynamic_lora, det, hw), std::invalid_argument);
         for (const auto* decoy : {"mtp.enorm.weight", "blk.99.nextn.eh_proj.weight"}) {
             write_nemochonk_mtp_gguf(mtp, decoy);
             const auto automatic = plan_model_memory(options, det, hw);

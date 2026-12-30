@@ -893,7 +893,6 @@ HttpResponse Admin::on_lora_load(const HttpRequest& request,
             .id = adapter_id,
             .path = std::move(resolved),
             .strength = static_cast<float>(strength),
-            .mode = LoraMode::folded,
         },
         k_max_stacked_adapters, &duplicate, revalidate_fn, &revalidate_status, cancel, timeout_s);
     if (!status.ok()) {

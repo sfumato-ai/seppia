@@ -153,7 +153,7 @@ struct ParsedAdapter {
 std::unordered_map<std::string, const Linear*> index_linears(std::span<const Linear> linears);
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const AliasTable* aliases);
+                                 const AliasTable* aliases, bool is_dynamic = false);
 std::string join_samples(const std::vector<std::string>& samples);
 
 }  // namespace seppia::lora::detail

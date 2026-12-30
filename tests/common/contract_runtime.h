@@ -40,6 +40,7 @@ struct ContractConfig {
     std::function<TokenLogprob(int32_t token, int top_k)> logprob_fn;
     std::function<void()> on_prefill_start;
     std::function<void()> on_start;
+    std::function<void(int32_t lora, int32_t token)> on_slot_run;
     LiveStats initial_stats{};
 };
 
@@ -77,6 +78,9 @@ class ContractRuntime : public models::Model {
     void warm_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     int resize_kv(const models::KvResizeRequest& req) override;
     void reset_slot(int32_t) override {}
+    void set_slot_lora(int32_t slot_id, int32_t lora) override {
+        slot_loras_.at(static_cast<std::size_t>(slot_id)) = lora;
+    }
     void copy_slot(nn::SlotRef, nn::SlotRef) override {}
     nn::SlotSample sample_logits(const models::SampleRequest& req) override;
     nn::BatchOut step_batch(const nn::BatchRequest& req) override;
@@ -103,6 +107,7 @@ class ContractRuntime : public models::Model {
     weights::edit::Plan edit_{}; weights::Policy policy_{};
     std::array<int, 1> widths_{1}; float dummy_logit_ = 0.0f;
     std::vector<int32_t> batch_tokens_;
+    std::vector<int32_t> slot_loras_;
     std::vector<nn::SlotError> batch_errors_;
     std::vector<TokenLogprob> batch_logprobs_;
     std::atomic<bool> in_prefill_{false}, in_decode_{false}, stopping_{false},
@@ -120,6 +125,7 @@ class ContractEngine final : public Engine {
         int checkpoint_split_count = 0; uint64_t tenant_ns = 0; bool cache_parkable = true;
         int yielded_tokens = 0; FinishReason finish = FinishReason::stop;
         bool cancelled = false, done = false, cache_prompt = true;
+        int32_t lora = k_no_lora;
     };
 
     explicit ContractEngine(ContractConfig config = {}, tier::Store* store = nullptr,

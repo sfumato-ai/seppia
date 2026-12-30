@@ -413,6 +413,10 @@ constexpr bool step_key_draft_ctx_proj(const nn::StepKey& k) noexcept {
 constexpr bool step_key_batch_tree(const nn::StepKey& k) noexcept {
     return (k.flags & k_step_flag_batch_tree) != 0u;
 }
+inline constexpr uint64_t k_step_family_loras = uint64_t{1} << 8;
+constexpr bool step_key_has_loras(const nn::StepKey& k) noexcept {
+    return (k.family_bits & k_step_family_loras) != 0u;
+}
 constexpr uint8_t step_key_ple_slot(const nn::StepKey& k) noexcept {
     return static_cast<uint8_t>(k.family_bits & 0xFFu);
 }

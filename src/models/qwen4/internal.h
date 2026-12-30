@@ -34,12 +34,14 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_tree.h"
+#include "models/qwen4/lora.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/probe.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/low_rank.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -158,6 +160,7 @@ struct StepInDev {
     int32_t dev_draft_stride = 0;
     int8_t draft_src_idx[nn::k_max_active_slots]{};
     int64_t slot_rope_deltas[nn::k_max_active_slots]{};
+    float lora_scales[k_max_dynamic_loras][k_max_step_rows]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 
@@ -273,6 +276,17 @@ struct PleWeights {
     bool valid() const noexcept { return key.data != nullptr && value.data != nullptr; }
 };
 
+struct LoraSet {
+    struct Layer {
+        std::vector<nn::LowRank> in;
+        std::vector<nn::LowRank> out;
+    };
+
+    cuda::Heap heap;
+    std::vector<Layer> layers;
+    std::size_t count = 0;
+};
+
 struct LayerWeights {
     int idx = 0;
     bool full_attn = false;
@@ -310,6 +324,7 @@ struct Weights {
 
     weights::Policy resolved_policy{};
     uint64_t hash = 0;
+    LoraSet loras;
     bool exl3_lru_disabled = false;
     bool exl3_mtp_disabled = false;
 };
@@ -496,6 +511,7 @@ struct State {
 
     int cur_pos = 0;
     std::array<int64_t, k_max_total_slots> rope_pos_delta{};
+    std::vector<int32_t> slot_loras = std::vector<int32_t>(k_max_total_slots, k_no_lora);
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
     int32_t solo_linear_token = 0;
     int32_t solo_linear_accepted = 0;
@@ -518,6 +534,8 @@ inline seppia::kernels::attn::GqaShape gqa_shape_of(const ModelConfig& m) noexce
     return {m.q_heads, m.kv_heads, m.head_dim};
 }
 
+LoraSet load_loras(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                   const weights::checkpoint::Bundle& bundle, Stream stream);
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
@@ -539,6 +557,7 @@ class Model final : public models::Model {
     int resize_kv(const KvResizeRequest& req) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
+    void set_slot_lora(int32_t slot_id, int32_t lora) override;
     void copy_slot(nn::SlotRef dst, nn::SlotRef src) override;
     void update_kv_pages(const KvPageOp& op) override;
     nn::SlotSample sample_logits(const SampleRequest& req) override;
@@ -601,6 +620,9 @@ class Model final : public models::Model {
 
     nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0,
                            bool allow_native_wide = true) const noexcept;
+    void add_lora(nn::Ctx& c, const LayerWeights& lw, std::vector<nn::LowRank> LoraSet::Layer::* part,
+                  nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> y,
+                  std::span<const nn::LowRankRows> lora_rows) const;
     nn::LmHead make_lm_head() const noexcept;
     int prefill_chunk_cap() const noexcept;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
@@ -705,7 +727,8 @@ class Model final : public models::Model {
         bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,
         std::span<const PrefillSlotSlice> prefill_slices = {},
         const BatchStepSlots* batch_slots = nullptr,
-        const kernels::HcWriteSpec* hc_write = nullptr) const;
+        const kernels::HcWriteSpec* hc_write = nullptr,
+        std::span<const nn::LowRankRows> lora_rows = {}) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(
         nn::Ctx& c, const LayerWeights& lw, int full_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
@@ -713,7 +736,8 @@ class Model final : public models::Model {
         const int32_t* block_table = nullptr,
         std::span<const PrefillSlotSlice> prefill_slices = {},
         const BatchStepSlots* batch_slots = nullptr,
-        const kernels::HcWriteSpec* hc_write = nullptr) const;
+        const kernels::HcWriteSpec* hc_write = nullptr,
+        std::span<const nn::LowRankRows> lora_rows = {}) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -732,12 +756,16 @@ class Model final : public models::Model {
                    std::span<const PrefillSlotSlice> prefill_slices = {},
                    const BatchStepSlots* batch_slots = nullptr,
                    HcPrefillCache* hc_cache = nullptr,
-                   const HcWeights* next_hc = nullptr) const;
+                   const HcWeights* next_hc = nullptr,
+                   std::span<const nn::LowRankRows> lora_rows = {}) const;
 
     void forward_step(nn::Ctx& c, const nn::StepKey& key,
                       const nn::BatchRequest* batch_req = nullptr) const;
-    cuda::GraphOutcome run_step_graph(const nn::StepKey& key, bool allow_graph,
-                                              const nn::BatchRequest* batch_req = nullptr);
+    void warm_step_graphs(std::span<const int> slot_buckets,
+                          std::span<const int> verify_row_buckets, std::size_t vram_floor_bytes);
+    cuda::GraphOutcome run_step_graph(nn::StepKey key, bool allow_graph,
+                                      const nn::BatchRequest* batch_req = nullptr,
+                                      int solo_slot = 0);
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
@@ -772,7 +800,7 @@ class Model final : public models::Model {
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     models::MoeTier moe_tier_{};
-    cuda::GraphCache<nn::StepKey> step_graphs_{2 * k_step_graph_cache_cap};
+    cuda::GraphCache<nn::StepKey> step_graphs_{4 * k_step_graph_cache_cap};
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_{};
     std::vector<int> verify_widths_;

@@ -51,6 +51,7 @@ struct Prompt {
     uint64_t tenant_ns = 0;
     bool cache_parkable = true;
     bool cache_prompt = true;
+    std::optional<int32_t> lora;
 
     constexpr tier::TenantKey tenant_key() const noexcept {
         return tier::TenantKey{tenant_ns, cache_parkable};
@@ -119,7 +120,6 @@ struct LoraAdapterSpec {
     std::string id;
     std::filesystem::path path;
     float strength = 1.0f;
-    LoraMode mode = LoraMode::folded;
 };
 
 struct LoraAdapterInfo {
@@ -274,6 +274,8 @@ struct Options {
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<LoraAdapterSpec> loras;
+    LoraMode lora_mode = LoraMode::folded;
+    int32_t default_lora = k_no_lora;
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool strict_fastpath = false;

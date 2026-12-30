@@ -50,6 +50,7 @@ struct Alias {
     std::string target_key;
     int row_offset = 0;
     bool swap_up_halves = false;
+    int rows = 0;
 };
 
 struct GlobalAliasRule {
@@ -70,6 +71,7 @@ struct LayerAliasRule {
     std::uint32_t layer_mask_bit = 0;
     int row_offset = 0;
     bool force_gguf_prefix = false;
+    int fused_rows = 0;
 };
 
 struct AliasTable {
@@ -82,6 +84,7 @@ struct AliasTable {
     std::vector<LayerAliasRule> layer_rules;
     std::unordered_map<std::string, Alias> exact_aliases;
     std::string expected_arch;
+    bool always_fuse = false;
 
     std::optional<Alias> resolve(std::string_view raw_key) const;
 };
@@ -220,6 +223,7 @@ struct Stack {
     std::vector<File> files;
     std::vector<FileStats> stats;
     std::unique_ptr<Impl> impl;
+    bool is_dynamic = false;
 
     Stack();
     ~Stack();
@@ -280,7 +284,7 @@ struct FactorLayout {
 
 FactorLayout factor_layout(const Stack& stack);
 Stack open(std::span<const File> files, std::span<const Linear> linears,
-           const AliasTable* aliases = nullptr);
+           const AliasTable* aliases = nullptr, bool is_dynamic = false);
 const Linear* active_linear(const Stack& stack, std::string_view key) noexcept;
 bool has_bias_entries(const Stack& stack, std::string_view key) noexcept;
 std::vector<std::string> matched_targets(const Stack& stack);
@@ -292,6 +296,14 @@ std::vector<Factors> read_factors(const Stack& stack, std::string_view key, void
 std::vector<Factors> read_factors_host(const Stack& stack, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
 HostFactors read_host(const Stack& stack, std::string_view key);
+
+struct HostLowRank {
+    std::vector<float> down;
+    std::vector<float> up;
+    int rank = 0;
+};
+
+HostLowRank read_low_rank(const Stack& stack, std::size_t file_idx, std::string_view key, int rows);
 std::size_t moe_factor_bytes(const Stack& stack, std::string_view key);
 std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base);

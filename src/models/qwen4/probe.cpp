@@ -4,6 +4,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/lora.h"
 #include "models/qwen4/names.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/prompt.h"
@@ -232,7 +233,8 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     };
     const auto adapters = [&](const weights::checkpoint::Bundle& bundle) {
         return open_adapters(bundle, cfg, eff.loras,
-                             eff.weight_policy && eff.weight_policy->is_embed_host);
+                             eff.weight_policy && eff.weight_policy->is_embed_host,
+                             eff.use_dynamic_lora);
     };
     constexpr ProjectionConfig k_qwen4_fold_policy{
         .retain_quantized_folds = true,
@@ -395,6 +397,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         .has_sparse_attn = num_full_layers(cfg) > 0,
         .staged_ple = has_ple && !ple_uva_expected,
     });
+    if (eff.use_dynamic_lora) fp.warm_graphs.dynamic_loras = static_cast<int>(eff.loras.size());
     return fp;
 }
 
@@ -445,6 +448,7 @@ const Family& family() noexcept {
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
+                .supports_dynamic_lora = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
                 .max_dflash2_cascade_passes = 2,

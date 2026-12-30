@@ -231,6 +231,17 @@ std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig&
                 static_cast<std::size_t>(std::max(0, eff.extra_verify_solo_gpu_embed_graphs)));
         }
     }
+    if (eff.dynamic_loras > 0) {
+        std::size_t wide_strips = 0;
+        for (std::uint8_t rows : eff.step_row_buckets) {
+            if (rows > k_max_pruned_batch_rows && rows <= verify_cap) {
+                wide_strips += rows / k_wide_step_strip_rows;
+            }
+        }
+        total = checked::add(
+            checked::mul(total, std::size_t{2}),
+            checked::mul(wide_strips, static_cast<std::size_t>(1 + eff.dynamic_loras)));
+    }
     return total;
 }
 

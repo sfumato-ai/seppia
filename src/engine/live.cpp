@@ -21,6 +21,7 @@
 #include "engine/options.h"
 #include "engine/schedule.h"
 #include "kernels/blas/blas.h"
+#include "lora/lora.h"
 #include "kernels/control/spec.h"
 #include "mem/plan.h"
 #include "models/common/elastic.h"
@@ -466,6 +467,12 @@ class LiveEngine final : public Engine {
             !pooled_verify || mem::floor_verify_bucket_rows(pool.max_spec_verify_rows) > 1;
         loop_cfg.is_wddm = selection.facts.is_wddm;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
+        loop_cfg.default_lora = resolved.options.default_lora;
+        if (cfg.use_dynamic_lora) {
+            for (const auto& lora : cfg.loras) {
+                loop_cfg.lora_keys.push_back(lora::hash_files(0, std::span(&lora, 1)));
+            }
+        }
         loop_cfg.kv_layout = plan.kv_layout;
         loop_cfg.uses_kv_resident = plan.uses_kv_resident();
 
@@ -1158,7 +1165,7 @@ class LiveEngine final : public Engine {
                 .id = lora.id.empty() ? os::path_utf8(lora.path.stem()) : lora.id,
                 .path_utf8 = os::path_utf8(lora.path),
                 .strength = lora.strength,
-                .mode = lora.mode,
+                .mode = resolved.options.lora_mode,
             });
         }
         st.parking = store_ ? store_->stats() : tier::Stats{};

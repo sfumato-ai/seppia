@@ -642,6 +642,12 @@ void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
     sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
+void Model::set_slot_lora(int32_t slot_id, int32_t lora) {
+    SEPPIA_CHECK(lora >= k_no_lora && lora < static_cast<int32_t>(weights_->loras.count),
+                 "qwen4::set_slot_lora: unknown adapter");
+    state_->slot_loras.at(static_cast<std::size_t>(slot_id)) = lora;
+}
+
 void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
     const int dst = state_->slots.resolve_phys_slot(dst_ref);
     const int src = state_->slots.resolve_phys_slot(src_ref);
