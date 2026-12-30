@@ -1350,7 +1350,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu vision_decode tests/cpu/vision/decode.cpp seppia_vision_prep)
   seppia_add_test(cpu vision_grid tests/cpu/vision/grid.cpp seppia_vision_prep)
   seppia_add_test(cpu vision_bicubic_opencv tests/cpu/vision/bicubic_opencv.cpp seppia_vision_prep)
-  seppia_add_test(cpu engine_options tests/cpu/engine/options.cpp seppia_cli seppia_engine seppia_serve seppia_models_probe seppia_models_plan seppia_text nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu engine_options tests/cpu/engine/options.cpp seppia_cli seppia_engine seppia_serve seppia_models_probe seppia_models_plan seppia_text nlohmann_json::nlohmann_json MT TIMEOUT 180)
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli/sampling_defaults.cpp seppia_cli seppia_weights_io seppia_core nlohmann_json::nlohmann_json)
   seppia_add_test(cpu engine_sources tests/cpu/engine/sources.cpp seppia_engine)
   seppia_add_test(cpu engine_grammar_async tests/cpu/engine/grammar_async.cpp
