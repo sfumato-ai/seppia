@@ -3,6 +3,7 @@
 #include "serve/i18n.h"
 #include "serve/openai.h"
 #include "seppia/types.h"
+#include "seppia/version.h"
 
 #include <initializer_list>
 #include <string>

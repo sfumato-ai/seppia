@@ -11,6 +11,7 @@
 #include "weights/qcache.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
+#include "seppia/version.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>

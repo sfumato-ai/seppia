@@ -26,11 +26,11 @@ def read_project_version(repo_root: Path | None = None) -> str:
     if not m_cmake:
         raise RuntimeError("CMakeLists.txt missing project(seppia VERSION X.Y.Z ...)")
     ver = m_cmake.group(1)
-    types_text = (root / "include" / "seppia" / "types.h").read_text(encoding="utf-8")
-    m_hdr = re.search(r'k_version\s*=\s*"([^"]+)"', types_text)
+    ver_text = (root / "include" / "seppia" / "version.h").read_text(encoding="utf-8")
+    m_hdr = re.search(r'k_version\s*=\s*"([^"]+)"', ver_text)
     if not m_hdr or m_hdr.group(1) != ver:
         raise RuntimeError(
-            f"version mismatch: CMakeLists.txt={ver!r} vs include/seppia/types.h={m_hdr.group(1) if m_hdr else None!r}"
+            f"version mismatch: CMakeLists.txt={ver!r} vs include/seppia/version.h={m_hdr.group(1) if m_hdr else None!r}"
         )
     return ver
 

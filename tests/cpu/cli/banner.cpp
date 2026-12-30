@@ -12,6 +12,7 @@
 #include "seppia/kv.h"
 #include "mem/plan.h"
 #include "seppia/mem.h"
+#include "seppia/version.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>
@@ -113,7 +114,7 @@ LiveStats make_4090_spilled_stats() {
 
 void test_resident_pro6000_banner() {
     const LiveStats stats = make_pro6000_resident_stats();
-    const std::string ver(cli::k_version);
+    const std::string ver(seppia::k_version);
 
     const std::string tty = cli::format_banner(stats, "http://127.0.0.1:8080", true);
     SEPPIA_TEST_CHECK(tty.find(cli::palette::bone_bold) != std::string::npos);
@@ -171,7 +172,7 @@ void test_resident_pro6000_banner() {
 
 void test_spilled_4090_banner() {
     const LiveStats stats = make_4090_spilled_stats();
-    const std::string ver(cli::k_version);
+    const std::string ver(seppia::k_version);
 
     const std::string tty = cli::format_banner(stats, "http://127.0.0.1:8080", true);
     const std::vector<std::string> tty_lines = split_lines(strip_ansi(tty));
@@ -512,7 +513,7 @@ void test_plan_cli_json_and_text_fields() {
 
 void test_doctor_bandwidth_and_sm120a() {
     cli::doctor::Report r{};
-    r.version = std::string(cli::k_version);
+    r.version = std::string(seppia::k_version);
     r.build = cli::doctor::BuildInfo::from(13040, true);
     r.cuda_ok = true;
     r.gpu_name = "RTX PRO 6000";

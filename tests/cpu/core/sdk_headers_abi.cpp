@@ -46,6 +46,7 @@
 #include "seppia/spec.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
+#include "seppia/version.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
