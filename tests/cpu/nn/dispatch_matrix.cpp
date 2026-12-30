@@ -705,9 +705,11 @@ void test_moe_prefill_dispatch_matrix() {
         Activation act;
         const char* name;
     };
-    constexpr std::array<LayoutAct, 3> k_layouts{{
+    constexpr std::array<LayoutAct, 5> k_layouts{{
         {weights::GateUpLayout::interleaved, Activation::swiglu, "interleaved"},
         {weights::GateUpLayout::split, Activation::swiglu, "split"},
+        {weights::GateUpLayout::interleaved, Activation::swiglu7, "interleaved_swiglu7"},
+        {weights::GateUpLayout::split, Activation::swiglu7, "split_swiglu7"},
         {weights::GateUpLayout::nongated, Activation::squared_relu_tanh, "nongated"},
     }};
 
@@ -1941,6 +1943,83 @@ void test_moe_has_non_nvfp4_factor_sm120a_guard() {
     }
 }
 
+void test_moe_swiglu7_dispatch_matrix() {
+    using F = weights::QuantFormat;
+    using G = weights::GateUpLayout;
+    using K = nn::PrefillGemmKind;
+    const auto profiles = make_gpu_profiles(101376);
+    const auto pol_86 = nn::moe_launch_config(profiles[k_sm86].facts, profiles[k_sm86].paths);
+    const auto pol_89 = nn::moe_launch_config(profiles[k_sm89].facts, profiles[k_sm89].paths);
+    const auto pol_120a =
+        nn::moe_launch_config(profiles[k_sm120a_5090].facts, profiles[k_sm120a_5090].paths);
+
+    kernels::moe::Shape shape{};
+    shape.hidden = 2048;
+    shape.inter = 1024;
+    shape.experts = 128;
+    shape.top_k = 8;
+    shape.act = Activation::swiglu7;
+
+    struct Row {
+        F fmt;
+        G layout;
+        int tokens;
+        K want_86;
+        K want_89;
+        K want_120a;
+    };
+    constexpr std::array<Row, 13> k_rows{{
+        {F::nvfp4, G::interleaved, 64, K::int8, K::fp8, K::nvfp4},
+        {F::nvfp4, G::interleaved, 8, K::int8, K::fp8, K::fp8},
+        {F::nvfp4, G::split, 64, K::int8, K::fp8, K::fp8},
+        {F::mxfp4, G::interleaved, 64, K::q8, K::q8, K::mxfp4_120a},
+        {F::mxfp4, G::split, 64, K::q8, K::q8, K::mxfp4_120a},
+        {F::mxfp8, G::interleaved, 64, K::int8, K::fp8, K::mxfp8_120a},
+        {F::mxfp8, G::split, 64, K::int8, K::fp8, K::mxfp8_120a},
+        {F::mxfp8_block32, G::split, 64, K::int8, K::fp8, K::mxfp8_120a},
+        {F::fp8_block, G::split, 64, K::bf16, K::fp8, K::mxfp8_120a},
+        {F::q8_0, G::split, 64, K::q8, K::q8, K::q8},
+        {F::q4_k, G::interleaved, 64, K::q8, K::q8, K::q8},
+        {F::bf16, G::split, 64, K::bf16, K::bf16, K::bf16},
+        {F::mxfp4, G::nongated, 64, K::bf16, K::bf16, K::bf16},
+    }};
+    for (const Row& r : k_rows) {
+        SEPPIA_TEST_EQ(nn::pick_moe_path({r.fmt, r.layout, true, r.tokens, pol_86, shape}),
+                       r.want_86);
+        SEPPIA_TEST_EQ(nn::pick_moe_path({r.fmt, r.layout, true, r.tokens, pol_89, shape}),
+                       r.want_89);
+        SEPPIA_TEST_EQ(nn::pick_moe_path({r.fmt, r.layout, true, r.tokens, pol_120a, shape}),
+                       r.want_120a);
+    }
+
+    const DummyBuffers buf{};
+    const weights::Dense empty_up{};
+    for (F fmt : {F::nvfp4, F::mxfp8}) {
+        const auto fc1 =
+            make_dense_weight(buf, fmt, weights::DenseLayout::row_major, 4096, 2048);
+        const auto up =
+            make_dense_weight(buf, fmt, weights::DenseLayout::row_major, 2048, 2048);
+        for (std::size_t gi : {k_sm86, k_sm89, k_sm120a_5090}) {
+            SEPPIA_TEST_EQ(nn::pick_mlp_path({.fc1_w = fc1,
+                                              .up_w = empty_up,
+                                              .act = Activation::swiglu7,
+                                              .hidden = 2048,
+                                              .rows = 1,
+                                              .facts = profiles[gi].facts,
+                                              .paths = profiles[gi].paths}),
+                           nn::SplitMlpPath::separate_linear_swiglu);
+            SEPPIA_TEST_EQ(nn::pick_mlp_path({.fc1_w = up,
+                                              .up_w = up,
+                                              .act = Activation::swiglu7,
+                                              .hidden = 2048,
+                                              .rows = 1,
+                                              .facts = profiles[gi].facts,
+                                              .paths = profiles[gi].paths}),
+                           nn::SplitMlpPath::separate_linear_swiglu);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1949,6 +2028,7 @@ int main() {
         test_attn_dispatch_matrix();
         test_linear_dispatch_matrix();
         test_moe_prefill_dispatch_matrix();
+        test_moe_swiglu7_dispatch_matrix();
         test_split_mlp_dispatch_matrix();
         test_head_dispatch_matrix();
         test_nvfp4_act_scale_routing_sm120a_vs_sm89();

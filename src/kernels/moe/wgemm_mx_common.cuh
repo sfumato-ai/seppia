@@ -53,7 +53,7 @@ __device__ __forceinline__ void amax_to_ue8m0(float amax, float inv_max_code, ui
     }
 }
 
-template <WgemmMode k_mode, int k_tm, int k_mt, bool k_softcap, bool k_nongated = false>
+template <WgemmMode k_mode, int k_tm, int k_mt, GatedAct k_act, bool k_nongated = false>
 __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                                                         const float (&acc)[k_mt][4][4], int n,
                                                         int pb, int n0, int tid, int warp_m,
@@ -84,8 +84,8 @@ __device__ __forceinline__ void store_wgemm_mx_epilogue(unsigned char* smem,
                         squared_relu_tanh_act(c0, g.w.shape.act_clamp),
                         squared_relu_tanh_act(c1, g.w.shape.act_clamp));
                 } else if constexpr (k_is_up) {
-                    epi[row * k_epi_stride + (cl >> 1)] = f32_to_bf16_bits(
-                        swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit, g.w.shape.act));
+                    epi[row * k_epi_stride + (cl >> 1)] =
+                        f32_to_bf16_bits(swiglu_act<k_act>(c0, c1, g.w.shape.swiglu_limit));
                 } else {
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);

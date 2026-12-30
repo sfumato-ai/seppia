@@ -407,7 +407,7 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, int tid, int
     cp_async_wait<0>();
 }
 
-template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, GatedAct k_act,
           bool k_s8tc = false, bool k_nongated = false, bool k_col_g32 = false,
           bool k_has_factor = false>
 __device__ __forceinline__ void wgemm_q8_body(const WgemmQ8Args& g,
@@ -528,88 +528,89 @@ __device__ __forceinline__ void wgemm_q8_body(const WgemmQ8Args& g,
         __syncthreads();
         const int epi_n0 = tile_hdr[3] * k_tn;
         if constexpr (k_has_factor) {
-            store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, k_nongated, true>(
+            store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_act, false, k_nongated, true>(
                 smem, acc, mact, n, pb, epi_n0, tid, warp, lane, c, g.hidden, g.inter, nullptr, g.w,
                 g.out, tile_wf);
         } else {
             (void)factors;
             (void)tile_wf;
-            store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, k_nongated>(
+            store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_act, false, k_nongated>(
                 smem, acc, mact, n, pb, epi_n0, tid, warp, lane, c, g.hidden, g.inter, nullptr, g.w,
                 g.out);
         }
     }
 }
 
-template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, GatedAct k_act,
           bool k_s8tc = false, bool k_nongated = false, bool k_col_g32 = false>
 __global__ void __launch_bounds__(k_nt, 2)
 wgemm_q8_kernel(const WgemmQ8Args g) {
-    wgemm_q8_body<k_fmt, k_mode, k_split, k_tm, k_softcap, k_s8tc, k_nongated, k_col_g32, false>(
+    wgemm_q8_body<k_fmt, k_mode, k_split, k_tm, k_act, k_s8tc, k_nongated, k_col_g32, false>(
         g, nullptr);
 }
 
-template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc = false,
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, GatedAct k_act, bool k_s8tc = false,
           bool k_nongated = false, bool k_col_g32 = false>
 __global__ void __launch_bounds__(k_nt, 2)
 wgemm_q8_factor_kernel(const WgemmQ8Args g, const float* __restrict__ factors) {
-    wgemm_q8_body<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated, k_col_g32, true>(
+    wgemm_q8_body<k_fmt, k_mode, k_split, 32, k_act, k_s8tc, k_nongated, k_col_g32, true>(
         g, factors);
 }
 
-template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc,
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, GatedAct k_act, bool k_s8tc,
           bool k_nongated = false, bool k_col_g32 = false>
 void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const WgemmQ8Args& g,
                           const float* factors) {
     if (factors != nullptr) {
         (void)tile_m;
         constexpr int k_smem = WgemmQ8Cfg<32, k_fmt>::k_smem_bytes;
-        auto fn = wgemm_q8_factor_kernel<k_fmt, k_mode, k_split, k_softcap, k_s8tc, k_nongated,
+        auto fn = wgemm_q8_factor_kernel<k_fmt, k_mode, k_split, k_act, k_s8tc, k_nongated,
                                          k_col_g32>;
         set_dynamic_smem_once(fn, static_cast<std::size_t>(k_smem));
         fn<<<grid, k_nt, k_smem, stream>>>(g, factors);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    constexpr bool k_softcap = (k_act == GatedAct::softcap);
     if constexpr (k_fmt == QuantFormat::q8_0 || (k_fmt == QuantFormat::q3_k && k_s8tc) ||
                   (k_fmt == QuantFormat::q2_k && k_softcap) || (k_softcap && !k_s8tc)) {
         (void)tile_m;
         launch_dyn_smem(
-            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated, k_col_g32>,
-            grid, WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_act, k_s8tc, k_nongated, k_col_g32>, grid,
+            WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
     } else if (tile_m == 32) {
         launch_dyn_smem(
-            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated, k_col_g32>,
-            grid, WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_act, k_s8tc, k_nongated, k_col_g32>, grid,
+            WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
     } else {
         launch_dyn_smem(
-            wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap, k_s8tc, k_nongated, k_col_g32>,
-            grid, WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
+            wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_act, k_s8tc, k_nongated, k_col_g32>, grid,
+            WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
     }
 }
 
 template <QuantFormat k_fmt, WgemmMode k_mode, bool k_s8tc>
-void launch_wgemm_q8_fmt(bool split, bool nongated, bool softcap, int tile_m, int grid,
+void launch_wgemm_q8_fmt(bool split, bool nongated, GatedAct act, int tile_m, int grid,
                          cudaStream_t stream, const WgemmQ8Args& g, const float* factors) {
     if constexpr (k_mode == WgemmMode::up) {
         if (nongated) {
-            launch_wgemm_q8_tile<k_fmt, WgemmMode::up, false, false, k_s8tc, true>(
+            launch_wgemm_q8_tile<k_fmt, WgemmMode::up, false, GatedAct::swiglu, k_s8tc, true>(
                 tile_m, grid, stream, g, factors);
             return;
         }
-        for_bools(
-            [&](auto split_c, auto soft_c) {
+        dispatch_bool(split, [&](auto split_c) {
+            dispatch_gated_act(act, [&](auto act_c) {
                 launch_wgemm_q8_tile<k_fmt, WgemmMode::up, std::decay_t<decltype(split_c)>::value,
-                                     std::decay_t<decltype(soft_c)>::value, k_s8tc>(
+                                     std::decay_t<decltype(act_c)>::value, k_s8tc>(
                     tile_m, grid, stream, g, factors);
-            },
-            split, softcap);
+            });
+        });
     } else {
         (void)split;
         (void)nongated;
-        (void)softcap;
-        launch_wgemm_q8_tile<k_fmt, WgemmMode::down, false, false, k_s8tc>(tile_m, grid, stream, g,
-                                                                           factors);
+        (void)act;
+        launch_wgemm_q8_tile<k_fmt, WgemmMode::down, false, GatedAct::swiglu, k_s8tc>(
+            tile_m, grid, stream, g, factors);
     }
 }
 
@@ -661,7 +662,7 @@ void run_wgemm_q8(const void* codes, const float* factors, QuantFormat fmt, Gate
     const int grid = (ne / k_tn) * row_tiles;
     const bool split = k_is_up && layout == GateUpLayout::split;
     const bool nongated = k_is_up && layout == GateUpLayout::nongated;
-    const bool softcap = k_is_up && !nongated && s.act == Activation::swiglu && s.softcap_act;
+    const GatedAct act = (k_is_up && !nongated) ? resolve_gated_act(s) : GatedAct::swiglu;
 
     const int tile_m = (tr == 32 || fmt == QuantFormat::q8_0) ? 32 : 64;
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
@@ -673,65 +674,66 @@ void run_wgemm_q8(const void* codes, const float* factors, QuantFormat fmt, Gate
         case QuantFormat::mxfp4:
             if constexpr (k_mode == WgemmMode::down) {
                 if (exp_layout == ExpertLayout::mxfp4_col_g32) {
-                    launch_wgemm_q8_tile<QuantFormat::mxfp4, WgemmMode::down, false, false, false,
-                                         false, true>(tile_m, grid, stream, g, factors);
+                    launch_wgemm_q8_tile<QuantFormat::mxfp4, WgemmMode::down, false,
+                                         GatedAct::swiglu, false, false, true>(tile_m, grid, stream,
+                                                                               g, factors);
                     break;
                 }
             }
             launch_wgemm_q8_fmt<QuantFormat::mxfp4, k_mode, false>(
-                split, nongated, softcap, tile_m, grid, stream, g, factors);
+                split, nongated, act, tile_m, grid, stream, g, factors);
             break;
         case QuantFormat::iq4_xs:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<QuantFormat::iq4_xs, k_mode,
                                     std::decay_t<decltype(s8_c)>::value>(
-                    split, nongated, softcap, tile_m, grid, stream, g, factors);
+                    split, nongated, act, tile_m, grid, stream, g, factors);
             });
             break;
         case QuantFormat::q4_k:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<QuantFormat::q4_k, k_mode,
                                     std::decay_t<decltype(s8_c)>::value>(
-                    split, nongated, softcap, tile_m, grid, stream, g, factors);
+                    split, nongated, act, tile_m, grid, stream, g, factors);
             });
             break;
         case QuantFormat::q2_k:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<QuantFormat::q2_k, k_mode,
                                     std::decay_t<decltype(s8_c)>::value>(
-                    split, nongated, softcap, tile_m, grid, stream, g, factors);
+                    split, nongated, act, tile_m, grid, stream, g, factors);
             });
             break;
         case QuantFormat::q3_k:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<QuantFormat::q3_k, k_mode,
                                     std::decay_t<decltype(s8_c)>::value>(
-                    split, nongated, softcap, tile_m, grid, stream, g, factors);
+                    split, nongated, act, tile_m, grid, stream, g, factors);
             });
             break;
         case QuantFormat::q5_k:
-            launch_wgemm_q8_fmt<QuantFormat::q5_k, k_mode, false>(split, nongated, softcap, tile_m,
+            launch_wgemm_q8_fmt<QuantFormat::q5_k, k_mode, false>(split, nongated, act, tile_m,
                                                                    grid, stream, g, factors);
             break;
         case QuantFormat::q6_k:
-            launch_wgemm_q8_fmt<QuantFormat::q6_k, k_mode, false>(split, nongated, softcap, tile_m,
+            launch_wgemm_q8_fmt<QuantFormat::q6_k, k_mode, false>(split, nongated, act, tile_m,
                                                                    grid, stream, g, factors);
             break;
         case QuantFormat::q4_0:
-            launch_wgemm_q8_fmt<QuantFormat::q4_0, k_mode, false>(split, nongated, softcap, tile_m,
+            launch_wgemm_q8_fmt<QuantFormat::q4_0, k_mode, false>(split, nongated, act, tile_m,
                                                                    grid, stream, g, factors);
             break;
         case QuantFormat::iq4_nl:
             launch_wgemm_q8_fmt<QuantFormat::iq4_nl, k_mode, false>(
-                split, nongated, softcap, tile_m, grid, stream, g, factors);
+                split, nongated, act, tile_m, grid, stream, g, factors);
             break;
         case QuantFormat::iq3_s:
             launch_wgemm_q8_fmt<QuantFormat::iq3_s, k_mode, false>(
-                split, nongated, softcap, tile_m, grid, stream, g, factors);
+                split, nongated, act, tile_m, grid, stream, g, factors);
             break;
         case QuantFormat::q8_0:
-            launch_wgemm_q8_fmt<QuantFormat::q8_0, k_mode, false>(split, nongated, softcap, 32,
-                                                                   grid, stream, g, factors);
+            launch_wgemm_q8_fmt<QuantFormat::q8_0, k_mode, false>(split, nongated, act, 32, grid,
+                                                                   stream, g, factors);
             break;
         default:
             SEPPIA_UNREACHABLE();

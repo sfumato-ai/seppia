@@ -178,12 +178,13 @@ struct WgemmInt8Cfg {
                   k_smem_bytes <= 49152);
 };
 
-template <int kH, int kI, int k_fmt, WgemmMode k_mode, int k_k, int k_tm, bool k_softcap,
+template <int kH, int kI, int k_fmt, WgemmMode k_mode, int k_k, int k_tm, GatedAct k_act,
           bool k_split = false, bool k_nongated = false>
 __global__ void __launch_bounds__(k_nt, WgemmInt8Cfg<k_fmt, k_k, k_tm>::k_min_blocks)
 wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
     static_assert(!(k_split && k_nongated));
     static_assert(!k_nongated || k_mode == WgemmMode::up);
+    static_assert(kH == 0 || k_act != GatedAct::swiglu7);
     using C = WgemmInt8Cfg<k_fmt, k_k, k_tm>;
     const int hidden = kH > 0 ? kH : g.hidden;
     const int inter = kI > 0 ? kI : g.inter;
@@ -545,11 +546,11 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
     const float factor =
         k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / k_e2m1_int_scale))
                              : (expert_factor(g.factors, e) * 4.0f);
-    store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap, k_split, k_nongated>(
+    store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_act, k_split, k_nongated>(
         acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out, hidden, inter);
 }
 
-template <int kH, int kI, WgemmMode k_mode, bool k_softcap, bool k_split = false,
+template <int kH, int kI, WgemmMode k_mode, GatedAct k_act, bool k_split = false,
           bool k_nongated = false>
 void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
                     QuantFormat fmt, GateUpLayout layout, const int8_t* a_i8,
@@ -584,8 +585,8 @@ void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
                 k_k > 0 ? WgemmInt8Cfg<k_f, k_k, k_tm>::k_smem_bytes
                         : int8_smem_bytes(k_f, k_val, k_tm);
             launch_dyn_smem(
-                wgemm_int8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap, k_split, k_nongated>,
-                grid, smem, stream, g);
+                wgemm_int8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_act, k_split, k_nongated>, grid,
+                smem, stream, g);
         });
     });
 }
@@ -673,25 +674,24 @@ void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x
     SEPPIA_CHECK(expert.w13_layout == ExpertLayout::row_major,
                  "moe::wgemm_gate_up_int8: unsupported expert layout");
     if (expert.gate_up == GateUpLayout::nongated) {
-        run_wgemm_int8<0, 0, WgemmMode::up, false, false, true>(
+        run_wgemm_int8<0, 0, WgemmMode::up, GatedAct::swiglu, false, true>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
             x_i8, x_scales, tokens, work, act_bf16, policy, stream,
             "moe::wgemm_gate_up_int8: invalid arguments");
         return;
     }
     if (expert.gate_up == GateUpLayout::split) {
-        const bool softcap = work.shape.act == Activation::swiglu && work.shape.softcap_act;
-        dispatch_bool(softcap, [&](auto soft_c) {
-            run_wgemm_int8<0, 0, WgemmMode::up, std::decay_t<decltype(soft_c)>::value, true, false>(
+        dispatch_gated_act(resolve_gated_act(work.shape), [&](auto act_c) {
+            run_wgemm_int8<0, 0, WgemmMode::up, std::decay_t<decltype(act_c)>::value, true, false>(
                 expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
                 x_i8, x_scales, tokens, work, act_bf16, policy, stream,
                 "moe::wgemm_gate_up_int8: invalid arguments");
         });
         return;
     }
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto act_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
-                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
+                       WgemmMode::up, std::decay_t<decltype(act_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
             x_i8, x_scales, tokens, work, act_bf16, policy, stream,
             "moe::wgemm_gate_up_int8: invalid arguments");
@@ -703,9 +703,9 @@ void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* ac
                      const LaunchConfig& policy, cudaStream_t stream) {
     SEPPIA_CHECK(expert.w2_layout == ExpertLayout::row_major,
                  "moe::wgemm_down_int8: unsupported expert layout");
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto act_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
-                       WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
+                       WgemmMode::down, std::decay_t<decltype(act_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
             GateUpLayout::interleaved, act_i8, act_scales, tokens, work, down_bf16, policy,
             stream, "moe::wgemm_down_int8: invalid arguments");

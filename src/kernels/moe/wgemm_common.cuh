@@ -144,23 +144,43 @@ inline void launch_dyn_smem(Kernel* kernel, int grid, int smem_bytes, cudaStream
 
 template <WgemmMode k_mode, class Fn>
 inline void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
-    auto invoke = [&](auto h_c, auto i_c) {
-        if constexpr (k_mode == WgemmMode::up) {
-            const bool softcap = shape.act == Activation::swiglu && shape.softcap_act;
-            dispatch_bool(softcap, [&](auto soft_c) { fn(h_c, i_c, soft_c); });
-        } else {
-            fn(h_c, i_c, std::false_type{});
+    if constexpr (k_mode == WgemmMode::up) {
+        const GatedAct act = resolve_gated_act(shape);
+        if (shape.act == Activation::swiglu && shape.matches(2304, 1152, 128)) {
+            if (act == GatedAct::softcap) {
+                fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
+                   std::integral_constant<GatedAct, GatedAct::softcap>{});
+            } else {
+                fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
+                   std::integral_constant<GatedAct, GatedAct::swiglu>{});
+            }
+            return;
         }
-    };
-    if (shape.act == Activation::swiglu && shape.matches(2304, 1152, 128)) {
-        invoke(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{});
-        return;
+        if (shape.act == Activation::swiglu && shape.matches(2048, 512, 256)) {
+            if (act == GatedAct::softcap) {
+                fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
+                   std::integral_constant<GatedAct, GatedAct::softcap>{});
+            } else {
+                fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
+                   std::integral_constant<GatedAct, GatedAct::swiglu>{});
+            }
+            return;
+        }
+        dispatch_gated_act(act, [&](auto act_c) {
+            fn(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, act_c);
+        });
+    } else {
+        constexpr auto k_none = std::integral_constant<GatedAct, GatedAct::swiglu>{};
+        if (shape.act == Activation::swiglu && shape.matches(2304, 1152, 128)) {
+            fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{}, k_none);
+            return;
+        }
+        if (shape.act == Activation::swiglu && shape.matches(2048, 512, 256)) {
+            fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{}, k_none);
+            return;
+        }
+        fn(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, k_none);
     }
-    if (shape.act == Activation::swiglu && shape.matches(2048, 512, 256)) {
-        invoke(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{});
-        return;
-    }
-    invoke(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
 }
 
 inline constexpr int k_fmt_nvfp4 = 0;
@@ -270,7 +290,7 @@ __device__ __forceinline__ void dispatch_mact(int mact, Fn&& fn) {
     }
 }
 
-template <int kH, int kI, WgemmMode k_mode, int k_tm, bool k_softcap, bool k_split = false,
+template <int kH, int kI, WgemmMode k_mode, int k_tm, GatedAct k_act, bool k_split = false,
           bool k_nongated = false>
 __device__ __forceinline__ void store_wgemm_8bit_epilogue(
     const float (&acc)[k_tm / 16][2][4], int mact, int n, int pb, int n0, int warp, int lane, int c,
@@ -300,8 +320,8 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                 const int col = (n0 >> 1) + warp * 8 + c * 2;
                 *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(pb + row) * inter +
                                              col) =
-                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act),
-                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit, w.shape.act));
+                    pack_bf16x2(swiglu_act<k_act>(g0, u0, w.shape.swiglu_limit),
+                                swiglu_act<k_act>(g1, u1, w.shape.swiglu_limit));
             } else if constexpr (k_mode == WgemmMode::up && k_nongated) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
@@ -321,8 +341,7 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
                     const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                     if constexpr (k_mode == WgemmMode::up) {
                         out[static_cast<std::size_t>(pb + row) * inter + (n0 + cl) / 2] =
-                            f32_to_bf16_bits(
-                                swiglu_act<k_softcap>(c0, c1, w.shape.swiglu_limit, w.shape.act));
+                            f32_to_bf16_bits(swiglu_act<k_act>(c0, c1, w.shape.swiglu_limit));
                     } else {
                         *reinterpret_cast<uint32_t*>(out + static_cast<std::size_t>(dst) * hidden +
                                                      n0 + cl) = pack_bf16x2(c0, c1);
@@ -340,7 +359,7 @@ __device__ __forceinline__ float maybe_scale(float v, float s) {
     return v;
 }
 
-template <WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap, bool k_has_a_scales,
+template <WgemmMode k_mode, bool k_split, int k_tm, GatedAct k_act, bool k_has_a_scales,
           bool k_nongated = false, bool k_has_w_factor = false>
 __device__ __forceinline__ void store_wgemm_smem_epilogue(
     unsigned char* smem, const float (&acc)[k_tm / 16][2][4], int mact, int n, int pb, int n0,
@@ -378,8 +397,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 const float g1 = maybe_scale<k_apply_scale>(acc[mt][0][2 * half + 1], xs);
                 const float u1 = maybe_scale<k_apply_scale>(acc[mt][1][2 * half + 1], xs);
                 const uint32_t packed =
-                    pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act),
-                                swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit, w.shape.act));
+                    pack_bf16x2(swiglu_act<k_act>(g0, u0, w.shape.swiglu_limit),
+                                swiglu_act<k_act>(g1, u1, w.shape.swiglu_limit));
                 *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + warp * 8 + c * 2) = packed;
             } else if constexpr (k_is_up && k_nongated) {
 #pragma unroll
@@ -396,8 +415,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
                 for (int nt = 0; nt < 2; ++nt) {
                     const float g0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half], xs);
                     const float u0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half + 1], xs);
-                    epi[row * k_epi_stride + warp * 8 + nt * 4 + c] = f32_to_bf16_bits(
-                        swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit, w.shape.act));
+                    epi[row * k_epi_stride + warp * 8 + nt * 4 + c] =
+                        f32_to_bf16_bits(swiglu_act<k_act>(g0, u0, w.shape.swiglu_limit));
                 }
             } else {
 #pragma unroll

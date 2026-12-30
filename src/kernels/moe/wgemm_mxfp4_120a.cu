@@ -623,7 +623,7 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
             }
             __syncthreads();
         } else {
-            store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, false, k_is_up>(
+            store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, GatedAct::swiglu, k_is_up>(
                 smem, acc, n, pb, n0, tid, warp_m, warp_n, lane, g);
         }
     }
@@ -635,7 +635,7 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
     }
 }
 
-template <WgemmMode k_mode, bool k_split, bool k_nongated, int k_tm, bool k_softcap,
+template <WgemmMode k_mode, bool k_split, bool k_nongated, int k_tm, GatedAct k_act,
           bool k_col_g32 = false>
 __global__ void __launch_bounds__(k_nt, WgemmMxfp4Cfg<k_tm>::k_min_blocks)
 wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
@@ -845,9 +845,8 @@ wgemm_mxfp4_120a_kernel(const WgemmMxArgs g) {
 
     cp_async_wait<0>();
     __syncthreads();
-    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap, k_nongated>(smem, acc, n, pb, n0,
-                                                                          tid, warp_m, warp_n,
-                                                                          lane, g);
+    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_act, k_nongated>(smem, acc, n, pb, n0, tid,
+                                                                      warp_m, warp_n, lane, g);
     if constexpr (k_mode == WgemmMode::down) {
         discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb, n,
                                   static_cast<std::size_t>(a_code_rb), tid, k_nt);
@@ -888,33 +887,41 @@ void run_wgemm_mxfp4(const void* codes, QuantFormat fmt, GateUpLayout layout,
         if (layout == GateUpLayout::nongated) {
             dispatch_bool(tr == 32, [&](auto tr32_c) {
                 constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-                launch_dyn_smem(wgemm_mxfp4_120a_kernel<k_mode, false, true, k_tm, false>, grid,
-                                WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
+                launch_dyn_smem(
+                    wgemm_mxfp4_120a_kernel<k_mode, false, true, k_tm, GatedAct::swiglu>, grid,
+                    WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
             });
             return;
         }
-    }
-    if constexpr (!k_is_up) {
+        const bool split = (layout == GateUpLayout::split);
+        dispatch_bool(split, [&](auto sp_c) {
+            dispatch_bool(tr == 32, [&](auto tr32_c) {
+                dispatch_gated_act(resolve_gated_act(work.shape), [&](auto act_c) {
+                    constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                    launch_dyn_smem(
+                        wgemm_mxfp4_120a_kernel<k_mode, std::decay_t<decltype(sp_c)>::value, false,
+                                                k_tm, std::decay_t<decltype(act_c)>::value>,
+                        grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
+                });
+            });
+        });
+        return;
+    } else {
         if (exp_layout == ExpertLayout::mxfp4_col_g32) {
             dispatch_bool(tr == 32, [&](auto tr32_c) {
                 constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-                launch_dyn_smem(wgemm_mxfp4_120a_kernel<k_mode, false, false, k_tm, false, true>,
-                                grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
+                launch_dyn_smem(
+                    wgemm_mxfp4_120a_kernel<k_mode, false, false, k_tm, GatedAct::swiglu, true>,
+                    grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
             });
             return;
         }
-    }
-    const bool split = k_is_up && (layout == GateUpLayout::split);
-    const bool soft = k_is_up && work.shape.act == Activation::swiglu && work.shape.softcap_act;
-    for_bools(
-        [&](auto sp_c, auto tr32_c, auto sf_c) {
+        dispatch_bool(tr == 32, [&](auto tr32_c) {
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-            launch_dyn_smem(
-                wgemm_mxfp4_120a_kernel<k_mode, std::decay_t<decltype(sp_c)>::value, false, k_tm,
-                                        std::decay_t<decltype(sf_c)>::value>,
-                grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
-        },
-        split, tr == 32, soft);
+            launch_dyn_smem(wgemm_mxfp4_120a_kernel<k_mode, false, false, k_tm, GatedAct::swiglu>,
+                            grid, WgemmMxfp4Cfg<k_tm>::k_smem_bytes, stream, g);
+        });
+    }
 }
 
 }  // namespace

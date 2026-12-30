@@ -35,12 +35,26 @@ SwigluPair resolve_swiglu_pair(const Mlp& mlp, bool allow_null_data) noexcept {
 void run_activation_inplace(Activation act, float act_clamp, Tensor<Bf16> buf,
                             cudaStream_t stream) {
     auto* ptr = detail::as_bf16(buf.data);
-    if (act == Activation::gelu_tanh) kernels::norm::gelu_tanh(ptr, buf.numel(), stream);
-    else if (act == Activation::gelu_exact) kernels::norm::gelu_exact(ptr, buf.numel(), stream);
-    else if (act == Activation::silu) kernels::norm::silu(ptr, buf.numel(), stream);
-    else if (act == Activation::squared_relu_tanh) {
-        kernels::norm::squared_relu_tanh(ptr, buf.numel(), act_clamp, stream);
+    switch (act) {
+        case Activation::none:
+            return;
+        case Activation::gelu_tanh:
+            kernels::norm::gelu_tanh(ptr, buf.numel(), stream);
+            return;
+        case Activation::gelu_exact:
+            kernels::norm::gelu_exact(ptr, buf.numel(), stream);
+            return;
+        case Activation::silu:
+            kernels::norm::silu(ptr, buf.numel(), stream);
+            return;
+        case Activation::squared_relu_tanh:
+            kernels::norm::squared_relu_tanh(ptr, buf.numel(), act_clamp, stream);
+            return;
+        case Activation::swiglu:
+        case Activation::swiglu7:
+            throw std::invalid_argument("Mlp: gated activation cannot run inplace");
     }
+    throw std::invalid_argument("Mlp: unsupported activation");
 }
 
 void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
@@ -51,6 +65,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
     const int out_cols = mlp.out_features();
     const bool split = mlp.is_split_gate();
 
+    if (mlp.act == Activation::swiglu7) {
+        throw std::invalid_argument("Mlp: Activation::swiglu7 is not supported");
+    }
     if (x.cols != in_cols) throw std::invalid_argument("Mlp: input cols mismatch");
     if (split) {
         if (mlp.act != Activation::swiglu) {

@@ -82,7 +82,7 @@ struct WgemmNvfp4Cfg256 {
     static_assert(k_smem_bytes <= 98304);
 };
 
-template <WgemmMode k_mode, int k_tm, bool k_softcap>
+template <WgemmMode k_mode, int k_tm, GatedAct k_act>
 __device__ __forceinline__ void store_wgemm_2x4_smem_epilogue(
     unsigned char* smem, const float (&acc)[WgemmNvfp4Cfg<k_tm>::k_mt][4][4], int n, int pb, int n0,
     int tid, int warp_m, int warp_n, int lane, float w_factor, const WgemmNvfp4Args& g) {
@@ -111,8 +111,8 @@ __device__ __forceinline__ void store_wgemm_2x4_smem_epilogue(
                 const float c0 = acc[mt][nt][2 * half] * row_scale;
                 const float c1 = acc[mt][nt][2 * half + 1] * row_scale;
                 if constexpr (k_is_up) {
-                    epi[row * k_epi_stride + (cl >> 1)] = f32_to_bf16_bits(
-                        swiglu_act<k_softcap>(c0, c1, g.w.shape.swiglu_limit, g.w.shape.act));
+                    epi[row * k_epi_stride + (cl >> 1)] =
+                        f32_to_bf16_bits(swiglu_act<k_act>(c0, c1, g.w.shape.swiglu_limit));
                 } else {
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);
@@ -124,14 +124,14 @@ __device__ __forceinline__ void store_wgemm_2x4_smem_epilogue(
                                       g.out);
 }
 
-template <WgemmMode k_mode, bool k_softcap>
+template <WgemmMode k_mode, GatedAct k_act>
 __device__ __forceinline__ void store_wgemm_2x4_dedicated_epilogue(
     unsigned char* epi_smem, const float (&acc)[4][4][4], int n, int pb, int n0, int tid,
     int warp_m, int warp_n, int lane, float w_factor, const WgemmNvfp4Args& g) {
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
     if constexpr (k_is_up) {
-        store_wgemm_2x4_smem_epilogue<k_mode, 128, k_softcap>(epi_smem, acc, n, pb, n0, tid, warp_m,
-                                                              warp_n, lane, w_factor, g);
+        store_wgemm_2x4_smem_epilogue<k_mode, 128, k_act>(epi_smem, acc, n, pb, n0, tid, warp_m,
+                                                          warp_n, lane, w_factor, g);
     } else {
         constexpr int k_epi_stride = 136;
         auto* epi = reinterpret_cast<uint16_t*>(epi_smem);
@@ -196,7 +196,7 @@ __device__ __forceinline__ void mma_nvfp4_row_x4(float (&row_acc)[4][4], const u
 #endif
 }
 
-template <WgemmMode k_mode, int k_tm, bool k_softcap>
+template <WgemmMode k_mode, int k_tm, GatedAct k_act>
 __global__ void __launch_bounds__(k_nt, WgemmNvfp4Cfg<k_tm>::k_min_blocks)
 wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
     using C = WgemmNvfp4Cfg<k_tm>;
@@ -395,14 +395,14 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
         const TileArgs ep_tile = g.w.tiles[blk / ntiles_n];
         const int ep_n0 = (blk % ntiles_n) * k_tn;
         const float w_factor = __ldg(g.factors + ep_tile.expert);
-        store_wgemm_2x4_smem_epilogue<k_mode, k_tm, k_softcap>(smem, acc, ep_tile.pairs,
-                                                               ep_tile.pair_begin, ep_n0, tid,
-                                                               warp_m, warp_n, lane, w_factor, g);
+        store_wgemm_2x4_smem_epilogue<k_mode, k_tm, k_act>(smem, acc, ep_tile.pairs,
+                                                           ep_tile.pair_begin, ep_n0, tid, warp_m,
+                                                           warp_n, lane, w_factor, g);
         if (blk + blk_stride < total_blks) __syncthreads();
     }
 }
 
-template <WgemmMode k_mode, bool k_softcap>
+template <WgemmMode k_mode, GatedAct k_act>
 __global__ void __launch_bounds__(k_nt, WgemmNvfp4Cfg256::k_min_blocks)
 wgemm_nvfp4_k256_120a_kernel(const WgemmNvfp4Args g) {
     using C = WgemmNvfp4Cfg256;
@@ -602,7 +602,7 @@ wgemm_nvfp4_k256_120a_kernel(const WgemmNvfp4Args g) {
         }
 
         if (ep_n > 0) {
-            store_wgemm_2x4_dedicated_epilogue<k_mode, k_softcap>(
+            store_wgemm_2x4_dedicated_epilogue<k_mode, k_act>(
                 smem + C::k_off_epi, acc, ep_n, ep_pb, ep_n0, tid, warp_m, warp_n, lane, ep_wf, g);
         }
         if (!has_next_blk) break;
@@ -610,7 +610,7 @@ wgemm_nvfp4_k256_120a_kernel(const WgemmNvfp4Args g) {
     }
 }
 
-template <WgemmMode k_mode, bool k_softcap>
+template <WgemmMode k_mode, GatedAct k_act>
 void launch_wgemm_nvfp4_tile(int tr, int max_grid, const LaunchConfig& policy, cudaStream_t stream,
                              const WgemmNvfp4Args& g) {
     const int sms = policy.sms;
@@ -622,17 +622,17 @@ void launch_wgemm_nvfp4_tile(int tr, int max_grid, const LaunchConfig& policy, c
     if (use_k256) {
         const int cap = sms > 0 ? sms * WgemmNvfp4Cfg256::k_min_blocks : max_grid;
         const int grid = max_grid < cap ? max_grid : cap;
-        launch_dyn_smem(wgemm_nvfp4_k256_120a_kernel<k_mode, k_softcap>, grid,
+        launch_dyn_smem(wgemm_nvfp4_k256_120a_kernel<k_mode, k_act>, grid,
                         WgemmNvfp4Cfg256::k_smem_bytes, stream, g);
     } else if (tr == 32) {
         const int cap = sms > 0 ? sms * WgemmNvfp4Cfg<32>::k_min_blocks : max_grid;
         const int grid = max_grid < cap ? max_grid : cap;
-        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 32, k_softcap>, grid,
+        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 32, k_act>, grid,
                         WgemmNvfp4Cfg<32>::k_smem_bytes, stream, g);
     } else {
         const int cap = sms > 0 ? sms * WgemmNvfp4Cfg<128>::k_min_blocks : max_grid;
         const int grid = max_grid < cap ? max_grid : cap;
-        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 128, k_softcap>, grid,
+        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 128, k_act>, grid,
                         WgemmNvfp4Cfg<128>::k_smem_bytes, stream, g);
     }
 }
@@ -676,13 +676,12 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
                            k_val};
 
     if constexpr (k_is_up) {
-        if (work.shape.act == Activation::swiglu && work.shape.softcap_act) {
-            launch_wgemm_nvfp4_tile<k_mode, true>(tr, grid, policy, stream, g);
-        } else {
-            launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, policy, stream, g);
-        }
+        dispatch_gated_act(resolve_gated_act(work.shape), [&](auto act_c) {
+            launch_wgemm_nvfp4_tile<k_mode, std::decay_t<decltype(act_c)>::value>(
+                tr, grid, policy, stream, g);
+        });
     } else {
-        launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, policy, stream, g);
+        launch_wgemm_nvfp4_tile<k_mode, GatedAct::swiglu>(tr, grid, policy, stream, g);
     }
 }
 

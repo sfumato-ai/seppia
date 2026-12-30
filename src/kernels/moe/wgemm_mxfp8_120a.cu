@@ -173,7 +173,7 @@ __device__ __forceinline__ void mxfp8_kstep(uint32_t rd_base, uint32_t w_off0, u
     }
 }
 
-template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
+template <QuantFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, GatedAct k_act>
 __global__ void __launch_bounds__(k_nt, WgemmMxfp8Cfg<k_tm>::k_min_blocks)
 wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
     using C = WgemmMxfp8Cfg<k_tm>;
@@ -381,8 +381,8 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
 
     cp_async_wait<0>();
     __syncthreads();
-    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_softcap>(smem, acc, n, pb, n0, tid, warp_m,
-                                                              warp_n, lane, g);
+    store_wgemm_mx_epilogue<k_mode, k_tm, C::k_mt, k_act>(smem, acc, n, pb, n0, tid, warp_m,
+                                                          warp_n, lane, g);
     if constexpr (k_mode == WgemmMode::down) {
         discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb, n,
                                   static_cast<std::size_t>(k_cols), tid, k_nt);
@@ -390,17 +390,29 @@ wgemm_mxfp8_120a_kernel(const WgemmMxArgs g) {
 }
 
 template <QuantFormat k_f, WgemmMode k_mode>
-void launch_wgemm_mxfp8_fmt(bool split, int tr, bool soft, int grid, cudaStream_t stream,
+void launch_wgemm_mxfp8_fmt(bool split, int tr, GatedAct act, int grid, cudaStream_t stream,
                             const WgemmMxArgs& g) {
-    for_bools(
-        [&](auto sp_c, auto tr32_c, auto sf_c) {
+    if constexpr (k_mode == WgemmMode::up) {
+        dispatch_bool(split, [&](auto sp_c) {
+            dispatch_bool(tr == 32, [&](auto tr32_c) {
+                dispatch_gated_act(act, [&](auto act_c) {
+                    constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                    launch_dyn_smem(
+                        wgemm_mxfp8_120a_kernel<k_f, k_mode, std::decay_t<decltype(sp_c)>::value,
+                                                k_tm, std::decay_t<decltype(act_c)>::value>,
+                        grid, WgemmMxfp8Cfg<k_tm>::k_smem_bytes, stream, g);
+                });
+            });
+        });
+    } else {
+        (void)split;
+        (void)act;
+        dispatch_bool(tr == 32, [&](auto tr32_c) {
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-            launch_dyn_smem(
-                wgemm_mxfp8_120a_kernel<k_f, k_mode, std::decay_t<decltype(sp_c)>::value, k_tm,
-                                        std::decay_t<decltype(sf_c)>::value>,
-                grid, WgemmMxfp8Cfg<k_tm>::k_smem_bytes, stream, g);
-        },
-        split, tr == 32, soft);
+            launch_dyn_smem(wgemm_mxfp8_120a_kernel<k_f, k_mode, false, k_tm, GatedAct::swiglu>,
+                            grid, WgemmMxfp8Cfg<k_tm>::k_smem_bytes, stream, g);
+        });
+    }
 }
 
 template <WgemmMode k_mode>
@@ -431,14 +443,13 @@ void run_wgemm_mxfp8(const void* codes, const void* scales, QuantFormat fmt, Gat
     const WgemmMxArgs g{static_cast<const uint8_t*>(codes), scales, a_codes, a_scales, work,
                         out_bf16, nullptr, nullptr, work.shape.hidden, work.shape.inter, k_val};
     const bool split = k_is_up && (layout == GateUpLayout::split);
-    const bool soft = k_is_up && work.shape.act == Activation::swiglu && work.shape.softcap_act;
+    const GatedAct act = k_is_up ? resolve_gated_act(work.shape) : GatedAct::swiglu;
     if (fmt == QuantFormat::mxfp8) {
-        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8, k_mode>(split, tr, soft, grid, stream, g);
+        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8, k_mode>(split, tr, act, grid, stream, g);
     } else if (fmt == QuantFormat::mxfp8_block32) {
-        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8_block32, k_mode>(split, tr, soft, grid, stream,
-                                                                    g);
+        launch_wgemm_mxfp8_fmt<QuantFormat::mxfp8_block32, k_mode>(split, tr, act, grid, stream, g);
     } else {
-        launch_wgemm_mxfp8_fmt<QuantFormat::fp8_block, k_mode>(split, tr, soft, grid, stream, g);
+        launch_wgemm_mxfp8_fmt<QuantFormat::fp8_block, k_mode>(split, tr, act, grid, stream, g);
     }
 }
 
