@@ -2,7 +2,7 @@
 #include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "weights/io/safetensors.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "gguf_writer.h"
 #include "lora/lora.h"
 #include "test_support.h"

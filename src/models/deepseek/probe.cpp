@@ -15,7 +15,7 @@
 #include "spec/dflash2/config.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <nlohmann/json.hpp>
 

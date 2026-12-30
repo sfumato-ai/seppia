@@ -6,7 +6,7 @@
 #include "models/common/schema.h"
 #include "models/qwen4/arch.h"
 #include "weights/exl3.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <array>
 #include <optional>

@@ -676,6 +676,34 @@ void test_mlp(Rng& rng, const GpuContext& gpu, weights::Q8WorkspaceView q8_ws) {
     SEPPIA_TEST_CHECK(rel_l2(d_y_fused.download(), ref_swiglu) < 2e-2);
     SEPPIA_TEST_CHECK(rel_l2(d_y_split.download(), ref_swiglu) < 2e-2);
     SEPPIA_TEST_CHECK(rel_l2(d_y_gelu.download(), ref_gelu) < 2e-2);
+
+    const nn::Mlp nonsplit_swiglu7{
+        .fc1 = make_lin(d_w_gate.get(), k_hid, k_in),
+        .fc2 = make_lin(d_w_down.get(), k_out, k_hid),
+        .act = Activation::swiglu7,
+    };
+    const nn::Mlp split_swiglu7{
+        .fc1 = make_lin(d_w_gate.get(), k_hid, k_in),
+        .up = make_lin(d_w_up.get(), k_hid, k_in),
+        .fc2 = make_lin(d_w_down.get(), k_out, k_hid),
+        .act = Activation::swiglu7,
+    };
+    {
+        nn::Ctx c =
+            nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+        SEPPIA_TEST_THROWS(
+            nonsplit_swiglu7.forward(c, {d_x.get(), k_m, k_in}, {d_y_gelu.get(), k_m, k_out}),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            nonsplit_swiglu7.add_to(c, {d_x.get(), k_m, k_in}, {d_y_gelu.get(), k_m, k_out}),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            split_swiglu7.forward(c, {d_x.get(), k_m, k_in}, {d_y_split.get(), k_m, k_out}),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            split_swiglu7.add_to(c, {d_x.get(), k_m, k_in}, {d_y_split.get(), k_m, k_out}),
+            std::invalid_argument);
+    }
 }
 
 void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContext& gpu, weights::Q8WorkspaceView q8_ws) {

@@ -279,7 +279,8 @@ void validate_expert_planes(const weights::Expert& ex, const weights::MoeShape& 
                      shape.hidden, shape.inter, ex.exl3_w13_bits, ex.exl3_w2_bits,
                      ex.exl3_codebook, ex.exl3_flags, require_shared_w13_suh),
                  "spill: unsupported MoE format, layout, or dimensions for CPU miss compute");
-    SEPPIA_CHECK(weights::is_supported_moe_act_layout(ex.gate_up, shape.act),
+    SEPPIA_CHECK(weights::is_supported_moe_act_layout(ex.gate_up, shape.act) &&
+                     shape.act != Activation::swiglu7,
                  "spill: unsupported gate_up / MoeAct combination");
     if (ex.w2_layout == weights::ExpertLayout::mxfp4_col_g32) {
         SEPPIA_CHECK(ex.w13_format == weights::QuantFormat::mxfp4 &&

@@ -144,21 +144,63 @@ __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
 
 using kernels::squared_relu_tanh_act;
 
-template <bool k_softcap = true>
+enum class GatedAct : uint8_t {
+    swiglu = 0,
+    softcap = 1,
+    swiglu7 = 2,
+};
+
+constexpr GatedAct resolve_gated_act(const Shape& shape) noexcept {
+    if (shape.act == Activation::swiglu7) return GatedAct::swiglu7;
+    return (shape.act == Activation::swiglu && shape.softcap_act) ? GatedAct::softcap
+                                                                  : GatedAct::swiglu;
+}
+
+template <class Fn>
+inline void dispatch_gated_act(GatedAct act, Fn&& fn) {
+    switch (act) {
+        case GatedAct::swiglu:
+            fn(std::integral_constant<GatedAct, GatedAct::swiglu>{});
+            return;
+        case GatedAct::softcap:
+            fn(std::integral_constant<GatedAct, GatedAct::softcap>{});
+            return;
+        case GatedAct::swiglu7:
+            fn(std::integral_constant<GatedAct, GatedAct::swiglu7>{});
+            return;
+    }
+    SEPPIA_UNREACHABLE();
+}
+
+template <GatedAct k_act>
 __device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
                                             float swiglu_limit = 0.0f) {
     const float gate = round_bf16(gate_f32);
     const float up = round_bf16(up_f32);
-    if constexpr (k_softcap) {
+    if constexpr (k_act == GatedAct::softcap) {
+        (void)swiglu_limit;
         const float sig = 1.0f / (1.0f + expf(-gate));
         return __fmul_rn(__fmul_rn(tanhf(gate * 0.25f) * 4.0f, sig), tanhf(up * 0.04f) * 25.0f);
+    } else if constexpr (k_act == GatedAct::swiglu7) {
+        (void)swiglu_limit;
+        const float g = fminf(gate, 7.0f);
+        const float u = fminf(fmaxf(up, -7.0f), 7.0f) + 1.0f;
+        const float xg = __fmul_rn(1.702f, g);
+        const float sig = xg < -50.0f ? 0.0f : (1.0f / (1.0f + expf(-xg)));
+        return __fmul_rn(__fmul_rn(g, sig), u);
     } else {
         const float g = swiglu_limit > 0.0f ? fminf(gate, swiglu_limit) : gate;
-        const float u =
-            swiglu_limit > 0.0f ? fmaxf(-swiglu_limit, fminf(up, swiglu_limit)) : up;
+        const float u = swiglu_limit > 0.0f ? fminf(fmaxf(up, -swiglu_limit), swiglu_limit) : up;
         const float sig = 1.0f / (1.0f + expf(-g));
         return __fmul_rn(__fmul_rn(g, sig), u);
     }
+}
+
+template <bool k_softcap = true>
+__device__ __forceinline__ float swiglu_act(float gate_f32, float up_f32,
+                                            float swiglu_limit = 0.0f) {
+    return swiglu_act<k_softcap ? GatedAct::softcap : GatedAct::swiglu>(gate_f32, up_f32,
+                                                                        swiglu_limit);
 }
 
 enum class UpActMode : uint8_t {
@@ -208,15 +250,27 @@ using quant::expert_block_qk;
 using quant::expert_row_bytes;
 
 
-template <bool Softcap>
+template <GatedAct k_act>
 __device__ __forceinline__ float exl3_swiglu(float g, float u) {
-    if constexpr (Softcap) {
+    if constexpr (k_act == GatedAct::softcap) {
         constexpr float k_cap = 30.0f;
         const float gs = (k_cap * tanhf(g / k_cap)) / (1.0f + expf(-g));
         return gs * (k_cap * tanhf(u / k_cap));
+    } else if constexpr (k_act == GatedAct::swiglu7) {
+        const float gc = fminf(g, 7.0f);
+        const float uc = fminf(fmaxf(u, -7.0f), 7.0f) + 1.0f;
+        const float xg = __fmul_rn(1.702f, gc);
+        const float sig = xg < -50.0f ? 0.0f : (1.0f / (1.0f + expf(-xg)));
+        return __fmul_rn(__fmul_rn(gc, sig), uc);
     } else {
-        return (g / (1.0f + expf(-g))) * u;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        return __fmul_rn(__fmul_rn(g, sig), u);
     }
+}
+
+template <bool Softcap>
+__device__ __forceinline__ float exl3_swiglu(float g, float u) {
+    return exl3_swiglu<Softcap ? GatedAct::softcap : GatedAct::swiglu>(g, u);
 }
 
 __device__ __forceinline__ float conv4_residual(float4 cw, float v3, float v2, float v1, float v0) {

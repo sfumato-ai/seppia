@@ -5,7 +5,7 @@
 #include "core/json.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <nlohmann/json.hpp>
 

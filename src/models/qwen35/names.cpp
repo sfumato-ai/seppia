@@ -5,7 +5,7 @@
 #include "models/common/footprint.h"
 #include "models/common/schema.h"
 #include "models/qwen35/arch.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <array>
 #include <cstdint>

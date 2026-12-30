@@ -239,15 +239,33 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
         const int r = tid >> 2;
         const int b = tid & 3;
         const int blk_off = (ks * 4 + b) * static_cast<int>(sizeof(BlockQ4_0));
-#pragma unroll
+#pragma unroll 1
         for (int hn = 0; hn < 2; ++hn) {
             const uint8_t* bp = (hn ? wbase1 : wbase0) + r * row_bytes + blk_off;
             unsigned char* dst = ws + (hn * 64 + r) * k_wstride;
-            *reinterpret_cast<uint16_t*>(dst + b * 2) =
-                ld16_b2(reinterpret_cast<const uint16_t*>(bp));
             auto* qd = reinterpret_cast<uint32_t*>(dst + 16 + b * 16);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) qd[j] = load_u32_b2_perm(bp + 2 + j * 4);
+            if ((reinterpret_cast<std::uintptr_t>(bp) & 2u) != 0u) {
+                *reinterpret_cast<uint16_t*>(dst + b * 2) =
+                    ld16_b2(reinterpret_cast<const uint16_t*>(bp));
+                const auto* p32 = reinterpret_cast<const uint32_t*>(bp + 2);
+                qd[0] = __ldg(p32 + 0);
+                qd[1] = __ldg(p32 + 1);
+                qd[2] = __ldg(p32 + 2);
+                qd[3] = __ldg(p32 + 3);
+            } else {
+                const auto* p32 = reinterpret_cast<const uint32_t*>(bp);
+                const uint32_t w0 = __ldg(p32 + 0);
+                const uint32_t w1 = __ldg(p32 + 1);
+                const uint32_t w2 = __ldg(p32 + 2);
+                const uint32_t w3 = __ldg(p32 + 3);
+                const uint32_t w4 =
+                    static_cast<uint32_t>(ld16_b2(reinterpret_cast<const uint16_t*>(bp + 16)));
+                *reinterpret_cast<uint16_t*>(dst + b * 2) = static_cast<uint16_t>(w0);
+                qd[0] = __byte_perm(w0, w1, 0x5432u);
+                qd[1] = __byte_perm(w1, w2, 0x5432u);
+                qd[2] = __byte_perm(w2, w3, 0x5432u);
+                qd[3] = __byte_perm(w3, w4, 0x5432u);
+            }
         }
     } else if constexpr (k_fmt == QuantFormat::q2_k) {
         const int sb_off = sb * static_cast<int>(sizeof(BlockQ2_K));

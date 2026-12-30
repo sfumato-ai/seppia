@@ -5,7 +5,7 @@
 #include "seppia/weights.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/names.h"
 #include "spec/window.h"

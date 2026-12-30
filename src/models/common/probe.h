@@ -5,7 +5,7 @@
 #include "models/common/registry.h"
 #include "spec/dflash2/config.h"
 #include "vision/probe.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <nlohmann/json.hpp>
 

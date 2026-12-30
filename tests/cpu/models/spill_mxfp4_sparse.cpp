@@ -806,6 +806,44 @@ void test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major() {
                        std::runtime_error);
 }
 
+void test_validate_expert_planes_rejects_swiglu7() {
+    weights::MoeShape shape{};
+    shape.hidden = 256;
+    shape.inter = 256;
+    shape.experts = 4;
+    shape.top_k = 2;
+    shape.act = Activation::swiglu;
+
+    for (const weights::GateUpLayout layout :
+         {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
+        weights::Expert ex{};
+        ex.w13_format = weights::QuantFormat::q4_k;
+        ex.w13_layout = weights::ExpertLayout::row_major;
+        ex.w2_format = weights::QuantFormat::q4_k;
+        ex.w2_layout = weights::ExpertLayout::row_major;
+        ex.gate_up = layout;
+
+        const std::size_t w13_bytes = required_expert_plane_bytes(ex, shape, 0u);
+        const std::size_t w2_bytes = required_expert_plane_bytes(ex, shape, 3u);
+        std::vector<uint8_t> w13_buf(w13_bytes, 0);
+        std::vector<uint8_t> w2_buf(w2_bytes, 0);
+        ex.w13 = w13_buf.data();
+        ex.w2 = w2_buf.data();
+
+        std::array<std::size_t, k_spill_planes> plane_strides{};
+        plane_strides[0] = w13_bytes;
+        plane_strides[3] = w2_bytes;
+
+        validate_expert_planes(ex, shape, plane_strides, true);
+
+        weights::MoeShape s7 = shape;
+        s7.act = Activation::swiglu7;
+        SEPPIA_TEST_THROWS(validate_expert_planes(ex, s7, plane_strides, true), std::runtime_error);
+        SEPPIA_TEST_THROWS(validate_expert_planes(ex, s7, plane_strides, false),
+                           std::runtime_error);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -814,6 +852,7 @@ int main() {
         test_fused_parity_sparsity_and_slices();
         test_v2_header_and_ro_gguf_mmap_fallback_guard();
         test_heterogeneous_w13_mxfp4_w2_layout_stays_row_major();
+        test_validate_expert_planes_rejects_swiglu7();
         test_8thread_tsan_stress_and_speedup_bench();
     });
 }

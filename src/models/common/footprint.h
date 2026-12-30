@@ -20,7 +20,7 @@
 #include "seppia/model_config.h"
 #include "seppia/mem.h"
 #include "seppia/weights_policy.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "weights/exl3.h"
 #include "weights/io/checkpoint.h"
 

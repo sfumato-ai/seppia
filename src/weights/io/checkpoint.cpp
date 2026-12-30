@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "weights/io/checkpoint.h"
+#include "weights/bundle.h"
 
 #include "seppia/spec.h"
 
@@ -1216,3 +1217,179 @@ std::vector<float> Bundle::read_f32(std::string_view name) const {
 }
 
 }  // namespace seppia::weights::checkpoint
+
+namespace seppia::weights {
+namespace {
+
+constexpr bool is_scalar_fp8_storage(Storage type) noexcept {
+    return type == Storage::fp8_e4m3 || type == Storage::fp8_e5m2 ||
+           type == Storage::fp8_e8m0;
+}
+
+constexpr bool supports_dequant_row_f32(Storage type) noexcept {
+    switch (type) {
+        case Storage::q4_0:
+        case Storage::q4_1:
+        case Storage::q5_0:
+        case Storage::q5_1:
+        case Storage::q8_0:
+        case Storage::q2_0:
+        case Storage::q2_k:
+        case Storage::q3_k:
+        case Storage::q4_k:
+        case Storage::q5_k:
+        case Storage::q6_k:
+        case Storage::iq1_s:
+        case Storage::iq1_m:
+        case Storage::iq2_xxs:
+        case Storage::iq2_xs:
+        case Storage::iq2_s:
+        case Storage::iq3_xxs:
+        case Storage::iq3_s:
+        case Storage::iq4_nl:
+        case Storage::iq4_xs:
+        case Storage::mxfp4:
+        case Storage::nvfp4_ggml:
+        case Storage::mxfp8_ggml:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+float read_gguf_nvfp4_dense_scale(const checkpoint::Bundle& bundle, std::string_view weight_name) {
+    const std::string sc_name = gguf_nvfp4_scale_name(weight_name);
+    if (sc_name.empty() || !bundle.contains(sc_name)) return 1.0f;
+    const float s = read_scalar_f32(bundle, sc_name);
+    SEPPIA_CHECK(std::isfinite(s) && s > 0.0f,
+                 "read_gguf_nvfp4_dense_scale: scale must be finite and > 0 for " + sc_name);
+    return s;
+}
+
+std::vector<float> read_gguf_nvfp4_expert_scales(const checkpoint::Bundle& bundle,
+                                                 std::string_view weight_name, int num_experts,
+                                                 bool required) {
+    SEPPIA_CHECK(num_experts > 0, "read_gguf_nvfp4_expert_scales: num_experts must be positive");
+    const std::string sc_name = gguf_nvfp4_scale_name(weight_name);
+    std::vector<float> raw;
+    if (!sc_name.empty() && bundle.contains(sc_name)) {
+        raw = bundle.read_f32(sc_name);
+        const auto experts_u = static_cast<std::size_t>(num_experts);
+        if (raw.size() != 1u && raw.size() != experts_u) {
+            throw std::runtime_error("read_gguf_nvfp4_expert_scales: NVFP4 scale tensor '" +
+                                     sc_name + "' has length " + std::to_string(raw.size()) +
+                                     " (expected 1 or " + std::to_string(num_experts) + ")");
+        }
+    } else if (required) {
+        const std::string expect_name =
+            sc_name.empty() ? (std::string(weight_name) + ".scale") : sc_name;
+        throw std::runtime_error("read_gguf_nvfp4_expert_scales: missing NVFP4 scale tensor '" +
+                                 expect_name + "' for '" + std::string(weight_name) + "'");
+    }
+    std::vector<float> out(static_cast<std::size_t>(num_experts));
+    resolve_nvfp4_factors(raw, num_experts, out);
+    return out;
+}
+
+bool has_modelopt_nvfp4_experts(const checkpoint::Bundle& bundle, std::string_view experts_prefix) {
+    const std::string p(experts_prefix);
+    const checkpoint::TensorInfo* gw = bundle.find(p + "0.gate_proj.weight");
+    const checkpoint::TensorInfo* gs = bundle.find(p + "0.gate_proj.weight_scale");
+    const checkpoint::TensorInfo* gs2 = bundle.find(p + "0.gate_proj.weight_scale_2");
+    return gw != nullptr && gs != nullptr && gs2 != nullptr &&
+           gw->storage == Storage::u8 &&
+           gs->storage == Storage::fp8_e4m3 &&
+           weights::is_float_storage(gs2->storage);
+}
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& info,
+                                   float global_scale) {
+    if (weights::is_float_storage(info.storage) ||
+        (info.source_container == weights::Container::safetensors &&
+         is_scalar_fp8_storage(info.storage))) {
+        return bundle.read_f32(info.name);
+    }
+
+    if (is_scalar_fp8_storage(info.storage)) {
+        const std::size_t numel = info.numel();
+        std::vector<std::byte> owned;
+        const std::byte* src = info.data;
+        if (src == nullptr && info.bytes > 0) {
+            owned.resize(info.bytes);
+            bundle.read_bytes(info.name, owned.data(), owned.size());
+            src = owned.data();
+        }
+        return decode_scalar_f32(info.storage, src, info.bytes, numel,
+                                 "read_tensor_f32: " + info.name, true);
+    }
+
+    if (!supports_dequant_row_f32(info.storage)) {
+        throw std::runtime_error("read_tensor_f32: unsupported storage for " + info.name);
+    }
+    if (info.shape.empty()) {
+        throw std::runtime_error("read_tensor_f32: quantized tensor has empty shape: " + info.name);
+    }
+    const bool is_gguf = (info.source_container == weights::Container::gguf);
+    const int64_t raw_cols = is_gguf ? info.shape.front() : info.shape.back();
+    if (raw_cols <= 0 || raw_cols > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("read_tensor_f32: invalid quantized row width for " + info.name);
+    }
+    const std::size_t cols = static_cast<std::size_t>(raw_cols);
+    std::size_t rows = 1;
+    const std::size_t dim_begin = is_gguf ? 1u : 0u;
+    const std::size_t dim_end = is_gguf ? info.shape.size() : (info.shape.size() - 1u);
+    for (std::size_t d = dim_begin; d < dim_end; ++d) {
+        const int64_t dim = info.shape[d];
+        if (dim <= 0 ||
+            rows > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim)) {
+            throw std::runtime_error("read_tensor_f32: invalid quantized row count for " + info.name);
+        }
+        rows *= static_cast<std::size_t>(dim);
+    }
+    const auto row_bytes = weights::storage_bytes(info.storage, cols, 1);
+    const auto total_bytes = weights::storage_bytes(info.storage, cols, rows);
+    if (!row_bytes.has_value() || !total_bytes.has_value() || info.bytes != *total_bytes) {
+        throw std::runtime_error("read_tensor_f32: quantized byte size mismatch for " + info.name);
+    }
+    if (rows > std::numeric_limits<std::size_t>::max() / cols) {
+        throw std::overflow_error("read_tensor_f32: element count overflow for " + info.name);
+    }
+
+    std::vector<std::byte> owned;
+    const std::byte* src = info.data;
+    if (src == nullptr && info.bytes > 0) {
+        owned.resize(info.bytes);
+        bundle.read_bytes(info.name, owned.data(), owned.size());
+        src = owned.data();
+    }
+
+    std::vector<float> out(rows * cols);
+    const int cols_i = static_cast<int>(cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        dequant_row_f32(info.storage, src + r * *row_bytes, cols_i, out.data() + r * cols,
+                        global_scale);
+    }
+    return out;
+}
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   std::string_view name,
+                                   float global_scale) {
+    return read_tensor_f32(bundle, bundle.require(name), global_scale);
+}
+
+std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
+                                 std::size_t count, bool add_one) {
+    const auto& t = bundle.require(name);
+    SEPPIA_CHECK(count == 0 || count == t.numel(), "norm shape mismatch for " + t.name);
+    auto vals = read_tensor_f32(bundle, t);
+    if (add_one) {
+        for (auto& v : vals) v += 1.0f;
+    }
+    return vals;
+}
+
+}  // namespace seppia::weights

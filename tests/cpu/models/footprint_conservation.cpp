@@ -3,7 +3,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/footprint.h"
-#include "weights/nvfp4_reorder.h"
+#include "weights/bundle.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
 #include "models/qwen4/ple.h"
@@ -1803,7 +1803,7 @@ void test_tied_word_tables() {
                 weights::safetensors::write_file(st, tensors);
                 const weights::checkpoint::Bundle bundle(st);
                 const auto head = weights::output_weight_name(false, prefix, embed + ".weight",
-                    [&](std::string_view name) { return weights::has_dense_weight(bundle, name); });
+                    [&](std::string_view name) { return weights::has_weight_stem(bundle, name); });
                 SEPPIA_TEST_EQ(head, stem + ".weight");
                 const auto bytes = expected_aligned(n / 2) + expected_aligned(n / 16);
                 check(tied ? bytes : data.size(), bytes, F::nvfp4, L::row_major, !tied);

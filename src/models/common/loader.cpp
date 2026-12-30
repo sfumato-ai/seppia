@@ -9,10 +9,9 @@
 #include "weights/tile_layout.h"
 #include "kernels/dense/dense.h"
 #include "models/common/adapter_stage.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "weights/exl3.h"
 #include "weights/exl3_upload.h"
-#include "weights/nvfp4_reorder.h"
 #include "models/common/moe_lora.h"
 #include "weights/qcache.h"
 

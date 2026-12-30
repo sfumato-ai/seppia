@@ -1447,6 +1447,9 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
     if (tokens == 0) return;
     SEPPIA_CHECK(g && beta, "gdn::prefill: null g or beta pointer");
     if (shape.head_dim != k_head_dim) {
+#ifdef SEPPIA_GDN_PREFILL_ONLY
+        SEPPIA_CHECK(false, "gdn::prefill: head_dim != 128 requires recurrent kernel");
+#else
         if constexpr (std::is_same_v<StateT, float>) {
             recurrent_step(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
                            state_out, out, tokens, stream);
@@ -1454,6 +1457,7 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
             recurrent_step_snap16(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
                                   state_out, out, tokens, stream, nullptr);
         }
+#endif
         return;
     }
 

@@ -12,8 +12,7 @@
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/loader.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
 

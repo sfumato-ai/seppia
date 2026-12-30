@@ -23,6 +23,9 @@ void validate_nvfp4_up(const uint16_t* x_bf16, int m, const int32_t* idx, const 
                        const uint16_t* out_bf16, const Shape& shape) {
     SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
                  "moe::up_nvfp4_bf16tc: invalid shape");
+    SEPPIA_CHECK(is_supported_moe_act_layout(expert.gate_up, shape.act) &&
+                     shape.act != Activation::swiglu7,
+                 "moe::up_nvfp4_bf16tc: unsupported gate_up layout or activation");
     SEPPIA_CHECK(m >= 1 && m <= k_nvfp4_max_decode_m &&
                      static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
                          static_cast<std::size_t>(k_nvfp4_max_slots),
@@ -96,7 +99,10 @@ void launch_nvfp4_build_worklist(const int32_t* idx, int m, int top_k, Nvfp4Work
 
 bool supports_nvfp4_bf16tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
     if (m < 1 || m > k_nvfp4_max_decode_m) return false;
-    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
+        return false;
+    }
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }

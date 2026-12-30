@@ -47,6 +47,7 @@ enum class Activation : uint8_t {
     gelu_exact,
     silu,
     squared_relu_tanh,
+    swiglu7,
 };
 
 inline constexpr auto k_activation_names =
@@ -57,10 +58,11 @@ inline constexpr auto k_activation_names =
         {"gelu_exact", Activation::gelu_exact},
         {"silu", Activation::silu},
         {"squared_relu_tanh", Activation::squared_relu_tanh},
+        {"swiglu7", Activation::swiglu7},
     });
 inline constexpr std::size_t k_activation_count = k_activation_names.size();
-static_assert(k_activation_count == 6);
-static_assert(static_cast<std::size_t>(Activation::squared_relu_tanh) + 1 == k_activation_count);
+static_assert(k_activation_count == 7);
+static_assert(static_cast<std::size_t>(Activation::swiglu7) + 1 == k_activation_count);
 
 struct HostMemInfo {
     std::size_t total_bytes = 0;

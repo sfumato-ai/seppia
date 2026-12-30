@@ -1294,7 +1294,10 @@ bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
         expert.w13_factor != nullptr) {
         return false;
     }
-    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act) ||
+        shape.act == Activation::swiglu7) {
+        return false;
+    }
     if (delta_gu != nullptr) return false;
     if (m < 1 || m > k_mxfp4_max_decode_m || shape.top_k < 1 ||
         m * shape.top_k > k_mxfp4_max_slots) {

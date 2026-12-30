@@ -14,7 +14,7 @@
 #include "kernels/blas/blas.h"
 #include "lora/lora.h"
 #include "models/common/loader.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 #include "nn/moe.h"
 #include "weights/repack.h"
 

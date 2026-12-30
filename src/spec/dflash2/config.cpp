@@ -7,8 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/json.h"
-#include "weights/nvfp4_reorder.h"
-#include "weights/layout.h"
+#include "weights/bundle.h"
 
 #include <nlohmann/json.hpp>
 
