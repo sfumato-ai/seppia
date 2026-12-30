@@ -1088,11 +1088,10 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
 
             cuda::DeviceBuffer vram_pressure;
             if (!fast) {
-                if (const auto info = cuda::try_device_vram_info(0)) {
-                    constexpr std::size_t k_leave_bytes = std::size_t{128} << 20;
-                    if (info->free_bytes > k_leave_bytes + (std::size_t{64} << 20)) {
-                        vram_pressure = cuda::DeviceBuffer(info->free_bytes - k_leave_bytes);
-                    }
+                constexpr std::size_t k_leave_bytes = std::size_t{128} << 20;
+                if (const auto avail = cuda::try_available_vram_above_floor(0, k_leave_bytes);
+                    avail && *avail > (std::size_t{64} << 20)) {
+                    vram_pressure = cuda::DeviceBuffer(*avail);
                 }
             }
 

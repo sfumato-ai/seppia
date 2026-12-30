@@ -35,6 +35,7 @@ Facts read(int device_index) {
         throw std::invalid_argument("gpu::read: device index " + std::to_string(device_index) +
                                     " out of range [0, " + std::to_string(count) + ")");
     }
+    cuda::snapshot_external_vram_baseline(device_index);
     cuda::DeviceScope guard(device_index);
 
     cudaDeviceProp prop{};
@@ -204,6 +205,7 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
                                     std::to_string(count) + ")");
     }
 
+    cuda::snapshot_external_vram_baseline(device_id);
     cuda::DeviceScope guard(device_id);
     DeviceSnapshot snap{};
     snap.device_id = device_id;

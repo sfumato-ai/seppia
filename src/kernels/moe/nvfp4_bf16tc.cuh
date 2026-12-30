@@ -97,7 +97,7 @@ struct HcWrite {
     bool shared_gate_is_f32 = false;
 
     __device__ __forceinline__ void operator()(int n, int ch, int hidden, float acc) const {
-        float val = acc;
+        float val = DstIsF32 ? acc : round_bf16(acc);
         if (y_shared != nullptr) {
             const std::size_t off = static_cast<std::size_t>(n) * hidden + ch;
             const float sh_v =

@@ -1,7 +1,6 @@
 #include "weights/host_table_uva.h"
 
 #include "cuda/check.h"
-#include "cuda/check.h"
 #include "cuda/stream.h"
 
 #include <algorithm>

@@ -2459,6 +2459,213 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_prefill_extreme_decay_and_split_carry(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    gdn::Shape s{};
+    s.k_heads = 16;
+    s.v_heads = 32;
+    s.head_dim = 128;
+    s.conv_k = 4;
+    s.head_map = gdn::HeadMap::tiled;
+
+    const int qkv_dim = s.qkv_dim();
+    const int val_dim = s.value_dim();
+    const std::size_t st_elems = s.recurrent_state_elems();
+    const std::size_t head_elems = static_cast<std::size_t>(s.head_dim) * s.head_dim;
+
+    auto make_extreme_gates = [&](int tokens, std::vector<float>& g_out,
+                                  std::vector<float>& b_out) {
+        g_out.resize(static_cast<std::size_t>(tokens) * s.v_heads);
+        b_out.resize(static_cast<std::size_t>(tokens) * s.v_heads);
+        for (int t = 0; t < tokens; ++t) {
+            for (int h = 0; h < s.v_heads; ++h) {
+                const std::size_t idx = static_cast<std::size_t>(t) * s.v_heads + h;
+                if (h == 18) {
+                    g_out[idx] = static_cast<float>(-rng.uniform(35.0, 156.0));
+                } else if (h == 31) {
+                    g_out[idx] = static_cast<float>(-rng.uniform(1e-7, 0.05));
+                } else if (h == 0) {
+                    g_out[idx] = static_cast<float>(-rng.uniform(2.0, 18.0));
+                } else {
+                    g_out[idx] = (t % 7 == 0) ? static_cast<float>(-rng.uniform(1.0, 30.0))
+                                              : static_cast<float>(-rng.uniform(1e-7, 0.5));
+                }
+                b_out[idx] = static_cast<float>(rng.uniform(1e-5, 0.9998));
+            }
+        }
+    };
+
+    auto check_per_head = [&](const char* tag, const std::vector<float>& got,
+                              const std::vector<float>& ref, double max_abs_tol,
+                              double min_cos, double max_l2_rel) {
+        bool pass = true;
+        double worst_abs = 0.0;
+        double worst_cos = 1.0;
+        double worst_l2_rel = 0.0;
+        int worst_h = -1;
+        for (int h = 0; h < s.v_heads; ++h) {
+            const std::size_t base = static_cast<std::size_t>(h) * head_elems;
+            double dot = 0.0, ng = 0.0, nr = 0.0, habs = 0.0;
+            for (std::size_t i = 0; i < head_elems; ++i) {
+                const double a = got[base + i];
+                const double b = ref[base + i];
+                if (!std::isfinite(a)) pass = false;
+                habs = std::max(habs, std::abs(a - b));
+                dot += a * b;
+                ng += a * a;
+                nr += b * b;
+            }
+            const double hcos = (nr > 1e-24) ? (dot / (std::sqrt(ng * nr) + 1e-30)) : 1.0;
+            const double l2g = std::sqrt(ng);
+            const double l2r = std::sqrt(nr);
+            const double l2_rel = (l2r > 1e-12) ? (std::abs(l2g - l2r) / l2r) : l2g;
+            if (habs > worst_abs) {
+                worst_abs = habs;
+                worst_h = h;
+            }
+            worst_cos = std::min(worst_cos, hcos);
+            worst_l2_rel = std::max(worst_l2_rel, l2_rel);
+            if (habs > max_abs_tol || hcos < min_cos || l2_rel > max_l2_rel) pass = false;
+        }
+        std::printf("%s %s: worst_h=%d abs=%.4g cos=%.7f l2_rel=%.4g\n", pass ? "PASS" : "FAIL",
+                    tag, worst_h, worst_abs, worst_cos, worst_l2_rel);
+        return pass;
+    };
+
+    for (int tokens : {13, 45, 48, 512}) {
+        for (bool zero_init : {true, false}) {
+            const int v_stride = (tokens == 45) ? (qkv_dim + 4) : qkv_dim;
+            const std::vector<float> qkv_f32 =
+                randn_bf16(rng, static_cast<std::size_t>(tokens) * v_stride, 0.7);
+            std::vector<float> g_f32, b_f32;
+            make_extreme_gates(tokens, g_f32, b_f32);
+            const std::vector<float> s0 =
+                zero_init ? std::vector<float>(st_elems, 0.0f) : randn(rng, st_elems, 0.2);
+
+            DeviceArray<uint16_t> d_qkv(to_bf16(qkv_f32));
+            DeviceArray<float> d_g(g_f32);
+            DeviceArray<float> d_b(b_f32);
+            const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+            const auto* k_ptr = q_ptr + s.key_dim();
+            const auto* v_ptr = q_ptr + 2 * s.key_dim();
+
+            DeviceArray<float> d_s_rec(s0);
+            DeviceArray<uint16_t> d_o_rec(static_cast<std::size_t>(tokens) * val_dim);
+            gdn::recurrent_step(s, q_ptr, k_ptr, v_ptr, v_stride, v_stride, v_stride, d_g.get(),
+                                d_b.get(), d_s_rec.get(), d_s_rec.get(),
+                                reinterpret_cast<__nv_bfloat16*>(d_o_rec.get()), tokens,
+                                ctx.stream.get());
+
+            const std::size_t ws_bytes = gdn::prefill_workspace_bytes(s, tokens);
+            DeviceArray<uint8_t> d_ws(std::max<std::size_t>(ws_bytes, 16));
+            auto run_prefill_pair = [&](void* ws, std::size_t wsb, std::vector<float>& st_a,
+                                        std::vector<uint16_t>& out_a, bool& det_eq) {
+                DeviceArray<float> ds0(s0), ds1(s0);
+                DeviceArray<uint16_t> do0(static_cast<std::size_t>(tokens) * val_dim);
+                DeviceArray<uint16_t> do1(static_cast<std::size_t>(tokens) * val_dim);
+                gdn::prefill(s, q_ptr, k_ptr, v_ptr, v_stride, v_stride, v_stride, d_g.get(),
+                             d_b.get(), ds0.get(), ds0.get(),
+                             reinterpret_cast<__nv_bfloat16*>(do0.get()), tokens,
+                             ctx.stream.get(), ws, wsb);
+                gdn::prefill(s, q_ptr, k_ptr, v_ptr, v_stride, v_stride, v_stride, d_g.get(),
+                             d_b.get(), ds1.get(), ds1.get(),
+                             reinterpret_cast<__nv_bfloat16*>(do1.get()), tokens,
+                             ctx.stream.get(), ws, wsb);
+                ctx.sync();
+                st_a = ds0.download();
+                out_a = do0.download();
+                det_eq = (st_a == ds1.download()) && (out_a == do1.download());
+            };
+
+            std::vector<float> h_s_wy32, h_s_wy16;
+            std::vector<uint16_t> h_o_wy32, h_o_wy16;
+            bool det32 = false, det16 = false;
+            run_prefill_pair(nullptr, 0, h_s_wy32, h_o_wy32, det32);
+            run_prefill_pair(d_ws.get(), ws_bytes, h_s_wy16, h_o_wy16, det16);
+            const auto h_s_rec = d_s_rec.download();
+            const auto h_o_rec = bf16_download(d_o_rec);
+
+            const bool det_ok = det32 && det16;
+            char tag32[96], tag16[96];
+            std::snprintf(tag32, sizeof(tag32), "prefill tiled wy32 vs rec T=%d z=%d", tokens,
+                          int(zero_init));
+            std::snprintf(tag16, sizeof(tag16), "prefill tiled wy16 vs rec T=%d z=%d", tokens,
+                          int(zero_init));
+            ok &= det_ok;
+            ok &= check_per_head(tag32, h_s_wy32, h_s_rec, 5e-4, 0.999999, 1e-4);
+            ok &= check_per_head(tag16, h_s_wy16, h_s_rec, 5e-3, 0.99999, 2e-3);
+            const double o32_cos = cosine(bf16_to_f32_vec(h_o_wy32), to_f64(h_o_rec));
+            const double o16_cos = cosine(bf16_to_f32_vec(h_o_wy16), to_f64(h_o_rec));
+            const bool out_ok = det_ok && (o32_cos > 0.999995) && (o16_cos > 0.99995);
+            std::printf("%s prefill tiled T=%d z=%d det=%d out_cos(wy32=%.7f wy16=%.7f)\n",
+                        out_ok ? "PASS" : "FAIL", tokens, int(zero_init), int(det_ok), o32_cos,
+                        o16_cos);
+            ok &= out_ok;
+        }
+    }
+
+    {
+        constexpr int k_total = 180;
+        const std::vector<float> qkv_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(k_total) * qkv_dim, 0.6);
+        std::vector<float> g_f32, b_f32;
+        make_extreme_gates(k_total, g_f32, b_f32);
+        const std::vector<float> s0(st_elems, 0.0f);
+
+        DeviceArray<uint16_t> d_qkv(to_bf16(qkv_f32));
+        DeviceArray<float> d_g(g_f32);
+        DeviceArray<float> d_b(b_f32);
+        const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+        const auto* k_ptr = q_ptr + s.key_dim();
+        const auto* v_ptr = q_ptr + 2 * s.key_dim();
+        const std::size_t ws_bytes = gdn::prefill_workspace_bytes(s, k_total);
+        DeviceArray<uint8_t> d_ws(ws_bytes);
+
+        auto run_split = [&](int split_at, bool use_wy16, std::vector<uint16_t>& out_h,
+                             std::vector<float>& st_h) {
+            DeviceArray<float> d_st(s0);
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_total) * val_dim);
+            void* ws = use_wy16 ? d_ws.get() : nullptr;
+            const std::size_t wsb = use_wy16 ? ws_bytes : 0;
+            const int first_len = (split_at > 0 && split_at < k_total) ? split_at : k_total;
+            gdn::prefill(s, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, d_g.get(), d_b.get(),
+                         d_st.get(), d_st.get(), reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                         first_len, ctx.stream.get(), ws, wsb);
+            if (first_len < k_total) {
+                const std::size_t off_q = static_cast<std::size_t>(first_len) * qkv_dim;
+                const std::size_t off_g = static_cast<std::size_t>(first_len) * s.v_heads;
+                const std::size_t off_o = static_cast<std::size_t>(first_len) * val_dim;
+                gdn::prefill(s, q_ptr + off_q, k_ptr + off_q, v_ptr + off_q, qkv_dim, qkv_dim,
+                             qkv_dim, d_g.get() + off_g, d_b.get() + off_g, d_st.get(), d_st.get(),
+                             reinterpret_cast<__nv_bfloat16*>(d_out.get() + off_o),
+                             k_total - first_len, ctx.stream.get(), ws, wsb);
+            }
+            ctx.sync();
+            out_h = d_out.download();
+            st_h = d_st.download();
+        };
+
+        for (bool use_wy16 : {false, true}) {
+            std::vector<uint16_t> o_full, o_128, o_147;
+            std::vector<float> s_full, s_128, s_147;
+            run_split(0, use_wy16, o_full, s_full);
+            run_split(128, use_wy16, o_128, s_128);
+            run_split(147, use_wy16, o_147, s_147);
+            const bool aligned_exact = (o_full == o_128) && (s_full == s_128);
+            const double unaligned_st_cos = cosine(s_147, to_f64(s_full));
+            const double unaligned_st_abs = max_abs(s_147, to_f64(s_full));
+            const bool split_ok =
+                aligned_exact && (unaligned_st_cos > 0.99999) && (unaligned_st_abs < 5e-3);
+            std::printf("%s prefill tiled split carry %s: 128+52_exact=%d 147+33(cos=%.7f abs=%.4g)\n",
+                        split_ok ? "PASS" : "FAIL", use_wy16 ? "wy16" : "wy32", int(aligned_exact),
+                        unaligned_st_cos, unaligned_st_abs);
+            ok &= split_ok;
+        }
+    }
+
+    return ok;
+}
+
 bool test_gdn_tree_bounds_throw(GpuContext& ctx) {
     bool threw_conv = false;
     bool threw_fused = false;
@@ -2519,6 +2726,7 @@ int main(int argc, char** argv) {
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots(ctx, rng);
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots_tree(ctx, rng);
         ok &= test_prefill_conv_and_out_norm_quant(ctx, rng);
+        ok &= test_prefill_extreme_decay_and_split_carry(ctx, rng);
         ok &= test_l2_persist_raii(ctx);
         ok &= test_gdn_tree_bounds_throw(ctx);
         SEPPIA_TEST_CHECK(ok);

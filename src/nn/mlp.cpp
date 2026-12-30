@@ -194,7 +194,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
                 mlp.fc1.forward_with_epilogue(
                     c, in, fc1_out,
                     kernels::dense::DenseEpilogue{
-                        kernels::dense::DenseEpilogueKind::squared_relu_tanh, mlp.act_clamp});
+                        .kind = kernels::dense::DenseEpilogueKind::squared_relu_tanh,
+                        .act_clamp = mlp.act_clamp});
                 act_in = fc1_out;
             } else {
                 mlp.fc1.forward(c, in, fc1_out);

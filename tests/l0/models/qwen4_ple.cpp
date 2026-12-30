@@ -11,6 +11,7 @@
 #include "weights/host_table.h"
 #include "weights/host_table_uva.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/internal.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
 #include "seppia/weights.h"
@@ -745,6 +746,76 @@ void test_try_pin_sliced_atomic_partial_rollback() {
     cuda::memory_ledger().verify();
 }
 
+void test_ple_prev_ring_wrap_safety(Stream stream) {
+    VramScope vram_guard;
+    constexpr int k_iters = q4::k_ple_prev_ring_slots * 4;
+    constexpr std::size_t k_ring_elems =
+        static_cast<std::size_t>(q4::k_ple_prev_ring_slots) * q4::k_max_ple_ngram;
+    constexpr std::size_t k_ring_bytes = k_ring_elems * sizeof(int32_t);
+    constexpr std::size_t k_stall_bytes = std::size_t{4} << 20;
+
+    auto host_pin = cuda::try_pin(k_ring_bytes);
+    SEPPIA_TEST_CHECK(host_pin.has_value());
+    cuda::DeviceBuffer dst_dev(static_cast<std::size_t>(q4::k_max_ple_ngram) * sizeof(int32_t));
+    cuda::DeviceBuffer log_dev(static_cast<std::size_t>(k_iters) * q4::k_max_ple_ngram *
+                               sizeof(int32_t));
+    cuda::DeviceBuffer stall_src(k_stall_bytes);
+    cuda::DeviceBuffer stall_dst(k_stall_bytes);
+    CUDA_CHECK(cudaMemsetAsync(stall_src.data(), 0x5A, k_stall_bytes, stream));
+
+    q4::PlePrevRing ring;
+    ring.bind(reinterpret_cast<int32_t*>(host_pin->data()));
+
+    for (int iter = 0; iter < k_iters; ++iter) {
+        if ((iter & 7) == 0) {
+            CUDA_CHECK(cudaMemcpyAsync(stall_dst.data(), stall_src.data(), k_stall_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        std::array<int32_t, q4::k_max_ple_ngram> vals{};
+        for (int j = 0; j < q4::k_max_ple_ngram; ++j) {
+            vals[static_cast<std::size_t>(j)] = iter * 100 + j + 1;
+        }
+        ring.upload(reinterpret_cast<int32_t*>(dst_dev.data()), vals, stream);
+        auto* log_row = reinterpret_cast<int32_t*>(log_dev.data()) +
+                        static_cast<std::size_t>(iter) * q4::k_max_ple_ngram;
+        CUDA_CHECK(cudaMemcpyAsync(log_row, dst_dev.data(),
+                                   static_cast<std::size_t>(q4::k_max_ple_ngram) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+
+    ring.drain();
+    for (bool f : ring.in_flight) SEPPIA_TEST_CHECK(!f);
+
+    std::vector<int32_t> got(static_cast<std::size_t>(k_iters) * q4::k_max_ple_ngram, 0);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), log_dev.data(), got.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+
+    for (int iter = 0; iter < k_iters; ++iter) {
+        for (int j = 0; j < q4::k_max_ple_ngram; ++j) {
+            const int32_t want = iter * 100 + j + 1;
+            const int32_t actual =
+                got[static_cast<std::size_t>(iter) * q4::k_max_ple_ngram +
+                    static_cast<std::size_t>(j)];
+            SEPPIA_TEST_EQ(actual, want);
+        }
+    }
+
+    auto host_pin2 = cuda::try_pin(k_ring_bytes);
+    SEPPIA_TEST_CHECK(host_pin2.has_value());
+    ring.bind(reinterpret_cast<int32_t*>(host_pin2->data()));
+    const std::array<int32_t, q4::k_max_ple_ngram> tail_vals{777, 778, 779, 780};
+    ring.upload(reinterpret_cast<int32_t*>(dst_dev.data()), tail_vals, stream);
+    ring.teardown();
+    std::array<int32_t, q4::k_max_ple_ngram> tail_got{};
+    CUDA_CHECK(cudaMemcpyAsync(tail_got.data(), dst_dev.data(),
+                               tail_got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+    for (std::size_t j = 0; j < tail_vals.size(); ++j) {
+        SEPPIA_TEST_EQ(tail_got[j], tail_vals[j]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -756,5 +827,6 @@ int main() {
         test_upfront_uva_ring_policy_and_large_prefill(gpu.stream.get());
         test_ple_ping_pong_events_and_cancel_drain(gpu.stream.get());
         test_try_pin_sliced_atomic_partial_rollback();
+        test_ple_prev_ring_wrap_safety(gpu.stream.get());
     });
 }

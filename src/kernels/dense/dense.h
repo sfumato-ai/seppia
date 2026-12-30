@@ -110,13 +110,15 @@ enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1, squared_rel
 
 struct DenseEpilogue {
     DenseEpilogueKind kind = DenseEpilogueKind::none;
+    bool preserve_f32 = false;
     float act_clamp = 0.0f;
 };
 static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
+static_assert(sizeof(DenseEpilogue) == 8);
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-          Q8WorkspaceView q8_ws = {});
+          Q8WorkspaceView q8_ws = {}, DenseEpilogue epi = {});
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,

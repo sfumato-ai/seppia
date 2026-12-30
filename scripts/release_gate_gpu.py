@@ -4446,7 +4446,10 @@ def _run_case(
                     pid = pid_box[0] if pid_box else -1
                     nvml_bytes = int(round(procs.get(pid, 0.0) * 1024.0 * 1024.0))
                     if nvml_bytes <= 0:
-                        nvml_bytes = int((stats_raw.get("gpu") or {}).get("vram_used_bytes") or 0)
+                        gpu_d = stats_raw.get("gpu") or {}
+                        nvml_bytes = int(gpu_d.get("process_vram_bytes") or 0)
+                        if nvml_bytes <= 0:
+                            nvml_bytes = int(gpu_d.get("vram_used_bytes") or 0)
                     log_text = log_path.read_text(encoding="utf-8", errors="replace")
                 perf = parse_perf_lines(log_text)
                 sstats = parse_server_stats(stats_raw)

@@ -212,6 +212,7 @@ Model::~Model() noexcept {
             cuda::drain_teardown(state_->ev_ple_prev_done);
             state_->ple_prev_in_flight = false;
         }
+        state_->ple_prev_ring.teardown();
         state_->prefill_tok_ring.teardown();
     }
     if (state_ && state_->ple_copy_stream) {
@@ -648,8 +649,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
     }
 
     {
+        state_->ple_prev_ring.drain();
         const std::size_t bm_words = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(state_->bitmask_stride_words);
+        int32_t* host_ple_prev_ring = nullptr;
         auto layout_io = [&](Bump& b) {
             state_->host_tree_meta_pinned = b.alloc<spec::TreeDraftMeta>(1, k_align_bytes);
             state_->host_tree_spec_ring[0] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
@@ -659,7 +662,8 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
             state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
             state_->host_draft_tokens_pinned =
                 b.alloc<int32_t>(static_cast<std::size_t>(k_max_step_rows), k_align_bytes);
-            state_->host_ple_prev_ring = b.alloc<int32_t>(512, k_align_bytes);
+            host_ple_prev_ring = b.alloc<int32_t>(
+                static_cast<std::size_t>(k_ple_prev_ring_slots) * k_max_ple_ngram, k_align_bytes);
             state_->host_bitmask_pinned = b.alloc<uint32_t>(bm_words, k_align_bytes);
         };
         Bump measure = Bump::measure();
@@ -672,7 +676,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         Bump bind = Bump::over(state_->io_pinned.data(), io_bytes);
         layout_io(bind);
-        state_->ple_prev_ring_slot = 0;
+        state_->ple_prev_ring.bind(host_ple_prev_ring);
     }
 
     if (state_->has_ple) {

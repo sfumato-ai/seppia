@@ -1630,9 +1630,10 @@ void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int
         } else {
             for (int off = 0; off < tokens; off += seppia::kernels::dense::k_max_decode_m) {
                 const int cur = std::min(seppia::kernels::dense::k_max_decode_m, tokens - off);
-                seppia::kernels::dense::gemv(xn_out + static_cast<std::size_t>(off) * hc_dim, cur, hc_dim,
-                                     *inject, inject_out + static_cast<std::size_t>(off) * k_hc_count,
-                                     facts, paths, stream, q8_ws);
+                seppia::kernels::dense::gemv(
+                    xn_out + static_cast<std::size_t>(off) * hc_dim, cur, hc_dim, *inject,
+                    inject_out + static_cast<std::size_t>(off) * k_hc_count, facts, paths, stream,
+                    q8_ws, seppia::kernels::dense::DenseEpilogue{.preserve_f32 = true});
             }
         }
         const int total = tokens * k_hc_count;

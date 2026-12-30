@@ -4272,6 +4272,97 @@ while True:
         self.assertIn("token[38]", joined)
         self.assertIn("concurrency", joined)
 
+    def test_m5_prefers_process_vram_bytes_on_pid_namespace_miss(self) -> None:
+        by_id = {c["id"]: c for c in gate.CASE_SPECS}
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        with tempfile.TemporaryDirectory(prefix="seppia_m5_proc_vram_") as td:
+            log_path = Path(td) / "srv.log"
+            log_path.write_text(
+                "[seppia:perf] decode_graph=ON(replays=32) spec_graph=ON(replays=8) l2_hints=ON "
+                "kv_format=int8 reuse=extend reused=2032 prefilled=16 generated=128 "
+                "prefill=0.010s decode=1.000s ttft=0.015s total=1.010s vram=17.94/95.60GiB\n",
+                encoding="utf-8",
+            )
+
+            @contextlib.contextmanager
+            def fake_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, *, pid_out=None):
+                if pid_out is not None:
+                    pid_out.append(4242)
+                yield "http://127.0.0.1:19988", log_path
+
+            class FakeMon:
+                def __init__(self, _idx):
+                    pass
+
+                def sample(self):
+                    return 0.0, {}
+
+                def close(self):
+                    pass
+
+            # Rung 1 (18 GiB): raw vram_used_bytes includes 576 MiB ECC carveout (> 18 GiB),
+            # but process_vram_bytes is 17.94 GiB (<= 18 GiB) -> must prefer process_vram_bytes.
+            # Rung 2 (22 GiB): process_vram_bytes is None -> must fall back to vram_used_bytes.
+            # Rung 3 (23 GiB): process_vram_bytes is 0 -> must fall back to vram_used_bytes.
+            stats_seq = iter([
+                {
+                    "gpu": {
+                        "vram_used_bytes": int(18 * gib + 515 * mib),
+                        "process_vram_bytes": int(18 * gib - 61 * mib),
+                    },
+                    "kv": {"max_tokens": 32768},
+                    "batch": {"max": 2},
+                    "moe_cache": {"live_slots": 160},
+                    "spill": {"min_layer_live_slots": 160},
+                    "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+                },
+                {
+                    "gpu": {
+                        "vram_used_bytes": int(21 * gib),
+                        "process_vram_bytes": None,
+                    },
+                    "kv": {"max_tokens": 65536},
+                    "batch": {"max": 3},
+                    "moe_cache": {"live_slots": 220},
+                    "spill": {"min_layer_live_slots": 220},
+                    "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+                },
+                {
+                    "gpu": {
+                        "vram_used_bytes": int(22 * gib),
+                        "process_vram_bytes": 0,
+                    },
+                    "kv": {"max_tokens": 65536},
+                    "batch": {"max": 4},
+                    "moe_cache": {"live_slots": 240},
+                    "spill": {"min_layer_live_slots": 240},
+                    "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+                },
+            ])
+            with (
+                mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
+                mock.patch.object(gate, "managed_server", fake_srv),
+                mock.patch.object(gate, "make_reuse_prompt", return_value="prompt"),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
+            ):
+                res = gate._run_case(
+                    by_id["M5_vram_budget_ladder"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19988,
+                    with_nsys=False,
+                    with_truetok=False,
+                    tier="quick",
+                )
+            rungs = res["ladder_rungs"]
+            self.assertEqual(len(rungs), 3)
+            self.assertEqual(rungs[0]["nvml_process_vram_bytes"], int(18 * gib - 61 * mib))
+            self.assertEqual(rungs[1]["nvml_process_vram_bytes"], int(21 * gib))
+            self.assertEqual(rungs[2]["nvml_process_vram_bytes"], int(22 * gib))
+            self.assertEqual(gate.evaluate_case_floors("M5_vram_budget_ladder", res), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

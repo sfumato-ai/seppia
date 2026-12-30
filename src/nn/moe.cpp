@@ -44,7 +44,8 @@ void run_router_proj(Ctx& c, Tensor<const Bf16> x, const Bf16* router_w,
                            .format = weights::QuantFormat::bf16};
     if (tokens >= 1 && kernels::dense::supports_gemv(w, tokens)) {
         if (!c.is_measuring()) {
-            kernels::dense::gemv(x.data, tokens, hidden, w, logits.data, f, p, c.stream, c.q8_ws);
+            kernels::dense::gemv(x.data, tokens, hidden, w, logits.data, f, p, c.stream, c.q8_ws,
+                                 kernels::dense::DenseEpilogue{.preserve_f32 = true});
         }
         return;
     }

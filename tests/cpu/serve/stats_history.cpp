@@ -62,6 +62,8 @@ void test_throttle_mask_decode_and_stats_json_186() {
 
     serve::telemetry::Snapshot tel{};
     tel.gpu = gm;
+    tel.gpu.vram_used_bytes = uint64_t{19} << 30;
+    tel.gpu.process_vram_bytes = uint64_t{18} << 30;
     tel.gpu.ecc_corrected = 3;
     tel.gpu.ecc_uncorrected = 0;
     tel.gpu.mem_util_pct = 55;
@@ -75,8 +77,41 @@ void test_throttle_mask_decode_and_stats_json_186() {
     SEPPIA_TEST_EQ(j.at("perf_gates").at("moe_mma").get<std::string>(), std::string("ON"));
     SEPPIA_TEST_EQ(j.at("active_loras").size(), std::size_t{1});
     SEPPIA_TEST_EQ(j.at("active_loras")[0].at("id").get<std::string>(), std::string("adapter-a"));
+    SEPPIA_TEST_EQ(j.at("gpu").at("vram_used_bytes").get<uint64_t>(), uint64_t{19} << 30);
+    SEPPIA_TEST_EQ(j.at("gpu").at("process_vram_bytes").get<uint64_t>(), uint64_t{18} << 30);
     SEPPIA_TEST_EQ(j.at("gpu").at("ecc_corrected").get<uint64_t>(), uint64_t{3});
     SEPPIA_TEST_CHECK(j.at("gpu").at("throttle").at("thermal").get<bool>());
+
+    tel.gpu.process_vram_bytes = std::nullopt;
+    const Json j_null = serve::stats_json(st, engine::SchedulerStats{1, 2}, &tel);
+    SEPPIA_TEST_CHECK(j_null.at("gpu").at("process_vram_bytes").is_null());
+
+    struct ReaderGuard {
+        ~ReaderGuard() { serve::telemetry::set_process_vram_reader(nullptr); }
+    } reader_guard;
+    serve::telemetry::set_process_vram_reader(
+        [](int dev) noexcept -> std::optional<uint64_t> {
+            return dev == 0 ? std::optional<uint64_t>{uint64_t{123456789}} : std::nullopt;
+        });
+    const auto sampled0 = serve::telemetry::sample_gpu(0);
+    SEPPIA_TEST_CHECK(sampled0.process_vram_bytes.has_value());
+    SEPPIA_TEST_EQ(*sampled0.process_vram_bytes, uint64_t{123456789});
+    const auto sampled_oob = serve::telemetry::sample_gpu(serve::telemetry::k_max_gpus);
+    SEPPIA_TEST_CHECK(!sampled_oob.process_vram_bytes.has_value());
+
+    serve::StatsHistory proc_hist(4);
+    serve::HistorySample proc_sample{};
+    proc_sample.ts_ms = 2000;
+    proc_sample.gpus.push_back(serve::GpuHistorySample{
+        .device_index = 0,
+        .vram_used_bytes = uint64_t{19} << 30,
+        .process_vram_bytes = uint64_t{18} << 30,
+        .vram_total_bytes = uint64_t{24} << 30,
+    });
+    proc_hist.record_sample(std::move(proc_sample));
+    const Json phj = proc_hist.history_json();
+    SEPPIA_TEST_EQ(phj.at("samples")[0].at("gpus")[0].at("process_vram_bytes").get<uint64_t>(),
+                   uint64_t{18} << 30);
 }
 
 void test_stats_history_ring_and_histograms() {

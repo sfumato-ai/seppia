@@ -569,7 +569,7 @@ gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __rest
             const float v = tot0[e] * scale;
             const std::size_t off = static_cast<std::size_t>(pm) * rows + row;
             if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
-            else tail_out[off] = round_bf16(v);
+            else tail_out[off] = epi.preserve_f32 ? v : round_bf16(v);
         } else if constexpr (Op == NativeMmaOp::silu) {
             (void)s1;
             (void)tot1;
@@ -653,8 +653,8 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
             fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream,
                          epi);
         } else {
-            fp8_a16_f32(x_bf16, m, w, out_f32, w.rows, true, 0.0f, Fp8A16Workspace{}, facts, paths,
-                        stream);
+            fp8_a16_f32(x_bf16, m, w, out_f32, w.rows, !epi.preserve_f32, 0.0f, Fp8A16Workspace{},
+                        facts, paths, stream);
         }
         return;
     }
@@ -824,8 +824,8 @@ bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-          Q8WorkspaceView q8_ws) {
-    run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream, DenseEpilogue{}, q8_ws);
+          Q8WorkspaceView q8_ws, DenseEpilogue epi) {
+    run_gemv(x_bf16, m, k, w, out, nullptr, facts, paths, stream, epi, q8_ws);
 }
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,

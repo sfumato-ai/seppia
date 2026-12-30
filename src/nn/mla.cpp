@@ -359,7 +359,8 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
             if (tokens >= 1 && kernels::dense::supports_gemv(indexer_w_proj, tokens)) {
                 if (!c.is_measuring()) {
                     kernels::dense::gemv(x.data, tokens, hidden, indexer_w_proj, iw_buf.data, f, p,
-                                         c.stream, c.q8_ws);
+                                         c.stream, c.q8_ws,
+                                         kernels::dense::DenseEpilogue{.preserve_f32 = true});
                 }
             } else {
                 auto iw_ws = c.alloc_ws(blas_workspace_bytes);

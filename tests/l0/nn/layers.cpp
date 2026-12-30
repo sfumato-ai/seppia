@@ -1059,8 +1059,9 @@ void test_linear_dense_epilogue(Rng& rng, const GpuContext& gpu, weights::Q8Work
                                          c.stream);
         lin.forward_with_epilogue(
             c, {d_x.get(), k_m, k_cols}, {d_fused_sq.get(), k_m, k_rows},
-            kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::squared_relu_tanh,
-                                          16.0f});
+            kernels::dense::DenseEpilogue{
+                .kind = kernels::dense::DenseEpilogueKind::squared_relu_tanh,
+                .act_clamp = 16.0f});
         lin.add_to(c, {d_x.get(), k_m, k_cols}, {d_h_fused.get(), k_m, k_rows});
         nn::add_inplace(c, {d_h_ref.get(), k_m, k_rows}, {d_plain.get(), k_m, k_rows});
     }
@@ -1087,8 +1088,9 @@ void test_linear_dense_epilogue(Rng& rng, const GpuContext& gpu, weights::Q8Work
                                          c.stream);
         lin.forward_with_epilogue(
             c, {d_x.get(), k_m, k_cols}, {d_bias_got.get(), k_m, k_rows},
-            kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::squared_relu_tanh,
-                                          16.0f});
+            kernels::dense::DenseEpilogue{
+                .kind = kernels::dense::DenseEpilogueKind::squared_relu_tanh,
+                .act_clamp = 16.0f});
     }
     gpu.sync();
     const auto br = d_bias_ref.download();

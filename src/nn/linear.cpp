@@ -258,8 +258,7 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
     const bool fuse_sqrelu = (epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh) &&
                              (out_kind == detail::OutKind::write_y) && fuse_epi;
     const kernels::dense::DenseEpilogue kernel_epi =
-        fuse_add_h ? kernels::dense::DenseEpilogue{kernels::dense::DenseEpilogueKind::add_residual,
-                                                   0.0f}
+        fuse_add_h ? kernels::dense::DenseEpilogue{.kind = kernels::dense::DenseEpilogueKind::add_residual}
                    : (fuse_sqrelu ? epi : kernels::dense::DenseEpilogue{});
     const bool need_y_tmp =
         out_kind == detail::OutKind::add_h && !fuse_add_h &&

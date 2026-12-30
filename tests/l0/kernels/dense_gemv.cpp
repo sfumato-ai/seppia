@@ -2522,9 +2522,10 @@ bool test_mx_mma_m1_to_m63_and_mw2(const GpuContext& ctx, Rng& rng, bool fast_mo
                     DeviceArray<uint16_t> d_res(to_bf16(h_res));
                     DeviceArray<uint16_t> d_sq(sz(m, sc.rows));
                     dense::mx_mma_bf16(dx.get(), m, w, d_res.get(), f, p, ctx.stream.get(), mws,
-                                       dense::DenseEpilogue{K::add_residual, 0.0f});
-                    dense::mx_mma_bf16(dx.get(), m, w, d_sq.get(), f, p, ctx.stream.get(), mws,
-                                       dense::DenseEpilogue{K::squared_relu_tanh, 16.0f});
+                                       dense::DenseEpilogue{.kind = K::add_residual});
+                    dense::mx_mma_bf16(
+                        dx.get(), m, w, d_sq.get(), f, p, ctx.stream.get(), mws,
+                        dense::DenseEpilogue{.kind = K::squared_relu_tanh, .act_clamp = 16.0f});
                     ctx.sync();
                     std::vector<double> ref_res(ref.size()), ref_sq(ref.size());
                     for (std::size_t i = 0; i < ref.size(); ++i) {
@@ -3002,10 +3003,10 @@ bool test_dense_epilogue_matrix(const GpuContext& ctx, Rng& rng, bool fast_mode)
     const std::vector<int> m_list =
         fast_mode ? std::vector<int>{1, 2, 8, 9} : std::vector<int>{1, 2, 4, 8, 9, 16};
     const EpiCase epis[] = {
-        {{K::none, 0.0f}, "none"},
-        {{K::add_residual, 0.0f}, "add_residual"},
-        {{K::squared_relu_tanh, 0.0f}, "sqrelu_c0"},
-        {{K::squared_relu_tanh, 16.0f}, "sqrelu_c16"},
+        {{.kind = K::none}, "none"},
+        {{.kind = K::add_residual}, "add_residual"},
+        {{.kind = K::squared_relu_tanh, .act_clamp = 0.0f}, "sqrelu_c0"},
+        {{.kind = K::squared_relu_tanh, .act_clamp = 16.0f}, "sqrelu_c16"},
     };
     const int max_m = *std::max_element(m_list.begin(), m_list.end());
 
@@ -3342,14 +3343,17 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
                                    ctx.facts, ctx.paths, s, {}, q8_ws.view());
             dense::small_gemm_bf16(
                 dx.get(), m, cols, w_s8, d_res.get(), ws.get(), ws_b, true, ctx.facts, ctx.paths, s,
-                dense::DenseEpilogue{dense::DenseEpilogueKind::add_residual, 0.0f}, q8_ws.view());
+                dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::add_residual}, q8_ws.view());
             dense::small_gemm_bf16(
                 dx.get(), m, cols, w_s8, d_sq16.get(), ws.get(), ws_b, true, ctx.facts, ctx.paths,
-                s, dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 16.0f},
+                s,
+                dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                     .act_clamp = 16.0f},
                 q8_ws.view());
             dense::small_gemm_bf16(
                 dx.get(), m, cols, w_s8, d_sq0.get(), ws.get(), ws_b, true, ctx.facts, ctx.paths, s,
-                dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 0.0f},
+                dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                     .act_clamp = 0.0f},
                 q8_ws.view());
             ctx.sync();
             const auto plain_u16 = d_plain.download();
@@ -4321,19 +4325,21 @@ int main(int argc, char** argv) {
                             d_sq0(n_out);
                         dense::gemv_bf16(dx.get(), m, k, w, d_plain.get(), ctx.facts, ctx.paths, s,
                                          {}, q8_ws.view());
-                        dense::gemv_bf16(dx.get(), m, k, w, d_res.get(), ctx.facts, ctx.paths, s,
-                                         dense::DenseEpilogue{dense::DenseEpilogueKind::add_residual,
-                                                              0.0f},
-                                         q8_ws.view());
+                        dense::gemv_bf16(
+                            dx.get(), m, k, w, d_res.get(), ctx.facts, ctx.paths, s,
+                            dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::add_residual},
+                            q8_ws.view());
                         dense::gemv_bf16(
                             dx.get(), m, k, w, d_sq16.get(), ctx.facts, ctx.paths, s,
-                            dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh,
-                                                 16.0f},
+                            dense::DenseEpilogue{
+                                .kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                .act_clamp = 16.0f},
                             q8_ws.view());
                         dense::gemv_bf16(
                             dx.get(), m, k, w, d_sq0.get(), ctx.facts, ctx.paths, s,
-                            dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh,
-                                                 0.0f},
+                            dense::DenseEpilogue{
+                                .kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                .act_clamp = 0.0f},
                             q8_ws.view());
                         ctx.sync();
                         const auto plain_u16 = d_plain.download();
@@ -4372,13 +4378,15 @@ int main(int argc, char** argv) {
                                        s, mws);
                     dense::mx_mma_bf16(
                         dx.get(), m, mat.desc(), d_res.get(), ctx.facts, ctx.paths, s, mws,
-                        dense::DenseEpilogue{dense::DenseEpilogueKind::add_residual, 0.0f});
+                        dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::add_residual});
                     dense::mx_mma_bf16(
                         dx.get(), m, mat.desc(), d_sq16.get(), ctx.facts, ctx.paths, s, mws,
-                        dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 16.0f});
+                        dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                             .act_clamp = 16.0f});
                     dense::mx_mma_bf16(
                         dx.get(), m, mat.desc(), d_sq0.get(), ctx.facts, ctx.paths, s, mws,
-                        dense::DenseEpilogue{dense::DenseEpilogueKind::squared_relu_tanh, 0.0f});
+                        dense::DenseEpilogue{.kind = dense::DenseEpilogueKind::squared_relu_tanh,
+                                             .act_clamp = 0.0f});
                     ctx.sync();
                     const auto plain_u16 = d_plain.download();
                     check_add_res(base_slice, plain_u16, d_res.download(), "dense_epilogue mx_mma");
@@ -4460,6 +4468,109 @@ int main(int argc, char** argv) {
             std::printf("PASS test_pack_dense_to_q4_0_s8tc_chunked\n");
         }
         ok &= test_s8tc_tiled_and_runtime_k_gemv(ctx, rng);
+
+        {
+            const Stream s = ctx.stream.get();
+            TestQ8Workspace q8_ws(s);
+            DeviceArray<uint8_t> blas_ws(kq::blas::k_default_workspace_bytes);
+            auto is_bf16_rounded = [](float v) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                return (bits & 0xFFFFu) == 0u;
+            };
+
+            for (const int k : {2048, 2560}) {
+                constexpr int rows = 256;
+                const DenseMat w = make_dense(rng, rows, k, F::bf16, 0.04);
+                for (const int m : {1, 4, 8}) {
+                    const std::vector<float> x = randn_bf16(rng, sz(m, k), 1.0);
+                    DeviceArray<uint16_t> dx(to_bf16(x));
+                    DeviceArray<float> d_def(sz(m, rows)), d_f32(sz(m, rows)), d_lt(sz(m, rows));
+                    dense::gemv(dx.get(), m, k, w.desc(), d_def.get(), ctx.facts, ctx.paths, s,
+                                q8_ws.view());
+                    dense::gemv(dx.get(), m, k, w.desc(), d_f32.get(), ctx.facts, ctx.paths, s,
+                                q8_ws.view(), dense::DenseEpilogue{.preserve_f32 = true});
+                    kq::blas::bf16_gemm(dx.get(), k, w.desc().data, k, d_lt.get(), rows, true, m,
+                                        rows, k, blas_ws.get(), blas_ws.bytes(), s,
+                                        ctx.paths.prefill_gemm, ctx.facts.sms);
+                    ctx.sync();
+
+                    const auto h_def = d_def.download();
+                    const auto h_f32 = d_f32.download();
+                    const auto h_lt = d_lt.download();
+                    const std::vector<double> ref = matvec_ref(w, x, m);
+                    std::size_t non_bf16_f32 = 0;
+                    double max_err_ref = 0.0;
+                    double max_err_lt = 0.0;
+                    double max_err_def = 0.0;
+                    for (std::size_t i = 0; i < ref.size(); ++i) {
+                        SEPPIA_TEST_CHECK(is_bf16_rounded(h_def[i]));
+                        if (!is_bf16_rounded(h_f32[i])) ++non_bf16_f32;
+                        max_err_ref = std::max(max_err_ref, std::fabs(double(h_f32[i]) - ref[i]));
+                        max_err_lt =
+                            std::max(max_err_lt, std::fabs(double(h_f32[i]) - double(h_lt[i])));
+                        max_err_def = std::max(max_err_def, std::fabs(double(h_def[i]) - ref[i]));
+                    }
+                    SEPPIA_TEST_CHECK(non_bf16_f32 > ref.size() / 2);
+                    SEPPIA_TEST_CHECK(max_err_def > 1e-4);
+                    SEPPIA_TEST_CHECK(max_err_ref < 5e-5);
+                    SEPPIA_TEST_CHECK(max_err_lt < 5e-5);
+                }
+            }
+
+            {
+                constexpr int rows = 128, k = 2048;
+                const DenseMat w_fp8 = make_dense(rng, rows, k, F::fp8, 0.04);
+                const DenseMat w_q4k = make_dense(rng, rows, k, F::q4_k, 0.04);
+                DeviceArray<uint8_t> d_s8_buf(1);
+                const weights::Dense w_s8 = repack_s8tc(ctx, w_q4k, d_s8_buf);
+                for (const int m : {1, 4, 8}) {
+                    const std::vector<float> x = randn_bf16(rng, sz(m, k), 1.0);
+                    DeviceArray<uint16_t> dx(to_bf16(x));
+
+                    if (ctx.facts.has_fp8) {
+                        DeviceArray<float> d_def(sz(m, rows)), d_f32(sz(m, rows));
+                        dense::gemv(dx.get(), m, k, w_fp8.desc(), d_def.get(), ctx.facts, ctx.paths,
+                                    s, q8_ws.view());
+                        dense::gemv(dx.get(), m, k, w_fp8.desc(), d_f32.get(), ctx.facts, ctx.paths,
+                                    s, q8_ws.view(), dense::DenseEpilogue{.preserve_f32 = true});
+                        ctx.sync();
+                        const auto h_def = d_def.download();
+                        const auto h_f32 = d_f32.download();
+                        const std::vector<double> ref = matvec_ref(w_fp8, x, m);
+                        std::size_t non_bf16 = 0;
+                        double max_err_ref = 0.0;
+                        for (std::size_t i = 0; i < ref.size(); ++i) {
+                            SEPPIA_TEST_CHECK(is_bf16_rounded(h_def[i]));
+                            if (!is_bf16_rounded(h_f32[i])) ++non_bf16;
+                            max_err_ref =
+                                std::max(max_err_ref, std::fabs(double(h_f32[i]) - ref[i]));
+                        }
+                        SEPPIA_TEST_CHECK(non_bf16 > ref.size() / 2);
+                        SEPPIA_TEST_CHECK(max_err_ref < 5e-5);
+                    }
+
+                    DeviceArray<float> d_s8_def(sz(m, rows)), d_s8_f32(sz(m, rows));
+                    dense::gemv(dx.get(), m, k, w_s8, d_s8_def.get(), ctx.facts, ctx.paths, s,
+                                q8_ws.view());
+                    dense::gemv(dx.get(), m, k, w_s8, d_s8_f32.get(), ctx.facts, ctx.paths, s,
+                                q8_ws.view(), dense::DenseEpilogue{.preserve_f32 = true});
+                    ctx.sync();
+                    const auto h_s8_def = d_s8_def.download();
+                    const auto h_s8_f32 = d_s8_f32.download();
+                    std::size_t non_bf16 = 0;
+                    for (std::size_t i = 0; i < h_s8_def.size(); ++i) {
+                        SEPPIA_TEST_CHECK(is_bf16_rounded(h_s8_def[i]));
+                        if (!is_bf16_rounded(h_s8_f32[i])) ++non_bf16;
+                        const float rounded = static_cast<float>(rbf(h_s8_f32[i]));
+                        SEPPIA_TEST_CHECK(std::fabs(rounded - h_s8_def[i]) <=
+                                          std::max(1e-5f, std::fabs(h_s8_def[i]) * 0.01f));
+                    }
+                    SEPPIA_TEST_CHECK(non_bf16 > h_s8_def.size() / 2);
+                }
+            }
+            std::printf("PASS test_gemv_preserve_f32\n");
+        }
 
         SEPPIA_TEST_CHECK(ok);
     });

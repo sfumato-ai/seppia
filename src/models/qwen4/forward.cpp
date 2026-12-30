@@ -572,12 +572,7 @@ seppia::kernels::gdn::DeferredConvBufs make_gdn_deferred_banks(const State& st, 
 void upload_slot_ple_prev(State& st, const Weights& w, int slot_id, Stream stream) {
     const auto src = slot_ple_prev_span(st, w, slot_id);
     if (src.empty() || st.step_in_dev == nullptr) return;
-    const int ring = st.ple_prev_ring_slot;
-    st.ple_prev_ring_slot = (ring + 1) & 63;
-    int32_t* host_prev = row_ptr(st.host_ple_prev_ring, ring, k_max_ple_ngram);
-    std::copy_n(src.data(), src.size(), host_prev);
-    CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->ple_prev, host_prev, src.size() * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    st.ple_prev_ring.upload(st.step_in_dev->ple_prev, src, stream);
 }
 
 void reset_slot_prefill_state(State& st, int slot_id, int start_pos) noexcept {
@@ -2516,8 +2511,8 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
          lw.moe.experts.w13_format == weights::QuantFormat::mxfp4);
     const bool use_prefill_moe =
         use_spill_moe
-            ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
-                              tokens > moe::k_spill_max_decode_rows))
+            ? (is_prefill &&
+               (spill_staged_prefill || c.is_measuring() || tokens > moe::k_spill_max_decode_rows))
             : (!chunk_s8tc_cache &&
                nn::use_prefill_moe_path({.is_prefill = is_prefill,
                                          .tokens = tokens,

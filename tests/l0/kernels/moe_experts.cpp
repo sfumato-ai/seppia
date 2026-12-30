@@ -5,6 +5,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
+#include "kernels/norm/norm.h"
 #include "models/inkling2/arch.h"
 #include "nn/moe.h"
 #include "weights/repack.h"
@@ -2314,7 +2315,8 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
 
 bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
     const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
-    constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b()), k_i2{},
+    constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b()),
+                         k_i2 = k_default_shape,
                          k_gen{1536, 512, 64, 4, false};
     if (!moe::wgemm_nvfp4_supported(weights::QuantFormat::nvfp4, weights::GateUpLayout::interleaved, true, pol, k_q4)) {
         SEPPIA_TEST_CHECK(!moe::wgemm_nvfp4_supported(weights::QuantFormat::nvfp4, weights::GateUpLayout::interleaved, false, pol, k_q4));
@@ -3018,6 +3020,30 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
             moe::down_nvfp4_bf16tc_hc_write(dact_in.get(), r, didx.get(), dwts.get(), ex, hc_bf, ws,
                                             pol, stream, base_sh);
 
+            DeviceArray<uint16_t> dhc_bf_nosh(to_bf16(hc_init_bf_f));
+            moe::HcWrite hc_bf_nosh = hc_bf;
+            hc_bf_nosh.hc_state = dhc_bf_nosh.get();
+            hc_bf_nosh.y_shared = nullptr;
+            hc_bf_nosh.shared_gate = nullptr;
+            moe::down_nvfp4_bf16tc_hc_write(dact_in.get(), r, didx.get(), dwts.get(), ex,
+                                            hc_bf_nosh, ws, pol, stream, base_sh);
+
+            DeviceArray<float> dslots_hc(sz(r, base_sh.top_k, base_sh.hidden));
+            moe::down_nvfp4_bf16tc_slots(dact_in.get(), r, didx.get(), dwts.get(), ex,
+                                         dslots_hc.get(), ws, pol, stream, base_sh);
+            DeviceArray<uint16_t> dhc_slots_sh(to_bf16(hc_init_bf_f));
+            (void)kernels::norm::hc_post_combine_moe_slots(
+                reinterpret_cast<__nv_bfloat16*>(dhc_slots_sh.get()), dslots_hc.get(), didx.get(),
+                base_sh.top_k, base_sh.experts,
+                reinterpret_cast<const __nv_bfloat16*>(dy_sh_bf.get()),
+                reinterpret_cast<const __nv_bfloat16*>(dsg_bf.get()), dhc_inj.get(), nullptr,
+                nullptr, r, base_sh.hidden, k_hc, 1e-6f, ctx.stream.get());
+            DeviceArray<uint16_t> dhc_slots_nosh(to_bf16(hc_init_bf_f));
+            (void)kernels::norm::hc_post_combine_moe_slots(
+                reinterpret_cast<__nv_bfloat16*>(dhc_slots_nosh.get()), dslots_hc.get(), didx.get(),
+                base_sh.top_k, base_sh.experts, nullptr, nullptr, dhc_inj.get(), nullptr, nullptr,
+                r, base_sh.hidden, k_hc, 1e-6f, ctx.stream.get());
+
             DeviceArray<float> dhc_f32(hc_init_f);
             moe::HcWrite hc_f32{};
             hc_f32.hc_state = dhc_f32.get();
@@ -3033,7 +3059,17 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
             ctx.sync();
 
             const auto got_hc_bf = bf16_download(dhc_bf);
+            const auto got_hc_bf_bits = dhc_bf.download();
+            const auto got_hc_slots_sh_bits = dhc_slots_sh.download();
+            const auto got_hc_bf_nosh_bits = dhc_bf_nosh.download();
+            const auto got_hc_slots_nosh_bits = dhc_slots_nosh.download();
             const auto got_hc_f32 = dhc_f32.download();
+            std::size_t sh_bit_diffs = 0;
+            std::size_t nosh_bit_diffs = 0;
+            for (std::size_t i = 0; i < got_hc_bf_bits.size(); ++i) {
+                if (got_hc_bf_bits[i] != got_hc_slots_sh_bits[i]) ++sh_bit_diffs;
+                if (got_hc_bf_nosh_bits[i] != got_hc_slots_nosh_bits[i]) ++nosh_bit_diffs;
+            }
             std::vector<double> ref_hc_bf(sz(r, k_hc, base_sh.hidden), 0.0);
             std::vector<double> ref_hc_f32(sz(r, k_hc, base_sh.hidden), 0.0);
             for (int mi = 0; mi < r; ++mi) {
@@ -3043,8 +3079,9 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
                     for (int c = 0; c < base_sh.hidden; ++c) {
                         const std::size_t tc = sz(mi, base_sh.hidden) + sz(c);
                         const std::size_t out_i = sz(mi * k_hc + s, base_sh.hidden) + sz(c);
+                        const float moe_bf = round_bf16_f32(static_cast<float>(ref_down_raw[tc]));
                         const float val_bf =
-                            round_bf16_f32(static_cast<float>(ref_down_raw[tc] + sg * y_sh_bf_f[tc]));
+                            round_bf16_f32(static_cast<float>(moe_bf + sg * y_sh_bf_f[tc]));
                         ref_hc_bf[out_i] = round_bf16_f32(
                             static_cast<float>(hc_init_bf_f[out_i] + inj * val_bf));
                         const double val_f32 = ref_down_raw[tc] + static_cast<double>(y_sh[tc]);
@@ -3054,11 +3091,13 @@ bool test_nvfp4_bf16tc_epilogues_lora_and_limits(const GpuContext& ctx, Rng& rng
             }
             const double err_hc_bf = rel_l2(got_hc_bf, ref_hc_bf);
             const double err_hc_f32 = rel_l2(got_hc_f32, ref_hc_f32);
-            const bool hc_ok = std::isfinite(err_hc_bf) && err_hc_bf <= 0.005 &&
+            const bool hc_ok = sh_bit_diffs == 0 && nosh_bit_diffs == 0 &&
+                               std::isfinite(err_hc_bf) && err_hc_bf <= 0.005 &&
                                std::isfinite(err_hc_f32) && err_hc_f32 <= 0.005;
             ok &= hc_ok;
-            std::printf("%s nvfp4_bf16tc_hc_write R=%d: bf16=%.5f f32=%.5f\n",
-                        hc_ok ? "PASS" : "FAIL", r, err_hc_bf, err_hc_f32);
+            std::printf(
+                "%s nvfp4_bf16tc_hc_write R=%d: bf16=%.5f f32=%.5f slots_parity(sh=%zu nosh=%zu)\n",
+                hc_ok ? "PASS" : "FAIL", r, err_hc_bf, err_hc_f32, sh_bit_diffs, nosh_bit_diffs);
         }
     }
 

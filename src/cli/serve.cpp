@@ -8,6 +8,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "cuda/probe.h"
 #include "vision/image.h"
 #include "models/common/registry.h"
 #include "seppia/engine.h"
@@ -151,6 +152,16 @@ int cmd_serve(int argc, char** argv) {
         }
 
         serve::telemetry::set_device_pci_bus_ids(gpu::device_pci_bus_ids());
+        serve::telemetry::set_process_vram_reader(
+            [](int device_index) noexcept -> std::optional<uint64_t> {
+                try {
+                    if (const auto bytes = cuda::process_usage_bytes(device_index)) {
+                        return static_cast<uint64_t>(*bytes);
+                    }
+                } catch (...) {
+                }
+                return std::nullopt;
+            });
 
         serve::RouterOptions router_opts;
         router_opts.max_loaded_models = f.max_loaded_models;

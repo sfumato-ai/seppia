@@ -32,6 +32,7 @@ Json gpu_sample_json(const GpuHistorySample& g) {
     return Json{
         {"device_index", g.device_index},
         {"vram_used_bytes", opt_json(g.vram_used_bytes)},
+        {"process_vram_bytes", opt_json(g.process_vram_bytes)},
         {"vram_total_bytes", opt_json(g.vram_total_bytes)},
         {"util_pct", opt_json(g.util_pct)},
         {"mem_util_pct", opt_json(g.mem_util_pct)},
@@ -106,6 +107,7 @@ HistorySample collect_history_sample(const ModelRouter& router) {
         sample.gpus.push_back(GpuHistorySample{
             .device_index = d,
             .vram_used_bytes = gpu_metrics.vram_used_bytes,
+            .process_vram_bytes = gpu_metrics.process_vram_bytes,
             .vram_total_bytes = gpu_metrics.vram_total_bytes,
             .util_pct = gpu_metrics.util_pct,
             .mem_util_pct = gpu_metrics.mem_util_pct,
@@ -321,6 +323,7 @@ Json stats_json(const LiveStats& s, const engine::SchedulerStats& q,
           {"cc", s.gpu_cc},
           {"sms", s.gpu_sms},
           {"vram_used_bytes", tel.gpu.vram_used_bytes.value_or(s.vram_used_bytes)},
+          {"process_vram_bytes", opt_json(tel.gpu.process_vram_bytes)},
           {"vram_total_bytes", tel.gpu.vram_total_bytes.value_or(s.vram_total_bytes)},
           {"util_pct", opt_json(tel.gpu.util_pct)},
           {"mem_util_pct", opt_json(tel.gpu.mem_util_pct)},

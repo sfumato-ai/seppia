@@ -125,8 +125,9 @@ void run_router_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const void* 
                                   .format = weights::QuantFormat::bf16};
     if (tokens >= 1 && seppia::kernels::dense::supports_gemv(router_w, tokens)) {
         if (!c.is_measuring()) {
-            seppia::kernels::dense::gemv(x.data, tokens, hidden, router_w, logits_out, facts, paths,
-                                 c.stream, c.q8_ws);
+            seppia::kernels::dense::gemv(
+                x.data, tokens, hidden, router_w, logits_out, facts, paths, c.stream, c.q8_ws,
+                seppia::kernels::dense::DenseEpilogue{.preserve_f32 = true});
         }
         return;
     }

@@ -27,6 +27,7 @@ namespace seppia::serve {
 struct GpuHistorySample {
     int device_index = 0;
     std::optional<uint64_t> vram_used_bytes;
+    std::optional<uint64_t> process_vram_bytes;
     std::optional<uint64_t> vram_total_bytes;
     std::optional<int> util_pct;
     std::optional<int> mem_util_pct;

@@ -89,12 +89,76 @@ std::size_t query_default_mempool_reserved_bytes(int device) noexcept {
     return bytes;
 }
 
+struct NvmlMemReading {
+    std::size_t free_bytes = 0;
+    std::size_t used_bytes = 0;
+    std::size_t total_bytes = 0;
+};
+
+std::optional<NvmlMemReading> query_nvml_memory(int device) {
+    const nvml::Client& api = nvml::client();
+    if (!api.has_memory_info()) return std::nullopt;
+    const nvml::Handle handle = lookup_nvml_device(api, device);
+    if (!handle) return std::nullopt;
+    nvml::Memory info{};
+    const nvml::Status rc = api.memory_info(handle, &info);
+    if (!nvml_available_status(rc)) {
+        api.note_unavailable(rc);
+        return std::nullopt;
+    }
+    if (!info.total || info.free > info.total || info.used > info.total) {
+        throw std::runtime_error("invalid NVML memory reading");
+    }
+    return NvmlMemReading{
+        .free_bytes = checked::narrow<std::size_t>(info.free),
+        .used_bytes = checked::narrow<std::size_t>(info.used),
+        .total_bytes = checked::narrow<std::size_t>(info.total),
+    };
+}
+
+struct ExternalBaseline {
+    std::size_t bytes = 0;
+    bool pre_context = false;
+};
+
+struct ExternalBaselineStore {
+    std::mutex mu;
+    std::unordered_map<int, ExternalBaseline> baselines;
+};
+
+ExternalBaselineStore& external_baseline_store() noexcept {
+    static ExternalBaselineStore store;
+    return store;
+}
+
+std::optional<ExternalBaseline> lookup_external_baseline(int device) noexcept {
+    auto& store = external_baseline_store();
+    std::lock_guard lock(store.mu);
+    const auto it = store.baselines.find(device);
+    if (it == store.baselines.end()) return std::nullopt;
+    return it->second;
+}
+
+std::size_t record_or_get_external_baseline(int device, std::size_t initial_external_bytes,
+                                            bool record, bool pre_context = false) noexcept {
+    auto& store = external_baseline_store();
+    std::lock_guard lock(store.mu);
+    const auto it = store.baselines.find(device);
+    if (it != store.baselines.end()) return it->second.bytes;
+    if (record) {
+        store.baselines.emplace(device, ExternalBaseline{initial_external_bytes, pre_context});
+        return initial_external_bytes;
+    }
+    return 0;
+}
+
 DeviceVramInfo query_vram_locked(int device) {
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
     if (device < 0 || device >= count) {
         throw std::invalid_argument("invalid CUDA device ordinal " + std::to_string(device));
     }
+    snapshot_external_vram_baseline(device);
     DeviceScope scope(device);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
@@ -110,20 +174,6 @@ std::size_t free_device_bytes(int device) {
     return std::min(info.free_bytes, nvml_free_bytes(device).value_or(info.free_bytes));
 }
 
-std::size_t record_or_get_external_baseline(int device, std::size_t initial_external_bytes,
-                                            bool record) noexcept {
-    static std::mutex mu;
-    static std::unordered_map<int, std::size_t> baselines;
-    std::lock_guard lock(mu);
-    const auto it = baselines.find(device);
-    if (it != baselines.end()) return it->second;
-    if (record) {
-        baselines.emplace(device, initial_external_bytes);
-        return initial_external_bytes;
-    }
-    return 0;
-}
-
 std::optional<std::size_t> process_usage_bytes_for(int device, std::size_t min_owned_bytes) {
     const nvml::Client& api = nvml::client();
     if (!api.has_compute_running_processes() && !api.has_graphics_running_processes()) {
@@ -136,12 +186,16 @@ std::optional<std::size_t> process_usage_bytes_for(int device, std::size_t min_o
 
 Reading sample_device(int device, std::size_t owned_bytes, bool is_unified_memory) {
     const auto info = query_vram_locked(device);
-    const auto nvml_free = nvml_free_bytes(device);
+    const auto nvml_mem = query_nvml_memory(device);
     const std::size_t reported_free =
-        nvml_free ? std::min(info.free_bytes, *nvml_free) : info.free_bytes;
-    const auto nvml_proc = process_usage_bytes_for(device, owned_bytes);
-    const std::size_t device_used =
-        info.total_bytes > reported_free ? (info.total_bytes - reported_free) : std::size_t{0};
+        nvml_mem ? std::min(info.free_bytes, nvml_mem->free_bytes) : info.free_bytes;
+    auto nvml_proc = process_usage_bytes_for(device, owned_bytes);
+    if (!nvml_proc && !is_unified_memory && nvml_mem) {
+        if (const auto pre = lookup_external_baseline(device); pre && pre->pre_context) {
+            nvml_proc = std::max(owned_bytes, mem::sat_sub(nvml_mem->used_bytes, pre->bytes));
+        }
+    }
+    const std::size_t device_used = mem::sat_sub(info.total_bytes, reported_free);
     const std::size_t baseline =
         record_or_get_external_baseline(device, device_used, owned_bytes == 0);
     const std::size_t host_total = is_unified_memory ? os::ram_total_bytes() : 0;
@@ -275,25 +329,35 @@ std::size_t graph_pool_reserved_bytes(int device) noexcept {
     return query_graph_pool_reserved_bytes(device);
 }
 
+void snapshot_external_vram_baseline(int device) noexcept {
+    if (device < 0 || lookup_external_baseline(device).has_value()) return;
+    try {
+        if (const auto nvml_mem = query_nvml_memory(device)) {
+            (void)record_or_get_external_baseline(device, nvml_mem->used_bytes, true, true);
+        }
+    } catch (...) {
+        clear_nonfatal_error();
+    }
+}
+
 std::optional<std::size_t> nvml_free_bytes(int device) {
-    const nvml::Client& api = nvml::client();
-    if (!api.has_memory_info()) return {};
-    const nvml::Handle handle = lookup_nvml_device(api, device);
-    if (!handle) return {};
-    nvml::Memory info{};
-    const nvml::Status rc = api.memory_info(handle, &info);
-    if (!nvml_available_status(rc)) {
-        api.note_unavailable(rc);
-        return {};
-    }
-    if (!info.total || info.free > info.total) {
-        throw std::runtime_error("invalid NVML memory reading");
-    }
-    return checked::narrow<std::size_t>(info.free);
+    const auto nvml_mem = query_nvml_memory(device);
+    return nvml_mem ? std::optional<std::size_t>{nvml_mem->free_bytes} : std::nullopt;
 }
 
 std::optional<std::size_t> process_usage_bytes(int device) {
-    return process_usage_bytes_for(device, 0);
+    if (const auto nvml_proc = process_usage_bytes_for(device, 0)) return nvml_proc;
+    const auto baseline = lookup_external_baseline(device);
+    if (!baseline || !baseline->pre_context) return std::nullopt;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess ||
+        integrated != 0) {
+        (void)cudaGetLastError();
+        return std::nullopt;
+    }
+    const auto nvml_mem = query_nvml_memory(device);
+    if (!nvml_mem) return std::nullopt;
+    return mem::sat_sub(nvml_mem->used_bytes, baseline->bytes);
 }
 
 std::optional<Reading> observe_memory(const Limit& limit) {

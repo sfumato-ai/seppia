@@ -1877,8 +1877,10 @@ void test_blas_nvfp4_gemm_and_linear_lt(const GpuContext& ctx, weights::Q8Worksp
             SEPPIA_TEST_CHECK(rel_l2(bf16_download(h_dev), ref_r) <= 0.15);
 
             run_lin([&](nn::Ctx& c) {
-                lin.forward_with_epilogue(c, xgt, ygt,
-                                          kernels::dense::DenseEpilogue{EK::squared_relu_tanh, 6.0f});
+                lin.forward_with_epilogue(
+                    c, xgt, ygt,
+                    kernels::dense::DenseEpilogue{.kind = EK::squared_relu_tanh,
+                                                  .act_clamp = 6.0f});
             });
             std::vector<double> ref_s(sz(m, n));
             for (std::size_t i = 0; i < ref_s.size(); ++i) {

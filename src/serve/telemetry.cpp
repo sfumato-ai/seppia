@@ -62,6 +62,11 @@ PciBusMap& pci_bus_map() {
     return map;
 }
 
+std::atomic<ProcessVramReader>& process_vram_reader_slot() noexcept {
+    static std::atomic<ProcessVramReader> reader{nullptr};
+    return reader;
+}
+
 void warn_nvml_unavailable() noexcept {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -185,6 +190,10 @@ std::optional<std::string> device_pci_bus_id(int device_index) {  // dead-wiring
     return map.ids[idx];
 }
 
+void set_process_vram_reader(ProcessVramReader reader) noexcept {
+    process_vram_reader_slot().store(reader, std::memory_order_release);
+}
+
 void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept {
     out.throttle_reasons_mask = mask;
     out.throttle_power = (mask & 0x04ULL) != 0;
@@ -222,6 +231,10 @@ std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value) {
 GpuMetrics sample_gpu(int device_index) noexcept {
     GpuMetrics out{};
     if (device_index < 0 || device_index >= k_max_gpus) return out;
+    if (const ProcessVramReader reader =
+            process_vram_reader_slot().load(std::memory_order_acquire)) {
+        out.process_vram_bytes = reader(device_index);
+    }
     const cuda::nvml::Client& nvml = cuda::nvml::client();
     const TelemetryDevices& devs = telemetry_devices();
     if (!nvml.is_ready() || !devs.has_source) return out;
@@ -267,6 +280,14 @@ GpuMetrics sample_gpu(int device_index) noexcept {
         if (nvml.memory_info(dev, &mem) == cuda::nvml::k_success) {
             out.vram_used_bytes = static_cast<uint64_t>(mem.used);
             out.vram_total_bytes = static_cast<uint64_t>(mem.total);
+        } else if (!nvml.is_ready()) {
+            return {};
+        }
+    }
+    if (!out.process_vram_bytes.has_value() &&
+        (nvml.has_compute_running_processes() || nvml.has_graphics_running_processes())) {
+        if (const auto proc = nvml.process_usage_bytes(dev, os::process_id(), 0)) {
+            out.process_vram_bytes = static_cast<uint64_t>(*proc);
         } else if (!nvml.is_ready()) {
             return {};
         }

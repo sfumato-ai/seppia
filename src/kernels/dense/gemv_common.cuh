@@ -186,7 +186,7 @@ struct GemvEpi {
     __device__ __forceinline__ void store1(int row, int m, float v) const {
         const std::size_t off = static_cast<std::size_t>(m) * rows + row;
         if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
-        else out_f32[off] = round_bf16(v);
+        else out_f32[off] = epi.preserve_f32 ? v : round_bf16(v);
     }
 };
 

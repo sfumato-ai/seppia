@@ -24,6 +24,7 @@ struct GpuMetrics {
     std::optional<double> power_limit_w;
     std::optional<int> temp_c;
     std::optional<uint64_t> vram_used_bytes;
+    std::optional<uint64_t> process_vram_bytes;
     std::optional<uint64_t> vram_total_bytes;
     std::optional<uint64_t> ecc_corrected;
     std::optional<uint64_t> ecc_uncorrected;
@@ -48,8 +49,11 @@ struct Snapshot {
     SystemMetrics system;
 };
 
+using ProcessVramReader = std::optional<uint64_t> (*)(int device_index) noexcept;
+
 void set_device_pci_bus_ids(std::span<const std::string> pci_bus_ids);
 std::optional<std::string> device_pci_bus_id(int device_index);
+void set_process_vram_reader(ProcessVramReader reader) noexcept;
 void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept;
 std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value);
 GpuMetrics sample_gpu(int device_index = 0) noexcept;

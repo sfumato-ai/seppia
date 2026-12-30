@@ -29,6 +29,7 @@ std::size_t available_ram_above_floor(std::size_t floor_bytes = 0) noexcept;
 std::size_t graph_pool_reserved_bytes(int device = -1) noexcept;
 std::optional<std::size_t> nvml_free_bytes(int device);
 std::optional<std::size_t> process_usage_bytes(int device);
+void snapshot_external_vram_baseline(int device) noexcept;
 mem::Ledger& memory_ledger();
 std::optional<mem::Reading> observe_memory(const mem::Limit& limit);
 std::size_t refresh_host_memory();

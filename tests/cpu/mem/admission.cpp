@@ -695,6 +695,18 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(pidns_delta.used_bytes, 17 * k_gib);
     SEPPIA_TEST_EQ(pidns_delta.free_bytes, 78 * k_gib);
 
+    const auto pre_ctx_baseline = observe_device_reading(DeviceObservationInput{
+        .reported_free_bytes = 96 * k_gib - (16 * k_gib + 641 * k_mib),
+        .total_bytes = 96 * k_gib,
+        .owned_bytes = 16 * k_gib,
+        .nvml_process_usage_bytes = std::nullopt,
+        .external_baseline_used_bytes = 1 * k_mib,
+        .graph_pool_reserved_bytes = 0,
+        .default_mempool_reserved_bytes = 0,
+    });
+    SEPPIA_TEST_EQ(pre_ctx_baseline.used_bytes, 16 * k_gib + 640 * k_mib);
+    SEPPIA_TEST_EQ(pre_ctx_baseline.accounted_used_bytes.value(), 16 * k_gib + 640 * k_mib);
+
     const auto uma = observe_device_reading(DeviceObservationInput{
         .reported_free_bytes = 80 * k_gib,
         .total_bytes = 128 * k_gib,
