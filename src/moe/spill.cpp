@@ -328,7 +328,6 @@ struct Spill::Impl final : weights::PrefillWaveSource {
             bank_wave.fill(-1);
             bank_used.fill(false);
             bank_done_recorded.fill(false);
-            io_stage_ring.reset();
             active_layer = -1;
             active = false;
             stream = nullptr;
@@ -1356,6 +1355,21 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         }
     }
 
+    const bool has_file_backed = std::ranges::any_of(impl.cfg.layers, [](const SpillLayerSpec& d) {
+        if (d.is_drafter_layer || !d.is_host_unpinned) return false;
+        for (std::size_t p = 0; p < k_spill_planes; ++p) {
+            if (d.plane_strides[p] > 0u && d.plane_files[p] != nullptr) return true;
+        }
+        return false;
+    });
+    if (has_file_backed) {
+        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
+            impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
+                2, stage_bytes, cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
+            if (impl.prefill.io_stage_ring) break;
+        }
+    }
+
     impl.layers.resize(impl.cfg.layers.size());
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
         const SpillLayerSpec& d = impl.cfg.layers[i];
@@ -1857,7 +1871,6 @@ Spill::PrefillScope Spill::start_prefill(int prompt_tokens, std::size_t need_scr
     impl.prefill.bank_wave.fill(-1);
     impl.prefill.bank_used.fill(false);
     impl.prefill.bank_done_recorded.fill(false);
-    impl.prefill.io_stage_ring.reset();
     const bool has_file_backed = std::ranges::any_of(impl.layers, [](const Impl::LayerRuntime& lr) {
         if (lr.desc.is_drafter_layer || !lr.desc.is_host_unpinned) return false;
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
@@ -1865,9 +1878,12 @@ Spill::PrefillScope Spill::start_prefill(int prompt_tokens, std::size_t need_scr
         }
         return false;
     });
-    if (has_file_backed) {
-        impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
-            2, k_prefill_io_stage_bytes, impl.cfg.device_id, cuda::PinMode::allow_empty);
+    if (has_file_backed && !impl.prefill.io_stage_ring) {
+        for (const std::size_t stage_bytes : {k_prefill_io_stage_bytes, std::size_t{2} << 20}) {
+            impl.prefill.io_stage_ring = cuda::PinnedRing<std::byte>::create(
+                2, stage_bytes, impl.cfg.device_id, cuda::PinMode::allow_empty, 0, nullptr);
+            if (impl.prefill.io_stage_ring) break;
+        }
         if (!impl.prefill.io_stage_ring) {
             perf::state().note("spill_prefill_io_stage_unpinned",
                                "host pin budget insufficient for prefill file staging; using mmap");
