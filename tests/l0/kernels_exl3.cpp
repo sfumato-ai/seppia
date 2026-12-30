@@ -551,7 +551,7 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
         fast ? std::vector<std::pair<int, int>>{{2, 3}} : std::vector<std::pair<int, int>>{{2, 3}, {3, 4}};
     gpu::Paths paths{};
 
-    for (const auto [b13, b2] : bit_pairs) {
+    for (const auto& [b13, b2] : bit_pairs) {
         const std::size_t gu_words =
             static_cast<std::size_t>(hidden / 16) * (inter / 16) * (8 * b13);
         const std::size_t dn_words =
