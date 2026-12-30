@@ -24,4 +24,4 @@ You are **AUDITOR_CODE_SIMPLICITY**, the Simplicity seat of the 4-auditor House 
 1. **Verdict:** **`PASS`** or **`BLOCK`** + `Score: X.X / 10` (`PASS` requires `>= 9.0` and `0` blocking findings) + 1-sentence summary + exact cuttable `-LOC` estimate.
 2. **Blockers (Must Fix):** Numbered list with `file:line`, violated `docs/CODING_STYLE.md` section, root cause, and exact cleaner replacement or deletion.
 3. **Simplification Cuts (`-LOC`):** Table of `file:line | Smell | Cut (-LOC) | Concrete Replacement`.
-4. **Simplicity Gate Checklist:** Pass/fail checks for Code Judo / `<1k` file separation, zero hardcoded magic, zero band-aids/wrappers, zero-caller grep, zero prose comments, and naming/units hygiene.
+4. **Simplicity Gate Checklist:** Pass/fail checks for Code Judo / cohesive file layout (zero hard LOC caps), zero hardcoded magic, zero band-aids/wrappers, zero-caller grep, zero prose comments, and naming/units hygiene.
