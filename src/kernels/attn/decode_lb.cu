@@ -183,7 +183,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
 
     auto consume = [&](const Regs& r, int kbase, bool own) {
         const int p0_cur = s_meta[0];
-        const bool near = own || (p0_cur - kbase - (k_lb_blk - 1) < k_rel_extent);
+        const bool in_reach = own || (p0_cur - kbase - (k_lb_blk - 1) < k_rel_extent);
         attend_lb_block<Codec, k_ntn>(
             r, qfrag,
             [&](int key, int row, float sc) {
@@ -205,7 +205,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
                     d = own ? (t - key) : (p0_cur + t - (kbase + key));
                     ok = row < k_rows && (own ? (key <= t) : (kbase + key < p0_cur));
                 }
-                if (near && ok && d < k_rel_extent) {
+                if (in_reach && ok && d < k_rel_extent) {
                     const float* rl = f32(L::k_reld) + row * k_rel_dim;
                     float bsum = 0.0f;
 #pragma unroll

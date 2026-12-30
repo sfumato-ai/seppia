@@ -896,6 +896,19 @@ class Inkling2Verify final : public models::ModelVerify {
 
     void wait_pending_tree_commit() noexcept { pending_tree_commit_ = {}; }
 
+    bool prefill_forced(std::span<const int32_t> tokens, int start_pos, bool record_taps,
+                        CancelToken cancel, spec::Drafter& drafter,
+                        const float** last_logits_dev_out = nullptr) override {
+        wait_pending_tree_commit();
+        return models::ModelVerify::prefill_forced(tokens, start_pos, record_taps, cancel, drafter,
+                                                   last_logits_dev_out);
+    }
+
+    const float* decode_logits(int32_t token, int pos) override {
+        wait_pending_tree_commit();
+        return models::ModelVerify::decode_logits(token, pos);
+    }
+
     spec::VerifyMode mode(const Sampling& sampling, bool has_modifiers,
                           const spec::Drafter& drafter, int pos, int want_wide_tokens) override {
         wait_pending_tree_commit();
