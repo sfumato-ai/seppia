@@ -116,6 +116,14 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 
 bool try_build_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                             Stream stream) {
+    const bool has_expert_lora = std::any_of(
+        w.layers.begin(), w.layers.end(),
+        [](const LayerWeights& lw) noexcept { return !lw.moe.expert_lora.empty(); });
+    if (has_expert_lora) {
+        SEPPIA_CHECK(cfg.memory_plan.resolved_spill_mode != SpillMode::hybrid,
+                     "qwen4 load: hybrid spilled MoE cannot run with active 3D MoE LoRA");
+        return false;
+    }
     std::vector<moe::PinnedSpillLayerBinding> bindings;
     bindings.reserve(w.layers.size());
     for (std::size_t il = 0; il < w.layers.size(); ++il) {

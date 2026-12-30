@@ -332,7 +332,8 @@ mem::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
     return fp;
 }
 
-text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
+text::ChatFormat load_chat_format(const std::filesystem::path& model_path,
+                                  std::string_view template_override) {
     const std::filesystem::path resolved = weights::checkpoint::resolve_model_path(model_path);
     ArchFamily preferred = ArchFamily::unknown;
     try {
@@ -340,7 +341,7 @@ text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
     } catch (...) {
     }
     const std::vector<text::ChatDialect> dialects = registered_dialects(preferred);
-    return text::ChatFormat::load(resolved, dialects);
+    return text::ChatFormat::load(resolved, dialects, template_override);
 }
 
 void register_factory(ArchFamily family, MakeRuntimeFn factory) {

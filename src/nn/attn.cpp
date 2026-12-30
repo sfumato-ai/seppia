@@ -268,9 +268,10 @@ GqaQkvProjOut project_gqa_qkv(Ctx& c, const GqaLayerWeights& w, const GqaLayerAr
         !use_mrope && fmt_direct_ok && head_dim <= 256 &&
         (!is_batched || (args.block_table != nullptr && args.max_pages > 0));
 
+    const bool alloc_kv = c.is_measuring() || !direct_store;
     auto q_out = c.alloc<Bf16>(tokens, q_dim);
-    auto k_out = direct_store ? Tensor<Bf16>{} : c.alloc<Bf16>(tokens, kv_dim);
-    auto v_out = direct_store ? Tensor<Bf16>{} : c.alloc<Bf16>(tokens, kv_dim);
+    auto k_out = alloc_kv ? c.alloc<Bf16>(tokens, kv_dim) : Tensor<Bf16>{};
+    auto v_out = alloc_kv ? c.alloc<Bf16>(tokens, kv_dim) : Tensor<Bf16>{};
 
     const int rotary_dim = args.rope.rotary_dim > 0 ? args.rope.rotary_dim : head_dim;
     const int q_head_stride =

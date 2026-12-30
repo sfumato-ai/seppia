@@ -1,6 +1,8 @@
 #include "core/convert.h"
+#include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "weights/io/safetensors.h"
+#include "weights/layout.h"
 #include "gguf_writer.h"
 #include "lora/lora.h"
 #include "test_support.h"
@@ -555,6 +557,118 @@ void test_hash_files_includes_sibling_adapter_config() {
     SEPPIA_TEST_CHECK(h_pat != h_rslora);
 }
 
+void test_gguf_rank_gt1_singleton_row_and_has_weight_stem() {
+    test::TempDir tmp("seppia_lora_709_707");
+    const std::filesystem::path g_r8_1 = tmp.child("rank8_rows1.gguf");
+    const std::vector<float> a_vals(16 * 8, 0.25f);
+    const std::vector<float> b_vals(8 * 1, 0.5f);
+    write_gguf_lora(g_r8_1, "qwen4exp", 8.0f,
+                    {
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_a", {16, 8}, 0, to_bytes(a_vals)},
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_b", {8, 1}, 0, to_bytes(b_vals)},
+                    });
+
+    const std::vector<lora::Linear> linears = {{"blk.0.ffn_gate_inp_shexp.weight", 1, 16}};
+    {
+        const lora::File files[] = {{g_r8_1, 1.0f}};
+        const lora::Stack st = lora::open(files, linears);
+        SEPPIA_TEST_EQ(st.stats[0].matched_adapters, std::size_t{1});
+        const lora::HostFactors hf = lora::read_host(st, "blk.0.ffn_gate_inp_shexp.weight");
+        SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(hf.items[0].out_rows, 1);
+        SEPPIA_TEST_EQ(hf.items[0].lora.rank, 8);
+    }
+
+    const std::filesystem::path g_r8_1_3d = tmp.child("rank8_rows1_3d.gguf");
+    write_gguf_lora(g_r8_1_3d, "qwen4exp", 8.0f,
+                    {
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_a", {16, 8, 1}, 0, to_bytes(a_vals)},
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_b", {8, 1, 1}, 0, to_bytes(b_vals)},
+                    });
+    {
+        const lora::File files[] = {{g_r8_1_3d, 1.0f}};
+        const lora::Stack st = lora::open(files, linears);
+        SEPPIA_TEST_EQ(st.stats[0].matched_adapters, std::size_t{1});
+        const lora::HostFactors hf = lora::read_host(st, "blk.0.ffn_gate_inp_shexp.weight");
+        SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(hf.items[0].out_rows, 1);
+        SEPPIA_TEST_EQ(hf.items[0].lora.rank, 8);
+    }
+
+    const std::filesystem::path g_r1_1 = tmp.child("rank1_rows1.gguf");
+    const std::vector<float> a_r1(16, 0.25f);
+    const std::vector<float> b_r1(1, 0.5f);
+    write_gguf_lora(g_r1_1, "qwen4exp", 1.0f,
+                    {
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_a", {16, 1}, 0, to_bytes(a_r1)},
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_b", {1, 1}, 0, to_bytes(b_r1)},
+                    });
+    {
+        const lora::File files[] = {{g_r1_1, 1.0f}};
+        const lora::Stack st = lora::open(files, linears);
+        SEPPIA_TEST_EQ(st.stats[0].matched_adapters, std::size_t{1});
+    }
+
+    const std::filesystem::path g_bad_1d = tmp.child("bad_rank8_1d.gguf");
+    write_gguf_lora(g_bad_1d, "qwen4exp", 8.0f,
+                    {
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_a", {16, 8}, 0, to_bytes(a_vals)},
+                        {"blk.0.ffn_gate_inp_shexp.weight.lora_b", {8}, 0, to_bytes(b_vals)},
+                    });
+    {
+        const lora::File files[] = {{g_bad_1d, 1.0f}};
+        SEPPIA_TEST_THROWS((void)lora::open(files, linears), std::runtime_error);
+    }
+
+    const std::filesystem::path ckpt_dir = tmp.child("format_agnostic_ckpt");
+    std::filesystem::create_directories(ckpt_dir);
+    const std::vector<std::byte> z16(32, std::byte{0});
+    const std::vector<std::byte> z8(8, std::byte{0});
+    const std::vector<std::byte> z4(4, std::byte{0});
+    const std::vector<weights::safetensors::WriteTensor> ckpt_tensors = {
+        {"model.layers.0.self_attn.q_proj.weight", weights::Storage::bf16, {4, 4}, z16},
+        {"model.layers.0.self_attn.k_proj.weight_packed", weights::Storage::u8, {4, 8}, z16},
+        {"model.layers.0.self_attn.k_proj.weight_scale", weights::Storage::fp8_e4m3, {4, 1}, z4},
+        {"model.layers.0.self_attn.k_proj.weight_global_scale", weights::Storage::f32, {1}, z4},
+        {"model.layers.0.self_attn.indexer.index_qk_proj.trellis", weights::Storage::i16,
+         {4, 4}, z16},
+        {"model.layers.0.self_attn.indexer.index_qk_proj.suh", weights::Storage::f16, {4}, z8},
+        {"model.layers.0.self_attn.indexer.index_qk_proj.svh", weights::Storage::f16, {4}, z8},
+    };
+    weights::safetensors::write_file(ckpt_dir / "model.safetensors", ckpt_tensors);
+    const weights::checkpoint::Bundle bundle(ckpt_dir);
+    SEPPIA_TEST_CHECK(weights::has_weight_stem(bundle, "model.layers.0.self_attn.q_proj.weight"));
+    SEPPIA_TEST_CHECK(weights::has_weight_stem(bundle, "model.layers.0.self_attn.q_proj"));
+    SEPPIA_TEST_CHECK(weights::has_weight_stem(bundle, "model.layers.0.self_attn.k_proj.weight"));
+    SEPPIA_TEST_CHECK(weights::has_weight_stem(bundle, "model.layers.0.self_attn.k_proj"));
+    SEPPIA_TEST_CHECK(weights::has_weight_stem(
+        bundle, "model.layers.0.self_attn.indexer.index_qk_proj.weight"));
+    SEPPIA_TEST_CHECK(
+        weights::has_weight_stem(bundle, "model.layers.0.self_attn.indexer.index_qk_proj"));
+    SEPPIA_TEST_CHECK(
+        !weights::has_weight_stem(bundle, "model.layers.0.self_attn.missing_proj.weight"));
+
+    lora::AliasTable tbl{};
+    tbl.bundle = &bundle;
+    tbl.is_gguf = false;
+    tbl.hf_prefix = "model.";
+    tbl.num_layers = 1;
+    tbl.layer_rules.push_back(lora::LayerAliasRule{
+        .alias = "self_attn.indexer.k_proj",
+        .gguf_name = "indexer.k_proj.weight",
+        .hf_name = "self_attn.indexer.index_qk_proj.weight",
+        .fused_name = "self_attn.indexer.index_qk_proj.weight",
+        .fused_row_offset = 512,
+        .fuse_on_gguf = false,
+        .fuse_on_hf = true,
+    });
+    const auto resolved = tbl.resolve("model.layers.0.self_attn.indexer.k_proj");
+    SEPPIA_TEST_CHECK(resolved.has_value());
+    SEPPIA_TEST_EQ(resolved->target_key,
+                   std::string("model.layers.0.self_attn.indexer.index_qk_proj.weight"));
+    SEPPIA_TEST_EQ(resolved->row_offset, 512);
+}
+
 }  // namespace
 
 int main() {
@@ -563,6 +677,7 @@ int main() {
         test_peft_safetensors_and_config();
         test_kohya_kron_diff_and_bias();
         test_gguf_rank1_1d_and_stacking();
+        test_gguf_rank_gt1_singleton_row_and_has_weight_stem();
         test_invalid_inputs_rejected();
         test_metadata_alpha_fallback_and_precedence();
         test_invalid_metadata_alpha_rejected();

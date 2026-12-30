@@ -446,6 +446,50 @@ void test_inkling2_lora_mappings() {
     SEPPIA_TEST_EQ(wp.items.size(), std::size_t{2});
     SEPPIA_TEST_EQ(wp.items[0].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::q)]);
     SEPPIA_TEST_EQ(wp.items[1].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::k)]);
+
+    const auto peft_q = resolve("base_model.model.model.language_model.layers.0.self_attn.q_proj.linear");
+    SEPPIA_TEST_CHECK(peft_q.has_value() && peft_q->target_key == "layers.0.attn.wproj" &&
+                      peft_q->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::q)]);
+    const auto peft_gate = resolve("base_model.model.model.language_model.layers.0.self_attn.o_proj.gate_proj");
+    SEPPIA_TEST_CHECK(peft_gate.has_value() && peft_gate->target_key == "layers.0.attn.wproj" &&
+                      peft_gate->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::gate)]);
+    const auto peft_rel =
+        resolve("base_model.model.model.language_model.layers.0.self_attn.relative_position_bias.linear");
+    SEPPIA_TEST_CHECK(peft_rel.has_value() && peft_rel->target_key == "layers.0.attn.wproj" &&
+                      peft_rel->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::rel)]);
+    SEPPIA_TEST_EQ(peft_rel->row_offset, 6144);
+    const auto peft_k = resolve("base_model.model.model.language_model.layers.0.self_attn.k_proj.linear");
+    SEPPIA_TEST_CHECK(peft_k.has_value() && peft_k->target_key == "layers.0.attn.wproj" &&
+                      peft_k->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::k)]);
+    const auto peft_v = resolve("base_model.model.model.language_model.layers.0.self_attn.v_proj.linear");
+    SEPPIA_TEST_CHECK(peft_v.has_value() && peft_v->target_key == "layers.0.attn.wproj" &&
+                      peft_v->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::v)]);
+    const auto peft_o = resolve("base_model.model.model.language_model.layers.0.self_attn.o_proj.linear");
+    SEPPIA_TEST_CHECK(peft_o.has_value() && peft_o->target_key == "layers.0.attn.wo" &&
+                      peft_o->row_offset == 0);
+
+    for (const auto& [gate, target] : std::array<std::pair<std::string_view, std::string_view>, 4>{{
+             {"q_message_gate", "attn"},
+             {"k_message_gate", "k"},
+             {"v_message_gate", "v"},
+             {"mlp_message_gate", "mlp"},
+         }}) {
+        for (const auto& [proj, part] : std::array<std::pair<std::string_view, std::string_view>, 3>{{
+                 {"down_proj", "down"},
+                 {"forget_gate_proj", "forget"},
+                 {"message_gate_proj", "gain"},
+             }}) {
+            const std::string non_loop = "layers.5." + std::string(gate) + "." + std::string(proj);
+            SEPPIA_TEST_CHECK(!resolve(non_loop).has_value());
+            const std::string loop_key = "base_model.model.model.language_model.layers.6." +
+                                         std::string(gate) + "." + std::string(proj);
+            const auto hit = resolve(loop_key);
+            SEPPIA_TEST_CHECK(hit.has_value());
+            SEPPIA_TEST_EQ(hit->target_key,
+                           "layers.6.loop." + std::string(target) + "." + std::string(part));
+            SEPPIA_TEST_EQ(hit->row_offset, 0);
+        }
+    }
 }
 
 }  // namespace

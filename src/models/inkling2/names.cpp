@@ -524,29 +524,34 @@ lora::AliasTable lora_aliases(std::string expected_arch, const ArchParams& arch)
     };
 
     struct RuleGroup {
-        std::array<std::string_view, 3> aliases;
+        std::array<std::string_view, 4> aliases;
         std::string_view leaf;
         int row_off = 0;
         uint32_t mask = 0u;
     };
     const std::array<RuleGroup, 14> base_rules = {{
-        {{"attn.wproj", "attn_qkv", ""}, "attn.wproj", 0},
-        {{"attn.wq_du", "attn.wq", "attn_q"}, "attn.wproj", arch.seg_begin_of(Seg::q)},
-        {{"attn.gate_attn", "attn.wgate", "attn_gate"}, "attn.wproj", arch.seg_begin_of(Seg::gate)},
-        {{"attn.wr_du", "attn.wr", "attn_rel"}, "attn.wproj", arch.seg_begin_of(Seg::rel)},
-        {{"attn.attn_sink_proj", "attn.wsink", "attn_sink_proj"}, "attn.wproj",
+        {{"attn.wproj", "attn_qkv", "", ""}, "attn.wproj", 0},
+        {{"attn.wq_du", "attn.wq", "attn_q", "self_attn.q_proj.linear"}, "attn.wproj",
+         arch.seg_begin_of(Seg::q)},
+        {{"attn.gate_attn", "attn.wgate", "attn_gate", "self_attn.o_proj.gate_proj"}, "attn.wproj",
+         arch.seg_begin_of(Seg::gate)},
+        {{"attn.wr_du", "attn.wr", "attn_rel", "self_attn.relative_position_bias.linear"},
+         "attn.wproj", arch.seg_begin_of(Seg::rel)},
+        {{"attn.attn_sink_proj", "attn.wsink", "attn_sink_proj", ""}, "attn.wproj",
          arch.seg_begin_of(Seg::sink)},
-        {{"attn.wk_dv", "attn.wk", "attn_k"}, "attn.wproj", arch.seg_begin_of(Seg::k)},
-        {{"attn.wv_dv", "attn.wv", "attn_v"}, "attn.wproj", arch.seg_begin_of(Seg::v)},
-        {{"attn.k_sconv.weight_proj", "attn.wk_dyn", "attn_k_conv_proj"}, "attn.wproj",
+        {{"attn.wk_dv", "attn.wk", "attn_k", "self_attn.k_proj.linear"}, "attn.wproj",
+         arch.seg_begin_of(Seg::k)},
+        {{"attn.wv_dv", "attn.wv", "attn_v", "self_attn.v_proj.linear"}, "attn.wproj",
+         arch.seg_begin_of(Seg::v)},
+        {{"attn.k_sconv.weight_proj", "attn.wk_dyn", "attn_k_conv_proj", ""}, "attn.wproj",
          arch.seg_begin_of(Seg::k_dyn), k_bit_full},
-        {{"attn.v_sconv.weight_proj", "attn.wv_dyn", "attn_v_conv_proj"}, "attn.wproj",
+        {{"attn.v_sconv.weight_proj", "attn.wv_dyn", "attn_v_conv_proj", ""}, "attn.wproj",
          arch.seg_begin_of(Seg::v_dyn), k_bit_full},
-        {{"attn.wo_ud", "attn.wo", "attn_output"}, "attn.wo"},
-        {{"mlp.gate", "mlp.router", "ffn_gate_inp"}, "mlp.router.weight"},
-        {{"mlp.experts.w1", "mlp.experts.gate_proj", "ffn_gate_exps"}, "mlp.experts.w1"},
-        {{"mlp.experts.w3", "mlp.experts.up_proj", "ffn_up_exps"}, "mlp.experts.w3"},
-        {{"mlp.experts.w2", "mlp.experts.down_proj", "ffn_down_exps"}, "mlp.experts.w2"},
+        {{"attn.wo_ud", "attn.wo", "attn_output", "self_attn.o_proj.linear"}, "attn.wo"},
+        {{"mlp.gate", "mlp.router", "ffn_gate_inp", ""}, "mlp.router.weight"},
+        {{"mlp.experts.w1", "mlp.experts.gate_proj", "ffn_gate_exps", ""}, "mlp.experts.w1"},
+        {{"mlp.experts.w3", "mlp.experts.up_proj", "ffn_up_exps", ""}, "mlp.experts.w3"},
+        {{"mlp.experts.w2", "mlp.experts.down_proj", "ffn_down_exps", ""}, "mlp.experts.w2"},
     }};
     auto add_rule = [&](std::string_view alias, std::string_view leaf, int row_off, uint32_t mask) {
         if (alias.empty()) return;
@@ -561,20 +566,36 @@ lora::AliasTable lora_aliases(std::string expected_arch, const ArchParams& arch)
     for (const RuleGroup& g : base_rules) {
         for (std::string_view a : g.aliases) add_rule(a, g.leaf, g.row_off, g.mask);
     }
-    constexpr std::array<std::pair<std::string_view, std::string_view>, 4> k_loop_targets = {{
-        {"attn", "q"},
-        {"k", "k"},
-        {"v", "v"},
-        {"mlp", "ffn"},
+    struct LoopTarget {
+        std::string_view name;
+        std::string_view gguf_tag;
+        std::string_view peft_gate;
+    };
+    constexpr std::array<LoopTarget, 4> k_loop_targets = {{
+        {"attn", "q", "q_message_gate"},
+        {"k", "k", "k_message_gate"},
+        {"v", "v", "v_message_gate"},
+        {"mlp", "ffn", "mlp_message_gate"},
     }};
-    constexpr std::array<std::string_view, 3> k_ctrl_parts = {"down", "forget", "gain"};
-    for (const auto& [name, gguf_tag] : k_loop_targets) {
-        for (std::string_view part : k_ctrl_parts) {
-            const std::string leaf = "loop." + std::string(name) + "." + std::string(part);
-            add_rule("controllers." + std::string(name) + "." + std::string(part) + "_weight", leaf,
-                     0, k_bit_loop);
+    struct CtrlPart {
+        std::string_view name;
+        std::string_view peft_proj;
+    };
+    constexpr std::array<CtrlPart, 3> k_ctrl_parts = {{
+        {"down", "down_proj"},
+        {"forget", "forget_gate_proj"},
+        {"gain", "message_gate_proj"},
+    }};
+    for (const LoopTarget& lt : k_loop_targets) {
+        for (const CtrlPart& part : k_ctrl_parts) {
+            const std::string leaf = "loop." + std::string(lt.name) + "." + std::string(part.name);
+            add_rule("controllers." + std::string(lt.name) + "." + std::string(part.name) +
+                         "_weight",
+                     leaf, 0, k_bit_loop);
             add_rule(leaf, leaf, 0, k_bit_loop);
-            add_rule("loop_" + std::string(gguf_tag) + "_ctrl_" + std::string(part), leaf, 0,
+            add_rule("loop_" + std::string(lt.gguf_tag) + "_ctrl_" + std::string(part.name), leaf,
+                     0, k_bit_loop);
+            add_rule(std::string(lt.peft_gate) + "." + std::string(part.peft_proj), leaf, 0,
                      k_bit_loop);
         }
     }

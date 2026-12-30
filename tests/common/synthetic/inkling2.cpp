@@ -483,13 +483,34 @@ void write_dflash2_checkpoint(const std::filesystem::path& dir, uint64_t seed) {
     b.write_to(dir / "model.safetensors");
 }
 
-void write_lora_adapter(const std::filesystem::path& path, uint64_t seed) {
+void write_lora_adapter(const std::filesystem::path& path, uint64_t seed,
+                        bool include_peft_aliases_and_gates = false) {
     StBuilder b;
     for (int l = 0; l < 2; ++l) {
         const std::string stem =
             "language_model.layers." + std::to_string(l) + ".attn.wo_ud";
         b.add_bf16(stem + ".lora_A.weight", {k_syn_lora_rank, k_syn_q_dim}, seed, 0.08f);
         b.add_bf16(stem + ".lora_B.weight", {k_syn_hidden, k_syn_lora_rank}, seed, 0.08f);
+    }
+    if (include_peft_aliases_and_gates) {
+        const std::string rel =
+            "base_model.model.model.language_model.layers.0.self_attn.relative_position_bias.linear";
+        b.add_bf16(rel + ".lora_A.weight", {k_syn_lora_rank, k_syn_hidden}, seed, 0.06f);
+        b.add_bf16(rel + ".lora_B.weight", {k_syn_q_heads * k_syn_d_rel, k_syn_lora_rank}, seed,
+                   0.06f);
+
+        const std::string gp = "base_model.model.model.language_model.layers.1.q_message_gate.";
+        b.add_bf16(gp + "down_proj.lora_A.weight", {k_syn_lora_rank, 2 * k_syn_hidden}, seed,
+                   0.05f);
+        b.add_bf16(gp + "down_proj.lora_B.weight", {k_syn_gate_rank, k_syn_lora_rank}, seed, 0.05f);
+        b.add_bf16(gp + "forget_gate_proj.lora_A.weight", {k_syn_lora_rank, k_syn_gate_rank}, seed,
+                   0.05f);
+        b.add_bf16(gp + "forget_gate_proj.lora_B.weight", {k_syn_hidden, k_syn_lora_rank}, seed,
+                   0.05f);
+        b.add_bf16(gp + "message_gate_proj.lora_A.weight", {k_syn_lora_rank, k_syn_gate_rank}, seed,
+                   0.05f);
+        b.add_bf16(gp + "message_gate_proj.lora_B.weight", {k_syn_hidden, k_syn_lora_rank}, seed,
+                   0.05f);
     }
     b.write_to(path);
 }
@@ -565,8 +586,8 @@ CheckpointPaths write_inkling2_checkpoint(const std::filesystem::path& out_dir,
     if (opts.with_lora) {
         const std::filesystem::path la = out_dir / "lora_a.safetensors";
         const std::filesystem::path lb = out_dir / "lora_b.safetensors";
-        write_lora_adapter(la, opts.seed ^ 0x55555555ULL);
-        write_lora_adapter(lb, opts.seed ^ 0x66666666ULL);
+        write_lora_adapter(la, opts.seed ^ 0x55555555ULL, false);
+        write_lora_adapter(lb, opts.seed ^ 0x66666666ULL, true);
         cp.lora_a_path = la;
         cp.lora_b_path = lb;
     }

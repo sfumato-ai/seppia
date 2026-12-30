@@ -275,6 +275,7 @@ float resolve_scale(const weights::safetensors::File& map, const std::filesystem
 struct FactorLayout {
     std::size_t resident_bytes = 0;
     std::size_t stage_bytes = 0;
+    bool has_moe_adapters = false;
 };
 
 FactorLayout factor_layout(const Stack& stack);

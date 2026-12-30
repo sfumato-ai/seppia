@@ -2109,7 +2109,8 @@ void Model::prefill_visit_attn(
         auto rel16 = c.alloc<uint16_t>(t_len, k_q_heads * k_d_rel);
         const bool packed_lb = layer.full && kv::is_low_bit(state_->kv.format);
         const bool paged_full = layer.full && block_table != nullptr;
-        const bool need_kv_rows = !layer.full || packed_lb || paged_full;
+        const bool need_kv_rows =
+            !layer.full || packed_lb || paged_full || (layer.full && c.is_measuring());
         const int kv_rows = !layer.full ? kpos_rows : t_len;
         auto krows = need_kv_rows ? c.alloc<uint16_t>(kv_rows, k_kv_dim) : nn::Tensor<uint16_t>{};
         auto vrows = need_kv_rows ? c.alloc<uint16_t>(kv_rows, k_kv_dim) : nn::Tensor<uint16_t>{};
@@ -2119,6 +2120,31 @@ void Model::prefill_visit_attn(
                                            kpos_rows / attn::k_prefill_key_tile) *
                                        16)
                           : nn::Workspace{};
+
+        int gather_pages = 0;
+        bool identity_pages = true;
+        if (layer.full && c.is_measuring()) {
+            gather_pages = math::ceil_div(state_->kv.max_ctx, k_page_tokens);
+            identity_pages = false;
+        } else if (paged_full && pos0 != 0) {
+            const auto& hp = state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
+            gather_pages = math::ceil_div(pos0 + t_len, k_page_tokens);
+            identity_pages = static_cast<int>(hp.size()) >= gather_pages;
+            for (int pi = 0; pi < gather_pages && identity_pages; ++pi) {
+                if (hp[static_cast<std::size_t>(pi)] != pi) identity_pages = false;
+            }
+        }
+        const bool need_paged_gather = gather_pages > 0 && !identity_pages;
+        const std::size_t kp = state_->kv.k_page_bytes;
+        const std::size_t vp = state_->kv.v_page_bytes;
+        const std::size_t apb = state_->kv.aux_page_bytes;
+        auto gk = need_paged_gather ? c.alloc_ws(static_cast<std::size_t>(gather_pages) * kp)
+                                    : nn::Workspace{};
+        auto gv = need_paged_gather ? c.alloc_ws(static_cast<std::size_t>(gather_pages) * vp)
+                                    : nn::Workspace{};
+        auto ga = (need_paged_gather && apb > 0)
+                      ? c.alloc_ws(static_cast<std::size_t>(gather_pages) * apb)
+                      : nn::Workspace{};
 
         if (!c.is_measuring()) {
             if (wide != nullptr) {
@@ -2207,25 +2233,14 @@ void Model::prefill_visit_attn(
                     at.kv_len = t_len;
                     at.window = 0;
                 } else {
-                    const auto& hp = state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
-                    const int n_pages = math::ceil_div(pos0 + t_len, k_page_tokens);
-                    bool identity_pages = static_cast<int>(hp.size()) >= n_pages;
-                    for (int pi = 0; pi < n_pages && identity_pages; ++pi) {
-                        if (hp[static_cast<std::size_t>(pi)] != pi) identity_pages = false;
-                    }
                     if (identity_pages) {
                         at.k = state_->kv.k_ptrs[fiu];
                         at.v = state_->kv.v_ptrs[fiu];
                         at.aux = state_->kv.aux_ptrs[fiu];
                     } else {
-                        const auto kp = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.k_page_bytes));
-                        const auto vp = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.v_page_bytes));
-                        const auto apb = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.aux_page_bytes));
-                        auto gk = c.alloc_ws(static_cast<std::size_t>(n_pages) * kp);
-                        auto gv = c.alloc_ws(static_cast<std::size_t>(n_pages) * vp);
-                        auto ga = apb > 0 ? c.alloc_ws(static_cast<std::size_t>(n_pages) * apb)
-                                          : nn::Workspace{};
-                        for (int pi = 0; pi < n_pages; ++pi) {
+                        const auto& hp =
+                            state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
+                        for (int pi = 0; pi < gather_pages; ++pi) {
                             const int32_t phys = hp[static_cast<std::size_t>(pi)];
                             CUDA_CHECK(cudaMemcpyAsync(
                                 static_cast<std::byte*>(gk.data) +

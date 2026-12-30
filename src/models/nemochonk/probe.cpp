@@ -896,11 +896,11 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
 }
 
 std::optional<std::string> mtp_projection_stem(const weights::checkpoint::Bundle& bundle, int trunk_blocks) {
-    if (bundle.contains("mtp_linear.weight")) return "mtp_linear";
+    if (weights::has_weight_stem(bundle, "mtp_linear")) return "mtp_linear";
     const auto block_projection = [&](std::string_view suffix) -> std::optional<std::string> {
         if (trunk_blocks >= 0) {
             auto stem = gguf_block_key(trunk_blocks, suffix);
-            if (bundle.contains(stem + ".weight")) return stem;
+            if (weights::has_weight_stem(bundle, stem)) return stem;
         } else {
             for (const auto& tensor : bundle.tensors()) {
                 if (!tensor.name.ends_with(".eh_proj.weight")) continue;
@@ -915,10 +915,9 @@ std::optional<std::string> mtp_projection_stem(const weights::checkpoint::Bundle
     if (auto stem = block_projection("nextn.eh_proj")) return stem;
     for (const auto* stem : {"mtp.eh_proj", "language_model.mtp.eh_proj", "mtp.layers.0.eh_proj",
                              "language_model.mtp.layers.0.eh_proj"}) {
-        if (bundle.contains(std::string(stem) + ".weight")) return stem;
+        if (weights::has_weight_stem(bundle, stem)) return stem;
     }
     if (auto stem = block_projection("eh_proj")) return stem;
-    if (weights::has_exl3_module(bundle, "mtp_linear")) return "mtp_linear";
     return std::nullopt;
 }
 

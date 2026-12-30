@@ -316,6 +316,54 @@ void test_family_table_and_chat_format() {
     test::write_text_file(q4_dir / "chat_template.jinja", test::k_qwen4_chat_template);
     const text::ChatFormat q4_fmt = models::load_chat_format(q4_dir);
     SEPPIA_TEST_EQ(q4_fmt.dialect().name, std::string_view("chatml"));
+
+    const auto q4_broken_dir = tmp.child("q4_broken");
+    test::write_text_file(q4_broken_dir / "config.json", R"({"model_type":"qwen4_moe"})");
+    test::write_text_file(q4_broken_dir / "tokenizer.json",
+                          test::make_byte_tokenizer_json(test::k_qwen4_specials));
+    const std::string broken_quad_tmpl =
+        "{%- for m in messages -%}"
+        "{%- for n in messages -%}"
+        "{%- for k in messages -%}"
+        "{%- set _ = loop.index0 -%}"
+        "{%- endfor -%}{%- endfor -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}";
+    test::write_text_file(q4_broken_dir / "chat_template.jinja", broken_quad_tmpl);
+
+    nlohmann::ordered_json many_msgs = nlohmann::ordered_json::array();
+    for (int i = 0; i < 120; ++i) {
+        many_msgs.push_back({{"role", (i % 2 == 0) ? "user" : "assistant"}, {"content", "hi"}});
+    }
+    const text::ChatFormat default_broken = models::load_chat_format(q4_broken_dir);
+    SEPPIA_TEST_THROWS(
+        (void)default_broken.render(many_msgs, nlohmann::ordered_json::array(), text::ChatOptions{}),
+        text::ChatError);
+
+    const text::ChatFormat builtin_fmt = models::load_chat_format(q4_broken_dir, "builtin");
+    const text::RenderedPrompt builtin_rendered =
+        builtin_fmt.render(many_msgs, nlohmann::ordered_json::array(), text::ChatOptions{});
+    SEPPIA_TEST_CHECK(!builtin_rendered.text.empty());
+    SEPPIA_TEST_CHECK(builtin_rendered.text.find("<|im_start|>user") != std::string::npos);
+
+    const auto custom_jinja = tmp.child("custom_override.jinja");
+    test::write_text_file(custom_jinja, "CUSTOM_VERBATIM:{{ messages[0].content }}");
+    const text::ChatFormat custom_fmt =
+        models::load_chat_format(q4_broken_dir, custom_jinja.string());
+    const text::RenderedPrompt custom_rendered =
+        custom_fmt.render(nlohmann::ordered_json::array({{{"role", "user"}, {"content", "ok"}}}),
+                          nlohmann::ordered_json::array(), text::ChatOptions{});
+    SEPPIA_TEST_EQ(custom_rendered.text, std::string("CUSTOM_VERBATIM:ok"));
+
+    SEPPIA_TEST_THROWS(
+        (void)models::load_chat_format(q4_broken_dir, tmp.child("does_not_exist.jinja").string()),
+        std::invalid_argument);
+    const auto empty_jinja = tmp.child("empty.jinja");
+    test::write_text_file(empty_jinja, "");
+    SEPPIA_TEST_THROWS((void)models::load_chat_format(q4_broken_dir, empty_jinja.string()),
+                       std::invalid_argument);
+    const auto huge_jinja = tmp.child("huge.jinja");
+    test::write_text_file(huge_jinja, std::string((std::size_t{1} << 20) + 16u, 'x'));
+    SEPPIA_TEST_THROWS((void)models::load_chat_format(q4_broken_dir, huge_jinja.string()),
+                       std::invalid_argument);
 }
 
 }

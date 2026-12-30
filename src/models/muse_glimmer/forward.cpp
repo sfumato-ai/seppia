@@ -547,9 +547,10 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) const {
     };
     std::size_t need = 4096;
     for (int p = 1; p <= t; ++p) {
+        const int probe_pos0 = kv::is_sealed(kv_.format) ? std::max(0, kv_.max_ctx - p) : 0;
         nn::Ctx m = nn::Ctx::measure();
-        forward_step(m, 0, p, arch_.sliding_window_tokens, nullptr, nullptr, nullptr, nullptr, 1,
-                     true, false, nullptr, 0, false, true, ha, nullptr, 0);
+        forward_step(m, probe_pos0, p, arch_.sliding_window_tokens, nullptr, nullptr, nullptr,
+                     nullptr, 1, true, false, nullptr, 0, false, true, ha, nullptr, 0);
         need = std::max(need, m.total_bytes());
     }
     return need;

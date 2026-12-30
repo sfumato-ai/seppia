@@ -263,6 +263,7 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--max-connections N` *(advanced)* | — | `1024` | Maximum concurrent TCP connections (`>= 1`) |
 | `--cors-origin ORIGIN` | `SEPPIA_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
 | `--model-id NAME` | — | Checkpoint name | Model ID reported by `/v1/models` and API responses |
+| `--chat-template PATH\|builtin` | — | *(auto)* | Override the chat template: `builtin` forces the family's built-in template (ignoring broken embedded GGUF/sidecar templates); a file path loads a verbatim Jinja template (`<= 1 MiB`); also supported as `chat-template = ...` in `--models-preset` INI and `"chat_template"` in `--models-config` JSON |
 | `--max-model-len N` *(advanced)* | — | Engine `--ctx` | Override context length reported/enforced by the API (`>= 0`; `0` uses engine context) |
 | `--max-queue N` *(advanced)* | — | `64` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
 | `--zdr` | — | `false` | Zero data retention: disable request logging, KV disk cache, and cross-request cache reuse |
@@ -346,7 +347,7 @@ temperature = 0.0
 | Server-wide flags | `host`, `port`, `api-key`, `qcache`, ... are rejected in the file and set on the command line |
 | Paths | Relative paths and `~` are used as written, relative to the current directory; `~` is not expanded |
 | File syntax | Duplicate `[*]` or sections, `version` inside a section, and NUL bytes are rejected; UTF-8 BOM and CRLF are accepted |
-| Not llama.cpp-compatible | Keys are seppia long flag names (no `c`/`ngl`/`hf`/short forms); `chat-template` is unsupported |
+| Not llama.cpp-compatible | Keys are seppia long flag names (no `c`/`ngl`/`hf`/short forms); `chat-template = PATH\|builtin` is supported |
 
 ---
 

@@ -171,6 +171,17 @@ void fold_bf16_slice(void* dst_bf16, int slice_rows, int cols,
     lora::fold_bf16(dst_bf16, slice_rows, cols, factors, stream, scratch, scratch_bytes);
 }
 
+void fold_device_bf16_bound(LoadContext& ctx, std::string_view key, void* dst_bf16, int rows,
+                            int cols, void* factors_buf, void* scratch_buf,
+                            std::size_t scratch_bytes) {
+    const std::vector<lora::Factors> factors = lora::read_factors(
+        *ctx.lora, key, factors_buf, ctx.ld.stream(), &ctx.ld.uploader());
+    fold_bf16_slice(dst_bf16, rows, cols, factors, 0, scratch_buf, scratch_bytes,
+                    ctx.ld.stream());
+    ctx.record_lora(key, static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
+                             sizeof(uint16_t));
+}
+
 void fold_device_bf16(LoadContext& ctx, std::string_view key, void* dst_bf16, int rows, int cols) {
     const std::size_t fac_b = lora::factor_bytes(*ctx.lora, key);
     const lora::FoldLayout fl{
@@ -178,13 +189,9 @@ void fold_device_bf16(LoadContext& ctx, std::string_view key, void* dst_bf16, in
         .scratch_bytes = k_lora_fold_scratch_bytes,
     };
     const auto bufs = ctx.fold_arena.bind(fl, ctx.ld.stream());
-    const std::vector<lora::Factors> factors = lora::read_factors(
-        *ctx.lora, key, bufs.factors, ctx.ld.stream(), &ctx.ld.uploader());
-    fold_bf16_slice(dst_bf16, rows, cols, factors, 0, bufs.scratch, fl.scratch_bytes,
-                    ctx.ld.stream());
+    fold_device_bf16_bound(ctx, key, dst_bf16, rows, cols, bufs.factors, bufs.scratch,
+                           fl.scratch_bytes);
     ctx.fold_arena.finish(fl, models::Loader::k_quant_stage_cap_bytes, ctx.ld.stream());
-    ctx.record_lora(key, static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
-                             sizeof(uint16_t));
 }
 
 std::size_t quant_raw_stage_bytes(const weights::checkpoint::TensorInfo& t, weights::QuantFormat fmt,
@@ -748,9 +755,22 @@ weights::Dense load_gate_matrix(LoadContext& ctx, std::span<const float> vals, i
                  "weights: gate matrix lora_roles mismatch");
     const bool quant = (fmt == weights::QuantFormat::int8 || fmt == weights::QuantFormat::fp8);
     const std::size_t bf16_bytes = elems * sizeof(uint16_t);
-    const lora::FoldLayout fl{.bf16_bytes = quant ? bf16_bytes : 0u};
-    void* bf16_ptr =
-        quant ? ctx.fold_arena.bind(fl, ctx.ld.stream()).bf16 : ctx.ld.heap().alloc(bf16_bytes, 256);
+    std::size_t max_fac_bytes = 0;
+    for (TensorRole role : lora_roles) {
+        const std::string key = canonical_name(role, layer, ctx.arch);
+        if (ctx.has_lora(key)) {
+            max_fac_bytes = std::max(
+                max_fac_bytes, std::max<std::size_t>(lora::factor_bytes(*ctx.lora, key), 256u));
+        }
+    }
+    const lora::FoldLayout fl{
+        .factor_bytes = max_fac_bytes,
+        .scratch_bytes = max_fac_bytes > 0 ? k_lora_fold_scratch_bytes : 0u,
+        .bf16_bytes = quant ? bf16_bytes : 0u,
+    };
+    const auto bufs =
+        fl.bytes() > 0 ? ctx.fold_arena.bind(fl, ctx.ld.stream()) : lora::FoldLayout::Buffers{};
+    void* bf16_ptr = quant ? bufs.bf16 : ctx.ld.heap().alloc(bf16_bytes, 256);
     upload_f32_as_bf16_to(ctx.ld, vals, bf16_ptr);
 
     const int part_rows = rows / static_cast<int>(lora_roles.size());
@@ -759,8 +779,8 @@ weights::Dense load_gate_matrix(LoadContext& ctx, std::span<const float> vals, i
     for (std::size_t g = 0; g < lora_roles.size(); ++g) {
         const std::string key = canonical_name(lora_roles[g], layer, ctx.arch);
         if (!ctx.has_lora(key)) continue;
-        fold_device_bf16(ctx, key, static_cast<uint16_t*>(bf16_ptr) + g * part_elems, part_rows,
-                         cols);
+        fold_device_bf16_bound(ctx, key, static_cast<uint16_t*>(bf16_ptr) + g * part_elems,
+                               part_rows, cols, bufs.factors, bufs.scratch, fl.scratch_bytes);
     }
 
     if (quant) {
@@ -768,6 +788,9 @@ weights::Dense load_gate_matrix(LoadContext& ctx, std::span<const float> vals, i
         quantize_rows(d, 0, bf16_ptr, rows, ctx.ld.stream());
         ctx.fold_arena.finish(fl, models::Loader::k_quant_stage_cap_bytes, ctx.ld.stream());
         return d;
+    }
+    if (fl.bytes() > 0) {
+        ctx.fold_arena.finish(fl, models::Loader::k_quant_stage_cap_bytes, ctx.ld.stream());
     }
     return weights::Dense{bf16_ptr, nullptr, nullptr, nullptr, rows, cols, 0,
                           weights::QuantFormat::bf16};

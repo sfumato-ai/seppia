@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/live.h"
+#include "engine/options.h"
 #include "family_laws_cpu.h"
 #include "gpu_support.h"
 #include "l0_harness.h"
@@ -351,6 +352,93 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
         }
     }
 
+    {
+        std::vector<kv::Format> paged_kvs{kv_fmt};
+        if (kv_fmt != kv::Format::fp8 && fam->caps.supports_kv(kv::Format::fp8) &&
+            gpu::is_supported(kv::Format::fp8, facts)) {
+            paged_kvs.push_back(kv::Format::fp8);
+        }
+        for (kv::Format pkv : paged_kvs) {
+            Options opt = make_options(cfg, pkv, false);
+            opt.max_batch_slots = 1;
+            opt.use_pruned_unembed = false;
+            opt.overrides.prefill_chunk_tokens = 64;
+            const engine::PlannedMemory sel = engine::plan_engine_memory(opt, false);
+            SEPPIA_TEST_CHECK(sel.plan.is_feasible);
+            const models::RuntimeConfig rc = engine::plan_runtime_config(sel, false, false);
+            auto rt = models::open_model(rc, weights::edit::Plan{});
+            const nn::BatchSpec bspec = rt->batch_spec();
+            const int pt = bspec.page_tokens > 0 ? bspec.page_tokens : 16;
+            const int total_toks = static_cast<int>(extended.size());
+            const int half = std::max(pt, (total_toks / 2 / pt) * pt);
+            SEPPIA_TEST_CHECK(half > 0 && half < total_toks);
+            const int need_pages = std::max(4, math::ceil_div(total_toks, pt));
+            const int pool_pages = std::max(need_pages + 2, 16);
+
+            mem::PoolConfig pcfg{};
+            pcfg.max_slots = 1;
+            pcfg.kv.page_tokens = pt;
+            pcfg.kv.reserved_pages = pool_pages;
+            pcfg.kv.initial_mapped_pages = pool_pages;
+            pcfg.kv.floor_pages = pool_pages;
+            rt->init_batch_pool(pcfg);
+            SEPPIA_TEST_CHECK(rt->grow_kv_pages(pool_pages) >= pool_pages);
+
+            auto run_two_chunk = [&](std::span<const int32_t> pages) {
+                rt->reset_slot(0);
+                rt->set_slot_pages(0, pages);
+                const std::span<const int32_t> tok_span(extended);
+                models::PrefillRequest r1{};
+                r1.slot_id = 0;
+                r1.tokens = tok_span.subspan(0, static_cast<std::size_t>(half));
+                r1.page_ids = pages;
+                r1.start_pos = 0;
+                r1.total_seq_tokens = half;
+                r1.wants_logits = false;
+                (void)rt->prefill(r1, nullptr);
+
+                models::PrefillRequest r2{};
+                r2.slot_id = 0;
+                r2.tokens = tok_span.subspan(static_cast<std::size_t>(half));
+                r2.page_ids = pages;
+                r2.start_pos = half;
+                r2.total_seq_tokens = total_toks;
+                r2.wants_logits = true;
+                const models::PrefillOut out = rt->prefill(r2, nullptr);
+                std::vector<float> logits(static_cast<std::size_t>(rt->vocab_size()));
+                rt->download_logits(out.last_logits_dev, logits);
+                return logits;
+            };
+
+            std::vector<int32_t> id_pages(static_cast<std::size_t>(need_pages));
+            for (int p = 0; p < need_pages; ++p) id_pages[static_cast<std::size_t>(p)] = p;
+            std::vector<int32_t> shuf_pages(static_cast<std::size_t>(need_pages));
+            for (int p = 0; p < need_pages; ++p) {
+                shuf_pages[static_cast<std::size_t>(p)] = need_pages - 1 - p;
+            }
+
+            const std::vector<float> id_logits = run_two_chunk(id_pages);
+            const std::vector<float> shuf_logits = run_two_chunk(shuf_pages);
+            SEPPIA_TEST_EQ(id_logits.size(), shuf_logits.size());
+            float max_diff = 0.0f;
+            int id_best = 0;
+            int shuf_best = 0;
+            for (std::size_t i = 0; i < id_logits.size(); ++i) {
+                SEPPIA_TEST_CHECK(std::isfinite(id_logits[i]) && std::isfinite(shuf_logits[i]));
+                max_diff = std::max(max_diff, std::fabs(id_logits[i] - shuf_logits[i]));
+                if (id_logits[i] > id_logits[static_cast<std::size_t>(id_best)]) {
+                    id_best = static_cast<int>(i);
+                }
+                if (shuf_logits[i] > shuf_logits[static_cast<std::size_t>(shuf_best)]) {
+                    shuf_best = static_cast<int>(i);
+                }
+            }
+            SEPPIA_TEST_EQ(shuf_best, id_best);
+            SEPPIA_TEST_CHECK(max_diff < 5e-2f);
+            assertions += 2;
+        }
+    }
+
     ledger.record_positive("M1", fam->name, "U2_chunk_reuse_park_parity", OracleKind::zero_ulp,
                            assertions);
 }
@@ -560,12 +648,72 @@ void run_u5_lora_tenant_isolation(const LawConfig& cfg, MatrixLedger& ledger) {
 
         if (cfg.lora_b_path.has_value()) {
             Options opt_b = make_options(cfg, kv_fmt, true);
+            opt_b.overrides.dense = weights::QuantFormat::bf16;
             opt_b.loras.push_back(
                 LoraAdapterSpec{"lora_b", *cfg.lora_b_path, 1.0f, LoraMode::folded});
             auto eng_b = open_engine(opt_b);
             const GenResult rb = run_gen(*eng_b, Prompt{prompt, {}}, 8, greedy());
             SEPPIA_TEST_CHECK(!rb.tokens.empty());
             ++assertions;
+
+            auto prefill_logits_for = [&](weights::QuantFormat dfmt) {
+                Options opt_l = make_options(cfg, kv_fmt, false);
+                opt_l.max_batch_slots = 1;
+                opt_l.use_pruned_unembed = false;
+                opt_l.overrides.dense = dfmt;
+                opt_l.loras.push_back(
+                    LoraAdapterSpec{"lora_b_logits", *cfg.lora_b_path, 1.0f, LoraMode::folded});
+                const engine::PlannedMemory sel = engine::plan_engine_memory(opt_l, false);
+                SEPPIA_TEST_CHECK(sel.plan.is_feasible);
+                const models::RuntimeConfig rc = engine::plan_runtime_config(sel, false, false);
+                auto rt = models::open_model(rc, weights::edit::Plan{});
+                const nn::BatchSpec bspec = rt->batch_spec();
+                const int pt = bspec.page_tokens > 0 ? bspec.page_tokens : 16;
+                const int npages = std::max(4, math::ceil_div(static_cast<int>(prompt.size()), pt));
+                mem::PoolConfig pcfg{};
+                pcfg.max_slots = 1;
+                pcfg.kv.page_tokens = pt;
+                pcfg.kv.reserved_pages = std::max(npages, 16);
+                pcfg.kv.initial_mapped_pages = pcfg.kv.reserved_pages;
+                pcfg.kv.floor_pages = pcfg.kv.reserved_pages;
+                rt->init_batch_pool(pcfg);
+                SEPPIA_TEST_CHECK(rt->grow_kv_pages(pcfg.kv.reserved_pages) >= pcfg.kv.reserved_pages);
+                std::vector<int32_t> pages(static_cast<std::size_t>(npages));
+                for (int p = 0; p < npages; ++p) pages[static_cast<std::size_t>(p)] = p;
+                rt->set_slot_pages(0, pages);
+                models::PrefillRequest pr{};
+                pr.slot_id = 0;
+                pr.tokens = prompt;
+                pr.page_ids = pages;
+                pr.start_pos = 0;
+                pr.total_seq_tokens = static_cast<int>(prompt.size());
+                pr.wants_logits = true;
+                const models::PrefillOut out = rt->prefill(pr, nullptr);
+                std::vector<float> logits(static_cast<std::size_t>(rt->vocab_size()));
+                rt->download_logits(out.last_logits_dev, logits);
+                return logits;
+            };
+            const std::vector<float> bf16_logits = prefill_logits_for(weights::QuantFormat::bf16);
+            for (weights::QuantFormat qfmt :
+                 {weights::QuantFormat::int8, weights::QuantFormat::fp8}) {
+                if (qfmt == weights::QuantFormat::fp8 && !facts.has_fp8) continue;
+                const std::vector<float> q_logits = prefill_logits_for(qfmt);
+                SEPPIA_TEST_EQ(q_logits.size(), bf16_logits.size());
+                double dot = 0.0;
+                double na = 0.0;
+                double nb = 0.0;
+                for (std::size_t i = 0; i < bf16_logits.size(); ++i) {
+                    SEPPIA_TEST_CHECK(std::isfinite(bf16_logits[i]) && std::isfinite(q_logits[i]));
+                    dot += static_cast<double>(bf16_logits[i]) * static_cast<double>(q_logits[i]);
+                    na += static_cast<double>(bf16_logits[i]) * static_cast<double>(bf16_logits[i]);
+                    nb += static_cast<double>(q_logits[i]) * static_cast<double>(q_logits[i]);
+                }
+                if (na > 0.0 && nb > 0.0) {
+                    const double cos_sim = dot / std::sqrt(na * nb);
+                    SEPPIA_TEST_CHECK(cos_sim > 0.98);
+                }
+                ++assertions;
+            }
         }
     }
 

@@ -2520,6 +2520,47 @@ def test_wave5f2_pillar5_ratchets() -> None:
         assert not any(f.rule == "no-duplicate-capture-mode-guard" for f in perf_lint.scan_file(ok_pdl, root=root))
 
 
+def test_alloc_inside_not_measuring() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_measure_exec_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/models/inkling2/forward.cpp",
+            "\n".join(
+                [
+                    "void f(nn::Ctx& c, bool paged) {",
+                    "    if (!c.is_measuring()) {",
+                    "        auto gk = c.alloc_ws(1024);",
+                    "        if (paged) {",
+                    "            auto gv = c.alloc<float>(8, 8);",
+                    "        }",
+                    "    }",
+                    "    if (!c.is_measuring()) (void)c.alloc_bytes(64);",
+                    "    if (!c.is_measuring()) do_launch();",
+                    "    auto safe_after_single = c.alloc<int32_t>(4, 1);",
+                    "    if (!c.is_measuring()) { do_launch(); } else { auto ok_else = c.alloc_ws(64); }",
+                    "    if (c.is_measuring()) { auto ok_meas = c.alloc_ws(64); }",
+                    "    if (!c.is_measuring()) {",
+                    "        nn::Ctx sub = nn::Ctx::measure();",
+                    "        auto ok_sub = sub.alloc_ws(64);",
+                    "    }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "alloc-inside-not-measuring"]
+        assert [f.line for f in hits] == [3, 5, 8], f"expected lines [3, 5, 8], got {hits}"
+
+        bad_nn = write_case(
+            root,
+            "src/nn/attn.cpp",
+            "void g(nn::Ctx& ctx) { if (flag && !ctx.is_measuring()) { auto x = ctx.alloc_ws(32); } }\n",
+        )
+        nn_hits = [f for f in perf_lint.scan_file(bad_nn, root=root) if f.rule == "alloc-inside-not-measuring"]
+        assert [f.line for f in nn_hits] == [1], f"expected [1], got {nn_hits}"
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2573,8 +2614,9 @@ def main() -> int:
     test_c1a_family_collapse_rules()
     test_c1b_spec_drafter_rules()
     test_wave5f2_pillar5_ratchets()
+    test_alloc_inside_not_measuring()
     test_live_repo_clean()
-    print("PASS test_perf_lint (45/45)")
+    print("PASS test_perf_lint (46/46)")
     return 0
 
 

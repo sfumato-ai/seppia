@@ -1372,8 +1372,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         resolve_moe_spill_slots(cfg.memory_plan, arch.schedule, m.experts, m.top_k);
     const bool spill_experts = spill_plan.is_spilled;
 
+    const bool has_moe_lora =
+        lora_stack_ptr != nullptr && lora::factor_layout(*lora_stack_ptr).has_moe_adapters;
     bool use_hybrid_spill =
         spill_experts && cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid;
+    if (use_hybrid_spill && has_moe_lora) {
+        SEPPIA_CHECK(false, "nemochonk load: hybrid spilled MoE cannot run with active 3D MoE LoRA");
+    }
     bool has_st_exl3 = false;
     bool has_gguf_nvfp4 = false;
     if (use_hybrid_spill) {

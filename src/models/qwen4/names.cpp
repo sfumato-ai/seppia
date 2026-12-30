@@ -16,8 +16,7 @@
 namespace seppia::models::qwen4 {
 
 bool has_hf_linear(const weights::checkpoint::Bundle& bundle, std::string_view weight_name) {
-    return weights::has_dense_weight(bundle, weight_name) ||
-           weights::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
+    return weights::has_weight_stem(bundle, weight_name);
 }
 
 namespace {

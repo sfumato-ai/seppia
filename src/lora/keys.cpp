@@ -5,6 +5,7 @@
 #include "core/json.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
+#include "weights/layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -301,7 +302,7 @@ std::optional<Alias> AliasTable::resolve(std::string_view raw_key) const {
             !r.fused_name.empty() && ((is_gguf && r.fuse_on_gguf) || (!is_gguf && r.fuse_on_hf));
         if (try_fuse && bundle != nullptr) {
             const std::string fused_full = (is_gguf ? gp : hp) + r.fused_name;
-            if (bundle->contains(fused_full)) {
+            if (weights::has_weight_stem(*bundle, fused_full)) {
                 return Alias{fused_full, r.fused_row_offset, false};
             }
         }

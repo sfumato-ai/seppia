@@ -580,8 +580,9 @@ FactorLayout factor_layout(const Stack& stack) {
     if (!stack.impl) return layout;
     for (const auto& [target, group] : stack.impl->by_target) {
         if (std::holds_alternative<MoeAdapter>(group.entries.front())) {
-            layout.resident_bytes =
-                checked::add(layout.resident_bytes, moe_factor_bytes(stack, target));
+            const std::size_t bytes = moe_factor_bytes(stack, target);
+            layout.resident_bytes = checked::add(layout.resident_bytes, bytes);
+            if (bytes > 0) layout.has_moe_adapters = true;
         } else {
             layout.stage_bytes = std::max(layout.stage_bytes, factor_bytes(stack, target));
         }
@@ -737,9 +738,15 @@ uint64_t hash_file_contents(uint64_t h, const std::filesystem::path& file_path) 
 }
 
 uint64_t hash_files(uint64_t seed, std::span<const File> loras) noexcept {
+    constexpr uint64_t k_lora_fingerprint_version = 2u;
     uint64_t h = seed;
+    bool has_active = false;
     for (const File& f : loras) {
         if (f.strength == 0.0f) continue;
+        if (!has_active) {
+            h = math::hash_combine(h, k_lora_fingerprint_version);
+            has_active = true;
+        }
         h = math::fnv1a64(os::path_utf8(f.path), h);
         h = math::fnv1a64(&f.strength, sizeof(f.strength), h);
         std::error_code ec;

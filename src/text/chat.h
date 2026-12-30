@@ -250,15 +250,18 @@ class ChatFormat {
   public:
     static const ChatDialect* match_dialect(const Tokenizer& tokenizer,
                                             std::span<const ChatDialect> dialects) noexcept;
-    static ChatFormat load(const std::filesystem::path& model_path, const ChatDialect& dialect);
+    static ChatFormat load(const std::filesystem::path& model_path, const ChatDialect& dialect,
+                           std::string_view template_override = {});
     static ChatFormat load(const std::filesystem::path& model_path,
-                           std::span<const ChatDialect> dialects);
+                           std::span<const ChatDialect> dialects,
+                           std::string_view template_override = {});
     static ChatFormat from_gguf(const weights::gguf::File& file, const ChatDialect& dialect);
     static ChatFormat from_gguf(const weights::gguf::File& file, std::span<const ChatDialect> dialects);
     static ChatFormat from_parts(Tokenizer tokenizer, const std::string& chat_template,
-                                 const ChatDialect& dialect);
+                                 const ChatDialect& dialect, bool verbatim_template = false);
     static ChatFormat from_parts(Tokenizer tokenizer, const std::string& chat_template,
-                                 std::span<const ChatDialect> dialects);
+                                 std::span<const ChatDialect> dialects,
+                                 bool verbatim_template = false);
 
     RenderedPrompt render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                           const ChatOptions& options) const;

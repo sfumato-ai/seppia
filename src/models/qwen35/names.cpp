@@ -159,7 +159,7 @@ lora::Stack open_adapters(const weights::checkpoint::Bundle& bundle, const Model
     const std::string embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
     const std::string head = weights::output_weight_name(
         gguf, prefix, embed,
-        [&](std::string_view name) { return weights::has_dense_weight(bundle, name); });
+        [&](std::string_view name) { return weights::has_weight_stem(bundle, name); });
     const int full_iv = effective_full_interval(model);
     const int gdn_k = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads;
     const int gdn_v = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;

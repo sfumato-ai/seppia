@@ -470,6 +470,12 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
     st->kv.max_ctx = cap_ctx_tokens;
     st->kv.mapped_ctx = 0;
     st->kv.format = kv_format;
+    {
+        const ModelConfig mc = arch.to_model_config();
+        st->kv.k_page_bytes = kv::k_bytes(kv_format, k_page_tokens, mc);
+        st->kv.v_page_bytes = kv::v_bytes(kv_format, k_page_tokens, mc);
+        st->kv.aux_page_bytes = kv::aux_bytes(kv_format, k_page_tokens, mc);
+    }
     st->slots.max_slots = 1;
     st->slots.checkpoint_slots = 0;
     st->length = 0;

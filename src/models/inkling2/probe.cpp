@@ -316,11 +316,27 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(16u) * static_cast<std::size_t>(logits_stride) * sizeof(float) +
         static_cast<std::size_t>(16u) * k_num_taps * static_cast<std::size_t>(hidden) *
             sizeof(uint16_t);
+    const kv::Format probe_kv_fmt =
+        ((k_all_kv_formats_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
+            ? in.profile.precision.kv
+            : kv::Format::k8v4;
+    const int gather_ctx =
+        (in.profile.ctx.mode == mem::CtxMode::fixed && in.profile.ctx.tokens > 0)
+            ? in.profile.ctx.tokens
+            : (cfg.max_position_embeddings > 0 ? cfg.max_position_embeddings
+                                               : std::max(16, in.profile.ctx.tokens));
+    const int gather_pages = math::ceil_div(std::max(16, gather_ctx), k_page_tokens);
+    const ModelConfig gather_cfg = arch.to_model_config();
+    const std::size_t paged_gather_bytes =
+        static_cast<std::size_t>(gather_pages) *
+        (kv::k_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
+         kv::v_bytes(probe_kv_fmt, k_page_tokens, gather_cfg) +
+         kv::aux_bytes(probe_kv_fmt, k_page_tokens, gather_cfg));
     const std::size_t prefill_bytes =
-        eff_chunk * static_cast<std::size_t>(hidden) * 96u + decode_out_bytes;
+        eff_chunk * static_cast<std::size_t>(hidden) * 96u + decode_out_bytes + paged_gather_bytes;
     const std::size_t min_prefill_bytes =
         std::min<std::size_t>(eff_chunk, 256u) * static_cast<std::size_t>(hidden) * 96u +
-        decode_out_bytes;
+        decode_out_bytes + paged_gather_bytes;
     const std::size_t q_dim =
         static_cast<std::size_t>(std::max(1, cfg.q_heads)) *
         static_cast<std::size_t>(std::max(1, cfg.head_dim));

@@ -198,6 +198,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.exclusive({"--model-id", "--model"});
     ap.exclusive({"--model-id", "--models-config"});
     ap.exclusive({"--model-id", "--models-preset"});
+    ap.option("--chat-template", "PATH|builtin",
+              "override chat template with a .jinja file path or 'builtin' dialect template",
+              &f.chat_template);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
     ap.advanced_toggle("--banner", "on|off", "startup banner and load progress HUD (default: on)",
                        &f.banner, "on", is_toggle_token);
@@ -345,6 +348,9 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     (void)parse_toggle_bool("--banner", f.banner);
     if (ap.given("--default-effort") && parse::trim_ascii(f.default_effort).empty()) {
         throw std::invalid_argument("--default-effort must not be empty");
+    }
+    if (ap.given("--chat-template") && parse::trim_ascii(f.chat_template).empty()) {
+        throw std::invalid_argument("--chat-template must not be empty");
     }
     (void)serve::normalize_default_effort(f.default_effort);
     if (f.thinking_max_tokens < 0) {

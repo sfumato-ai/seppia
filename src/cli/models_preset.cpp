@@ -21,7 +21,7 @@ namespace {
 
 constexpr auto k_sampling_flags = std::to_array<std::string_view>({
     "--temperature", "--top-p", "--top-k", "--min-p", "--presence-penalty", "--frequency-penalty",
-    "--repeat-penalty", "--repeat-last-n", "--max-model-len",
+    "--repeat-penalty", "--repeat-last-n", "--max-model-len", "--chat-template",
 });
 
 constexpr auto k_rejected_flags = std::to_array<std::string_view>({"--gpu-plan", "--qcache", "--qcache-dir"});
@@ -334,6 +334,7 @@ serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
     spec.engine_options.model_path = os::path_from_utf8(rest);
     if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
     spec.sampling_defaults = resolve_sampling(ap, f, spec.engine_options).values;
+    spec.chat_template_override = f.chat_template;
     return spec;
 }
 
@@ -389,6 +390,19 @@ std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_st
         }
         spec.engine_options.device_index = spec.device_indices[0];
         spec.sampling_defaults = resolve_sampling(ap, f, spec.engine_options).values;
+        if (entry.contains("chat_template") && !entry.at("chat_template").is_null()) {
+            if (!entry.at("chat_template").is_string()) {
+                throw std::invalid_argument("--models-config chat_template must be a string");
+            }
+            const std::string tmpl =
+                std::string(parse::trim_ascii(entry.at("chat_template").get<std::string>()));
+            if (tmpl.empty()) {
+                throw std::invalid_argument("--models-config chat_template must not be empty");
+            }
+            spec.chat_template_override = tmpl;
+        } else {
+            spec.chat_template_override = f.chat_template;
+        }
         specs.push_back(std::move(spec));
     }
     return specs;
@@ -465,6 +479,7 @@ serve::ModelSpec plan_preset_spec(const PresetModel& pm, const std::vector<std::
         if (zdr) apply_zdr(spec.engine_options);
         spec.sampling_defaults = resolve_sampling(sap, sf, spec.engine_options).values;
         spec.max_model_len = sf.max_model_len;
+        spec.chat_template_override = sf.chat_template;
         spec.device_indices = (pm.cards.empty() || cli.given("--device"))
                                   ? std::vector<int>{spec.engine_options.device_index}
                                   : pm.cards;

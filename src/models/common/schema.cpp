@@ -139,10 +139,9 @@ void append_lora_expert_aliases(lora::AliasTable& table, std::span<const ExpertA
 }
 
 void append_present_linear(std::vector<lora::Linear>& out,
-                           const weights::checkpoint::Bundle& bundle, bool is_gguf,
+                           const weights::checkpoint::Bundle& bundle, bool /*is_gguf*/,
                            std::string name, int rows, int cols) {
-    if (bundle.contains(name) ||
-        (!is_gguf && weights::probe_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
+    if (weights::has_weight_stem(bundle, name)) {
         out.push_back(lora::Linear{std::move(name), rows, cols});
     }
 }

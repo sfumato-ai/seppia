@@ -7,6 +7,7 @@
 #include "models/common/registry.h"
 #include "weights/layout.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/names.h"
 #include "spec/window.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
@@ -1901,6 +1902,243 @@ void test_dense_no_splitk_non_fp8_m1_guard() {
     SEPPIA_TEST_CHECK(q4::dense_no_splitk_non_fp8(wide_w, 1, 128));
 }
 
+void test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora() {
+    test::TempDir tmp("seppia_qwen4_707_708");
+    ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    cfg.num_layers = 4;
+    cfg.full_attn_interval = 4;
+    cfg.hidden = 128;
+    cfg.inter_size = 64;
+    cfg.shared_inter_size = 64;
+    cfg.experts = 8;
+    cfg.top_k = 2;
+    cfg.vocab_size = 256;
+    cfg.ple_layer_idx = -1;
+
+    const int full_layer = 3;
+    const int idx_q_rows =
+        (cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : q4::k_idx_q_heads) *
+        (cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : q4::k_idx_head_dim);
+    const int idx_k_rows =
+        (cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : q4::k_idx_kv_heads) *
+        (cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : q4::k_idx_head_dim);
+    SEPPIA_TEST_EQ(idx_q_rows, 512);
+    SEPPIA_TEST_EQ(idx_k_rows, 128);
+
+    const auto make_peft_dir = [&](const std::string& name, std::string_view suffix, int out_rows) {
+        const std::filesystem::path dir = tmp.child(name);
+        std::filesystem::create_directories(dir);
+        test::write_text_file(dir / "adapter_config.json",
+                              R"({"r": 8, "lora_alpha": 8, "use_rslora": false})");
+        const std::vector<std::byte> a_bytes(
+            static_cast<std::size_t>(8) * static_cast<std::size_t>(cfg.hidden) * 2u,
+            std::byte{0x3F});
+        const std::vector<std::byte> b_bytes(
+            static_cast<std::size_t>(out_rows) * static_cast<std::size_t>(8) * 2u,
+            std::byte{0x3F});
+        const std::string stem =
+            "base_model.model.model.layers." + std::to_string(full_layer) + "." + std::string(suffix);
+        const std::vector<weights::safetensors::WriteTensor> ts = {
+            {stem + ".lora_A.weight", weights::Storage::bf16,
+             {int64_t{8}, static_cast<int64_t>(cfg.hidden)}, a_bytes},
+            {stem + ".lora_B.weight", weights::Storage::bf16,
+             {static_cast<int64_t>(out_rows), int64_t{8}}, b_bytes},
+        };
+        weights::safetensors::write_file(dir / "adapter_model.safetensors", ts);
+        return dir;
+    };
+
+    const std::filesystem::path lora_q = make_peft_dir("lora_q", "self_attn.indexer.q_proj", idx_q_rows);
+    const std::filesystem::path lora_k = make_peft_dir("lora_k", "self_attn.indexer.k_proj", idx_k_rows);
+    const std::vector<std::byte> stub(16, std::byte{0});
+
+    const std::filesystem::path bf16_dir = tmp.child("qwen4_bf16");
+    std::filesystem::create_directories(bf16_dir);
+    const std::vector<weights::safetensors::WriteTensor> bf16_ts = {
+        {"model.embed_tokens.weight", weights::Storage::bf16, {2, 4}, stub},
+        {"model.layers.3.self_attn.indexer.index_qk_proj.weight", weights::Storage::bf16, {2, 4},
+         stub},
+    };
+    weights::safetensors::write_file(bf16_dir / "model.safetensors", bf16_ts);
+    const std::filesystem::path exl3_dir = tmp.child("qwen4_exl3");
+    std::filesystem::create_directories(exl3_dir);
+    const std::vector<std::byte> suh_b(8, std::byte{0});
+    const std::vector<weights::safetensors::WriteTensor> exl3_ts = {
+        {"model.embed_tokens.weight", weights::Storage::bf16, {2, 4}, stub},
+        {"model.layers.3.self_attn.indexer.index_qk_proj.trellis", weights::Storage::i16, {2, 4},
+         stub},
+        {"model.layers.3.self_attn.indexer.index_qk_proj.suh", weights::Storage::f16, {4}, suh_b},
+        {"model.layers.3.self_attn.indexer.index_qk_proj.svh", weights::Storage::f16, {4}, suh_b},
+    };
+    weights::safetensors::write_file(exl3_dir / "model.safetensors", exl3_ts);
+
+    for (const std::filesystem::path& ckpt : {bf16_dir, exl3_dir}) {
+        const weights::checkpoint::Bundle bundle(ckpt);
+        const std::string key = "model.layers.3.self_attn.indexer.index_qk_proj.weight";
+        {
+            const lora::File files[] = {{lora_q, 1.0f}};
+            const lora::Stack st = q4::open_adapters(bundle, cfg, files, false);
+            const lora::HostFactors hf = lora::read_host(st, key);
+            SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(hf.items[0].row_offset, 0);
+            SEPPIA_TEST_EQ(hf.items[0].out_rows, idx_q_rows);
+        }
+        {
+            const lora::File files[] = {{lora_k, 1.0f}};
+            const lora::Stack st = q4::open_adapters(bundle, cfg, files, false);
+            const lora::HostFactors hf = lora::read_host(st, key);
+            SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(hf.items[0].row_offset, 512);
+            SEPPIA_TEST_EQ(hf.items[0].out_rows, idx_k_rows);
+        }
+    }
+
+    const std::filesystem::path gguf_path = tmp.child("qwen4_tiny.gguf");
+    write_synthetic_qwen4_gguf(gguf_path);
+    {
+        const weights::checkpoint::Bundle bundle(gguf_path);
+        const lora::File files[] = {{lora_k, 1.0f}};
+        const lora::Stack st = q4::open_adapters(bundle, cfg, files, false);
+        const lora::HostFactors hf = lora::read_host(st, "blk.3.indexer.k_proj.weight");
+        SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(hf.items[0].row_offset, 0);
+        SEPPIA_TEST_EQ(hf.items[0].out_rows, idx_k_rows);
+    }
+
+    const std::filesystem::path moe_gguf = tmp.child("qwen4_moe_spill.gguf");
+    {
+        const std::vector<std::byte> embed_b(
+            static_cast<std::size_t>(cfg.vocab_size) * static_cast<std::size_t>(cfg.hidden) * 2u,
+            std::byte{0});
+        const std::vector<std::byte> q8_w13(
+            static_cast<std::size_t>(cfg.experts) * static_cast<std::size_t>(2 * cfg.inter_size) *
+                static_cast<std::size_t>(cfg.hidden / 32) * 34u,
+            std::byte{0});
+        const std::vector<std::byte> q8_w2(
+            static_cast<std::size_t>(cfg.experts) * static_cast<std::size_t>(cfg.hidden) *
+                static_cast<std::size_t>(cfg.inter_size / 32) * 34u,
+            std::byte{0});
+        test::GgufWriter w;
+        w.header(1u + 2u * static_cast<uint64_t>(cfg.num_layers), 12);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.kv_u32("qwen4exp.embedding_length", static_cast<uint32_t>(cfg.hidden));
+        w.kv_u32("qwen4exp.block_count", static_cast<uint32_t>(cfg.num_layers));
+        w.kv_u32("qwen4exp.attention.head_count", static_cast<uint32_t>(cfg.q_heads));
+        w.kv_u32("qwen4exp.attention.head_count_kv", static_cast<uint32_t>(cfg.kv_heads));
+        w.kv_u32("qwen4exp.attention.key_length", static_cast<uint32_t>(cfg.head_dim));
+        w.kv_u32("qwen4exp.expert_count", static_cast<uint32_t>(cfg.experts));
+        w.kv_u32("qwen4exp.expert_used_count", static_cast<uint32_t>(cfg.top_k));
+        w.kv_u32("qwen4exp.expert_feed_forward_length", static_cast<uint32_t>(cfg.inter_size));
+        w.kv_u32("qwen4exp.expert_shared_feed_forward_length",
+                 static_cast<uint32_t>(cfg.shared_inter_size));
+        w.kv_u32("qwen4exp.full_attention_interval", static_cast<uint32_t>(cfg.full_attn_interval));
+        w.kv_u32("qwen4exp.vocab_size", static_cast<uint32_t>(cfg.vocab_size));
+        const std::array<uint64_t, 2> emb_ne{static_cast<uint64_t>(cfg.hidden),
+                                             static_cast<uint64_t>(cfg.vocab_size)};
+        w.add_tensor("token_embd.weight", emb_ne, test::GgufWriter::k_ggml_bf16, embed_b);
+        const std::array<uint64_t, 3> w13_ne{static_cast<uint64_t>(cfg.hidden),
+                                             static_cast<uint64_t>(2 * cfg.inter_size),
+                                             static_cast<uint64_t>(cfg.experts)};
+        const std::array<uint64_t, 3> w2_ne{static_cast<uint64_t>(cfg.inter_size),
+                                            static_cast<uint64_t>(cfg.hidden),
+                                            static_cast<uint64_t>(cfg.experts)};
+        for (int il = 0; il < cfg.num_layers; ++il) {
+            const std::string gp = "blk." + std::to_string(il) + ".";
+            w.add_tensor(gp + "ffn_gate_up_exps.weight", w13_ne, test::GgufWriter::k_ggml_q8_0,
+                         q8_w13);
+            w.add_tensor(gp + "ffn_down_exps.weight", w2_ne, test::GgufWriter::k_ggml_q8_0, q8_w2);
+        }
+        w.emit_tensors();
+        w.write_to(moe_gguf);
+    }
+
+    const std::filesystem::path moe_lora_dir = tmp.child("moe_lora_3d");
+    std::filesystem::create_directories(moe_lora_dir);
+    test::write_text_file(moe_lora_dir / "adapter_config.json",
+                          R"({"r": 4, "lora_alpha": 4, "use_rslora": false})");
+    {
+        const std::vector<std::byte> a3d(
+            static_cast<std::size_t>(cfg.experts) * 4u * static_cast<std::size_t>(cfg.hidden) * 2u,
+            std::byte{0x3F});
+        const std::vector<std::byte> b3d(
+            static_cast<std::size_t>(cfg.experts) * static_cast<std::size_t>(cfg.inter_size) * 4u * 2u,
+            std::byte{0x3F});
+        const std::vector<weights::safetensors::WriteTensor> moe_ts = {
+            {"base_model.model.model.layers.0.mlp.experts.gate_proj.lora_A.weight",
+             weights::Storage::bf16,
+             {static_cast<int64_t>(cfg.experts), int64_t{4}, static_cast<int64_t>(cfg.hidden)}, a3d},
+            {"base_model.model.model.layers.0.mlp.experts.gate_proj.lora_B.weight",
+             weights::Storage::bf16,
+             {static_cast<int64_t>(cfg.experts), static_cast<int64_t>(cfg.inter_size), int64_t{4}}, b3d},
+        };
+        weights::safetensors::write_file(moe_lora_dir / "adapter_model.safetensors", moe_ts);
+    }
+
+    const models::Family* q4_fam = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(q4_fam != nullptr);
+    models::FootprintProbeInput pin{};
+    pin.model_path = moe_gguf;
+    pin.config = cfg;
+    pin.facts.cc_major = 8;
+    pin.facts.cc_minor = 9;
+    pin.facts.has_fp8 = true;
+    pin.facts.vram_bytes = std::size_t{24} << 30;
+    pin.profile = mem::pick(pin.facts, mem::Preset::auto_pick);
+    pin.profile.vision_mode = gpu::VisionMode::off;
+    pin.loras = {{moe_lora_dir, 1.0f}};
+    mem::ModelFootprint fp_moe = q4_fam->probe_footprint(pin);
+    SEPPIA_TEST_CHECK(fp_moe.supports_cpu_miss_compute);
+    SEPPIA_TEST_CHECK(fp_moe.has_moe_lora);
+
+    pin.loras = {{lora_k, 1.0f}};
+    mem::ModelFootprint fp_dense = q4_fam->probe_footprint(pin);
+    SEPPIA_TEST_CHECK(fp_dense.supports_cpu_miss_compute);
+    SEPPIA_TEST_CHECK(!fp_dense.has_moe_lora);
+
+    for (auto& layer : fp_moe.moe_layers) {
+        layer.expert_slab_bytes = std::size_t{128} << 20;
+    }
+    for (auto& layer : fp_dense.moe_layers) {
+        layer.expert_slab_bytes = std::size_t{128} << 20;
+    }
+    mem::HostSnapshot host{};
+    host.mem.total_bytes = std::size_t{64} << 30;
+    host.mem.available_bytes = std::size_t{48} << 30;
+    host.mem.commit_available_bytes = std::size_t{48} << 30;
+    host.pin_limit_bytes = std::size_t{32} << 30;
+    host.pin_headroom_bytes = std::size_t{32} << 30;
+    host.usable_physical_cores = 16;
+    host.supports_avx2 = true;
+    mem::DeviceSnapshot gpu_snap{};
+    gpu_snap.device_id = 0;
+    gpu_snap.total_vram_bytes = std::size_t{4} << 30;
+    gpu_snap.cuda_free_bytes = std::size_t{3} << 30;
+    gpu_snap.vmm_granularity_bytes = std::size_t{2} << 20;
+    gpu_snap.facts = pin.facts;
+    gpu_snap.facts.vram_bytes = gpu_snap.total_vram_bytes;
+    const std::array<mem::DeviceSnapshot, 1> gpus{gpu_snap};
+
+    mem::PlanRequest req{};
+    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 2048};
+    req.max_batch_slots = 1;
+    req.kv_format = kv::Format::fp8;
+    req.has_dynamic_moe_lora = false;
+
+    req.spill_mode = SpillMode::auto_pick;
+    const mem::MemoryPlan p_auto_moe = mem::plan(gpus, host, fp_moe, req);
+    SEPPIA_TEST_CHECK(p_auto_moe.is_feasible);
+    SEPPIA_TEST_EQ(p_auto_moe.resolved_spill_mode, SpillMode::gpu);
+
+    req.spill_mode = SpillMode::hybrid;
+    const mem::MemoryPlan p_hyb_moe = mem::plan(gpus, host, fp_moe, req);
+    SEPPIA_TEST_CHECK(!p_hyb_moe.is_feasible);
+    SEPPIA_TEST_CHECK(p_hyb_moe.reject_reason.find("dynamic MoE LoRA") != std::string::npos);
+
+    const mem::MemoryPlan p_hyb_dense = mem::plan(gpus, host, fp_dense, req);
+    SEPPIA_TEST_CHECK(p_hyb_dense.is_feasible);
+    SEPPIA_TEST_EQ(p_hyb_dense.resolved_spill_mode, SpillMode::hybrid);
+}
+
 }  // namespace
 
 int main() {
@@ -1929,5 +2167,6 @@ int main() {
         test_q8_workspace_and_gdn_stash_footprint_accounting();
         test_issue663c_gdn_stash_ssot_no_cliff_or_double_count();
         test_dense_no_splitk_non_fp8_m1_guard();
+        test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora();
     });
 }

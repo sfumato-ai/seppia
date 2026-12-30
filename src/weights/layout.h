@@ -454,6 +454,13 @@ inline std::optional<Nvfp4DenseNames> probe_nvfp4_dense(const checkpoint::Bundle
     return probe_ct_nvfp4(bundle, module_prefix);
 }
 
+inline std::string_view strip_weight_suffix(std::string_view name) noexcept {
+    constexpr std::string_view k_suffix = ".weight";
+    return (name.size() > k_suffix.size() && name.ends_with(k_suffix))
+               ? name.substr(0, name.size() - k_suffix.size())
+               : name;
+}
+
 inline bool has_dense_weight(const checkpoint::Bundle& bundle, std::string_view name) {
     constexpr std::string_view suffix = ".weight";
     if (bundle.contains(name)) return true;
@@ -461,21 +468,22 @@ inline bool has_dense_weight(const checkpoint::Bundle& bundle, std::string_view 
     return probe_ct_nvfp4(bundle, name.substr(0, name.size() - suffix.size())).has_value();
 }
 
+inline bool has_weight_stem(const checkpoint::Bundle& bundle, std::string_view name_or_stem) {
+    if (name_or_stem.empty()) return false;
+    if (bundle.contains(name_or_stem)) return true;
+    const std::string_view stem = strip_weight_suffix(name_or_stem);
+    if (stem == name_or_stem && bundle.contains(std::string(stem) + ".weight")) return true;
+    if (bundle.container() == Container::gguf) return false;
+    return probe_ct_nvfp4(bundle, stem).has_value() || has_exl3_module(bundle, stem);
+}
+
 inline std::string probe_hf_prefix(const checkpoint::Bundle& bundle) {
     if (bundle.container() == Container::gguf) return {};
-    constexpr std::string_view k_suffix = ".weight";
-    const auto has = [&](std::string_view name) {
-        const std::string_view stem =
-            (name.ends_with(k_suffix) && name.size() > k_suffix.size())
-                ? name.substr(0, name.size() - k_suffix.size())
-                : name;
-        return has_dense_weight(bundle, name) || has_exl3_module(bundle, stem);
-    };
-    if (has("model.language_model.embed_tokens.weight") ||
+    if (has_weight_stem(bundle, "model.language_model.embed_tokens.weight") ||
         bundle.contains("model.language_model.layers.0.input_layernorm.weight")) {
         return "model.language_model.";
     }
-    if (has("model.embed_tokens.weight") ||
+    if (has_weight_stem(bundle, "model.embed_tokens.weight") ||
         bundle.contains("model.layers.0.input_layernorm.weight")) {
         return "model.";
     }

@@ -3352,6 +3352,7 @@ def scan_file(
     out.extend(find_c3_kv_tier_hazards(rel, comment_free, masked, lines))
     out.extend(find_c1a_family_collapse_hazards(rel, comment_free, masked, lines))
     out.extend(find_c1b_spec_drafter_hazards(rel, comment_free, masked, lines))
+    out.extend(find_alloc_inside_not_measuring(rel, masked, lines))
     return out
 
 
@@ -3830,6 +3831,97 @@ def _matching_brace_end(text: str, open_pos: int) -> int:
                 return i
         i += 1
     return -1
+
+
+def _matching_paren_end(text: str, open_pos: int) -> int:
+    depth = 0
+    for idx in range(open_pos, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+_IF_START_RE = re.compile(r"\bif\s*\(")
+_NOT_MEASURING_COND_RE = re.compile(r"!\s*([A-Za-z_]\w*)\.is_measuring\s*\(\s*\)")
+
+
+def find_alloc_inside_not_measuring(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    if not rel.startswith(("src/models/", "src/nn/")):
+        return []
+    if not rel.endswith((".cpp", ".cu", ".h", ".cuh")):
+        return []
+    findings: list[Finding] = []
+    flagged: set[tuple[int, str]] = set()
+    n = len(masked)
+    for m_if in _IF_START_RE.finditer(masked):
+        open_p = m_if.end() - 1
+        close_p = _matching_paren_end(masked, open_p)
+        if close_p < 0:
+            continue
+        cond = masked[open_p + 1 : close_p]
+        m_ctx = _NOT_MEASURING_COND_RE.search(cond)
+        if not m_ctx:
+            continue
+        ctx_var = m_ctx.group(1)
+        pos = close_p + 1
+        while pos < n and masked[pos].isspace():
+            pos += 1
+        if pos >= n:
+            continue
+        if masked[pos] == "{":
+            body_end = _matching_brace_end(masked, pos)
+            if body_end < 0:
+                continue
+            body_start = pos + 1
+        else:
+            body_start = pos
+            pdepth = 0
+            bdepth = 0
+            body_end = pos
+            while body_end < n:
+                ch = masked[body_end]
+                if ch == "(":
+                    pdepth += 1
+                elif ch == ")":
+                    pdepth = max(0, pdepth - 1)
+                elif ch == "{":
+                    bdepth += 1
+                elif ch == "}":
+                    if bdepth == 0:
+                        break
+                    bdepth -= 1
+                elif ch == ";" and pdepth == 0 and bdepth == 0:
+                    body_end += 1
+                    break
+                body_end += 1
+        alloc_re = re.compile(
+            rf"\b{re.escape(ctx_var)}\.(alloc(?:_ws|_bytes|_aligned)?)\s*(?:<[^>]+>)?\s*\("
+        )
+        body = masked[body_start:body_end]
+        for m_alloc in alloc_re.finditer(body):
+            abs_pos = body_start + m_alloc.start()
+            ln = masked.count("\n", 0, abs_pos) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            key = (ln, m_alloc.group(1))
+            if key in flagged:
+                continue
+            flagged.add(key)
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "alloc-inside-not-measuring",
+                    f"{ctx_var}.{m_alloc.group(1)}() guarded by !{ctx_var}.is_measuring(); "
+                    "nn::Ctx::measure() will under-size scratch (Measure == Execute law)",
+                )
+            )
+    return findings
 
 
 def find_silent_skip_test_loops(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:

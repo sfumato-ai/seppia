@@ -605,8 +605,8 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                              (b_experts == lin.experts || b_experts == 1),
                          where + "GGUF batched expert count mismatch");
         } else {
-            const std::span<const int64_t> ne_a = weights::squeeze_trailing_ones(ta.ne, 1);
-            const std::span<const int64_t> ne_b = weights::squeeze_trailing_ones(tb.ne, 1);
+            const std::span<const int64_t> ne_a = weights::squeeze_trailing_ones(ta.ne, 2);
+            const std::span<const int64_t> ne_b = weights::squeeze_trailing_ones(tb.ne, 2);
             if (ne_a.size() == 2) {
                 cols = static_cast<int>(ne_a[0]);
                 rank_a = static_cast<int>(ne_a[1]);

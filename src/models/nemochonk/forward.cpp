@@ -1591,8 +1591,7 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) {
     const int t = std::max(target, 64);
     std::size_t need = 4096;
     for (int p : nn::prefill_measure_grid(t)) {
-        const int probe_pos0 =
-            kv::is_sealed(kv_.format) ? std::max(0, std::min(kv_.max_ctx, 16384) - p) : 0;
+        const int probe_pos0 = kv::is_sealed(kv_.format) ? std::max(0, kv_.max_ctx - p) : 0;
         for (bool sp : {false, true}) {
             const nn::StepKey key = make_step_key(
                 0, 1, k_head_prefill_last, static_cast<uint8_t>(nn::StepKind::linear_decode),

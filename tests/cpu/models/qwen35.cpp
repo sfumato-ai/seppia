@@ -481,6 +481,8 @@ void test_spilled_moe_split_fill_eligibility() {
 
 int main() {
     test_classify_and_registry_dispatch();
+    SEPPIA_TEST_EQ(models::find_family(models::ArchFamily::qwen35)->caps.max_dflash2_cascade_passes,
+                   2);
     test_hf_config_probe();
     test_gguf_probe();
     test_layer_layout_and_kv_sizing();

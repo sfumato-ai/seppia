@@ -23,7 +23,7 @@ spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const Model
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
                    ? spec::Kind::mtp : spec::Kind::none;
     }
-    return (bundle.contains("mtp.fc.weight") || weights::probe_ct_nvfp4(bundle, "mtp.fc")) &&
+    return weights::has_weight_stem(bundle, "mtp.fc.weight") &&
                    bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
                    bundle.contains("mtp.layers.0.input_layernorm.weight")
                ? spec::Kind::mtp : spec::Kind::none;
@@ -306,6 +306,7 @@ const Family& family() noexcept {
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .max_dflash2_cascade_passes = 2,
                 .batch = {.max_slots = 64, .recommended_max_slots = 32,
                           .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
