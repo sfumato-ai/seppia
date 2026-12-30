@@ -28,7 +28,7 @@ class CheckSdkInstallTest(unittest.TestCase):
             (root / "CMakeLists.txt").write_text(
                 "project(seppia VERSION 0.9.0 LANGUAGES C CXX)\n", encoding="utf-8"
             )
-            (root / "include" / "seppia" / "types.h").write_text(
+            (root / "include" / "seppia" / "version.h").write_text(
                 'inline constexpr std::string_view k_version = "0.8.7";\n', encoding="utf-8"
             )
             with self.assertRaises(ValueError):

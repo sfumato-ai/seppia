@@ -70,6 +70,8 @@ if(SEPPIA_ENABLE_CUDA)
   endif()
 endif()
 
+add_compile_definitions(SEPPIA_NO_VERSION_INCLUDE)
+
 if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:__cplusplus;/bigobj>")
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

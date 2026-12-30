@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
+#include "seppia/version.h"
 
 #include <algorithm>
 #include <cstdio>

@@ -190,7 +190,7 @@ class GateContractTest(unittest.TestCase):
                 "  VERSION 0.9.0 LANGUAGES C CXX)\n",
                 encoding="utf-8",
             )
-            (root / "include" / "seppia" / "types.h").write_text(
+            (root / "include" / "seppia" / "version.h").write_text(
                 "#pragma once\n"
                 '// inline constexpr std::string_view k_version = "8.8.8";\n'
                 '/* inline constexpr std::string_view k_version = "7.7.7"; */\n'
@@ -217,14 +217,14 @@ class GateContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"expected rejection for tag {bad_tag!r}"):
                     gc.verify_project_version(root, expected_tag=bad_tag)
 
-            (root / "include" / "seppia" / "types.h").write_text(
+            (root / "include" / "seppia" / "version.h").write_text(
                 'inline constexpr std::string_view k_version = "0.8.9";\n',
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
                 gc.verify_project_version(root)
 
-            (root / "include" / "seppia" / "types.h").unlink()
+            (root / "include" / "seppia" / "version.h").unlink()
             with self.assertRaises(ValueError):
                 gc.verify_project_version(root)
 

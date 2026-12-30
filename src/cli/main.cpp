@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/commands.h"
 #include "core/os.h"
+#include "seppia/version.h"
 
 #include <array>
 #include <cstdio>
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
         if (cmd == name) return run(argc - 1, argv + 1);
     }
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
-        std::printf("seppia v%s\n", std::string(seppia::cli::k_version).c_str());
+        std::printf("seppia v%s\n", std::string(seppia::k_version).c_str());
         return 0;
     }
 

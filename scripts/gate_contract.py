@@ -314,14 +314,14 @@ def verify_project_version(
     *,
     expected_tag: str | None = None,
 ) -> str:
-    """Verify exact version parity across CMakeLists.txt, include/seppia/types.h, and an optional release tag."""
+    """Verify exact version parity across CMakeLists.txt, include/seppia/version.h, and an optional release tag."""
     root = repo_root or ROOT
     cmake_path = root / "CMakeLists.txt"
-    types_path = root / "include" / "seppia" / "types.h"
+    version_path = root / "include" / "seppia" / "version.h"
     if not cmake_path.is_file():
         raise ValueError(f"CMakeLists.txt not found at {cmake_path}")
-    if not types_path.is_file():
-        raise ValueError(f"include/seppia/types.h not found at {types_path}")
+    if not version_path.is_file():
+        raise ValueError(f"include/seppia/version.h not found at {version_path}")
 
     cmake_clean = re.sub(r"#[^\n]*", "", cmake_path.read_text(encoding="utf-8", errors="replace"))
     m_cmake = _CMAKE_PROJECT_VERSION_RE.search(cmake_clean)
@@ -331,17 +331,17 @@ def verify_project_version(
     if not _STRICT_SEMVER_RE.fullmatch(cmake_ver):
         raise ValueError(f"CMakeLists.txt has invalid VERSION {cmake_ver!r} (expected X.Y.Z)")
 
-    types_clean = _strip_cpp_comments(types_path.read_text(encoding="utf-8", errors="replace"))
-    m_hdr = _HEADER_K_VERSION_RE.search(types_clean)
+    version_clean = _strip_cpp_comments(version_path.read_text(encoding="utf-8", errors="replace"))
+    m_hdr = _HEADER_K_VERSION_RE.search(version_clean)
     if not m_hdr:
-        raise ValueError(f'include/seppia/types.h missing k_version = "X.Y.Z": {types_path}')
+        raise ValueError(f'include/seppia/version.h missing k_version = "X.Y.Z": {version_path}')
     header_ver = m_hdr.group(1)
     if not _STRICT_SEMVER_RE.fullmatch(header_ver):
-        raise ValueError(f"include/seppia/types.h has invalid k_version {header_ver!r} (expected X.Y.Z)")
+        raise ValueError(f"include/seppia/version.h has invalid k_version {header_ver!r} (expected X.Y.Z)")
 
     if cmake_ver != header_ver:
         raise ValueError(
-            f"version mismatch: CMakeLists.txt={cmake_ver!r} vs include/seppia/types.h={header_ver!r}"
+            f"version mismatch: CMakeLists.txt={cmake_ver!r} vs include/seppia/version.h={header_ver!r}"
         )
 
     if expected_tag is not None:
@@ -471,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--check-version",
         action="store_true",
-        help="Verify CMakeLists.txt == include/seppia/types.h (and optional --tag) and print X.Y.Z",
+        help="Verify CMakeLists.txt == include/seppia/version.h (and optional --tag) and print X.Y.Z",
     )
     ap.add_argument(
         "--tag",
