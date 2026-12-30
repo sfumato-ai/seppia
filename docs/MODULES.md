@@ -11,21 +11,21 @@ All CPU libraries link `seppia_core` (`perf.h` has zero `include/seppia/` deps; 
 ```text
 seppia (single CLI binary: src/cli)
   ├── seppia_serve (src/serve + generated web_ui.h)         [CUDA-free]
-  │     ├── seppia_engine_cpu (src/engine: fake, loop, kv_pool, kv_state, memory_map, options, schedule, scheduler, sources) [CUDA-free]
-  │     │     ├── seppia_mem_plan (src/mem: plan, solver)   [CUDA-free]
-  │     │     │     └── seppia_mem_core (src/mem: admission, capacity, profile) [CUDA-free]
-  │     │     ├── seppia_tier_cpu (src/tier: disk, slab)    [CUDA-free]
-  │     │     ├── seppia_models_registry                    [CUDA-free: registry.cpp — acyclic registry above family CPU targets]
-  │     │     │     ├── seppia_model_inkling2_cpu           [CUDA-free: names, probe, prompt, load_plan]
-  │     │     │     │     ├── seppia_models_common_cpu      [CUDA-free: expert_tier_plan, footprint, logprob_math, reclaim, spill/{cpu,avx2,avx512}]
-  │     │     │     │     ├── seppia_spec_cpu               [CUDA-free: dflash2/config, gate, policy, suffix, suffix_hybrid, window]
-  │     │     │     │     └── seppia_lora_cpu (src/lora: keys, stack, stack_parse) [CUDA-free]
-  │     │     │     ├── seppia_model_qwen35_cpu             [CUDA-free: probe, prompt]
-  │     │     │     ├── seppia_model_qwen4_cpu              [CUDA-free: ple, probe, prompt]
-  │     │     │     ├── seppia_model_deepseek_cpu           [CUDA-free: engram, names, probe, prompt]
-  │     │     │     ├── seppia_model_nemochonk_cpu          [CUDA-free: names, probe, prompt]
-  │     │     │     └── seppia_model_muse_glimmer_cpu       [CUDA-free: names, probe, prompt, vision_layout]
-  │     │     ├── seppia_models_common_cpu                  [CUDA-free: model-agnostic common runtime]
+  │     ├── seppia_engine_host (src/engine: kv_pool*, kv_state, loop*, memory_map, options, schedule, scheduler, sources) [CUDA-free]
+  │     │     ├── seppia_mem (src/mem: admission, experts, graph_cost, plan, profile, solver) [CUDA-free]
+  │     │     ├── seppia_tier_host (src/tier: chunked_slab, disk, slab) [CUDA-free]
+  │     │     ├── seppia_models_registry_host               [CUDA-free: registry.cpp — acyclic registry above family host targets]
+  │     │     │     ├── seppia_model_inkling2_host          [CUDA-free: names, probe, prompt]
+  │     │     │     │     ├── seppia_models_common_host     [CUDA-free: elastic_plan, footprint, kv_slabs, schema]
+  │     │     │     │     │     ├── seppia_moe_plan (src/moe: cache_plan, cpu_pool, isa) -> seppia_kernels_cpu_moe [CUDA-free]
+  │     │     │     │     │     └── seppia_lora_host (src/lora: keys, stack, stack_parse) [CUDA-free]
+  │     │     │     │     └── seppia_spec_cpu               [CUDA-free: dflash2/config, gate, round, suffix, suffix_hybrid]
+  │     │     │     ├── seppia_model_qwen35_host            [CUDA-free: names, probe, prompt]
+  │     │     │     ├── seppia_model_qwen4_host             [CUDA-free: names, ple, probe, prompt]
+  │     │     │     ├── seppia_model_deepseek_host          [CUDA-free: engram_table, names, probe, prompt]
+  │     │     │     ├── seppia_model_nemochonk_host         [CUDA-free: names, probe, prompt]
+  │     │     │     └── seppia_model_muse_glimmer_host      [CUDA-free: names, probe, prompt]
+  │     │     ├── seppia_models_common_host                 [CUDA-free: model-agnostic common runtime]
   │     │     ├── seppia_nn_dispatch (src/nn/dispatch.cpp)  [CUDA-free: single-router constexpr dispatch]
   │     │     └── seppia_weights_io (src/weights)           [CUDA-free: io/{gguf,safetensors,checkpoint,pack_v3}, policy, exl3, nvfp4_reorder, qcache, host_table, repack_{moe,mxfp4}, edit]
   │     ├── seppia_text (src/text)                          [CUDA-free]
@@ -34,34 +34,35 @@ seppia (single CLI binary: src/cli)
   ├── seppia_vision_cpu
   ├── seppia_cli_cpu (src/cli: args, banner, bench_suite, doctor, history, hud, plan_format, plan_run, ppl_eval, ...) [CUDA-free]
   └── seppia_engine_cuda (src/engine: live, validate)       [CUDA .cpp]
-        ├── seppia_engine_cpu
+        ├── seppia_engine_host
         ├── seppia_weights_gpu (src/weights: exl3_upload, host_table_uva, edit_upload) [CUDA .cpp]
         ├── seppia_tier_cuda (src/tier: host_ram, make)     [CUDA .cpp: hugepage DMA + event fence]
+        ├── seppia_moe (src/moe: cache, spill)              [CUDA]
         ├── seppia_spec_gpu (src/spec: dflash2, mtp, pending_commits, suffix_drafter, verify, make) [CUDA]
-        ├── seppia_vision (src/vision: vit_merger + kernels) [CUDA]
-        ├── seppia_models_common (src/models/common)        [explicit target: elastic, reclaim, kv_mirror, kv_resident, hybrid, logprob_capture, spill, step_graph]
+        ├── seppia_vision_gpu (src/vision: vit_merger + kernels) [CUDA]
+        ├── seppia_models_common (src/models/common)        [explicit target: elastic, reclaim, kv_lifecycle, kv_resident, loader, model, prefill_stage, step, warm]
         ├── seppia_model_inkling2 (src/models/inkling2)     [explicit target: Inkling-2-Mini + vision/draft kernels]
         ├── seppia_model_qwen35 (src/models/qwen35)         [explicit target: Qwen3.5 + MTP]
         ├── seppia_model_qwen4 (src/models/qwen4)           [explicit target: Qwen4-35B-A3B + MTP + PLE]
         ├── seppia_model_deepseek (src/models/deepseek)     [explicit target: DeepSeek + DSpark + Engram + vision kernels]
         ├── seppia_model_nemochonk (src/models/nemochonk)   [explicit target: Nemochonk + MTP + GDP + vision kernels]
         └── seppia_model_muse_glimmer (src/models/muse_glimmer) [explicit target: Muse-Glimmer + SWA + vision]
-              ├── seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}_cpu
-              ├── seppia_models_registry
+              ├── seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}_host
+              ├── seppia_models_registry_host
               ├── seppia_models_common
               ├── seppia_spec_gpu
-              ├── seppia_vision
+              ├── seppia_vision_gpu
               ├── seppia_lora (src/lora/fold.cu)            [explicit target: GPU LoRA/DoRA/Kron/LoHa fold]
               ├── seppia_nn (src/nn)                        [explicit target: ctx, tensor, norm, linear, mlp, embedding, attn, moe, head]
               └── seppia_kernels_{attn,blas,control,dense,gdn,head,moe,norm,rope}
                     ├── seppia_kernels_common               [.cuh headers + optional sm_120a nvfp4_quant_120a.cu]
-                    └── seppia_cuda                         [CUDA: arena, buffer, check, device, device_probe, dma, doorbell, error, graph, heap, l2_window, pinned_ring, probe, stream, uploader, vmm]
-                          ├── seppia_mem_core               [CUDA-free: admission, capacity, profile]
+                    └── seppia_cuda                         [CUDA: arena, buffer, check, device, device_probe, dma, doorbell, error, graph, graph_cache, heap, l2_window, pinned_ring, probe, stream, uploader, vmm]
+                          ├── seppia_mem                    [CUDA-free: admission, experts, graph_cost, plan, profile, solver]
                           ├── seppia_nvml                   [CUDA-free: cuda::nvml dynamic loader & telemetry]
                           └── seppia_core                   [CUDA-free leaf: dma_wave, perf, os, log, url, zero include/seppia/ deps]
 ```
 
-**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`seppia_core`, `seppia_nvml`, `seppia_mem_core`, `seppia_mem_plan`, `seppia_weights_io`, `seppia_nn_dispatch`, `seppia_tier_cpu`, `seppia_lora_cpu`, `seppia_spec_cpu`, `seppia_vision_cpu`, `seppia_models_common_cpu`, `seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}_cpu`, `seppia_models_registry`, `seppia_text`, `seppia_engine_cpu`, `seppia_serve`, `seppia_cli_cpu`) and all pure-CPU `tests/cpu/<domain>/*.cpp` + `tests/fuzz/fuzz_corpus_replay.cpp` targets with zero CUDA headers. Each test links ONLY the library it tests.
+**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests` -> `build-cpu/`):** builds every CUDA-free library (`seppia_core`, `seppia_nvml`, `seppia_mem`, `seppia_weights_io`, `seppia_nn_dispatch`, `seppia_tier_host`, `seppia_lora_host`, `seppia_kernels_cpu_moe`, `seppia_moe_plan`, `seppia_spec_cpu`, `seppia_vision_cpu`, `seppia_models_common_host`, `seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk,muse_glimmer}_host`, `seppia_models_registry_host`, `seppia_text`, `seppia_engine_host`, `seppia_serve`, `seppia_cli_cpu`) and all pure-CPU `tests/cpu/<domain>/*.cpp` + `tests/fuzz/fuzz_corpus_replay.cpp` targets with zero CUDA headers. Each test links ONLY the library it tests.
 
 ---
 
@@ -123,8 +124,7 @@ seppia (single CLI binary: src/cli)
 ### Seam & Adaptation Modules (`mem/`, `weights/`, `tier/`, `lora/`)
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
-| `src/mem/{admission.{h,cpp},profile.cpp}` | `seppia_mem_core` [CPU] | `seppia::mem` | Pure-CPU `mem::Ledger` + `mem::Reservation` + `mem::ScopeLock`, `mem::observe_device_reading()`, and `mem::{pick,describe}()` |
-| `src/mem/{pool.h,plan.{h,cpp},solver.{h,cpp}}` | `seppia_mem_plan` [CPU] | `seppia::mem` | Pure-CPU `mem::plan()`, `mem::simulate()`, `mem::reconcile_pages()`, `mem::pick_pool()`, `mem::pick_verify_bucket_rows()`, `mem::format_layout()`, and VMM solver (zero `nlohmann_json`) |
+| `src/mem/{admission,experts,graph_cost,plan,profile,solver}.{h,cpp}`, `pool.h` | `seppia_mem` [CPU] | `seppia::mem` | Pure-CPU `mem::Ledger`, `mem::Reservation`, `mem::plan()`, `mem::simulate()`, `mem::reconcile_pages()`, `mem::pick_pool()`, `mem::format_layout()`, and VMM solver |
 | `src/weights/{io/{gguf,safetensors,checkpoint,pack_v3}.{h,cpp},policy.cpp,probe_hf_prefix.{h,cpp},weight_layout.h,tile_layout.h,exl3.{h,cpp},nvfp4_reorder.{h,cpp},qcache.{h,cpp},host_table.{h,cpp},repack_moe.{h,cpp},repack_mxfp4.{h,cpp},edit.{h,cpp}}` | `seppia_weights_io` [CPU] | `seppia::weights` | Pure-CPU checkpoint I/O (Safetensors/GGUF/pack_v3), `weights::Policy`, pure-CPU tile layouts (`tile_layout.h`), EXL3/NVFP4/MXFP4/s8tc repacking, `qcache` (v3), host tables, and activation edit parsing (exported in `seppia_sdk`) |
 | `src/weights/{exl3_upload.{h,cpp},host_table_uva.{h,cpp},edit_upload.{h,cpp}}` | `seppia_weights_gpu` [CUDA `.cpp`] | `seppia::weights` | GPU uploaders for EXL3 slabs, UVA-mapped host tables, and activation edit vectors |
 | `src/tier/{budget.h,prefix.h,slab.{h,cpp},disk.{h,cpp}}` | `seppia_tier_host` [CPU] | `seppia::tier` | Auto host-RAM budget calculator (`budget.h`), `Slab` first-fit gap allocator, LRU eviction, prefix matching, and NVMe disk KV parking tier |
@@ -152,20 +152,20 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 |---|---|---|---|
 | `src/nn/{dispatch.{h,cpp},ctx.h,tensor.h,nn_internal.h}`, `{norm,linear,mlp,embedding,attn,moe,head}.{h,cpp}` | `seppia_nn_dispatch` [CPU], `seppia_nn` | `seppia::nn` | CUDA-free single-router dispatch (`pick_{linear,moe,head,mlp}_path`, `StepPhase`), trivially copyable NVCC-free primitives (`RmsNormRef`), and `nn::Ctx::measure()` / `over()` / RAII `c.scope()` scratch bump allocator |
 | `src/spec/{draft_io.h,gate.{h,cpp},make.cpp,mtp.{h,cpp},mtp_pool.{h,cpp},pending_commits.{h,cpp},policy.{h,cpp},round.h,suffix.{h,cpp},suffix_drafter.{h,cpp},suffix_hybrid.{h,cpp},verify.{h,cpp},window.h}`, `dflash2/{config,forward,graph,load,slots}.{h,cpp}`, `dflash2/kernels/*.{cuh,cu}` | `seppia_spec_cpu` [CPU], `seppia_spec_gpu` | `seppia::spec`, `seppia::spec::dflash2`, `seppia::draft` | Unified speculative decoding (`spec::VerifyModel`, `spec::run_verify`, `spec::PendingCommits`, `spec::MtpDrafter`, `spec::SuffixHybridDrafter`, `spec::dflash2` block-diffusion drafter) |
-| `src/vision/{decode,resize,stb_image_impl,vit_merger}.{h,cpp}`, `kernels/{device.cuh,vit_merger.cu}` | `seppia_vision_cpu` [CPU], `seppia_vision` | `seppia::vision` | Native PNG/JPEG/GIF/BMP/WebP decode (`vision::DecodeScope`), fast RGB resize, content-hash token IDs, and shared ViT-merger vision encoder & CUDA kernels |
-| `src/models/common/{registry,elastic_plan,elastic,reclaim,kv_mirror,kv_resident,expert_tier,expert_tier_plan,footprint,kv_lifecycle,loader,logprob_capture,logprob_math,sampler,step_graph}.{h,cpp}`, `{adapter_stage,batch,graph,head_policy,hybrid,model,probe,pruned_head,spill_moe}.h`, `hybrid/kernels/{device.cuh,ops.cu}`, `spill/{cpu.{h,cpp},avx2.cpp,avx512.cpp,forward.cpp}` | `seppia_models_common_cpu`, `seppia_models_registry`, `seppia_models_common` | `seppia::models` | Model-agnostic `models::Model` interface, acyclic `config.json` + GGUF auto-detection registry (`seppia_models_registry`), RAII `models::Loader`, `finalize_family_footprint`, `models::StepKey` + `StepGraphCache::seal()` + `spill::Window` + `warm_runtime_graphs`, `models::PagedKv` + `KvSlots` elastic KV & slot lifecycle, `PrunedHead::try_init`, hybrid GDN/QSA ops (`hybrid/`), and CPU/GPU MoE expert spill runtime (`spill/`) |
-| `src/models/inkling2/{arch.h,internal.h,dspark.h}`, `{names,probe,prompt,load,state,vision,inkling2}.{h,cpp}`, `{batch,forward,spec}.cpp`, `dspark/{load,forward}.cpp` + `kernels/{vision,draft}/` | `seppia_model_inkling2_cpu`, `seppia_model_inkling2` | `seppia::models::inkling2` | Self-contained Inkling-2-Mini `inkling2::Model` (`nn::Ctx` prefill/decode/vision scratch, SealKV, CUDA 12.8 conditional switch graphs, DSpark + hybrid drafter) |
-| `src/models/qwen35/{arch.h,internal.h,mtp.h}`, `{adapters,probe,prompt,qwen35}.{h,cpp}`, `{batch,forward,load,state}.cpp`, `mtp/{load,forward}.cpp` | `seppia_model_qwen35_cpu`, `seppia_model_qwen35` | `seppia::models::qwen35` | Self-contained Qwen3.5 `qwen35::Model` (GDN + GQA hybrid layers, shared ViT-merger vision, `spec::MtpDrafter` + DFlash2 drafters) |
-| `src/models/qwen4/{arch.h,internal.h,mtp.h,kernels.h}`, `{adapters,ple,probe,prompt,qwen4}.{h,cpp}`, `{batch,forward,load,spec,state}.cpp`, `mtp/{load,forward}.cpp`, `kernels/{hc_cluster,ops,slots}.cu` | `seppia_model_qwen4_cpu`, `seppia_model_qwen4` | `seppia::models::qwen4` | Self-contained Qwen4-35B-A3B `qwen4::Model` (GDN + GQA/QSA hybrid layers, 0-GiB host-RAM PLE n-gram table, per-expert GPU LRU cache, `spec::MtpDrafter` + DFlash2 drafters, shared ViT-merger vision) |
-| `src/models/deepseek/{arch.h,state.h,dspark.h}`, `{deepseek,engram,forward,load,names,probe,prompt,vision}.{h,cpp}`, `state.cpp`, `dspark/{load,forward}.cpp` + `kernels/{dspark,engram,vision}.cu` | `seppia_model_deepseek_cpu`, `seppia_model_deepseek` | `seppia::models::deepseek` | Self-contained DeepSeek `deepseek::Model` (MLA + MoE + Engram + DSpark speculative drafter + vision) |
-| `src/models/nemochonk/{arch.h,internal.h,mtp.h,kernels.h}`, `{load,names,nemochonk,probe,prompt,state,vision}.{h,cpp}`, `{batch,decode,prefill,spec}.cpp`, `mtp/{load,forward}.cpp`, `kernels/{gdp,gdp_wy,vision,wide_residual}.cu` | `seppia_model_nemochonk_cpu`, `seppia_model_nemochonk` | `seppia::models::nemochonk` | Self-contained Nemochonk `nemochonk::Model` (GDP + GQA hybrid layers, MoE spill, `spec::MtpDrafter` drafter, vision encoder) |
-| `src/models/muse_glimmer/{arch.h,internal.h,names.h,vision_layout.h}`, `{adapters,muse_glimmer,names,probe,prompt,vision_layout}.{h,cpp}`, `{batch,forward,load,state,vision}.cpp`, `kernels/` | `seppia_model_muse_glimmer_cpu`, `seppia_model_muse_glimmer` | `seppia::models::muse_glimmer` | Self-contained Muse-Glimmer `muse_glimmer::Model` (SWA + full GQA hybrid layers, DFlash2 drafter, vision encoder) |
+| `src/vision/{decode,resize,stb_image_impl,vit_merger}.{h,cpp}`, `kernels/{device.cuh,vit_merger.cu}` | `seppia_vision_cpu` [CPU], `seppia_vision_gpu` | `seppia::vision` | Native PNG/JPEG/GIF/BMP/WebP decode (`vision::DecodeScope`), fast RGB resize, content-hash token IDs, and shared ViT-merger vision encoder & CUDA kernels |
+| `src/models/common/{registry,elastic_plan,elastic,reclaim,kv_slabs,kv_resident,footprint,kv_lifecycle,loader,model,prefill_stage,schema,step,warm}.{h,cpp}`, `{adapter_stage,moe_lora,probe}.h` | `seppia_models_common_host`, `seppia_models_registry_host`, `seppia_models_common` | `seppia::models` | Model-agnostic `models::Model` interface, acyclic `config.json` + GGUF auto-detection registry (`seppia_models_registry_host`, generated from `SEPPIA_RUNTIME_FAMILIES`), RAII `models::Loader`, `finalize_family_footprint`, `models::warm_runtime_graphs`, `models::PagedKv` + `KvSlots` elastic KV & slot lifecycle |
+| `src/models/inkling2/{arch.h,internal.h,dspark.h}`, `{names,probe,prompt,load,state,vision,inkling2}.{h,cpp}`, `{batch,forward,spec}.cpp`, `dspark/{load,forward}.cpp` + `kernels/{vision,draft}/` | `seppia_model_inkling2_host`, `seppia_model_inkling2` | `seppia::models::inkling2` | Self-contained Inkling-2-Mini `inkling2::Model` (`nn::Ctx` prefill/decode/vision scratch, SealKV, CUDA 12.8 conditional switch graphs, DSpark + hybrid drafter) |
+| `src/models/qwen35/{arch.h,internal.h,mtp.h}`, `{adapters,names,probe,prompt,qwen35}.{h,cpp}`, `{batch,forward,load,state}.cpp`, `mtp/{load,forward}.cpp` | `seppia_model_qwen35_host`, `seppia_model_qwen35` | `seppia::models::qwen35` | Self-contained Qwen3.5 `qwen35::Model` (GDN + GQA hybrid layers, shared ViT-merger vision, `spec::MtpDrafter` + DFlash2 drafters) |
+| `src/models/qwen4/{arch.h,internal.h,mtp.h,kernels.h}`, `{adapters,names,ple,probe,prompt,qwen4}.{h,cpp}`, `{batch,forward,load,spec,state}.cpp`, `mtp/{load,forward}.cpp`, `kernels/{hc_cluster,ops,slots}.cu` | `seppia_model_qwen4_host`, `seppia_model_qwen4` | `seppia::models::qwen4` | Self-contained Qwen4-35B-A3B `qwen4::Model` (GDN + GQA/QSA hybrid layers, 0-GiB host-RAM PLE n-gram table, per-expert GPU LRU cache, `spec::MtpDrafter` + DFlash2 drafters, shared ViT-merger vision) |
+| `src/models/deepseek/{arch.h,state.h,dspark.h}`, `{deepseek,engram_table,engram,forward,load,names,probe,prompt,vision}.{h,cpp}`, `state.cpp`, `dspark/{load,forward}.cpp` + `kernels/{dspark,engram,vision}.cu` | `seppia_model_deepseek_host`, `seppia_model_deepseek` | `seppia::models::deepseek` | Self-contained DeepSeek `deepseek::Model` (MLA + MoE + Engram + DSpark speculative drafter + vision) |
+| `src/models/nemochonk/{arch.h,internal.h,mtp.h,kernels.h}`, `{load,names,nemochonk,probe,prompt,state,vision}.{h,cpp}`, `{batch,decode,prefill,spec}.cpp`, `mtp/{load,forward}.cpp`, `kernels/{gdp,gdp_wy,vision,wide_residual}.cu` | `seppia_model_nemochonk_host`, `seppia_model_nemochonk` | `seppia::models::nemochonk` | Self-contained Nemochonk `nemochonk::Model` (GDP + GQA hybrid layers, MoE spill, `spec::MtpDrafter` drafter, vision encoder) |
+| `src/models/muse_glimmer/{arch.h,internal.h,names.h,vision_layout.h}`, `{adapters,muse_glimmer,names,probe,prompt,vision_layout}.{h,cpp}`, `{batch,forward,load,state,vision}.cpp`, `kernels/` | `seppia_model_muse_glimmer_host`, `seppia_model_muse_glimmer` | `seppia::models::muse_glimmer` | Self-contained Muse-Glimmer `muse_glimmer::Model` (SWA + full GQA hybrid layers, DFlash2 drafter, vision encoder) |
 
 ### `src/text/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
 | `src/text/{unicode,pyjson,jinja,tokenizer,chat,channels,tool_args,grammar}.{h,cpp}`, `limits.h`, `chat_internal.h`, `chat_stream.cpp`, `chat_tool.{h,cpp}` | `seppia_text` [CPU] | `seppia::text` | Transparent `string_view` BPE tokenizer (+ GGUF embedded loader), Jinja templates, `limits.h` parser/stream bounds, unified `text::Channels` & reversible `text::ThinkState`, `text::coerce_tool_args`, O(1) incremental `StreamParser`, `pyjson`, XGrammar integration |
-| `src/engine/{fake,kv_hash,kv_pool,kv_state,loop,memory_map,options,schedule,scheduler,sources}.{h,cpp}` | `seppia_engine_cpu` [CPU] | `seppia::engine` | Single `Options` parser & validator (only non-CLI `getenv` site), `Loop` + virtual `LoopDevice` / `TokenStream` (zero callback bags), `KvPool` / `KvState` (async background checkpoint park), FIFO `Scheduler`, `make_memory_map()`, `FakeEngine` |
+| `src/engine/{grammar_async,kv_hash,kv_pool,kv_pool_tier,kv_pool_vmm,kv_state,loop,loop_decode,loop_tier,memory_map,options,schedule,scheduler,sources}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia::engine` | Single `Options` parser & validator (only non-CLI `getenv` site), `Loop` + virtual `LoopDevice` / `TokenStream` (zero callback bags), `KvPool` / `KvState` (async background checkpoint park), FIFO `Scheduler`, `make_memory_map()` |
 | `src/engine/{live.cpp,validate.{h,cpp}}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia::engine` | Live GPU engine (`open_engine()`), `[seppia:perf]` emit, and `validate` logits driver |
 | `src/serve/{admin,chat,history,http,i18n,media,metrics,openai,openapi,pipeline,protocol,reactor,router,telemetry,trace}.{h,cpp}`, `{anthropic,completions,responses}.cpp`, `{auth,routes}.h`, `web/index.html` -> `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | Unified HTTP/SSE pipeline (`pipeline.{h,cpp}`: `PumpStatus`, sliding `WriteBuf`, exception-safe `TaskPool`/`ParsePool`/`MediaFetchPool`/`SwapPool`, `serve::Zdr` + CSPRNG salt, `serve::Caches`), `ModelRouter` (`serve::SlotPin` + destroy-before-publish swap), 7-step SIGTERM/`Server::stop()` unwind, OpenAI/Anthropic/Responses/Admin APIs, OpenAPI 3.1.0, constant-time API key auth (`auth.h`), telemetry & chat UI |
 | `src/cli/{args,banner,bench_suite,doctor,history,hud,models_preset,opencode,plan_format,plan_run,ppl_eval,sampling_defaults,sfumato_ui,warm}.{h,cpp}`, `commands.h`, `{main,serve,bench,ppl,validate,warmup,suffix_build,plan}.cpp` | `seppia_cli_cpu` [CPU], `seppia` [CLI bin] | `seppia::cli`, `seppia::cli::bench`, `seppia::cli::doctor` | Unified `seppia` binary (`serve \| warmup \| suffix-build \| bench \| ppl \| validate \| doctor \| plan`), `llm-serving-bench v3.3` runner, teacher-forced perplexity (`ppl`), HUD, `ArgParser` |
@@ -186,7 +186,7 @@ Tiny helper-only library `seppia_test_support` (assertion macros + timing + shar
 
 ## 5. CLI Serving Reference (`seppia serve` / `bench` / `ppl` / `validate`)
 
-> For the complete flag, alias, profile, warmup preset, and `SEPPIA_*` environment variable reference across all 7 subcommands (`serve`, `warmup`, `suffix-build`, `bench`, `ppl`, `validate`, `doctor`), see [CLI.md](CLI.md).
+> For the complete flag, alias, profile, warmup preset, and `SEPPIA_*` environment variable reference across all 8 subcommands (`serve`, `warmup`, `suffix-build`, `bench`, `ppl`, `validate`, `doctor`, `plan`), see [CLI.md](CLI.md).
 
 ```bash
 # 512K context + vision tower + DSpark drafter + pinned-RAM/NVMe KV parking on 24 GB GPUs

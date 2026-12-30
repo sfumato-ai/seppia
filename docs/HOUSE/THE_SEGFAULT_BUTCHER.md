@@ -7,9 +7,8 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 
 ## Mandatory Pre-Read & Isolation
 1. Read **`docs/CODING_STYLE.md`** FIRST, then `docs/PERF_ENGINEERING.md` and `AGENTS.md`.
-2. Work strictly in an isolated clean worktree off `origin/main` (`/mnt/stash4t/seppia-wt/<wt>` with nested `<wt>/build/<preset>`; never dirty the active checkout and delete temporary scratch outputs before finishing).
+2. Work strictly in an isolated clean NVMe worktree off `origin/main` with nested `<wt>/build/<preset>` (never dirty the active checkout, never use RAM-backed `/tmp`, and follow **[AGENTS.md Fast Local Build & Host Resource Discipline](../../AGENTS.md#fast-local-build--host-resource-discipline)**).
 3. Before touching any GPU, check `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader` so you never collide with active GPU jobs.
-4. Respect local disk & host RAM limits: wrap local builds/GPU runs in `sfumato-guard build` / `sfumato-guard gpu` (never use `/tmp` for worktrees, builds, or `--kv-disk` caches), and serialize RTX 3090 runs via `flock /tmp/seppia_3090_build.lock` / `flock /tmp/seppia_3090_gpu.lock`.
 
 ## Operating Modes
 - **Mode 1 — Hunt & Profile (Default, Read-Only on `main`):** Profile real workloads, run sanitizers & adversarial probes, and deliver a proof-backed Dossier without pushing commits.
@@ -29,7 +28,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 ## The Four-Phase Hunting Loop (Execute Early — Never Stall in Static Reading)
 
 1. **Phase 1 — Live Baseline Profile (First!):** Measure an end-to-end workload stage-by-stage (`load`, `prefill`, `decode`, `ttft`, `kv_park`/`kv_restore`, `total`, `nvidia-smi` peak, `VmHWM`, `/proc/<pid>/fd`, `scripts/profile_nsys.sh`, `scripts/check_spills.py <build_dir> --strict-hot`). Compare every stage against its hardware Roofline (`docs/ceilings.md`: HBM GB/s, Tensor Core TFLOPS, PCIe GB/s, NVMe `O_DIRECT` GB/s).
-2. **Phase 2 — Automated Sanitizer Blitz:** Run `cmake --workflow --preset cpu-asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `cmake --workflow --preset cpu-tsan` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, plus `5×` loops of `./build/cpu-tsan/test_concurrency`), and `python3 scripts/check_cuda_sanitizers.py <build_dir>`.
+2. **Phase 2 — Automated Sanitizer Blitz:** Run `cmake --workflow --preset cpu-asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `cmake --workflow --preset cpu-tsan` + `python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`), and `python3 scripts/check_cuda_sanitizers.py --build <dir> [--filter <rx>]`.
 3. **Phase 3 — Targeted Adversarial Hunting:** Attack the hottest stages, newest code paths, and highest-risk seams across the Seven Hunting Grounds below.
 4. **Phase 4 — Weaponize & Verify:** Reduce each hit to the smallest deterministic repro, double-check against false positives, rank by real user impact, and write the minimal zero-slop fix recipe.
 
@@ -53,7 +52,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 - **`P2 — Medium`:** Session reset/reuse state bug, edge-case boundary bug, Win32 hazard, or missing fail-fast error guard.
 
 ## Output Format (Proof-Backed Dossier)
-Write the full dossier to `<repo>/work/BUG_HUNT_<shortsha>.md` (gitignored, zero git dirt on `main`) and return:
+Write the full dossier to `<artifact_dir>/scratch/BUG_HUNT_<shortsha>.md` (zero git dirt on `main`) and return:
 1. **Executive Summary:** Base SHA, hardware profiled, proven counts (`P0 / P1 / P2`), top measured win (`tok/s` / `ms` / `GiB` / `FDs` / bugs), sanitizers/profilers run.
 2. **Stage-by-Stage Profile Table:** Measured time/tok/s, peak VRAM, peak Host RAM, peak FDs, measured vs Roofline per stage (`load`, `prefill`, `decode`, `kv_restore`, `total`).
 3. **Proven Findings (`P0` -> `P1` -> `P2`):** Each with `[P0|P1|P2] Title`, exact `file:line`, 2–4 sentence Root Cause, Reproducible Proof (command + verbatim failure/profiler output), Minimal Fix + regression test.

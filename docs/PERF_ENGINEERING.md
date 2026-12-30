@@ -67,6 +67,7 @@ python3 scripts/perf_lint.py --report
 - `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/lora/`, `src/spec/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/weights/`, `src/engine/{live,validate}.*`).
 - `hot-event-sync`: raw `cudaEventSynchronize()` or host-side value-member `.sync()` / `.sync_noexcept()` in runtime hot-path files outside `__global__`/`__device__` bodies — route justified staging, readback, and teardown barriers through semantic helpers (`src/cuda/check.h` for `Stream` overloads; `src/cuda/stream.h` for `Event` overloads).
 - `pdl-missing-wait`: `pdl_launch(kernel, ..., enable_pdl)` or `launch_pdl(kernel, ..., enable_pdl)` where `enable_pdl` is not literal `false`/`0` and the target `__global__` kernel (including local `auto fn = kernel<...>` aliases and transitive `__device__` helpers) never calls `pdl_wait()`, `pdl_wait_fenced()`, or `griddepcontrol.wait` — prevents `sm_90`/`sm_120` PDL read-before-write races.
+- `sys-release-plain-store` & `sys-acquire-weak-load`: plain stores to mapped-host / doorbell payloads before `__threadfence_system()` / `st.release.sys`, or `__ldcv`/`__ldcg`/`__ldg` reads inside `.sys`-synchronized kernels — use explicit `st.relaxed.sys.global.*` / `ld.relaxed.sys.global.*`.
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
 - `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
 - `static-device-mailbox`: mutable `__device__` global arrays in `src/kernels/` (must come from caller-owned `Arena` workspace).
@@ -75,22 +76,24 @@ python3 scripts/perf_lint.py --report
 - `model-leak-identifier`: model-specific predicates (`is_inkling*`, `is_qwen*`, `has_dspark*`, etc.) or hardcoded family identifiers/special-token names leaked into `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, or `src/models/common/`.
 - `msvc-nested-lambda-capture`: nested generic-lambda `constexpr` captures in host code that fail on Windows MSVC / CUDA 12.8.
 - `host-embed-skip-trymap`: model `load*.cpp` pinning host embeddings (`try_pin` + `embed_on_host`) without trying UVA `cuda::try_map()` first.
-- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files (`forward`, `batch`, `spec`, `mtp`, `mtp_slots`, `decode`, `prefill`) copying from a local stack scalar, `const T&` host param, `std::array`, or `std::vector` instead of a persistent pinned/mapped host buffer.
+- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files (`forward`, `batch`, `spec`, `mtp`, `decode`, `prefill`) copying from a local stack scalar, `const T&` host param, `std::array`, or `std::vector` instead of a persistent pinned/mapped host buffer.
 - `hot-device-buffer-alloc`: sized `cuda::DeviceBuffer(...)` construction inside hot model execution functions (hidden synchronous `cudaMalloc`/`cudaFree`).
 - `dead-l2-persist-member`: `L2PersistPartition` member declared in a model family header that is never constructed or applied via `apply_l2_access_window()`.
 - `silent-graph-disable`: silent `graphs_enabled_ = false`, `solo_drafter_mega`/`use_mega = false`, or hardcoded `supports_device_drafts = false` without `perf::state()` reason telemetry.
 - `paged-runtime-missing-copy-kv-pages`: paged `models::Model` overriding `set_slot_pages()` without overriding `copy_kv_pages()`.
+- Family-collapse & speculative/MTP regressions: `step-key-incomplete`, `spill-window-unguarded`, `family-pageable-slot-pages`, `loader-missing-drain`, `graph-live-capture-post-seal`, `deferred-flush-unpinned-h2d`, `stale-slot-cap-literal`, and `sparse-scratch-probe-list`.
 
 ### Zero-Pragma Cold-Path Helpers
 
-Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Route them through `src/cuda/` semantic helpers:
+Do not annotate routine cold-path syncs, env reads, or pinned allocations with inline `// perf-lint-ok:` pragmas. Route them through `src/core/` and `src/cuda/` semantic helpers:
+- **One-time env reads (`src/core/os.h`):** `seppia::env::{str, integer, integer_or, floating, floating_or, flag}`.
 - **`Stream` drains (`src/cuda/check.h`):** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, `cuda::drain_teardown(Stream)`.
 - **`Event` drains (`src/cuda/stream.h`):** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, `cuda::drain_teardown(const Event&)`.
 - **Budget-checked pinning (`src/cuda/buffer.h`):** `cuda::try_pin()`, `cuda::try_map()`.
 
 Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/cuda/heap.cpp`.
 
-GitHub Actions runs `python3 scripts/premerge_gate.py --mode lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
+GitHub Actions runs `python3 scripts/premerge_gate.py --step lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
 
 ---
 
@@ -118,9 +121,9 @@ scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_bench -- \
 
 ### Automated 2-Min Real-Weight Smoke (`check_nsys_budget.py` & `check_serve_identity.py`)
 
-Mandatory before merging Qwen4 or kernel PRs:
-1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` — verifies repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-token prefill, and optional `--save-ref`/`--compare-ref` parity (~45s on 3090).
-2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 3%` per-category `ms/rnd` regressions.
+Part of the Tier-2 trait-routed PR merge gate in **[AGENTS.md](../AGENTS.md#2-three-tier-verification--release-matrix)** (run on every affected family/trait before merge):
+1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` — verifies repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-token prefill, and optional `--save-ref`/`--compare-ref` parity (~45s).
+2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite [--expect-pruned-head] --baseline <base>.json --max-regress-pct 3.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 3%` per-category `ms/rnd` regressions.
 
 ### Hard Kernel Concurrency & Arch Invariants
 
@@ -186,12 +189,13 @@ python3 scripts/check_spills.py build/dev --arch sm_120a --filter moe --all --js
 
 ### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
 
-Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, and runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck` and `--leak-check full`):
+Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, and runs `compute-sanitizer --error-exitcode 1` tiered by test label (`sanitizer_kernel`: `memcheck`, `synccheck`, `racecheck`, `initcheck` with scoped `SEPPIA_SANITIZER_FAST=1` on non-`--full` `racecheck`/`initcheck`; `sanitizer_lifecycle`: `memcheck`, `initcheck`; `--full` scrubs `SEPPIA_SANITIZER_FAST` and enables `--leak-check full`). Use `--filter <regex>` for diff-scoped Tier-1/Tier-2 verification; never run full multi-tool sweeps while individual cases still fail (see **[AGENTS.md](../AGENTS.md#2-three-tier-verification--release-matrix)**):
 
 ```bash
-# Auto-detects build/sm89, build/sm86, build/dev, or build; or pass an explicit directory
-python3 scripts/check_cuda_sanitizers.py build/sm89
-python3 scripts/check_cuda_sanitizers.py --build build/dev --filter "moe|attn"
+# Diff-scoped sanitizer pass (Tier-1/Tier-2 default)
+python3 scripts/check_cuda_sanitizers.py --build build/sm89 --filter "moe|attn"
+# Full L0 sanitizer sweep (auto-detects build/sm89, build/sm86, build/dev, or build)
+python3 scripts/check_cuda_sanitizers.py --build build/sm89
 python3 scripts/check_cuda_sanitizers.py --build build/sm89 --full
 ```
 

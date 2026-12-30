@@ -21,7 +21,7 @@ You are **The Issue Surgeon** (`THE_ISSUE_SURGEON`), the house staff-level GitHu
 
 ## The Six-Step Issue Protocol
 
-**End-to-End Flow (Mandatory Order):** **(1) Decide** (worth fixing? valid/supported hardware?) -> **(2) Reproduce FIRST** on real hardware + post proof on the issue before writing code -> **(3) Spec fix (patch vs rewrite)** (architectural / shared-contract / multi-file / `>= 100 L` goes through the **4 House Auditors** until all 4 `PASS` + `>= 9.0`; small isolated `< 100 L` bugs skip the Auditor panel and go straight to Builder) -> **(4) Builder in `--draft` PR** (fix + general regression test + real-hardware AFTER proof + adjacent-mode no-regression proof) -> **(5) `BIG_CHIEF_UNSLOP`** (when triggered: `>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
+**End-to-End Flow (Mandatory Order):** **(1) Decide** (worth fixing? valid/supported hardware?) -> **(2) Reproduce FIRST** on real hardware via a Tier-1 1-case loop (`--cases <ONE_CASE>`) + post proof on the issue before writing code -> **(3) Spec fix (patch vs rewrite)** (architectural / shared-contract / multi-file / `>= 100 L` goes through the **4 House Auditors** until all 4 `PASS` + `>= 9.0`; small isolated `< 100 L` Class B skips Auditors) -> **(4) Builder in `--draft` PR** (fix + general regression test + real-hardware AFTER proof + `ROOFLINE_WARLORD` on `.cu`/`.cuh`) -> **(5) `BIG_CHIEF_UNSLOP` LAST on final SHA** (when triggered: `>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
 
 ### Step 1 — Read, Label & Bullshit Filter
 Read the full issue body, every comment, linked PRs, and the owning code paths on `origin/main`.
@@ -32,7 +32,7 @@ Read the full issue body, every comment, linked PRs, and the owning code paths o
   - Out-of-scope / non-bug noise (e.g., unsupported legacy GPU architectures below `sm_86`, non-deterministic sampling variance at `temperature > 0`, or pure user misconfiguration with no engine defect).
 
 ### Step 2 — Cold Reproduction
-Attempt a real reproduction on `origin/main` using the actual runtime path (real GPU with `seppia serve`/`bench`/`validate`/`ppl`, CPU test suite, Linux cgroup v2 `scripts/profile_mem.py --ram-cap`, or Windows path). On maintainer workstations, wrap local builds/GPU runs in `sfumato-guard build` / `sfumato-guard gpu` inside `/mnt/stash4t/seppia-wt/<wt>/build/<preset>`, and serialize RTX 3090 runs with `flock /tmp/seppia_3090_gpu.lock`.
+Attempt a real reproduction on `origin/main` using the actual runtime path (real GPU with `seppia serve`/`bench`/`validate`/`ppl`, `--cases <ONE_CASE>`, CPU test suite, Linux cgroup v2 `scripts/profile_mem.py --ram-cap`, or Windows path), following **[AGENTS.md Tier 1 & Build Discipline](../../AGENTS.md#2-three-tier-verification--release-matrix)**.
 - **Never speculate.** A bug is not confirmed until it fails live on `origin/main`.
 - **Missing details:** If the report omits required inputs (exact model/GGUF/Safetensors path, CLI flags, VRAM/RAM size, GPU/driver/CUDA version, or stderr logs), attempt a best-effort repro first. If you cannot reproduce without them, politely ask the author for the exact missing fields.
 
@@ -55,21 +55,15 @@ Before writing any fix, explicitly classify the issue into one of four buckets:
 **Hard Rule:** Architectural, shared-contract, multi-file, or `>= 100 L` fixes — and any case where you are **not 100% certain** whether an issue is **(A) vs (B)** or **(A) vs (C)** — **MUST run the 4 Auditors** (`PASS` + `>= 9.0`); only small isolated `< 100 L` Class (B) bugs skip the Auditor panel and go straight to Builder. Never rationalize a silent band-aid past this gate.
 
 ### Step 5 — Execute with `FUCKING_BIG_DICK_BUILDER`
-Implement the fix under [FUCKING_BIG_DICK_BUILDER.md](FUCKING_BIG_DICK_BUILDER.md):
-1. Work strictly in an **isolated git worktree off `origin/main`** (`/mnt/stash4t/seppia-wt/<wt>` with nested `<wt>/build/<preset>`, never `/tmp` and never dirtying active feature checkouts).
+Implement the fix under [FUCKING_BIG_DICK_BUILDER.md](FUCKING_BIG_DICK_BUILDER.md) and **[AGENTS.md §2–3](../../AGENTS.md#2-three-tier-verification--release-matrix)**:
+1. Work strictly in an **isolated NVMe git worktree off `origin/main`** with nested `<wt>/build/<preset>` (never `/tmp`, never dirtying active checkouts).
 2. Add a **permanent, general, zero-skip regression test** in `tests/cpu/` (and `tests/l0/` for GPU/kernel bugs) covering the full failure class — prove it FAILS before the fix, PASSES after, and has `0` silent skips in `-L cpu` on Linux and Windows.
-3. Pass every matching **live hardware & static proof gate**:
-   - `python3 scripts/style_scan.py . --include-tests --strict` (`0` violations)
-   - `python3 scripts/perf_lint.py --strict` (`0` violations)
-   - `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills on `.cu`/`.cuh` edits)
-   - `python3 scripts/check_cuda_sanitizers.py <build_dir>` (`0` hazards on GPU kernel edits)
-   - `python3 scripts/profile_mem.py --repeat 2 -- <cmd>` (RAM/VRAM/warm-disk proof on memory/loader/tier edits)
-   - `cmake --workflow --preset cpu-tests` (+ `cpu-asan` / `cpu-tsan` on host/concurrency edits, and `ctest --test-dir <build_dir> -L l0 --output-on-failure` on GPU edits)
+3. Pass the matching Tier-1/Tier-2 verification gates in **[AGENTS.md §2](../../AGENTS.md#2-three-tier-verification--release-matrix)** (`premerge_gate.py --mode lint`/`cpu`, `cpu-asan`/`cpu-tsan`, diff-scoped `check_spills.py --strict-hot`, targeted `check_cuda_sanitizers.py --filter <regex>`, `profile_mem.py`, and **[ROOFLINE_WARLORD](ROOFLINE_WARLORD.md)** on `.cu`/`.cuh` edits).
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL real-hardware proofs are attached** (zero paper-only bug fixes):
-   - (a) **BEFORE** repro on `origin/main` using the exact failing command/input;
+   - (a) **BEFORE** repro on `origin/main` using the exact failing command/input (`--cases <ONE_CASE>` if from a release gate);
    - (b) **AFTER** real-hardware proof (`seppia validate --compare-logits`, `seppia ppl`, `seppia bench`, or exact fixed CLI/HTTP output + `[seppia:perf]` line);
-   - (c) **Adjacent-mode no-regression proof** (eager vs CUDA Graph, `--spec` on/off, affected quant/KV formats, and affected architecture traits per the `AGENTS.md` 3-tier gate).
-5. Run **`BIG_CHIEF_UNSLOP`** when triggered (`>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
+   - (c) **Adjacent-mode no-regression proof** (eager vs CUDA Graph, `--spec` on/off, affected quant/KV formats, and affected architecture traits per `AGENTS.md` §2).
+5. Run **`BIG_CHIEF_UNSLOP` LAST on the final SHA** when triggered (`>= 250 L` / `>= 5` files / arch / API; any commit after invalidates sign-off) -> **Undraft** -> **CI green** -> **Merge**.
 
 ### Step 6 — Plain-English Escalation
 Only escalate to maintainers when **human judgment, a product/roadmap call, or a Class (C) sign-off** is required — keep escalation summaries in plain first-year CS English covering 4 beats: (1) What works today, (2) The problem, (3) What this changes, (4) What it buys & tradeoffs.

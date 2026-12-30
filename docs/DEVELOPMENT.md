@@ -90,34 +90,30 @@ run_block(ctx, live_blk, h);
 ```
 
 3. **Reuse `src/models/common/` and `src/nn/`** for all shared family plumbing:
-   - `models::Model` (`src/models/common/model.h`) with flat concrete `<family>::Model final : public models::Model` holding `model::PagedKv` + `model::KvSlots` (`kv_lifecycle.{h,cpp}`), `model::StepGraphCache` + `model::StepKey` + `model::warm_runtime_graphs` (`.seal()`) + `spill::Window` (`step_graph.{h,cpp}`), `models::Loader` (`loader.{h,cpp}`, RAII teardown drain), `models::finalize_family_footprint` (`footprint.{h,cpp}`), `nn::LmHead` + `model::PrunedHead::try_init` (`nn/head.{h,cpp}`, `head_policy.h`, `pruned_head.h`), and `checkpoint::read_meta`/`try_read_meta` (`core/checkpoint.{h,cpp}`).
+   - `models::Model` (`src/models/common/model.h`) with flat concrete `<family>::Model final : public models::Model` holding `models::PagedKv` + `models::KvSlots` (`src/models/common/kv_lifecycle.{h,cpp}`), `cuda::GraphCache<nn::StepKey>` + `nn::StepKey` (`src/cuda/graph_cache.h`, `src/nn/batch.h`) + `models::warm_runtime_graphs` (`.seal()`, `src/models/common/warm.{h,cpp}`) + `moe::SpillWindow` (`src/moe/spill.h`), `models::Loader` (`src/models/common/loader.{h,cpp}`, RAII teardown drain), `models::finalize_family_footprint` (`src/models/common/footprint.{h,cpp}`), `nn::LmHead` + `nn::PrunedHead::try_init` (`src/nn/head.{h,cpp}`, `src/nn/pruned_head.h`), and `weights::checkpoint::read_meta`/`try_read_meta` (`src/weights/io/checkpoint.{h,cpp}`).
    - Register the family once in `SEPPIA_RUNTIME_FAMILIES`.
 4. **Register explicit CMake targets** (`seppia_model_<family>_host`, `seppia_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt) and add CPU tests in `tests/cpu/` plus L0 GPU parity tests in `tests/l0/`.
 
 ## Build and Verification Commands (`CMakePresets.json`)
 
-Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `dev`, `release`) so cross-worktree `ccache` stays hot:
+Always build inside the worktree matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests` -> `build-cpu/`, `cpu-asan`/`cpu-tsan`/`sm86`/`sm89`/`sm120`/`sm121`/`dev`/`release` -> `build/<preset>/`) so cross-worktree `ccache` stays hot. For when to run each gate (Tier-1 inner loop, Tier-2 PR merge gate, cloud/`truetok` triggers, and Tier-3 parallel release gate), follow **[AGENTS.md](../AGENTS.md#development-verification--release-workflow-ssot)** as the single source of truth:
 
 ```bash
-# 1. Static lint & style gates (must exit 0 with 0 violations)
-python3 scripts/perf_lint.py --strict
-python3 scripts/style_scan.py . --include-tests --strict
+# 1. CPU-only build + single-command pre-merge gate (--mode cpu runs lint + 0-skip -L cpu + 5x -L mt)
+cmake --preset cpu-tests && cmake --build --preset cpu-tests --parallel
+python3 scripts/premerge_gate.py --build build-cpu --mode cpu
 
-# 2. CPU-only and sanitizer workflows (no GPU required)
-cmake --workflow --preset cpu-tests
+# 2. Host sanitizer workflows (no GPU required)
 cmake --workflow --preset cpu-asan
 cmake --workflow --preset cpu-tsan
+python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5
 
-# 3. GPU Release build (--preset sm89 on RTX 4090, --preset sm86 on RTX 3090, --preset dev for 86;89;120 + sm_120a)
-cmake --preset dev
-cmake --build --preset dev --parallel 4
+# 3. GPU Release build (--preset sm89/sm86/sm120 for local iteration; --preset dev for 86;89;120 + sm_120a)
+cmake --preset sm89
+cmake --build --preset sm89 --parallel 4
 
-# 4. Test tiers: CPU-only, L0 GPU kernels/primitives, L1 full-model checks
-CUDA_VISIBLE_DEVICES="" ctest --test-dir build/dev --output-on-failure -L cpu
-ctest --test-dir build/dev --output-on-failure -L l0
-ctest --test-dir build/dev --output-on-failure -L l1
-
-# 5. Law 4 zero-spill audit & multi-warp CUDA sanitizer
+# 4. L0 GPU tests, Law 4 zero-spill audit & diff-scoped CUDA sanitizers
+ctest --test-dir build/sm89 --output-on-failure -L l0
 python3 scripts/check_spills.py build/dev --strict-hot
-python3 scripts/check_cuda_sanitizers.py build/dev
+python3 scripts/check_cuda_sanitizers.py --build build/sm89 --filter "<touched_regex>"
 ```

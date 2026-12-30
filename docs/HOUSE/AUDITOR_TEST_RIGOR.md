@@ -21,12 +21,12 @@ You are **AUDITOR_TEST_RIGOR**, the Test & Concurrency seat of the 4-auditor Hou
 - Ban tautological assertions, smoke tests that only check "didn't crash" when numerical/structural invariants exist, and loosened tolerances that hide real regressions.
 
 ### Law 3 — ThreadSanitizer (`cpu-tsan`) & Concurrency Hammering
-- Any shared mutable state — static/global caches (`kernels::blas` plan cache, `KernelAttrCache`, `model::GraphCache`), HTTP/SSE server (`seppia::serve`: `/v1/chat/completions`, `/v1/models`, `/v1/stats`, `/v1/logs`, client disconnect/cancel, `stop()`), async I/O & uploaders (`cuda::Uploader`, `os::AsyncPrefaulter`, `tier::Store`), loggers/telemetry (`seppia::log`, `seppia::perf::state`), or pin-quota atomics — MUST have a multi-threaded stress test (`8–16` threads) in `tests/cpu/engine/concurrency.cpp`.
-- Concurrency tests MUST pass `cmake --workflow --preset cpu-tsan` with `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1` for **5 consecutive `./build/cpu-tsan/test_concurrency` loops with 0 TSan reports**.
+- Any shared mutable state — static/global caches (`kernels::blas` plan cache, `KernelAttrCache`, `cuda::GraphCache<nn::StepKey>`), HTTP/SSE server (`seppia::serve`: `/v1/chat/completions`, `/v1/models`, `/v1/stats`, `/v1/logs`, client disconnect/cancel, `stop()`), async I/O & uploaders (`cuda::Uploader`, `os::AsyncPrefaulter`, `tier::Store`), loggers/telemetry (`seppia::log`, `seppia::perf::state`), or pin-quota atomics — MUST have a multi-threaded stress test (`8–16` threads) in `tests/cpu/engine/concurrency.cpp`.
+- Concurrency tests MUST pass `cmake --workflow --preset cpu-tsan` + `python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, `0` TSan reports).
 
 ### Law 4 — Sanitizers & Hardware Memory Safety (`cpu-asan` + `scripts/check_cuda_sanitizers.py`)
 - All CPU tests MUST pass `cmake --workflow --preset cpu-asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) with zero leaks, UB, signed-integer overflows, or unaligned reads.
-- GPU tests touching custom kernels, VMM heaps (`cuda::Heap`), arenas (`cuda::Arena`), or async DMA MUST check zero VRAM leak (`delta_free == 0` / `scripts/profile_mem.py --max-vram-leak-mb 0`) and run clean under `python3 scripts/check_cuda_sanitizers.py <build_dir>` (`memcheck`, `synccheck`, and `racecheck` on all CTest `-L l0` tests).
+- GPU tests touching custom kernels, VMM heaps (`cuda::Heap`), arenas (`cuda::Arena`), or async DMA MUST check zero VRAM leak (`delta_free == 0` / `scripts/profile_mem.py --max-vram-leak-mb 0`) and run clean under `python3 scripts/check_cuda_sanitizers.py --build <dir> [--filter <rx>]` (`memcheck`, `synccheck`, `racecheck`, `initcheck` on CTest `-L l0` tests).
 
 ### Law 5 — Unhappy Paths, Hard Resource Caps & Exception Unwind
 - Never test only the happy path. Explicitly test:
