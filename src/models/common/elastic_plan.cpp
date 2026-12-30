@@ -83,34 +83,39 @@ ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
 
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept {
     StartupElasticFillPlan out{};
+    const bool concurrent_dual = !in.trim_inactive_graphs;
     out.second_graph_est_bytes =
         (in.use_cuda_graphs && in.can_become_direct)
             ? mem::estimate_second_graph_set_bytes(
                   in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
-                  in.graph_pool_bytes, in.extra_resident_verify_pairs)
+                  in.graph_pool_bytes, in.extra_resident_verify_pairs, in.trim_inactive_graphs)
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
     if (in.use_cuda_graphs && in.can_become_direct) {
-        const std::size_t dual_planned_graph_bytes = mem::prepare_graph_bytes(
-            in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count, true);
-        const std::size_t dual_fill_headroom = mem::elastic_fill_headroom_bytes(
-            dual_planned_graph_bytes, in.spent_graph_bytes, true, true, out.second_graph_est_bytes);
-        const std::size_t dual_cap_headroom =
-            mem::sat_add(dual_fill_headroom, mem::k_dual_cap_safety_bytes);
-        const ElasticFillCeilings dual_ceilings = compute_elastic_fill_ceilings(
+        const std::size_t direct_planned_graph_bytes = mem::prepare_graph_bytes(
+            in.num_layers, true, in.has_drafter, in.pool, in.expected_warm_graph_count,
+            concurrent_dual);
+        const std::size_t direct_fill_headroom = mem::elastic_fill_headroom_bytes(
+            direct_planned_graph_bytes, in.spent_graph_bytes, true, true,
+            out.second_graph_est_bytes);
+        const std::size_t direct_cap_headroom =
+            mem::sat_add(direct_fill_headroom, mem::k_dual_cap_safety_bytes);
+        const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
             in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
-            dual_fill_headroom);
-        std::optional<std::size_t> dual_cap_bytes = dual_ceilings.cap_bytes;
-        if (in.budget_cap_bytes.has_value() && dual_cap_headroom > dual_fill_headroom) {
-            dual_cap_bytes = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes,
-                                                           budget_cap, in.cur_free_bytes,
-                                                           in.cur_owned_bytes, dual_cap_headroom)
-                                 .cap_bytes;
+            direct_fill_headroom);
+        std::optional<std::size_t> direct_cap_bytes = direct_ceilings.cap_bytes;
+        if (in.budget_cap_bytes.has_value() && direct_cap_headroom > direct_fill_headroom) {
+            direct_cap_bytes = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes,
+                                                             budget_cap, in.cur_free_bytes,
+                                                             in.cur_owned_bytes,
+                                                             direct_cap_headroom)
+                                   .cap_bytes;
         }
-        std::size_t direct_fill_avail = mem::sat_sub(in.cur_free_bytes, dual_ceilings.floor_bytes);
-        if (dual_cap_bytes.has_value()) {
+        std::size_t direct_fill_avail =
+            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
+        if (direct_cap_bytes.has_value()) {
             direct_fill_avail =
-                std::min(direct_fill_avail, mem::sat_sub(*dual_cap_bytes, in.cur_owned_bytes));
+                std::min(direct_fill_avail, mem::sat_sub(*direct_cap_bytes, in.cur_owned_bytes));
         }
         out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
     } else {
@@ -120,7 +125,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
         in.use_cuda_graphs && in.can_become_direct && out.allow_direct;
     out.planned_graph_bytes = mem::prepare_graph_bytes(
         in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.expected_warm_graph_count,
-        out.expects_dual_dispatch);
+        out.expects_dual_dispatch && concurrent_dual);
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
     out.fill_headroom_bytes = mem::elastic_fill_headroom_bytes(

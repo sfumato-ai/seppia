@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "cuda/check.h"
 #include "cuda/error.h"
+#include "cuda/heap.h"
 #include "cuda/nvml.h"
 #include "seppia/mem.h"
 
@@ -171,7 +172,17 @@ DeviceVramInfo query_vram_locked(int device) {
 
 std::size_t free_device_bytes(int device) {
     const auto info = query_vram_locked(device);
-    return std::min(info.free_bytes, nvml_free_bytes(device).value_or(info.free_bytes));
+    const auto nvml_free = nvml_free_bytes(device);
+    int integrated = 0;
+    const bool is_uma =
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) == cudaSuccess &&
+        integrated != 0;
+    if (!is_uma) (void)cudaGetLastError();
+    const bool is_wddm = !is_uma && detail::is_wddm_device(device);
+    const std::size_t clamped_nvml =
+        nvml_free ? std::min(*nvml_free, info.total_bytes) : std::size_t{0};
+    return mem::physical_free_vram_bytes(info.free_bytes, clamped_nvml, nvml_free.has_value(),
+                                         is_wddm, is_uma);
 }
 
 std::optional<std::size_t> process_usage_bytes_for(int device, std::size_t min_owned_bytes) {
@@ -187,8 +198,11 @@ std::optional<std::size_t> process_usage_bytes_for(int device, std::size_t min_o
 Reading sample_device(int device, std::size_t owned_bytes, bool is_unified_memory) {
     const auto info = query_vram_locked(device);
     const auto nvml_mem = query_nvml_memory(device);
-    const std::size_t reported_free =
-        nvml_mem ? std::min(info.free_bytes, nvml_mem->free_bytes) : info.free_bytes;
+    const bool is_wddm = !is_unified_memory && detail::is_wddm_device(device);
+    const std::size_t nvml_free =
+        nvml_mem ? std::min(nvml_mem->free_bytes, info.total_bytes) : std::size_t{0};
+    const std::size_t reported_free = mem::physical_free_vram_bytes(
+        info.free_bytes, nvml_free, nvml_mem.has_value(), is_wddm, is_unified_memory);
     auto nvml_proc = process_usage_bytes_for(device, owned_bytes);
     if (!nvml_proc && !is_unified_memory && nvml_mem) {
         if (const auto pre = lookup_external_baseline(device); pre && pre->pre_context) {
@@ -200,13 +214,15 @@ Reading sample_device(int device, std::size_t owned_bytes, bool is_unified_memor
         record_or_get_external_baseline(device, device_used, owned_bytes == 0);
     const std::size_t host_total = is_unified_memory ? os::ram_total_bytes() : 0;
     return mem::observe_device_reading(mem::DeviceObservationInput{
-        .reported_free_bytes = reported_free,
+        .cuda_free_bytes = info.free_bytes,
+        .nvml_free_bytes = nvml_mem ? std::optional<std::size_t>{nvml_free} : std::nullopt,
         .total_bytes = info.total_bytes,
         .owned_bytes = owned_bytes,
         .nvml_process_usage_bytes = nvml_proc,
         .external_baseline_used_bytes = baseline,
         .graph_pool_reserved_bytes = query_graph_pool_reserved_bytes(device),
         .default_mempool_reserved_bytes = query_default_mempool_reserved_bytes(device),
+        .is_wddm = is_wddm,
         .is_unified_memory = is_unified_memory,
         .host_total_ram_bytes = host_total,
     });

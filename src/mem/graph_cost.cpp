@@ -10,7 +10,6 @@ namespace seppia::mem {
 namespace {
 
 constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{16} << 20;
-constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{512} << 10;
 constexpr int k_prepare_verify_base_rows = 32;
 constexpr int k_prepare_verify_bucket_step_rows = 16;
 constexpr int k_prepare_verify_max_rows_per_slot = 16;
@@ -74,13 +73,9 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
 std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                             const PoolConfig& pool, int expected_warm_graph_count,
                                             std::size_t measured_first_set_bytes,
-                                            int extra_resident_verify_pairs) {
+                                            int extra_resident_verify_pairs,
+                                            bool trim_inactive) {
     if (num_layers <= 0 || !use_cuda_graphs) return 0;
-    const std::size_t single = prepare_graph_bytes(num_layers, true, has_drafter, pool,
-                                                   expected_warm_graph_count, false);
-    const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool,
-                                                 expected_warm_graph_count, true);
-    const std::size_t planned_second = sat_sub(dual, single);
     const std::size_t extra_pairs =
         static_cast<std::size_t>(std::max(0, extra_resident_verify_pairs));
     const std::size_t extra_verify_graphs =
@@ -94,8 +89,14 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
         (has_drafter && extra_pairs > 0)
             ? checked::mul(k_prepare_drafter_graph_bytes, std::size_t{2})
             : std::size_t{0};
-    return sat_add(std::max(measured_first_set_bytes, planned_second),
-                   sat_add(extra_verify_bytes, extra_drafter_bytes));
+    const std::size_t incremental_bytes = sat_add(extra_verify_bytes, extra_drafter_bytes);
+    if (trim_inactive) return incremental_bytes;
+    const std::size_t single = prepare_graph_bytes(num_layers, true, has_drafter, pool,
+                                                   expected_warm_graph_count, false);
+    const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool,
+                                                 expected_warm_graph_count, true);
+    const std::size_t planned_second = sat_sub(dual, single);
+    return sat_add(std::max(measured_first_set_bytes, planned_second), incremental_bytes);
 }
 
 std::size_t elastic_fill_headroom_bytes(

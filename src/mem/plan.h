@@ -313,6 +313,7 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    bool has_moe_lora = false;
     std::size_t (*measure_hybrid_stage_bytes)(std::span<const LayerExpertFootprint>,
                                               std::span<const int>) = nullptr;
     KvBacking kv_backing = KvBacking::vmm;
@@ -570,6 +571,7 @@ constexpr PoolLimits make_pool_limits(const PoolLimitsInput& in) noexcept {
         .auto_expand_slots = in.auto_expand_slots,
         .use_multi_slot_spec = in.use_multi_slot_spec,
         .use_drafter_placement_neural_cap = in.use_drafter_placement_neural_cap,
+        .checkpoint_slots_explicit = in.requested_checkpoint_slots.has_value(),
     };
 }
 

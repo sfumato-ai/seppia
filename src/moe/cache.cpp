@@ -215,6 +215,7 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
     auto backed = metadata;
     std::vector<Plane> added_planes;
     added_planes.reserve(pointers.size());
+    bool mapped_vmm_floor = false;
     for (std::size_t i = 0; i < pointers.size(); ++i) {
         if (!pointers[i]) continue;
         const auto total = checked::mul(count, stride[i]);
@@ -228,7 +229,8 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
             plane.chunk_bytes = granularity;
             plane.heap.reserve(total);
             const auto base = checked::mul(checked::add(fetch, live), stride[i]);
-            plane.heap.grow(base, granularity);
+            plane.heap.grow(base, base, false, false);
+            mapped_vmm_floor |= plane.heap.mapped_bytes() > 0 && !plane.heap.is_fallback();
             dst = plane.heap.base();
             backed = checked::add(backed, plane.heap.mapped_bytes());
         } else {
@@ -238,6 +240,9 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
         table.planes[table.plane_count++] = {
             static_cast<const std::byte*>(pointers[i]), static_cast<std::byte*>(dst), stride[i]};
         pointers[i] = dst;
+    }
+    if (mapped_vmm_floor && cuda::detail::is_wddm_device(added_planes.front().heap.device())) {
+        cuda::detail::sync_wddm_device(added_planes.front().heap.device());
     }
     planes.reserve(planes.size() + added_planes.size());
     layers.reserve(layers.size() + 1);
@@ -279,11 +284,11 @@ std::size_t Cache::live_reclaimable_bytes() const noexcept {
         if (plane.heap.is_fallback() || plane.layer_index >= layers.size()) continue;
         const std::size_t mapped = plane.heap.mapped_bytes();
         const std::size_t gran = plane.heap.granularity_bytes();
-        const std::size_t floor_slots =
+        const std::size_t plane_floor_slots =
             static_cast<std::size_t>(std::max(0, layers[plane.layer_index].floor_slots)) +
             static_cast<std::size_t>(std::max(0, plane.fetch_scratch_slots));
         const std::size_t floor_raw =
-            std::max(mem::sat_mul(floor_slots, plane.stride_bytes), plane.heap.used_bytes());
+            std::max(mem::sat_mul(plane_floor_slots, plane.stride_bytes), plane.heap.used_bytes());
         const std::size_t floor_bytes = gran > 1 ? mem::align_up_sat(floor_raw, gran) : floor_raw;
         reclaimable = mem::sat_add(reclaimable, mem::sat_sub(mapped, floor_bytes));
     }
@@ -390,10 +395,17 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
         return {snapshot.limits, snapshot.epoch};
     };
     const auto grow_to = [&](std::span<const int> target_counts) {
+        bool grew_any = false;
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& plane = planes[i];
             const auto target = plane_target_bytes(base[i], target_counts[plane.layer_index]);
-            if (target > plane.heap.mapped_bytes()) plane.heap.grow(target, plane.chunk_bytes);
+            if (target > plane.heap.mapped_bytes()) {
+                plane.heap.grow(target, plane.chunk_bytes, true, false);
+                grew_any |= !plane.heap.is_fallback();
+            }
+        }
+        if (grew_any && cuda::detail::is_wddm_device(device)) {
+            cuda::detail::sync_wddm_device(device);
         }
         verify();
     };

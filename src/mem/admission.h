@@ -273,13 +273,15 @@ std::size_t available_ram_above_floor(const Ledger* ledger, const os::HostMemInf
                                       std::size_t floor_bytes = 0) noexcept;
 
 struct DeviceObservationInput {
-    std::size_t reported_free_bytes = 0;
+    std::size_t cuda_free_bytes = 0;
+    std::optional<std::size_t> nvml_free_bytes{};
     std::size_t total_bytes = 0;
     std::size_t owned_bytes = 0;
     std::optional<std::size_t> nvml_process_usage_bytes{};
     std::optional<std::size_t> external_baseline_used_bytes{};
     std::size_t graph_pool_reserved_bytes = 0;
     std::size_t default_mempool_reserved_bytes = 0;
+    bool is_wddm = false;
     bool is_unified_memory = false;
     std::size_t host_total_ram_bytes = 0;
 };

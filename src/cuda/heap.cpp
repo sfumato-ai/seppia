@@ -429,7 +429,8 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
     }
 }
 
-void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
+void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic,
+                bool sync_wddm) {
     if (target_bytes == 0) return;
     ensure_reserved(target_bytes);
     if (is_fallback_) {
@@ -467,7 +468,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
         }
         set_access_range(device_, checked::add(base_, start_offset), mapped_bytes_ - start_offset);
         access_granted = true;
-        if (wddm) detail::sync_wddm_device(device_);
+        if (sync_wddm && wddm) detail::sync_wddm_device(device_);
     } catch (...) {
         unmap_from(prev_chunks, access_granted);
         throw;

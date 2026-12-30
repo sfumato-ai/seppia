@@ -101,7 +101,9 @@ int main() {
     __CPROVER_havoc_object(&flag3);
 
     seppia::mem::DeviceCapacityInput dci{};
-    dci.reported_free_bytes = a;
+    dci.cuda_free_bytes = a;
+    dci.nvml_free_bytes = c;
+    dci.has_nvml_free = flag3;
     dci.total_bytes = b;
     dci.owned_bytes = c;
     dci.nvml_process_usage_bytes = d;
@@ -110,11 +112,15 @@ int main() {
     dci.has_external_baseline = flag1;
     dci.graph_pool_reserved_bytes = d & static_cast<std::size_t>(0xFFFFFFFFu);
     dci.default_mempool_reserved_bytes = e & static_cast<std::size_t>(0xFFFFFFFFu);
+    dci.is_wddm = flag1;
     dci.is_unified_memory = flag2;
     dci.host_total_ram_bytes = c;
+    const std::size_t dci_reported = seppia::mem::physical_free_vram_bytes(
+        dci.cuda_free_bytes, dci.nvml_free_bytes, dci.has_nvml_free, dci.is_wddm,
+        dci.is_unified_memory);
     const seppia::mem::DeviceCapacity dc = seppia::mem::observe_device_capacity(dci);
-    __CPROVER_assert(dc.free_bytes <= dci.reported_free_bytes,
-                     "observe_device_capacity never exceeds reported_free_bytes");
+    __CPROVER_assert(dc.free_bytes <= dci_reported,
+                     "observe_device_capacity never exceeds physical_free_vram_bytes");
     __CPROVER_assert(dc.free_bytes <= seppia::mem::sat_sub(dc.cap_bytes, dci.owned_bytes),
                      "observe_device_capacity respects cap minus owned_bytes");
     __CPROVER_assert(!dci.has_nvml_process_usage ||
@@ -131,9 +137,9 @@ int main() {
                      "observe_device_capacity accounted_used_bytes lower-bounds owned and NVML usage");
     const bool discrete_no_nvml_valid =
         !dci.has_nvml_process_usage && !dci.is_unified_memory &&
-        dci.reported_free_bytes <= dci.total_bytes &&
-        dci.owned_bytes <= dci.total_bytes - dci.reported_free_bytes;
-    __CPROVER_assert(!discrete_no_nvml_valid || dc.free_bytes == dci.reported_free_bytes,
+        dci_reported <= dci.total_bytes &&
+        dci.owned_bytes <= dci.total_bytes - dci_reported;
+    __CPROVER_assert(!discrete_no_nvml_valid || dc.free_bytes == dci_reported,
                      "observe_device_capacity never double-subtracts pool reservations from free");
 
     seppia::mem::VramProbeInput vp{};
@@ -148,10 +154,12 @@ int main() {
     vp.has_explicit_reserve = flag3;
     vp.user_vram_budget_bytes = c;
     vp.process_used_bytes = d;
+    const std::size_t vp_physical = seppia::mem::physical_free_vram_bytes(
+        vp.cuda_free_bytes, vp.nvml_free_bytes, vp.has_nvml_free, vp.is_wddm,
+        vp.is_unified_memory);
     const seppia::mem::VramHeadroom vh = seppia::mem::plan_headroom(vp);
-    __CPROVER_assert(vh.free_bytes <= a && (!flag0 || vh.free_bytes <= b) &&
-                         (!flag2 || vh.free_bytes <= d),
-                     "plan_headroom free_bytes bounds cuda, nvml, and UMA host memory");
+    __CPROVER_assert(vh.free_bytes <= vp_physical && (!flag2 || vh.free_bytes <= d),
+                     "plan_headroom free_bytes bounds physical free and UMA host memory");
     __CPROVER_assert(vh.startup_floor_bytes >= vh.steady_floor_bytes &&
                          (!flag3 || (vh.steady_floor_bytes == e && vh.startup_floor_bytes == e)),
                      "plan_headroom honors explicit_reserve and startup_floor >= steady_floor");

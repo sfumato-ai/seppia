@@ -1086,6 +1086,7 @@ inline mem::ModelFootprint probe_standard_footprint(
     const auto factors = stack ? lora::factor_layout(*stack) : lora::FactorLayout{};
     fp.static_dense_bytes = checked::add(dense.used_bytes(), factors.resident_bytes);
     fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
+    fp.has_moe_lora = factors.has_moe_adapters;
     if (tables.host_table) tables.host_table(bundle, cfg, fp);
     if (embed_source && tables.native_host_only) {
         const auto layout = weights::host_embedding_layout(*embed_source, selected_embed.rows,

@@ -711,7 +711,9 @@ std::size_t available_ram_above_floor(const Ledger* ledger, const os::HostMemInf
 
 Reading observe_device_reading(const DeviceObservationInput& in) noexcept {
     const DeviceCapacity obs = observe_device_capacity(DeviceCapacityInput{
-        .reported_free_bytes = in.reported_free_bytes,
+        .cuda_free_bytes = in.cuda_free_bytes,
+        .nvml_free_bytes = in.nvml_free_bytes.value_or(0),
+        .has_nvml_free = in.nvml_free_bytes.has_value(),
         .total_bytes = in.total_bytes,
         .owned_bytes = in.owned_bytes,
         .nvml_process_usage_bytes = in.nvml_process_usage_bytes.value_or(0),
@@ -720,6 +722,7 @@ Reading observe_device_reading(const DeviceObservationInput& in) noexcept {
         .has_external_baseline = in.external_baseline_used_bytes.has_value(),
         .graph_pool_reserved_bytes = in.graph_pool_reserved_bytes,
         .default_mempool_reserved_bytes = in.default_mempool_reserved_bytes,
+        .is_wddm = in.is_wddm,
         .is_unified_memory = in.is_unified_memory,
         .host_total_ram_bytes = in.host_total_ram_bytes,
     });

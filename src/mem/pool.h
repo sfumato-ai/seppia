@@ -82,6 +82,7 @@ struct PoolLimits {
     bool auto_expand_slots = false;
     bool use_multi_slot_spec = false;
     bool use_drafter_placement_neural_cap = false;
+    bool checkpoint_slots_explicit = false;
 
     constexpr bool operator==(const PoolLimits&) const noexcept = default;
 };

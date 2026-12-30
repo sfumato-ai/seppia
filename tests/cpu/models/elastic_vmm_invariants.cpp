@@ -3262,6 +3262,7 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     zero_pool_direct.steady_primary_floor_bytes = 640 * k_mib;
     zero_pool_direct.cur_free_bytes = 2500 * k_mib;
     zero_pool_direct.cur_owned_bytes = 20 * k_gib;
+    zero_pool_direct.trim_inactive_graphs = false;
     const models::StartupElasticFillPlan zero_pool_plan =
         models::plan_startup_elastic_fill(zero_pool_direct);
     SEPPIA_TEST_CHECK(zero_pool_plan.second_graph_est_bytes < zero_pool_direct.spent_graph_bytes);
@@ -3269,7 +3270,7 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     SEPPIA_TEST_CHECK(zero_pool_plan.expects_dual_dispatch);
 
     models::StartupElasticFillInput tight_direct = zero_pool_direct;
-    tight_direct.cur_free_bytes = 2000 * k_mib;
+    tight_direct.cur_free_bytes = 1800 * k_mib;
     const models::StartupElasticFillPlan tight_plan =
         models::plan_startup_elastic_fill(tight_direct);
     SEPPIA_TEST_CHECK(!tight_plan.allow_direct);
@@ -3282,6 +3283,14 @@ void test_issue661a_plan_startup_elastic_fill_wddm_budget_cap() {
     SEPPIA_TEST_CHECK(large_pool_plan.second_graph_est_bytes >= large_pool_direct.graph_pool_bytes);
     SEPPIA_TEST_CHECK(!large_pool_plan.allow_direct);
     SEPPIA_TEST_CHECK(!large_pool_plan.expects_dual_dispatch);
+
+    models::StartupElasticFillInput trim_first_direct = large_pool_direct;
+    trim_first_direct.trim_inactive_graphs = true;
+    const models::StartupElasticFillPlan trim_first_plan =
+        models::plan_startup_elastic_fill(trim_first_direct);
+    SEPPIA_TEST_CHECK(trim_first_plan.second_graph_est_bytes < large_pool_direct.graph_pool_bytes);
+    SEPPIA_TEST_CHECK(trim_first_plan.allow_direct);
+    SEPPIA_TEST_CHECK(trim_first_plan.expects_dual_dispatch);
 
     std::vector<mem::CacheLayer> layers{
         mem::CacheLayer{.layer = 0, .floor_slots = 8, .max_slots = 256, .weight = 1},
@@ -3616,17 +3625,21 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         pool.max_spec_verify_rows = 48;
         pool.neural_slots = 2;
         const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
-        SEPPIA_TEST_EQ(planned_graph, 148 * k_mib);
+        const std::size_t expected_planned =
+            16 * k_mib + 32 * k_mib +
+            std::size_t{40} * std::size_t{5} * mem::k_prepare_graph_per_layer_per_graph_bytes;
+        SEPPIA_TEST_EQ(planned_graph, expected_planned);
         const std::size_t fill_headroom_floor =
             mem::elastic_fill_headroom_bytes(planned_graph, 80 * k_mib, true);
         SEPPIA_TEST_EQ(fill_headroom_floor, mem::k_min_safety_bytes);
+        const std::size_t warm_planned = mem::prepare_graph_bytes(40, true, true, pool, 114);
         const std::size_t fill_headroom =
-            mem::elastic_fill_headroom_bytes(planned_graph, 10 * k_mib, true);
-        SEPPIA_TEST_EQ(fill_headroom, 138 * k_mib);
+            mem::elastic_fill_headroom_bytes(warm_planned, 10 * k_mib, true);
+        SEPPIA_TEST_EQ(fill_headroom, warm_planned - 10 * k_mib);
 
         const auto ceilings = models::compute_elastic_fill_ceilings(
             600 * k_mib, 0, 12 * k_gib, 8 * k_gib, fill_headroom);
-        SEPPIA_TEST_EQ(ceilings.floor_bytes, 738 * k_mib);
+        SEPPIA_TEST_EQ(ceilings.floor_bytes, 600 * k_mib + fill_headroom);
         SEPPIA_TEST_CHECK(!ceilings.cap_bytes.has_value());
 
         const auto tight_ceilings = models::compute_elastic_fill_ceilings(
@@ -3839,7 +3852,7 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         pool.max_slots = 4;
         pool.max_spec_verify_rows = 48;
         pool.neural_slots = 4;
-        const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
+        const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool, 114);
         SEPPIA_TEST_CHECK(planned_graph > mem::k_min_safety_bytes + 64 * k_mib);
         SEPPIA_TEST_CHECK(
             mem::elastic_fill_headroom_bytes(planned_graph, 16 * k_mib, true, false) >
@@ -4174,6 +4187,158 @@ void test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied() {
     SEPPIA_TEST_EQ(outcome.shortfall_bytes.value_or(0), 2 * k_gran);
 }
 
+void test_systemic_class_law3_startup_fill_and_direct_dispatch_floors() {
+    constexpr std::size_t k_gran = 2 * k_mib;
+    auto build_cache_planes = [&](std::size_t expert_stride, int floor_slots,
+                                  std::vector<mem::CacheLayer>& layers_out,
+                                  std::vector<moe::PlaneSpec>& planes_out) {
+        layers_out.clear();
+        planes_out.clear();
+        for (int l = 0; l < 40; ++l) {
+            layers_out.push_back(mem::CacheLayer{
+                .layer = l, .floor_slots = floor_slots, .max_slots = 256, .weight = 1});
+            const std::size_t mapped =
+                math::align_up(static_cast<std::size_t>(floor_slots) * expert_stride, k_gran);
+            planes_out.push_back(moe::PlaneSpec{
+                .mapped_bytes = mapped,
+                .stride_bytes = expert_stride,
+                .granularity_bytes = k_gran,
+                .fetch_scratch_slots = 0,
+                .max_slots = 256,
+                .is_fallback = false,
+                .used_bytes = 0,
+                .chunks = {},
+                .reserved_bytes = math::align_up(std::size_t{256} * expert_stride, k_gran),
+                .layer_index = static_cast<std::size_t>(l),
+            });
+        }
+    };
+
+    auto run_fill_scenario = [&](std::size_t total_vram, std::size_t nvml_free,
+                                 std::size_t cuda_free, std::size_t owned_before_fill,
+                                 bool is_wddm, std::optional<std::size_t> reserve,
+                                 std::optional<std::size_t> budget_cap,
+                                 std::size_t expert_stride, int floor_slots,
+                                 bool& allow_direct_out, std::size_t& used_after_out) {
+        std::vector<mem::CacheLayer> layers;
+        std::vector<moe::PlaneSpec> planes;
+        build_cache_planes(expert_stride, floor_slots, layers, planes);
+
+        const mem::Reading reading = mem::observe_device_reading(mem::DeviceObservationInput{
+            .cuda_free_bytes = cuda_free,
+            .nvml_free_bytes = nvml_free,
+            .total_bytes = total_vram,
+            .owned_bytes = owned_before_fill,
+            .nvml_process_usage_bytes = owned_before_fill,
+            .is_wddm = is_wddm,
+            .is_unified_memory = false,
+        });
+        const std::size_t steady_floor =
+            mem::steady_floor_bytes(is_wddm, total_vram, reserve);
+        models::StartupElasticFillInput fill_in{};
+        fill_in.use_cuda_graphs = true;
+        fill_in.can_become_direct = true;
+        fill_in.num_layers = 40;
+        fill_in.has_drafter = true;
+        fill_in.pool.max_slots = 8;
+        fill_in.pool.max_spec_verify_rows = 128;
+        fill_in.expected_warm_graph_count = 114;
+        fill_in.graph_pool_bytes = 640 * k_mib;
+        fill_in.spent_graph_bytes = 640 * k_mib;
+        fill_in.extra_resident_verify_pairs = 2;
+        fill_in.bytes_to_full_direct = moe::bytes_to_full_direct(planes);
+        fill_in.steady_primary_floor_bytes = steady_floor;
+        fill_in.cur_free_bytes = reading.free_bytes;
+        fill_in.cur_owned_bytes = owned_before_fill;
+        fill_in.budget_cap_bytes = budget_cap;
+        fill_in.trim_inactive_graphs = true;
+
+        const models::StartupElasticFillPlan fill_plan =
+            models::plan_startup_elastic_fill(fill_in);
+        allow_direct_out = fill_plan.allow_direct;
+
+        mem::Snapshot snap{};
+        snap.limits.push_back(mem::Limit{
+            .resource = {mem::ResourceKind::device, 0},
+            .account = mem::Account{
+                .free_bytes = reading.free_bytes,
+                .floor_bytes = fill_plan.fill_ceilings.floor_bytes,
+                .owned_bytes = owned_before_fill,
+                .cap_bytes = fill_plan.fill_ceilings.cap_bytes,
+            },
+            .is_resolved = true,
+            .is_unified_memory = false,
+        });
+        const std::vector<int> counts = moe::fit_cache_prefix(snap, 0, layers, planes);
+        std::size_t added_bytes = 0;
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            const std::size_t target = moe::plane_target_bytes(planes[i], counts[i]);
+            added_bytes += mem::sat_sub(target, planes[i].mapped_bytes);
+        }
+        used_after_out = owned_before_fill + added_bytes;
+        return *std::ranges::min_element(counts);
+    };
+
+    constexpr std::size_t k_iq4_stride = 1664 * std::size_t{1024};
+    constexpr std::size_t k_q4xl_stride = 2098 * std::size_t{1024};
+    constexpr std::size_t k_base_owned = 5200 * k_mib;
+
+    {
+        bool allow_direct = false;
+        std::size_t used_after = 0;
+        const int min_slots = run_fill_scenario(
+            24 * k_gib, 23 * k_gib - k_base_owned, 23 * k_gib - k_base_owned, k_base_owned, false,
+            std::nullopt, std::nullopt, k_iq4_stride, 8, allow_direct, used_after);
+        SEPPIA_TEST_CHECK(min_slots >= 252);
+        SEPPIA_TEST_CHECK(allow_direct);
+        SEPPIA_TEST_CHECK(used_after <= 23 * k_gib);
+    }
+
+    {
+        const std::size_t nvml_free = 23 * k_gib - k_base_owned;
+        const std::size_t cuda_free_lagged = mem::sat_sub(nvml_free, 7 * k_gib);
+        struct WddmFlagCase {
+            std::optional<std::size_t> reserve;
+            std::optional<std::size_t> budget;
+        };
+        for (const WddmFlagCase& c : std::array<WddmFlagCase, 3>{{
+                 {std::nullopt, std::nullopt},
+                 {1280 * k_mib, std::nullopt},
+                 {768 * k_mib, 23 * k_gib},
+             }}) {
+            bool allow_direct = false;
+            std::size_t used_after = 0;
+            const int min_slots = run_fill_scenario(
+                24 * k_gib, nvml_free, cuda_free_lagged, k_base_owned, true, c.reserve, c.budget,
+                k_iq4_stride, 8, allow_direct, used_after);
+            SEPPIA_TEST_CHECK(min_slots >= 230);
+            SEPPIA_TEST_CHECK(used_after * 100u >= (24 * k_gib) * 85u);
+            SEPPIA_TEST_CHECK(used_after <= c.budget.value_or(23 * k_gib));
+        }
+
+        bool q4xl_direct = false;
+        std::size_t q4xl_used = 0;
+        const int q4xl_slots = run_fill_scenario(
+            24 * k_gib, nvml_free, cuda_free_lagged, k_base_owned, true, std::nullopt,
+            std::nullopt, k_q4xl_stride, 8, q4xl_direct, q4xl_used);
+        SEPPIA_TEST_CHECK(q4xl_slots >= 200);
+        SEPPIA_TEST_CHECK(q4xl_used <= 23 * k_gib);
+    }
+
+    for (const bool is_wddm : {false, true}) {
+        const std::size_t nvml_free = 31 * k_gib - k_base_owned;
+        const std::size_t cuda_free = is_wddm ? mem::sat_sub(nvml_free, 7 * k_gib) : nvml_free;
+        bool allow_direct = false;
+        std::size_t used_after = 0;
+        const int min_slots = run_fill_scenario(
+            32 * k_gib, nvml_free, cuda_free, k_base_owned, is_wddm, std::nullopt, std::nullopt,
+            k_iq4_stride, 8, allow_direct, used_after);
+        SEPPIA_TEST_EQ(min_slots, 256);
+        SEPPIA_TEST_CHECK(allow_direct);
+        SEPPIA_TEST_CHECK(used_after <= 31 * k_gib);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4201,6 +4366,7 @@ int main(int argc, char** argv) {
             test_issue597_and_592_elastic_headroom_and_ownership_shrink();
             test_startup_elastic_fill_budget_monotonicity_and_release_to_driver();
             test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied();
+            test_systemic_class_law3_startup_fill_and_direct_dispatch_floors();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

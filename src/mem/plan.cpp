@@ -202,7 +202,7 @@ SpillModeDecision resolve_pre_spill_mode(const DeviceSnapshot& primary, const Ho
     } else if (host.usable_physical_cores < 4) {
         ineligible = "host has fewer than 4 usable physical CPU cores (" +
                      std::to_string(host.usable_physical_cores) + ")";
-    } else if (request.has_dynamic_moe_lora) {
+    } else if (request.has_dynamic_moe_lora || footprint.has_moe_lora) {
         ineligible = "dynamic MoE LoRA is active";
     }
     if (ineligible.empty()) {
@@ -259,9 +259,11 @@ Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSna
     std::size_t commit_bytes = mem.commit_available_bytes;
     std::size_t shared_floor_bytes = 0;
     for (const DeviceSnapshot& device : devices) {
-        const std::size_t free_bytes =
-            device.has_nvml_free ? std::min(device.cuda_free_bytes, device.nvml_free_bytes)
-                                 : device.cuda_free_bytes;
+        const std::size_t free_bytes = std::min(
+            physical_free_vram_bytes(device.cuda_free_bytes, device.nvml_free_bytes,
+                                     device.has_nvml_free, device.is_wddm,
+                                     device.is_unified_memory),
+            device.total_vram_bytes);
         const std::size_t occupied_bytes = device.total_vram_bytes - free_bytes;
         std::size_t reclaim_bytes =
             std::min(occupied_bytes, find_reclaim_bytes(request, device.device_id));
@@ -417,18 +419,26 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         if (effective_cap > 1) maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
     };
 
+    const bool protect_checkpoint = limits.checkpoint_slots_explicit || active_cap > 1;
     if (limits.auto_expand_slots) {
-        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        if (protect_checkpoint) {
+            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        }
         maximize(&PoolConfig::max_slots, active_cap);
     } else {
         maximize(&PoolConfig::max_slots, active_cap);
-        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        if (protect_checkpoint) {
+            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        }
     }
     const int initial_verify_cap = limits.auto_expand_slots
                                        ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
                                        : max_verify_rows;
     fit_verify_rows(initial_verify_cap);
     fit_draft_slots();
+    if (!protect_checkpoint) {
+        maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    }
     if (prepare_only) return pool;
     if (limits.auto_expand_slots) {
         const int target_slots = std::min(max_slots, limits.recommended_max_slots);
@@ -787,7 +797,11 @@ struct Planner {
                     ? std::min(pool_candidate.max_spec_verify_rows,
                                k_initial_auto_expand_verify_rows)
                     : pool_candidate.max_spec_verify_rows;
-            const int has_checkpoint = std::min(1, pool_candidate.checkpoint_slots);
+            const bool protect_checkpoint = !request.pool_limits ||
+                                            request.pool_limits->checkpoint_slots_explicit ||
+                                            pool_candidate.max_slots > 1;
+            const int has_checkpoint =
+                protect_checkpoint ? std::min(1, pool_candidate.checkpoint_slots) : 0;
             choice.preference.protected_work =
                 auto_expand
                     ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,

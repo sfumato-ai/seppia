@@ -639,7 +639,7 @@ class LiveEngine final : public Engine {
                 const auto bind_after_fill = [&](bool direct, bool trim_inactive) {
                     if (direct) fill_budget.reset();
                     if (auto* moe = runtime_->moe()) {
-                        moe->bind_expert_dispatch(direct, trim_inactive);
+                        moe->bind_expert_dispatch(direct, trim_inactive || direct);
                     }
                     prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
                     if (direct) prepared_after_fill = true;

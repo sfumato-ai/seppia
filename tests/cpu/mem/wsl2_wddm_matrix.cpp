@@ -72,13 +72,13 @@ void test_startup_and_steady_floor_matrix() {
         {4, 448},
         {6, 640},
         {8, 640},
-        {10, 960},
-        {12, 960},
-        {15, 1280},
-        {16, 1280},
-        {24, 1280},
-        {32, 1280},
-        {96, 1280},
+        {10, 640},
+        {12, 640},
+        {15, 640},
+        {16, 640},
+        {24, 640},
+        {32, 640},
+        {96, 640},
     }};
 
     for (const TierExpect& t : k_tiers) {
@@ -134,7 +134,7 @@ void test_startup_and_steady_floor_matrix() {
     const std::array<mem::DeviceSnapshot, 1> dev_wsl2{make_device(24, 23, true)};
     const mem::MemoryPlan plan_wsl2 = mem::plan(dev_wsl2, host, fp, req);
     SEPPIA_TEST_CHECK(plan_wsl2.is_feasible);
-    SEPPIA_TEST_EQ(plan_wsl2.cards[0].vram_floor_bytes, 1280 * k_mib);
+    SEPPIA_TEST_EQ(plan_wsl2.cards[0].vram_floor_bytes, 640 * k_mib);
     SEPPIA_TEST_CHECK(plan_wsl2.cards[0].vram_floor_bytes >=
                       mem::steady_floor_bytes(true, 24 * k_gib));
 

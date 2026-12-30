@@ -643,17 +643,66 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     constexpr std::size_t k_gib = std::size_t{1} << 30;
 
     const auto wddm_spill = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 6 * k_gib,
+        .cuda_free_bytes = 6 * k_gib,
+        .nvml_free_bytes = 6 * k_gib,
         .total_bytes = 24 * k_gib,
         .owned_bytes = 20 * k_gib,
         .nvml_process_usage_bytes = 25 * k_gib + 30 * k_mib,
+        .is_wddm = true,
     });
     SEPPIA_TEST_EQ(wddm_spill.free_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(wddm_spill.cap_bytes.value(), 24 * k_gib);
     SEPPIA_TEST_EQ(wddm_spill.used_bytes, 25 * k_gib + 30 * k_mib);
 
+    const auto wddm_7g_lag = observe_device_reading(DeviceObservationInput{
+        .cuda_free_bytes = 2 * k_gib,
+        .nvml_free_bytes = 9 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 14 * k_gib,
+        .nvml_process_usage_bytes = 14 * k_gib + 256 * k_mib,
+        .external_baseline_used_bytes = 768 * k_mib,
+        .is_wddm = true,
+        .is_unified_memory = false,
+    });
+    SEPPIA_TEST_EQ(wddm_7g_lag.free_bytes, 9 * k_gib);
+    SEPPIA_TEST_EQ(wddm_7g_lag.cap_bytes.value(), 24 * k_gib);
+    SEPPIA_TEST_EQ(wddm_7g_lag.accounted_used_bytes.value(), 14 * k_gib + 256 * k_mib);
+
+    const auto wddm_7g_lag_cap_bound = observe_device_reading(DeviceObservationInput{
+        .cuda_free_bytes = 2 * k_gib,
+        .nvml_free_bytes = 9 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 14 * k_gib,
+        .nvml_process_usage_bytes = 18 * k_gib,
+        .is_wddm = true,
+        .is_unified_memory = false,
+    });
+    SEPPIA_TEST_EQ(wddm_7g_lag_cap_bound.free_bytes, 6 * k_gib);
+
+    const auto linux_keeps_min = observe_device_reading(DeviceObservationInput{
+        .cuda_free_bytes = 2 * k_gib,
+        .nvml_free_bytes = 9 * k_gib,
+        .total_bytes = 24 * k_gib,
+        .owned_bytes = 14 * k_gib,
+        .nvml_process_usage_bytes = 14 * k_gib,
+        .is_wddm = false,
+        .is_unified_memory = false,
+    });
+    SEPPIA_TEST_EQ(linux_keeps_min.free_bytes, 2 * k_gib);
+
+    const auto uma_keeps_min = observe_device_reading(DeviceObservationInput{
+        .cuda_free_bytes = 20 * k_gib,
+        .nvml_free_bytes = 27 * k_gib,
+        .total_bytes = 128 * k_gib,
+        .owned_bytes = 16 * k_gib,
+        .is_wddm = true,
+        .is_unified_memory = true,
+        .host_total_ram_bytes = 64 * k_gib,
+    });
+    SEPPIA_TEST_EQ(uma_keeps_min.free_bytes, 20 * k_gib);
+
     const auto peer_isolated = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 12 * k_gib,
+        .cuda_free_bytes = 12 * k_gib,
         .total_bytes = 24 * k_gib,
         .owned_bytes = 2 * k_gib,
         .nvml_process_usage_bytes = 2 * k_gib + 200 * k_mib,
@@ -662,7 +711,7 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(peer_isolated.used_bytes, 2 * k_gib + 200 * k_mib);
 
     const auto pool_accounted = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 22 * k_gib,
+        .cuda_free_bytes = 22 * k_gib,
         .total_bytes = 24 * k_gib,
         .owned_bytes = 2 * k_gib,
         .nvml_process_usage_bytes = std::nullopt,
@@ -673,7 +722,7 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(pool_accounted.free_bytes, 22 * k_gib);
 
     const auto moe_16gb_issue_687 = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 10 * k_gib,
+        .cuda_free_bytes = 10 * k_gib,
         .total_bytes = 16 * k_gib,
         .owned_bytes = 4 * k_gib,
         .nvml_process_usage_bytes = std::nullopt,
@@ -684,7 +733,7 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(moe_16gb_issue_687.free_bytes, 10 * k_gib);
 
     const auto pidns_delta = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 78 * k_gib,
+        .cuda_free_bytes = 78 * k_gib,
         .total_bytes = 96 * k_gib,
         .owned_bytes = 15 * k_gib,
         .nvml_process_usage_bytes = std::nullopt,
@@ -696,7 +745,7 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(pidns_delta.free_bytes, 78 * k_gib);
 
     const auto pre_ctx_baseline = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 96 * k_gib - (16 * k_gib + 641 * k_mib),
+        .cuda_free_bytes = 96 * k_gib - (16 * k_gib + 641 * k_mib),
         .total_bytes = 96 * k_gib,
         .owned_bytes = 16 * k_gib,
         .nvml_process_usage_bytes = std::nullopt,
@@ -708,7 +757,7 @@ void test_observe_device_reading_wddm_wsl2_uma_and_linux() {
     SEPPIA_TEST_EQ(pre_ctx_baseline.accounted_used_bytes.value(), 16 * k_gib + 640 * k_mib);
 
     const auto uma = observe_device_reading(DeviceObservationInput{
-        .reported_free_bytes = 80 * k_gib,
+        .cuda_free_bytes = 80 * k_gib,
         .total_bytes = 128 * k_gib,
         .owned_bytes = 16 * k_gib,
         .is_unified_memory = true,
