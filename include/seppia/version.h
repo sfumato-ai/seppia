@@ -4,6 +4,6 @@
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.8";
+inline constexpr std::string_view k_version = "0.9.0";
 
 }  // namespace seppia
