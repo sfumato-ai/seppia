@@ -218,8 +218,9 @@ void verify_muse_glimmer_closure() {
                         if (is_v && r_bucket > pool.max_spec_verify_rows) continue;
                         const int eff_r = mg::pick_step_row_bucket(r_bucket);
                         const bool can_fast = fast_head && eff_r <= mem::k_max_pruned_batch_rows;
+                        const bool suffix_only = is_v && r_bucket > slots * mg::k_max_decode_m;
                         const bool can_tree = is_v && use_tree &&
-                                              r_bucket <= slots * mg::k_max_decode_m &&
+                                              !suffix_only &&
                                               slots >= 2 &&
                                               slots <= mem::k_max_batch_tree_slots &&
                                               r_bucket >= slots * 4;
@@ -230,16 +231,20 @@ void verify_muse_glimmer_closure() {
                                 if (tr && !can_tree) continue;
                                 const std::uint8_t f =
                                     mg::make_batch_step_flags(false, is_v, rt, tr);
-                                live.push_back(mg::make_step_key(
-                                    ctx, eff_r, slots, nn::HeadSamplePath::dense_logits,
-                                    nn::StepKind::batch_verify, f));
+                                if (!can_fast || (!tr && !suffix_only)) {
+                                    live.push_back(mg::make_step_key(
+                                        ctx, eff_r, slots, nn::HeadSamplePath::dense_logits,
+                                        nn::StepKind::batch_verify, f));
+                                }
                                 if (can_fast) {
                                     live.push_back(mg::make_step_key(
                                         ctx, eff_r, slots, nn::HeadSamplePath::pruned_argmax,
                                         nn::StepKind::batch_verify, f));
-                                    live.push_back(mg::make_step_key(
-                                        ctx, eff_r, slots, nn::HeadSamplePath::pruned_topk,
-                                        nn::StepKind::batch_verify, f));
+                                    if (!suffix_only) {
+                                        live.push_back(mg::make_step_key(
+                                            ctx, eff_r, slots, nn::HeadSamplePath::pruned_topk,
+                                            nn::StepKind::batch_verify, f));
+                                    }
                                 }
                             }
                         }
@@ -454,25 +459,30 @@ void verify_qwen4_closure() {
                                             if (tr && !can_tree) continue;
                                             const bool ov =
                                                 record_taps && !suffix_only && can_overlap(eff_r);
+                                            const bool can_fast =
+                                                fast_head && eff_r <= mem::k_max_pruned_batch_rows;
                                             const std::uint8_t vf = q4::make_step_flags(
                                                 true, false, sparse, ov, false, tr);
-                                            live.push_back(q4::make_step_key(
-                                                ctx, eff_r,
-                                                static_cast<std::uint8_t>(
-                                                    nn::StepHeadKind::dense_logits),
-                                                nn::StepKind::batch_verify, vf, slots, 0));
-                                            if (fast_head &&
-                                                eff_r <= mem::k_max_pruned_batch_rows) {
+                                            if (!can_fast || (!tr && !suffix_only)) {
+                                                live.push_back(q4::make_step_key(
+                                                    ctx, eff_r,
+                                                    static_cast<std::uint8_t>(
+                                                        nn::StepHeadKind::dense_logits),
+                                                    nn::StepKind::batch_verify, vf, slots, 0));
+                                            }
+                                            if (can_fast) {
                                                 live.push_back(q4::make_step_key(
                                                     ctx, eff_r,
                                                     static_cast<std::uint8_t>(
                                                         nn::StepHeadKind::pruned_argmax),
                                                     nn::StepKind::batch_verify, vf, slots, 0));
-                                                live.push_back(q4::make_step_key(
-                                                    ctx, eff_r,
-                                                    static_cast<std::uint8_t>(
-                                                        nn::StepHeadKind::pruned_topk),
-                                                    nn::StepKind::batch_verify, vf, slots, 0));
+                                                if (!suffix_only) {
+                                                    live.push_back(q4::make_step_key(
+                                                        ctx, eff_r,
+                                                        static_cast<std::uint8_t>(
+                                                            nn::StepHeadKind::pruned_topk),
+                                                        nn::StepKind::batch_verify, vf, slots, 0));
+                                                }
                                             }
                                         }
                                     }
@@ -1140,6 +1150,35 @@ void test_rtx4090_24gib_qwen4_startup_elastic_retains_dual_dispatch() {
     SEPPIA_TEST_CHECK(plan.should_fill);
     SEPPIA_TEST_CHECK(plan.allow_direct);
     SEPPIA_TEST_CHECK(plan.expects_dual_dispatch);
+
+    const mem::WarmGraphProfile prof_40l = q4::warm_graph_profile({
+        .fast_head = true,
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+        .staged_ple = false,
+    });
+    const mem::PoolConfig pool_40l{.max_slots = 2, .max_spec_verify_rows = 64};
+    const std::size_t q4_40l_graphs = mem::count_warm_graphs(prof_40l, pool_40l, true);
+    SEPPIA_TEST_CHECK(q4_40l_graphs <= std::size_t{146});
+    const models::StartupElasticFillPlan plan_40l = models::plan_startup_elastic_fill({
+        .use_cuda_graphs = true,
+        .can_become_direct = true,
+        .num_layers = 40,
+        .has_drafter = true,
+        .pool = pool_40l,
+        .warm_graphs = prof_40l,
+        .spent_graph_bytes = std::size_t{780} << 20,
+        .bytes_to_full_direct = std::size_t{12480} << 20,
+        .steady_primary_floor_bytes = std::size_t{256} << 20,
+        .cur_free_bytes = std::size_t{14000} << 20,
+        .cur_owned_bytes = std::size_t{9500} << 20,
+        .trim_inactive_graphs = false,
+    });
+    SEPPIA_TEST_CHECK(plan_40l.should_fill);
+    SEPPIA_TEST_CHECK(plan_40l.allow_direct);
+    SEPPIA_TEST_CHECK(plan_40l.expects_dual_dispatch);
 }
 
 }  // namespace

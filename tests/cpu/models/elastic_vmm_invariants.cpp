@@ -4744,6 +4744,66 @@ void test_kv_memory_stats_reservoir_observability() {
     SEPPIA_TEST_CHECK(step_without_reservoir.action != models::ReclaimAction::clear_reservoir);
 }
 
+void test_fill_cache_backs_off_on_driver_overhead_bump() {
+    constexpr std::size_t k_gran = std::size_t{2} << 20;
+    constexpr std::size_t k_stride = k_gran;
+    const std::vector<mem::CacheLayer> layers{
+        mem::CacheLayer{0, 2, 8, 1},
+    };
+    const std::vector<moe::PlaneSpec> base_planes{
+        moe::PlaneSpec{
+            .mapped_bytes = 2 * k_gran,
+            .stride_bytes = k_stride,
+            .granularity_bytes = k_gran,
+            .fetch_scratch_slots = 0,
+            .max_slots = 8,
+            .is_fallback = false,
+            .reserved_bytes = 8 * k_gran,
+            .layer_index = 0,
+        },
+    };
+    constexpr std::size_t k_cap_bytes = 6 * k_gran;
+    std::size_t mapped_bytes = 2 * k_gran;
+    std::size_t driver_bump_bytes = 0;
+    int table_live_slots = 2;
+
+    const auto observe = [&]() -> mem::Snapshot {
+        mem::Snapshot snap{};
+        mem::Account acc{};
+        acc.free_bytes = 16 * k_gran;
+        acc.floor_bytes = k_gran;
+        acc.owned_bytes = mapped_bytes + driver_bump_bytes;
+        acc.observed_used_bytes = mapped_bytes + driver_bump_bytes;
+        acc.cap_bytes = k_cap_bytes;
+        snap.limits.push_back(mem::Limit{
+            .resource = mem::Resource{mem::ResourceKind::device, 0},
+            .account = acc,
+            .is_resolved = true,
+        });
+        return snap;
+    };
+    const auto grow_to = [&](std::span<const int> counts) {
+        mapped_bytes = static_cast<std::size_t>(counts[0]) * k_gran;
+        table_live_slots = counts[0];
+        if (driver_bump_bytes == 0) driver_bump_bytes = k_gran;
+        if (mapped_bytes + driver_bump_bytes > k_cap_bytes) {
+            throw mem::Exhausted(mem::Resource{mem::ResourceKind::device, 0}, "driver_bump",
+                                 (mapped_bytes + driver_bump_bytes) - k_cap_bytes);
+        }
+    };
+    const auto shrink_to = [&](std::span<const int> counts) {
+        table_live_slots = counts[0];
+        mapped_bytes = static_cast<std::size_t>(counts[0]) * k_gran;
+    };
+
+    const moe::CacheFill res = moe::fill_cache(0, layers, base_planes, observe, grow_to, shrink_to);
+    SEPPIA_TEST_CHECK(res.partial);
+    SEPPIA_TEST_EQ(res.requested_counts.at(0), 6);
+    SEPPIA_TEST_EQ(res.committed_counts.at(0), 5);
+    SEPPIA_TEST_EQ(table_live_slots, 5);
+    SEPPIA_TEST_EQ(mapped_bytes + driver_bump_bytes, k_cap_bytes);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4775,6 +4835,7 @@ int main(int argc, char** argv) {
             test_spill_vmm_startup_cap_grows_above_planner_vram_slots();
             test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom();
             test_elastic_grow_releases_unborrowed_donated_chunks_and_rollback();
+            test_fill_cache_backs_off_on_driver_overhead_bump();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

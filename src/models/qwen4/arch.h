@@ -690,15 +690,6 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
         }
     };
 
-    if (cfg.warm_sparse_qsa) {
-        if (cfg.fast_head) {
-            for (nn::StepHeadKind head :
-                 {nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk}) {
-                emit_one(1, nn::StepKind::linear_decode, head, true, 0);
-            }
-        }
-        emit_one(1, nn::StepKind::linear_decode, nn::StepHeadKind::dense_logits, true, 0);
-    }
     if (!cfg.has_drafter) return;
 
     const int limit = std::min(cfg.linear_limit, k_max_decode_m);
@@ -749,9 +740,6 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_solo = 0;
     int extra_verify_solo = 0;
-    if (in.has_sparse_attn) {
-        extra_solo += in.fast_head ? 3 : 1;
-    }
     if (!in.staged_ple) {
         extra_solo += 1 + (in.has_sparse_attn ? 1 : 0);
         for (std::uint8_t br : k_step_row_buckets) {

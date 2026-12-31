@@ -4929,16 +4929,10 @@ void test_warm_graph_measure_equals_execute_ssot() {
     };
     const auto burst_taps = count_suffix_burst(true);
     const auto burst_notaps = count_suffix_burst(false);
-    SEPPIA_TEST_EQ(burst_taps.size(), std::size_t{6});
-    SEPPIA_TEST_EQ(burst_notaps.size(), std::size_t{3});
-    bool saw_burst_dense = false;
-    bool saw_burst_topk = false;
-    for (const mem::WarmBatch& b : burst_notaps) {
-        if (b.head == mem::WarmHead::dense) saw_burst_dense = true;
-        if (b.head == mem::WarmHead::topk) saw_burst_topk = true;
-    }
-    SEPPIA_TEST_CHECK(saw_burst_dense);
-    SEPPIA_TEST_CHECK(saw_burst_topk);
+    SEPPIA_TEST_EQ(burst_taps.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(burst_notaps.size(), std::size_t{1});
+    for (const mem::WarmBatch& b : burst_taps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
+    for (const mem::WarmBatch& b : burst_notaps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
 
     const auto count_plain_verify_notaps = [](int max_slots) {
         std::size_t verify_notaps = 0;
@@ -4976,7 +4970,7 @@ void test_warm_graph_measure_equals_execute_ssot() {
     const std::size_t nemo_s1_graphs = mem::count_warm_graphs(nemo_taps, p1_v16, true);
     const mem::PoolConfig p1_v0{.max_slots = 1, .max_spec_verify_rows = 0};
     const std::size_t nemo_s1_decode_only = mem::count_warm_graphs(nemo_taps, p1_v0, true);
-    SEPPIA_TEST_EQ(nemo_s1_graphs - nemo_s1_decode_only, std::size_t{72});
+    SEPPIA_TEST_EQ(nemo_s1_graphs - nemo_s1_decode_only, std::size_t{56});
 }
 
 void test_format_plan_json_emits_wddm_parking_and_pin_limit() {

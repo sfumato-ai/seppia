@@ -394,6 +394,14 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
         const auto snapshot = ledger.snapshot();
         return {snapshot.limits, snapshot.epoch};
     };
+    const auto sync_tables = [&](std::span<const int> target_counts) {
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            auto& table = *tables[i];
+            if (table.live_slots == target_counts[i]) continue;
+            cache::resize(table, target_counts[i], stream);
+            cache::seed(table, stream);
+        }
+    };
     const auto grow_to = [&](std::span<const int> target_counts) {
         bool grew_any = false;
         for (std::size_t i = 0; i < planes.size(); ++i) {
@@ -407,9 +415,11 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
         if (grew_any && cuda::detail::is_wddm_device(device)) {
             cuda::detail::sync_wddm_device(device);
         }
+        sync_tables(target_counts);
         verify();
     };
     const auto shrink_to = [&](std::span<const int> target_counts) {
+        sync_tables(target_counts);
         cuda::sync_setup(stream);
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& heap = planes[i].heap;
@@ -425,19 +435,13 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
     };
 
     const CacheFill fill_res = fill_cache(device, layers, base, observe, grow_to, shrink_to);
-    for (std::size_t i = 0; i < tables.size(); ++i) {
-        auto& table = *tables[i];
-        if (table.live_slots == fill_res.committed_counts[i]) continue;
-        cache::resize(table, fill_res.committed_counts[i], stream);
-        cache::seed(table, stream);
-    }
+    sync_tables(fill_res.committed_counts);
     if (remap_only) {
         for (std::size_t i = 0; i < tables.size(); ++i) {
             tables[i]->min_occupied_slots = fill_res.committed_counts[i];
             tables[i]->has_remapped = true;
         }
     }
-    verify();
 
     const bool direct = std::ranges::all_of(tables, [](const auto* table) {
         return table->live_slots == table->experts && !table->fetch_scratch_slots;

@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "core/perf.h"
+#include "kernels/head/pruned_unembed.h"
 #include "spec/round.h"
 
 #include <algorithm>
@@ -607,8 +608,13 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
         }
         const spec::SpecGate& slot_gate = spec_gate_.slot_policy(ar.slot_id);
         if (!slot_gate.should_speculate() || slot_gate.has_confidence_early_stop()) return 0;
-        if (nn::wants_logprobs(ar.req->sampling) || !ar.req->forced_owned.empty() ||
-            ar.req->sampling.has_penalties() || !ar.req->sampling.logit_bias.empty()) {
+        const Sampling& samp = ar.req->sampling;
+        if (nn::wants_logprobs(samp) || !ar.req->forced_owned.empty() ||
+            samp.has_penalties() || !samp.logit_bias.empty()) {
+            return 0;
+        }
+        if (runtime_.pruned_unembed_active() && samp.temperature > 0.0f &&
+            (samp.top_k <= 0 || samp.top_k > kernels::head::pruned::k_max_top_k)) {
             return 0;
         }
         const TokenConstraint* const constraint = ar.req->sampling.constraint.get();
@@ -1061,8 +1067,18 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
                             plan.drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
                             !(active_decode_count >= 2 &&
                               batch_draft_policy_.is_batch_spec_paused());
+    const bool can_greedy_burst =
+        !runtime_.pruned_unembed_active() ||
+        std::ranges::all_of(plan.decode_indices, [&](std::size_t idx) noexcept {
+            const ActiveReq& ar = *active_[idx];
+            const Sampling& samp = ar.req->sampling;
+            const TokenConstraint* const c = samp.constraint.get();
+            const bool has_constraint = c != nullptr && c->is_active();
+            return (samp.temperature <= 0.0f || samp.top_k == 1) && !nn::wants_logprobs(samp) &&
+                   !samp.has_penalties() && samp.logit_bias.empty() && !has_constraint;
+        });
     const int suffix_max_tokens =
-        (plan.max_suffix_slots > 0 && eff_verify_cap > active_decode_count)
+        (plan.max_suffix_slots > 0 && eff_verify_cap > active_decode_count && can_greedy_burst)
             ? std::max(plan.drafter_max_tokens,
                        std::min(spec::k_batch_suffix_burst_tokens,
                                 eff_verify_cap - active_decode_count))

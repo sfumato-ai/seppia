@@ -35,7 +35,6 @@ void emit_verify_pass(int slots, int rows, bool force_verify, WarmFlags flags,
         emit({slots, rows, WarmHead::greedy, rec_taps, true, true, 0, force_verify});
         if (fast_head) {
             emit({slots, rows, WarmHead::topk, rec_taps, true, true, 0, force_verify});
-            emit({slots, rows, WarmHead::dense, rec_taps, true, true, 0, force_verify});
         }
     }
 }
@@ -119,7 +118,7 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
                               slots >= 2 && slots <= k_max_batch_tree_slots && rows >= slots * 4;
             if (warm_topk_verify) {
                 const WarmFlags verify_flags =
-                    suffix_burst_only ? base_flags
+                    suffix_burst_only ? (base_flags & k_warm_record_taps)
                                       : (base_flags | (tree ? k_warm_trees : k_warm_none));
                 for_each_verify_graph({.slots = slots, .rows = rows, .flags = verify_flags}, emit);
             } else {
