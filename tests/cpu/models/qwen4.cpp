@@ -8,6 +8,7 @@
 #include "weights/bundle.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/names.h"
+#include "nn/dispatch.h"
 #include "spec/window.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
@@ -2225,6 +2226,159 @@ void test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile() {
     SEPPIA_TEST_CHECK(staged_prof.extra_verify_solo_graphs > uva_prof.extra_verify_solo_graphs);
 }
 
+void test_decode_linear_chunk_rows_and_dispatch_parity() {
+    constexpr int k_fp8_strip = kernels::dense::k_fp8_decode_strip_m;
+    constexpr int k_batch_strip = kernels::dense::k_max_batch_decode_m;
+    static_assert(k_fp8_strip == 16);
+    static_assert(k_batch_strip == 32);
+
+    const std::array<weights::QuantFormat, 7> formats = {
+        weights::QuantFormat::fp8,    weights::QuantFormat::q8_0,  weights::QuantFormat::q5_k,
+        weights::QuantFormat::bf16,   weights::QuantFormat::int8,  weights::QuantFormat::mxfp8,
+        weights::QuantFormat::nvfp4,
+    };
+    for (weights::QuantFormat fmt : formats) {
+        for (int rows : {0, 1, 8, 16, 17, 32, 33, 48, 64, 96, 128, 129, 256}) {
+            SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(true, fmt, rows), 0);
+        }
+        SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, fmt, 0), 0);
+        SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, fmt, q4::k_max_step_rows + 1), 0);
+    }
+
+    for (int rows : {1, 8, 16}) {
+        SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, weights::QuantFormat::fp8, rows), 0);
+    }
+    for (int rows : {17, 24, 32, 48, 64, 96, 128}) {
+        SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, weights::QuantFormat::fp8, rows),
+                       k_fp8_strip);
+    }
+
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::q8_0, weights::QuantFormat::q5_k, weights::QuantFormat::bf16,
+          weights::QuantFormat::int8, weights::QuantFormat::mxfp8, weights::QuantFormat::nvfp4}) {
+        for (int rows : {1, 8, 16, 32}) {
+            SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, fmt, rows), 0);
+        }
+        for (int rows : {33, 48, 64, 96, 128}) {
+            SEPPIA_TEST_EQ(q4::decode_linear_chunk_rows(false, fmt, rows), k_batch_strip);
+        }
+    }
+
+    alignas(16) static constexpr std::byte k_weight_buf[64]{};
+    alignas(16) static constexpr std::byte k_scale_buf[64]{};
+    auto make_weight = [&](weights::QuantFormat fmt, weights::DenseLayout layout, int out_rows,
+                           int in_cols) {
+        weights::Dense w{};
+        w.data = k_weight_buf;
+        w.scales =
+            (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int8 ||
+             fmt == weights::QuantFormat::mxfp8 || fmt == weights::QuantFormat::nvfp4)
+                ? k_scale_buf
+                : nullptr;
+        w.rows = out_rows;
+        w.cols = in_cols;
+        w.format = fmt;
+        w.layout = layout;
+        if (fmt == weights::QuantFormat::nvfp4) {
+            w.act.scale = 1.0f;
+        }
+        return w;
+    };
+
+    const std::array<weights::Dense, 7> test_weights = {
+        make_weight(weights::QuantFormat::q8_0, weights::DenseLayout::row_major, 9216, 2048),
+        make_weight(weights::QuantFormat::q5_k, weights::DenseLayout::s8tc_16x32, 12288, 2048),
+        make_weight(weights::QuantFormat::fp8, weights::DenseLayout::row_major, 9216, 2048),
+        make_weight(weights::QuantFormat::int8, weights::DenseLayout::row_major, 9216, 2048),
+        make_weight(weights::QuantFormat::mxfp8, weights::DenseLayout::row_major, 9216, 2048),
+        make_weight(weights::QuantFormat::nvfp4, weights::DenseLayout::row_major, 9216, 2048),
+        make_weight(weights::QuantFormat::bf16, weights::DenseLayout::row_major, 9216, 2048),
+    };
+
+    auto make_facts = [](int cc_major, int cc_minor, int sms) {
+        gpu::Facts facts{};
+        facts.cc_major = cc_major;
+        facts.cc_minor = cc_minor;
+        facts.sms = sms;
+        facts.smem_block_optin_bytes = 101376;
+        facts.vram_bytes = std::size_t{24} << 30;
+        facts.has_fp8 = (cc_major > 8) || (cc_major == 8 && cc_minor >= 9);
+        facts.has_block_scaled_mma = (cc_major >= 12);
+        return facts;
+    };
+
+    const std::array<gpu::Facts, 3> gpu_profiles = {
+        make_facts(8, 6, 82),
+        make_facts(8, 9, 128),
+        make_facts(12, 0, 170),
+    };
+
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    for (const gpu::Facts& facts : gpu_profiles) {
+        const gpu::Paths paths =
+            mem::pick(facts, mem::Preset::auto_pick, {}, cfg).precision.paths;
+        for (const weights::Dense& weight : test_weights) {
+            const int ref_rows =
+                (weight.format == weights::QuantFormat::fp8) ? k_fp8_strip : k_batch_strip;
+            const nn::LinearPath ref_path = nn::pick_linear_path({.w = weight,
+                                                                  .rows = ref_rows,
+                                                                  .facts = facts,
+                                                                  .paths = paths,
+                                                                  .prefer_a16_decode = true});
+            const nn::LinearStepPlan ref_step = nn::pick_linear_step(
+                {.w = weight,
+                 .rows = ref_rows,
+                 .facts = facts,
+                 .paths = paths,
+                 .prefer_a16_decode = true},
+                0);
+            SEPPIA_TEST_CHECK(ref_path != nn::LinearPath::fp8_dequant);
+            SEPPIA_TEST_CHECK(ref_step.path != nn::LinearPath::fp8_dequant);
+
+            for (int rows : {48, 64, 96, 128}) {
+                const int chunk = q4::decode_linear_chunk_rows(false, weight.format, rows);
+                SEPPIA_TEST_EQ(chunk, ref_rows);
+                const nn::LinearPath chunk_path = nn::pick_linear_path({.w = weight,
+                                                                        .rows = chunk,
+                                                                        .facts = facts,
+                                                                        .paths = paths,
+                                                                        .prefer_a16_decode = true});
+                SEPPIA_TEST_EQ(chunk_path, ref_path);
+                SEPPIA_TEST_CHECK(chunk_path != nn::LinearPath::fp8_dequant);
+
+                const nn::LinearStepPlan step_plan = nn::pick_linear_step(
+                    {.w = weight,
+                     .rows = rows,
+                     .facts = facts,
+                     .paths = paths,
+                     .prefer_a16_decode = true},
+                    chunk);
+                SEPPIA_TEST_EQ(step_plan.path, ref_step.path);
+                SEPPIA_TEST_CHECK(step_plan.step <= chunk);
+                SEPPIA_TEST_CHECK(step_plan.path != nn::LinearPath::fp8_dequant);
+            }
+        }
+
+        if (facts.has_fp8) {
+            const weights::Dense& q8_row_major = test_weights[0];
+            const nn::LinearPath unchunked_64 =
+                nn::pick_linear_path({.w = q8_row_major,
+                                      .rows = 64,
+                                      .facts = facts,
+                                      .paths = paths,
+                                      .prefer_a16_decode = true});
+            SEPPIA_TEST_EQ(unchunked_64, nn::LinearPath::fp8_dequant);
+            const nn::LinearPath chunked_64 = nn::pick_linear_path(
+                {.w = q8_row_major,
+                 .rows = q4::decode_linear_chunk_rows(false, q8_row_major.format, 64),
+                 .facts = facts,
+                 .paths = paths,
+                 .prefer_a16_decode = true});
+            SEPPIA_TEST_EQ(chunked_64, nn::LinearPath::bf16_dequant);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2255,5 +2409,6 @@ int main() {
         test_dense_no_splitk_non_fp8_m1_guard();
         test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora();
         test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile();
+        test_decode_linear_chunk_rows_and_dispatch_parity();
     });
 }

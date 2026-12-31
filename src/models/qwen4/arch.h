@@ -430,6 +430,18 @@ constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int row
     return !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows <= k_max_step_rows;
 }
 
+constexpr int decode_linear_chunk_rows(bool is_prefill, weights::QuantFormat fmt,
+                                       int rows) noexcept {
+    if (is_prefill || rows <= 0 || rows > k_max_step_rows) return 0;
+    if (fmt == weights::QuantFormat::fp8 && rows > k_fp8_decode_strip_m) {
+        return k_fp8_decode_strip_m;
+    }
+    if (rows > seppia::kernels::dense::k_max_batch_decode_m) {
+        return seppia::kernels::dense::k_max_batch_decode_m;
+    }
+    return 0;
+}
+
 struct MropeImageSpan {
     int token_pos = 0;
     int grid_h = 0;
