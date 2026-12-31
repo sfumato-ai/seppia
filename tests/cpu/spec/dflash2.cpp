@@ -1800,6 +1800,158 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         }
     }
 }
+
+void test_run_verify_selects_mega_path_across_qsa_boundary() {
+    struct FakeTreeDrafter final : public spec::Drafter {
+        std::array<int32_t, 7> linear_toks{11, 12, 13, 14, 15, 16, 17};
+        seppia::kernels::TreeSpec tree_spec = seppia::kernels::make_linear_tree_spec(8);
+        spec::TreeDraftMeta tree_meta{};
+        bool tree_enabled = false;
+        int enable_tree_calls = 0;
+
+        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+        bool has_taps() const noexcept override { return true; }
+        int max_tokens() const noexcept override { return 7; }
+        bool supports_tree_mode() const noexcept override { return true; }
+        void set_tree_config(const spec::TreeConfig& cfg) noexcept override {
+            tree_enabled = cfg.enabled;
+            if (cfg.enabled) {
+                ++enable_tree_calls;
+                SEPPIA_TEST_EQ(cfg.target_nodes, 8);
+                SEPPIA_TEST_EQ(cfg.evict_nodes, 5);
+            }
+        }
+        uint64_t fingerprint_hash() const noexcept override { return 2u; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal make_prop() const noexcept {
+            spec::Proposal p{};
+            p.tokens_dev = linear_toks.data();
+            p.max_tokens = 7;
+            p.host_count = 7;
+            if (tree_enabled) {
+                p.tree_spec_dev = &tree_spec;
+                p.tree_meta_dev = &tree_meta;
+            }
+            return p;
+        }
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override {
+            return make_prop();
+        }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               float, uint64_t, Stream) override {
+            return make_prop();
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    };
+
+    struct TreeVerifyModel final : public spec::VerifyModel {
+        bool allow_branch = true;
+        std::vector<spec::VerifyPath> step_paths;
+        std::vector<spec::VerifyPath> commit_paths;
+        std::vector<int> step_positions;
+
+        explicit TreeVerifyModel(bool allow) noexcept : allow_branch(allow) {}
+
+        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
+            return spec::VerifyMode{
+                .caps = spec::VerifyCaps::tree_greedy | spec::VerifyCaps::solo_mega_graph,
+                .allow_branching_tree = allow_branch,
+            };
+        }
+        spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
+                                            spec::Drafter&) override {
+            step_paths.push_back(req.path);
+            step_positions.push_back(req.pos);
+            spec::VerifyStepOutcome out{};
+            out.verified_rows = req.m;
+            out.accepted = 2;
+            out.emitted[0] = 21;
+            out.emitted[1] = 22;
+            out.emitted[2] = 23;
+            out.next_token = 23;
+            out.emitted_filled = true;
+            out.is_tree_actual = spec::is_tree_path(req.path);
+            out.rng_counter_after = req.rng.counter;
+            return out;
+        }
+        void commit_or_rollback(const spec::StateCommit& sc) override {
+            commit_paths.push_back(sc.path);
+        }
+    };
+
+    std::array<float, 64> host_logits{};
+    host_logits[7] = 10.0f;
+    Sampling sampling{};
+    sampling.temperature = 0.0f;
+
+    {
+        TreeVerifyModel vm(true);
+        FakeTreeDrafter drafter;
+        spec::DraftCostModel cost{};
+        int cur_pos = 3923;
+        int slot0_pos = 3923;
+        const spec::VerifyConfig vcfg{
+            .solo_draft_cost = &cost,
+            .slot0_pos = &slot0_pos,
+            .cur_pos = &cur_pos,
+            .vocab_size = static_cast<int>(host_logits.size()),
+            .max_ctx_tokens = 8192,
+            .max_decode_m = 8,
+            .max_tree_nodes = 8,
+            .evict_tree_nodes = 5,
+        };
+        const spec::Stats st =
+            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {}, drafter, {},
+                             CancelToken{});
+        SEPPIA_TEST_EQ(st.generated_tokens, 20);
+        SEPPIA_TEST_EQ(drafter.enable_tree_calls, 1);
+        SEPPIA_TEST_CHECK(vm.step_paths.size() >= std::size_t{4});
+        SEPPIA_TEST_EQ(vm.step_positions[0], 3923);
+        SEPPIA_TEST_EQ(vm.step_positions[1], 3926);
+        SEPPIA_TEST_EQ(vm.step_positions[2], 3929);
+        SEPPIA_TEST_EQ(vm.step_positions[3], 3932);
+        for (std::size_t i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(vm.step_paths[i] == spec::VerifyPath::mega);
+            SEPPIA_TEST_CHECK(vm.commit_paths[i] == spec::VerifyPath::mega);
+        }
+    }
+
+    {
+        TreeVerifyModel vm(false);
+        FakeTreeDrafter drafter;
+        spec::DraftCostModel cost{};
+        int cur_pos = 3923;
+        int slot0_pos = 3923;
+        const spec::VerifyConfig vcfg{
+            .solo_draft_cost = &cost,
+            .slot0_pos = &slot0_pos,
+            .cur_pos = &cur_pos,
+            .vocab_size = static_cast<int>(host_logits.size()),
+            .max_ctx_tokens = 8192,
+            .max_decode_m = 8,
+            .max_tree_nodes = 8,
+            .evict_tree_nodes = 5,
+        };
+        const spec::Stats st =
+            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {}, drafter, {},
+                             CancelToken{});
+        SEPPIA_TEST_EQ(st.generated_tokens, 20);
+        SEPPIA_TEST_EQ(drafter.enable_tree_calls, 0);
+        SEPPIA_TEST_CHECK(!vm.step_paths.empty());
+        for (spec::VerifyPath p : vm.step_paths) {
+            SEPPIA_TEST_CHECK(p == spec::VerifyPath::linear);
+        }
+    }
+}
 #endif
 
 }
@@ -1825,6 +1977,7 @@ int main() {
         test_measured_placements();
         test_codebook_placement_boundaries();
         test_run_verify_spec_gate_plain_rounds_and_kv_sync();
+        test_run_verify_selects_mega_path_across_qsa_boundary();
 #endif
     });
 }

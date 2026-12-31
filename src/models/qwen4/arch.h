@@ -12,6 +12,7 @@
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "spec/round.h"
 #include "weights/io/wire_type.h"
 
 #include <algorithm>
@@ -521,6 +522,30 @@ constexpr bool can_map_ple(weights::Storage storage, int head_dim) noexcept {
 
 constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple_uva) noexcept {
     return !embed_on_host && (!has_ple || ple_uva);
+}
+
+struct SoloVerifyModeInput {
+    bool supports_tree = false;
+    bool fast_greedy = false;
+    bool fast_topk = false;
+    bool dense_tree = false;
+    bool sealed_kv_wide_ready = false;
+};
+
+constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) noexcept {
+    spec::VerifyCaps caps = spec::VerifyCaps::none;
+    if (in.supports_tree) {
+        if (in.fast_greedy) caps = caps | spec::VerifyCaps::tree_greedy;
+        if (in.fast_topk) caps = caps | spec::VerifyCaps::tree_topk;
+        if (in.dense_tree) caps = caps | spec::VerifyCaps::tree_dense;
+        if (in.fast_greedy || in.fast_topk) caps = caps | spec::VerifyCaps::solo_mega_graph;
+    }
+    if (in.fast_greedy || in.fast_topk) {
+        caps = caps | spec::VerifyCaps::wide_linear_verify | spec::VerifyCaps::cascade_two_pass;
+        if (in.fast_topk) caps = caps | spec::VerifyCaps::wide_sampled;
+        if (in.sealed_kv_wide_ready) caps = caps | spec::VerifyCaps::sealed_kv_wide;
+    }
+    return spec::VerifyMode{.caps = caps, .allow_branching_tree = in.supports_tree};
 }
 
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {

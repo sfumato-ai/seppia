@@ -178,7 +178,7 @@ class Qwen4Verify final : public models::ModelVerify {
     }
 
     spec::VerifyMode mode(const Sampling& sampling, bool has_modifiers, const spec::Drafter& d,
-                          int pos, int) override {
+                          int /*pos*/, int) override {
         const State& st = *rt_.state_;
         const Weights& w = *rt_.weights_;
         const seppia::kernels::head::SamplingParams sp = spec::to_sampling_params(sampling);
@@ -219,33 +219,16 @@ class Qwen4Verify final : public models::ModelVerify {
             perf::state().note("tree_verify_disabled", reason);
         }
 
-        spec::VerifyCaps caps = spec::VerifyCaps::none;
-        if (supports_tree) {
-            if (fast_greedy) caps = caps | spec::VerifyCaps::tree_greedy;
-            if (fast_topk) caps = caps | spec::VerifyCaps::tree_topk;
-            if (dense_tree) caps = caps | spec::VerifyCaps::tree_dense;
-            if (fast_greedy || fast_topk) caps = caps | spec::VerifyCaps::solo_mega_graph;
-        }
-        if (fast_greedy || fast_topk) {
-            caps = caps | spec::VerifyCaps::wide_linear_verify | spec::VerifyCaps::cascade_two_pass;
-            if (fast_topk) caps = caps | spec::VerifyCaps::wide_sampled;
-            if (!kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
-                (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows))) {
-                caps = caps | spec::VerifyCaps::sealed_kv_wide;
-            }
-        }
-
-        bool allow_branch = supports_tree;
-        if (allow_branch) {
-            const int ratio = rt_.model_.indexer_compress_ratio > 0
-                                  ? rt_.model_.indexer_compress_ratio
-                                  : k_idx_compress;
-            if (ratio > 1 && rt_.wants_sparse_qsa(pos + k_max_decode_m)) {
-                const int rem = ratio - (pos % ratio);
-                if (rem <= k_max_decode_m) allow_branch = false;
-            }
-        }
-        return spec::VerifyMode{.caps = caps, .allow_branching_tree = allow_branch};
+        const bool sealed_kv_wide_ready =
+            !kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
+            (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows));
+        return plan_solo_verify_mode(SoloVerifyModeInput{
+            .supports_tree = supports_tree,
+            .fast_greedy = fast_greedy,
+            .fast_topk = fast_topk,
+            .dense_tree = dense_tree,
+            .sealed_kv_wide_ready = sealed_kv_wide_ready,
+        });
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,

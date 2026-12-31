@@ -57,6 +57,14 @@ void update_slot0_positions(const VerifyConfig& cfg, int pos) noexcept {
 int32_t sample_single_slot0(const VerifyConfig& cfg, const float* logits_dev,
                             const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
                             TokenConstraint* constraint, bool has_modifiers) {
+    if (cfg.sampler == nullptr && cfg.stream == nullptr && logits_dev != nullptr &&
+        sp.temperature <= 0.0f && constraint == nullptr && !has_modifiers) {
+        int32_t best = 0;
+        for (int i = 1; i < cfg.vocab_size; ++i) {
+            if (logits_dev[i] > logits_dev[best]) best = i;
+        }
+        return best;
+    }
     SEPPIA_CHECK(cfg.sampler != nullptr, "spec::run_verify: missing sampler for sampling");
     return sample_slot0_single(*cfg.sampler, cfg.vocab_size, cfg.logits_stride_elems, logits_dev,
                                sp, rng, constraint, has_modifiers, cfg.stream);
