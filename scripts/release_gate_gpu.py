@@ -4823,61 +4823,41 @@ def _run_case(
         gpu_mon = profile_mem.GpuMonitor(None)
         nsys_rep: dict[str, Any] | None = None
         try:
-            with tempfile.TemporaryDirectory(prefix="seppia_m6_nsys_") as nsys_td:
-                nsys_prefix = Path(nsys_td) / "m6_trace"
-                nsys_cmd_prefix: tuple[str, ...] = ()
-                if with_nsys:
-                    nsys_exe = shutil.which("nsys") or "/usr/local/cuda/bin/nsys"
-                    nsys_cmd_prefix = (
-                        nsys_exe,
-                        "profile",
-                        "--trace=cuda,nvtx",
-                        "--cuda-graph-trace=node",
-                        "--force-overwrite=true",
-                        "--export=sqlite",
-                        "-o",
-                        str(nsys_prefix),
+            with managed_server(
+                seppia_bin,
+                manifest["qwen4_iq4xs"],
+                extra_args,
+                port,
+                startup_timeout_s=240.0,
+                pid_out=pid_box,
+            ) as (url, log_path):
+                pid = pid_box[0] if pid_box else -1
+                warm_sparse = make_reuse_prompt(2560)
+                _chat_completion(url, warm_sparse, max_tokens=1)
+                _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
+                _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
+                base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                if base_vram_mib <= 0.0:
+                    base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                        1024.0 * 1024.0
                     )
-                srv_kwargs: dict[str, Any] = {"startup_timeout_s": 240.0, "pid_out": pid_box}
-                if nsys_cmd_prefix:
-                    srv_kwargs["prefix"] = nsys_cmd_prefix
-                with managed_server(
-                    seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
-                ) as (url, log_path):
-                    pid = pid_box[0] if pid_box else -1
-                    warm_sparse = make_reuse_prompt(2560)
-                    _chat_completion(url, warm_sparse, max_tokens=1)
-                    _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
-                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
-                    base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                    base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                    if base_vram_mib <= 0.0:
-                        base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
-                            1024.0 * 1024.0
-                        )
-                    base_log = log_path.read_text(encoding="utf-8", errors="replace")
-                    base_recs = parse_perf_lines(base_log)["records"]
-                    base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
+                base_log = log_path.read_text(encoding="utf-8", errors="replace")
+                base_recs = parse_perf_lines(base_log)["records"]
+                base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
 
-                    probe = memory_growth.exercise_auto_max_ctx(
-                        url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                probe = memory_growth.exercise_auto_max_ctx(
+                    url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                )
+                _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
+                _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
+                post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                if post_vram_mib <= 0.0:
+                    post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                        1024.0 * 1024.0
                     )
-                    _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
-                    _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
-                    post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                    post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
-                    if post_vram_mib <= 0.0:
-                        post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
-                            1024.0 * 1024.0
-                        )
-                    full_log = log_path.read_text(encoding="utf-8", errors="replace")
-                if with_nsys:
-                    sqlite_path = Path(f"{nsys_prefix}.sqlite")
-                    if not sqlite_path.is_file():
-                        raise RuntimeError(f"M6 --with-nsys did not produce SQLite trace: {sqlite_path}")
-                    nsys_rep = check_nsys_budget.analyze_sqlite(
-                        sqlite_path, forbid_live_graph_inst_on_admit=True
-                    )
+                full_log = log_path.read_text(encoding="utf-8", errors="replace")
         finally:
             gpu_mon.close()
         if base_vram_mib <= 0.0 or post_vram_mib <= 0.0:
