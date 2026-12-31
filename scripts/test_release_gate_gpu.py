@@ -4835,6 +4835,299 @@ while True:
             f"expected fail-closed missing baseline truetok, got: {fails}",
         )
 
+    def _make_truetok_receipt(
+        self,
+        *,
+        model: str = "m",
+        revision: str = "abcd1234",
+        drafter: str = "hybrid",
+        quant: str = "NVFP4",
+        kv_dtype: str = "fp8",
+        mode: str = "core",
+        c8_tps: float = 1500.0,
+    ) -> dict:
+        req = gate.QUALITY_TRACKS if mode == "core" else gate.TRUETOK_FAST_TRACKS
+        tracks = {}
+        for key in req:
+            row = {
+                "status": "completed",
+                "tier": "core",
+                "total": 4,
+                "pass_pct": 75.0,
+                ("solved" if key == "agentic_swe" else "passed"): 3,
+                "median_decode_tps": 500.0,
+            }
+            if key == "ruler":
+                row["median_cold_prefill_tps"] = 24000.0
+                row["median_warm_next_turn_ttft_ms"] = 42.5
+            tracks[key] = row
+        tracks["multithread"] = {
+            "status": "completed",
+            "c1_agg_tps": 420.0,
+            "c4_agg_tps": 980.0,
+            "c8_agg_tps": c8_tps,
+        }
+        return {
+            "engine": {"name": "seppia", "version": revision, "drafter": drafter},
+            "model": {"name": model, "quant": quant, "kv_dtype": kv_dtype},
+            "tracks": tracks,
+            "eval_manifest_sha256": "1" * 64,
+            "receipt_sha256": "2" * 64,
+        }
+
+    def test_truetok_model_specs_all_five_families_and_vram_tiers(self) -> None:
+        self.assertEqual(
+            tuple(gate.TRUETOK_MODEL_SPECS.keys()),
+            ("qwen4", "qwen36", "nemochonk", "muse_glimmer", "inkling2"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = {
+                "qwen4_nvfp4": root / "Qwen4-35B-A3B-NVFP4",
+                "qwen4_iq4xs": root / "Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+                "qwen4_dflash2": root / "Qwen4-35B-A3B-DFlash2",
+                "qwen36_fp8_or_nvfp4": root / "Qwen3.6-35B-A3B-NVFP4",
+                "qwen36_dflash2": root / "Qwen3.6-35B-A3B-DFlash2",
+                "mistral5_mxfp4": root / "NemoChonk-Nano-95B-A7B-Preview",
+                "mistral5_q4kxl": root / "NemoChonk-Nano-95B-UD-Q4_K_XL.gguf",
+                "muse_glimmer_checkpoint": root / "Muse-Glimmer-1.5-30B-NVFP4",
+                "muse_glimmer_dflash2": root / "Muse-Glimmer-1.5-30B-NVFP4-assistant",
+                "inkling2_q4km": root / "Inkling-2-Mini-Q4_K_M.gguf",
+                "inkling2_dflash2": root / "Inkling-2-Mini-DFlash2",
+            }
+            for p in paths.values():
+                if p.suffix == ".gguf":
+                    p.write_bytes(b"gguf")
+                else:
+                    p.mkdir()
+
+            # Qwen4: Blackwell >= 28 GiB prefers NVFP4 + fp8 + hybrid + 1,4,8
+            q4_bw = gate.resolve_truetok_plan("qwen4", paths, vram_gib=32.0, cc="sm_120", check_exists=True)
+            self.assertEqual((q4_bw["slot"], q4_bw["quant"], q4_bw["kv_dtype"], q4_bw["drafter"], q4_bw["concurrencies"]),
+                             ("qwen4_nvfp4", "NVFP4", "fp8", "hybrid", "1,4,8"))
+            # Qwen4: 4090 (24 GiB sm_89) picks IQ4_XS + kv=int8,draft=int8 + 1,4
+            q4_ada = gate.resolve_truetok_plan("qwen4", paths, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((q4_ada["slot"], q4_ada["quant"], q4_ada["kv_dtype"], q4_ada["quant_flag"], q4_ada["concurrencies"]),
+                             ("qwen4_iq4xs", "IQ4_XS", "int8", "kv=int8,draft=int8", "1,4"))
+            # Qwen4 without drafter falls back to suffix without draft=int8
+            q4_nod = gate.resolve_truetok_plan("qwen4", {"qwen4_iq4xs": paths["qwen4_iq4xs"]}, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((q4_nod["drafter"], q4_nod["quant_flag"]), ("suffix", "kv=int8"))
+
+            # Qwen3.6: NVFP4 + explicit drafter -> hybrid + fp8; sibling discovery -> hybrid; isolated GGUF -> suffix + int8
+            q36 = gate.resolve_truetok_plan("qwen36", paths, vram_gib=32.0, cc="sm_120", check_exists=True)
+            self.assertEqual((q36["quant"], q36["kv_dtype"], q36["drafter"]), ("NVFP4", "fp8", "hybrid"))
+            q36_sib = gate.resolve_truetok_plan("qwen36", {"qwen36_fp8_or_nvfp4": paths["qwen36_fp8_or_nvfp4"]}, vram_gib=32.0, cc="sm_120", check_exists=True)
+            self.assertEqual((q36_sib["drafter"], q36_sib["drafter_path"]), ("hybrid", paths["qwen36_dflash2"]))
+            q36_iso_dir = root / "isolated_q36"
+            q36_iso_dir.mkdir()
+            q36_gguf = q36_iso_dir / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+            q36_gguf.write_bytes(b"gguf")
+            q36_g = gate.resolve_truetok_plan("qwen36", {"qwen36_fp8_or_nvfp4": q36_gguf}, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((q36_g["quant"], q36_g["kv_dtype"], q36_g["drafter"]), ("IQ4_XS", "int8", "suffix"))
+
+            # NemoChonk: 3 VRAM tiers (>=56G MTP, 28-55G MXFP4 hybrid spill, <=28G Q4_K_XL 32K hybrid spill)
+            nc_96 = gate.resolve_truetok_plan("nemochonk", paths, vram_gib=96.0, cc="sm_120a", check_exists=True)
+            self.assertEqual((nc_96["slot"], nc_96["quant"], nc_96["drafter"], nc_96["quant_flag"], nc_96["kv_dtype"]),
+                             ("mistral5_mxfp4", "MXFP4", "mtp", "dense=mxfp8,kv=int8", "int8"))
+            nc_32 = gate.resolve_truetok_plan("nemochonk", paths, vram_gib=32.0, cc="sm_120", check_exists=True)
+            self.assertEqual((nc_32["slot"], nc_32["quant"], nc_32["drafter"], nc_32["ctx"]), ("mistral5_mxfp4", "MXFP4", "suffix", 65536))
+            self.assertIn("--spill-mode", nc_32["flags"])
+            nc_24 = gate.resolve_truetok_plan("nemochonk", paths, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((nc_24["slot"], nc_24["quant"], nc_24["ctx"], nc_24["concurrencies"]), ("mistral5_q4kxl", "Q4_K_XL", 32768, "1,4"))
+            self.assertIn("--spill-mode", nc_24["flags"])
+
+            # MuseGlimmer: NVFP4+drafter -> fp8+hybrid; GGUF without drafter -> int8+suffix
+            mg = gate.resolve_truetok_plan("muse_glimmer", paths, vram_gib=96.0, cc="sm_120a", check_exists=True)
+            self.assertEqual((mg["quant"], mg["kv_dtype"], mg["drafter"]), ("NVFP4", "fp8", "hybrid"))
+            mg_g = root / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            mg_g.write_bytes(b"gguf")
+            mg_gguf = gate.resolve_truetok_plan("muse_glimmer", {"muse_glimmer_checkpoint": mg_g}, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((mg_gguf["quant"], mg_gguf["kv_dtype"], mg_gguf["drafter"]), ("Q4_K", "int8", "suffix"))
+
+            # Inkling2: Q4_K_M + seal2 + hybrid (or suffix without drafter)
+            ink = gate.resolve_truetok_plan("inkling2", paths, vram_gib=32.0, cc="sm_120", check_exists=True)
+            self.assertEqual((ink["quant"], ink["kv_dtype"], ink["drafter"]), ("Q4_K_M", "seal2", "hybrid"))
+            ink_nd = gate.resolve_truetok_plan("inkling2", {"inkling2_q4km": paths["inkling2_q4km"]}, vram_gib=24.0, cc="sm_89", check_exists=True)
+            self.assertEqual((ink_nd["kv_dtype"], ink_nd["drafter"]), ("seal2", "suffix"))
+
+            # Fast mode command construction includes ruler + limits + 1,4 concurrency even on 96 GiB
+            fast_plan = gate.resolve_truetok_plan("qwen4", paths, vram_gib=96.0, cc="sm_120a", mode="fast", check_exists=True)
+            self.assertEqual(fast_plan["concurrencies"], "1,4")
+            cmd = gate.build_truetok_eval_cmd("http://127.0.0.1:8000", "qwen4", "abcd1234", ["seppia"], fast_plan, root / "o.json")
+            self.assertEqual(cmd[cmd.index("--suites") + 1], "multithread,ruler,humanevalplus,bfcl")
+            self.assertEqual(cmd[cmd.index("--humaneval-limit") + 1], "10")
+            self.assertEqual(cmd[cmd.index("--bfcl-limit") + 1], "15")
+            self.assertEqual(cmd[cmd.index("--contexts") + 1], "32768")
+            self.assertEqual(cmd[cmd.index("--concurrencies") + 1], "1,4")
+
+    def test_quality_metrics_non_qwen4_and_fast_mode_and_run_quality(self) -> None:
+        # Non-Qwen4 core validation: NVFP4/fp8/hybrid, MXFP4/int8/mtp, Q4_K_M/seal2/suffix
+        for quant, kv, drafter in (("NVFP4", "fp8", "hybrid"), ("MXFP4", "int8", "mtp"), ("Q4_K_M", "seal2", "suffix")):
+            rec = self._make_truetok_receipt(model="m1", drafter=drafter, quant=quant, kv_dtype=kv, c8_tps=1500.0)
+            m = gate._quality_metrics(rec, "m1", "abcd1234", expected_quant=quant, expected_kv_dtype=kv, expected_drafter=drafter, require_c8=True)
+            self.assertEqual(m["truetok_mode"], "core")
+            self.assertEqual(m["truetok_quality_pct"], 75.0)
+            self.assertEqual(m["solo_decode_tps"], 500.0)
+            self.assertEqual(m["cold_prefill_tps"], 24000.0)
+            self.assertEqual(m["warm_ttft_ms"], 42.5)
+            self.assertEqual((m["c1_agg_tps"], m["c4_agg_tps"], m["c8_agg_tps"]), (420.0, 980.0, 1500.0))
+            with self.assertRaises(ValueError):
+                gate._quality_metrics(rec, "m1", "abcd1234", expected_quant="WRONG", expected_kv_dtype=kv, expected_drafter=drafter)
+            with self.assertRaises(ValueError):
+                gate._quality_metrics(rec, "m1", "abcd1234", expected_quant=quant, expected_kv_dtype="bf16", expected_drafter=drafter)
+            with self.assertRaises(ValueError):
+                gate._quality_metrics(rec, "m1", "abcd1234", expected_quant=quant, expected_kv_dtype=kv, expected_drafter="none")
+
+        # require_c8 rejects missing/zero c8_agg_tps
+        no_c8 = self._make_truetok_receipt(model="m1", drafter="mtp", quant="MXFP4", kv_dtype="int8", c8_tps=0.0)
+        with self.assertRaises(ValueError):
+            gate._quality_metrics(no_c8, "m1", "abcd1234", expected_quant="MXFP4", expected_kv_dtype="int8", expected_drafter="mtp", require_c8=True)
+
+        # Fast mode accepts multithread+ruler+humanevalplus+bfcl_v3 and surfaces speed fields
+        fast_rec = self._make_truetok_receipt(model="m_fast", drafter="hybrid", quant="NVFP4", kv_dtype="fp8", mode="fast", c8_tps=0.0)
+        fm = gate._quality_metrics(fast_rec, "m_fast", "abcd1234", expected_quant="NVFP4", expected_kv_dtype="fp8", expected_drafter="hybrid", mode="fast")
+        self.assertEqual(fm["truetok_mode"], "fast")
+        self.assertEqual(set(fm["truetok_pass_rates"].keys()), set(gate.TRUETOK_FAST_TRACKS))
+        self.assertEqual(fm["cold_prefill_tps"], 24000.0)
+        self.assertEqual(fm["warm_ttft_ms"], 42.5)
+        self.assertIsNone(fm["c8_agg_tps"])
+
+        # End-to-end _run_quality on NemoChonk MTP (96G) and Inkling2 seal2 suffix
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mxfp4 = root / "NemoChonk-Nano-95B"
+            mxfp4.mkdir()
+            ink = root / "Inkling-2-Mini-Q4_K_M.gguf"
+            ink.write_bytes(b"gguf")
+            out = root / "tt.json"
+
+            out.write_text(json.dumps(self._make_truetok_receipt(model="nemochonk", drafter="mtp", quant="MXFP4", kv_dtype="int8")), encoding="utf-8")
+            with (
+                mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))),
+                mock.patch.object(gate, "_http_json", return_value={"model": "nemochonk", "kv": {"format": "int8"}, "drafter": {"kind": "mtp", "label": "MTP-1"}}),
+                mock.patch.object(gate.subprocess, "run") as run,
+            ):
+                res = gate._run_quality(Path("seppia"), {"mistral5_mxfp4": mxfp4}, 8000, "abcd1234", out, family="nemochonk", vram_gib=96.0, cc="sm_120a", check_exists=True)
+                self.assertEqual(res["c8_agg_tps"], 1500.0)
+                eval_cmd = run.call_args_list[0].args[0]
+                self.assertEqual(eval_cmd[eval_cmd.index("--quant") + 1], "MXFP4")
+                self.assertEqual(eval_cmd[eval_cmd.index("--drafter") + 1], "mtp")
+                self.assertEqual(eval_cmd[eval_cmd.index("--concurrencies") + 1], "1,4,8")
+
+            out.write_text(json.dumps(self._make_truetok_receipt(model="inkling2", drafter="suffix", quant="Q4_K_M", kv_dtype="seal2", mode="fast", c8_tps=0.0)), encoding="utf-8")
+            with (
+                mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))),
+                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "kv": {"format": "seal2"}, "drafter": {"kind": "suffix", "label": "Suffix"}}),
+                mock.patch.object(gate.subprocess, "run") as run,
+            ):
+                res_i = gate._run_quality(Path("seppia"), {"inkling2_q4km": ink}, 8000, "abcd1234", out, family="inkling2", vram_gib=24.0, cc="sm_89", mode="fast", check_exists=True)
+                self.assertEqual(res_i["truetok_mode"], "fast")
+                eval_cmd = run.call_args_list[0].args[0]
+                self.assertEqual(eval_cmd[eval_cmd.index("--kv-dtype") + 1], "seal2")
+                self.assertEqual(eval_cmd[eval_cmd.index("--suites") + 1], gate.TRUETOK_FAST_SUITES)
+
+    def test_truetok_cli_defaults_validation_only_sweep_and_comparison(self) -> None:
+        # Default model selection: release -> all; quick or single E1 -> qwen4; truetok_only -> all
+        self.assertEqual(gate.parse_truetok_models(None, tier="release"), (list(gate.TRUETOK_MODEL_SPECS), True))
+        self.assertEqual(gate.parse_truetok_models(None, tier="release", case_filter=["E1_mem_leak_and_quality"]), (["qwen4"], False))
+        self.assertEqual(gate.parse_truetok_models(None, tier="quick"), (["qwen4"], False))
+        self.assertEqual(gate.parse_truetok_models(None, tier="quick", truetok_only=True), (list(gate.TRUETOK_MODEL_SPECS), True))
+        self.assertEqual(gate.parse_truetok_models("all", tier="quick"), (list(gate.TRUETOK_MODEL_SPECS), True))
+        self.assertEqual(gate.parse_truetok_models("qwen4,inkling2,qwen4", tier="quick"), (["qwen4", "inkling2"], False))
+        for bad in ("", "qwen4,", "unknown_family", "all,qwen4"):
+            with self.assertRaises(ValueError):
+                gate.parse_truetok_models(bad, tier="quick")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "seppia"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            q4 = root / "Qwen4-UD-IQ4_XS.gguf"
+            ink = root / "Inkling-2-Mini-Q4_K_M.gguf"
+            q4.write_bytes(b"gguf")
+            ink.write_bytes(b"gguf")
+            mpath = root / "manifest.json"
+            mpath.write_text(json.dumps({"qwen4_iq4xs": str(q4), "inkling2_q4km": str(ink)}), encoding="utf-8")
+
+            # --truetok-mode fast MUST be rejected under --tier release (exit 2)
+            self.assertEqual(gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--tier", "release", "--truetok-mode", "fast", "--dry-run"]), 2)
+            self.assertEqual(gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--tier", "release", "--truetok-only", "--truetok-mode", "fast", "--dry-run"]), 2)
+            # Unknown --truetok-models MUST fail closed (exit 2)
+            self.assertEqual(gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--truetok-only", "--truetok-models", "bogus", "--dry-run"]), 2)
+            # Explicit missing model MUST fail closed (exit 2)
+            self.assertEqual(gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--truetok-only", "--truetok-models", "qwen4,nemochonk", "--dry-run"]), 2)
+
+            # --truetok-only --truetok-mode fast --truetok-models all --dry-run runs only manifest-present families
+            dry_out = root / "dry.json"
+            rc_dry = gate.main([
+                "--bin", str(fake_bin), "--manifest", str(mpath),
+                "--truetok-only", "--truetok-mode", "fast", "--truetok-models", "all",
+                "--dry-run", "--out", str(dry_out),
+            ])
+            self.assertEqual(rc_dry, 0)
+            dry_doc = json.loads(dry_out.read_text(encoding="utf-8"))
+            self.assertEqual(dry_doc["cases"], {})
+            self.assertEqual(list(dry_doc["truetok_models"].keys()), ["qwen4", "inkling2"])
+            self.assertEqual(dry_doc["truetok_models"]["qwen4"]["mode"], "fast")
+
+            # Live --truetok-only sweep writes per-model receipts, populates truetok_models, skips all 24 cases
+            live_out = root / "sweep.json"
+            def fake_run_quality(_bin, _man, _port, _rev, output, *, family, **_kw):
+                output.write_text("{}", encoding="utf-8")
+                return {
+                    "truetok_pass_rates": dict.fromkeys(gate.TRUETOK_FAST_TRACKS, 0.8),
+                    "truetok_counts": dict.fromkeys(gate.TRUETOK_FAST_TRACKS, 10),
+                    "truetok_manifest": "a" * 64,
+                    "truetok_receipt_sha256": "b" * 64,
+                    "truetok_mode": "fast",
+                    "truetok_quality_pct": 80.0,
+                    "solo_decode_tps": 550.0,
+                    "cold_prefill_tps": 19500.0,
+                    "warm_ttft_ms": 31.2,
+                    "c1_agg_tps": 410.0,
+                    "c4_agg_tps": 890.0,
+                    "c8_agg_tps": None,
+                }
+
+            with (
+                mock.patch.object(gate.shutil, "which", return_value="/usr/bin/truetok"),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+                mock.patch.object(gate, "_run_quality", side_effect=fake_run_quality) as rq,
+                mock.patch.object(gate, "_run_case", side_effect=AssertionError("_run_case must not run under --truetok-only")),
+            ):
+                rc_live = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath),
+                    "--truetok-only", "--truetok-mode", "fast", "--truetok-models", "qwen4,inkling2",
+                    "--out", str(live_out),
+                ])
+            self.assertEqual(rc_live, 0)
+            self.assertEqual(rq.call_count, 2)
+            self.assertTrue(live_out.with_suffix(".qwen4.truetok.json").is_file())
+            self.assertTrue(live_out.with_suffix(".inkling2.truetok.json").is_file())
+            live_doc = json.loads(live_out.read_text(encoding="utf-8"))
+            self.assertEqual(live_doc["cases"], {})
+            self.assertEqual(set(live_doc["truetok_models"].keys()), {"qwen4", "inkling2"})
+            table = gate.format_truetok_summary_table(live_doc["truetok_models"])
+            self.assertIn("| Model | Quant | Mode | Quality | Solo | Prefill | Cache TTFT | C=4 | C=8 | Status |", table)
+            self.assertIn("`inkling2`", table)
+            self.assertIn("19,500", table)
+
+            # Baseline comparison across multi-model truetok_models
+            base_m = {
+                "qwen36": {
+                    "mode": "core",
+                    "truetok_manifest": "m" * 64,
+                    "truetok_counts": dict.fromkeys(gate.QUALITY_TRACKS, 10),
+                    "truetok_pass_rates": dict.fromkeys(gate.QUALITY_TRACKS, 0.8),
+                }
+            }
+            self.assertEqual(gate.compare_truetok_models(base_m, base_m, gate.DEFAULT_RATCHET_POLICY, require_all=True), [])
+            reg = copy.deepcopy(base_m)
+            reg["qwen36"]["truetok_pass_rates"]["humanevalplus"] = 0.7
+            self.assertTrue(any("humanevalplus" in f for f in gate.compare_truetok_models(reg, base_m, gate.DEFAULT_RATCHET_POLICY)))
+            self.assertTrue(any("missing" in f for f in gate.compare_truetok_models({}, base_m, gate.DEFAULT_RATCHET_POLICY, require_all=True)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
