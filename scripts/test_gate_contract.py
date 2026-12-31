@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import re
@@ -487,6 +488,84 @@ class GateContractTest(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertIn("--tier", seen[0])
         self.assertEqual(seen[0][seen[0].index("--tier") + 1], "pr")
+
+    def test_unslop_signoff_and_local_hygiene(self) -> None:
+        import premerge_gate as pg
+
+        self.assertEqual(gc.parse_numstat_z("10\t2\tsrc/a.cpp\x00-\t-\tbin.dat\x005\t1\t\x00old.cpp\x00new.cpp\x00"), [("src/a.cpp", 12), ("bin.dat", 0), ("new.cpp", 6)])
+        self.assertFalse(hasattr(gc, "check_pr_scope"))
+
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
+        with mock.patch.object(gc, "_git_out", return_value=(0, sha + "\n", "")):
+            for entries, expect in (
+                ([("src/core/a.cpp", 20)], False),
+                ([("docs/a.md", 250)], True),
+                ([(f"src/core/f{i}.cpp", 1) for i in range(5)], True),
+                ([("include/seppia/x.h", 1)], True),
+                ([("CMakeLists.txt", 1)], True),
+                ([(".github/workflows/ci.yml", 1)], True),
+                ([("src/models/common/x.h", 1)], True),
+            ):
+                with mock.patch.object(gc, "diff_numstat", return_value=entries):
+                    r = gc.check_unslop_trigger("main")
+                    self.assertEqual((r["triggered"], r["head_sha"]), (expect, sha))
+
+        for bodies, expect in (
+            ([f"BIG_CHIEF_UNSLOP APPROVE\nAudit-SHA: {sha}"], True),
+            ([f"BIG_CHIEF_UNSLOP: APPROVE (**Audit-SHA:** `{sha[:8]}`)"], True),
+            ([f"BIG_CHIEF_UNSLOP re-audit\nPrevious round had REQUEST CHANGES.\n**Verdict:** **APPROVE**\nAudit-SHA: {sha}"], True),
+            (["BIG_CHIEF_UNSLOP APPROVE Audit-SHA: deadbeef"], False),
+            ([f"BIG_CHIEF_UNSLOP REQUEST CHANGES (APPROVE >= 9.0) Audit-SHA: {sha}"], False),
+            ([f"BIG_CHIEF_UNSLOP: REJECTED (needs >= 9.0 to APPROVE) Audit-SHA: {sha}"], False),
+            ([f"Waiting for BIG_CHIEF_UNSLOP to APPROVE. Audit-SHA: {sha}"], False),
+            ([f"BIG_CHIEF_UNSLOP\nVerdict: REQUEST CHANGES\nVerdict: APPROVE\nAudit-SHA: {sha}"], False),
+            (["BIG_CHIEF_UNSLOP", f"APPROVE Audit-SHA: {sha}"], False),
+        ):
+            ok, msg = gc.verify_unslop_signoff(bodies, sha)
+            self.assertEqual(ok, expect, f"bodies={bodies!r} -> {msg}")
+            if not expect:
+                self.assertIn("gh pr review --comment", msg)
+        self.assertFalse(gc.verify_unslop_signoff([f"BIG_CHIEF_UNSLOP APPROVE\nAudit-SHA: {sha}"], "not-a-sha")[0])
+
+        with mock.patch.object(sys, "stdin", io.StringIO('"unterminated raw quote line\nnull\n')):
+            self.assertEqual(gc.main(["--verify-unslop-signoff", "--sha", sha]), 1)
+        with mock.patch.object(sys, "stdin", io.StringIO(f'"quoted" BIG_CHIEF_UNSLOP: APPROVE Audit-SHA: {sha[:8]}\n')):
+            self.assertEqual(gc.main(["--verify-unslop-signoff", "--sha", sha]), 0)
+
+        gov_text = (gc.ROOT / ".github" / "workflows" / "pr-governance.yml").read_text(encoding="utf-8")
+        for needle in (
+            "pr-governance:",
+            "pull_request_review:",
+            "types: [submitted, edited]",
+            "github.event.pull_request.state == 'open'",
+            "author_association",
+            "--check-unslop-trigger",
+            "--verify-unslop-signoff",
+        ):
+            self.assertIn(needle, gov_text)
+        self.assertNotIn("--check-pr-scope", gov_text)
+        self.assertNotIn("${{", gov_text.split("run: |", 1)[1])
+        ci_text = (gc.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("pr-governance", ci_text)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nvme_build = Path("/mnt/stash4t/fake/build/sm89") if os.name != "nt" else (root / "build")
+            with mock.patch.dict(os.environ, {"CI": ""}, clear=False):
+                if os.name != "nt":
+                    with self.assertRaises(SystemExit):
+                        pg.check_local_hygiene(Path("/tmp/seppia-bad-build"), root)
+                    pg.check_local_hygiene(Path("/tmp/seppia-bad-build"), root, check_build_dir=False)
+                pg.check_local_hygiene(nvme_build, root)
+                (root / "trace.nsys-rep").write_bytes(b"x")
+                with self.assertRaises(SystemExit):
+                    pg.check_local_hygiene(nvme_build, root)
+                with self.assertRaises(SystemExit):
+                    pg.check_local_hygiene(Path("/tmp/seppia-bad-build"), root, check_build_dir=False)
+            with mock.patch.dict(os.environ, {"CI": "1"}, clear=False):
+                if os.name != "nt":
+                    pg.check_local_hygiene(Path("/tmp/seppia-bad-build"), root)
+                pg.check_local_hygiene(nvme_build, root)
 
 
 if __name__ == "__main__":

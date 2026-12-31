@@ -1,0 +1,51 @@
+name: PR Governance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gov-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-governance:
+    name: PR Governance (BIG_CHIEF_UNSLOP)
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+      - name: Check BIG_CHIEF_UNSLOP final-SHA sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA" || git fetch --no-tags origin "$BASE_REF"
+          UNSLOP_JSON="$(python3 scripts/gate_contract.py --check-unslop-trigger --base "$BASE_SHA")"
+          echo "$UNSLOP_JSON"
+          if [[ "$IS_DRAFT" == "true" ]]; then exit 0; fi
+          if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1])["triggered"] else 1)' "$UNSLOP_JSON"; then
+            JQ_TRUSTED='.[] | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR") | .body | @json'
+            {
+              gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq "$JQ_TRUSTED"
+              gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews" --jq "$JQ_TRUSTED"
+            } | python3 scripts/gate_contract.py --verify-unslop-signoff --sha "$HEAD_SHA"
+          fi

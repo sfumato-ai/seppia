@@ -87,8 +87,18 @@ RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/
 MODELS_HOST_STEMS = frozenset({"probe", "prompt", "names", "arch", "registry", "host_table", "suffix", "config"})
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 UNCHECKED_JSON_PARSE_ALLOWED_FILES = {"src/core/json.h"}
+SHARED_MODEL_LEAK_DIRS = (
+    "src/core/", "src/cuda/", "src/mem/", "src/tier/", "src/spec/",
+    "src/moe/", "src/vision/", "src/engine/", "src/serve/", "include/seppia/",
+)
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
+    "include/seppia/model_config.h": 3,
+    "include/seppia/spec.h": 2,
+    "src/engine/options.cpp": 5,
+    "src/engine/options.h": 1,
     "src/lora/stack_parse.cpp": 1,
+    "src/mem/profile.cpp": 5,
+    "src/spec/verify.cpp": 1,
 }
 STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {}
 
@@ -2198,6 +2208,7 @@ def is_model_leak_checked_file(rel: str) -> bool:
         or rel.startswith(TEXT_DIRS)
         or rel.startswith(LORA_DIRS)
         or rel.startswith(WEIGHTS_DIRS)
+        or rel.startswith(SHARED_MODEL_LEAK_DIRS)
         or (rel.startswith(COMMON_MODELS_DIR) and rel not in {REGISTRY_FILE, MODEL_H_FILE})
     )
 
@@ -3977,11 +3988,12 @@ def _find_model_leak_line_hit(
     pred_re, base_name_re, text_name_re = (
         leak_regexes if leak_regexes is not None else (MODEL_PRED_LEAK_RE, MODEL_NAME_LEAK_RE, TEXT_MODEL_NAME_LEAK_RE)
     )
+    target = layer or (PurePosixPath(rel).parts[1] if len(PurePosixPath(rel).parts) > 1 else rel)
     if m := pred_re.search(no_comment):
-        return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {layer}")
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {target}")
     name_re = text_name_re if is_text else base_name_re
     if m := name_re.search(no_comment):
-        return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {layer}")
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {target}")
     return None
 
 

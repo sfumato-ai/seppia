@@ -219,6 +219,24 @@ def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:
     _run(san_cmd)
 
 
+_PROFILER_DUMP_SUFFIXES = (".nsys-rep", ".sqlite", ".ncu-rep")
+
+
+def check_local_hygiene(build_dir: Path, root: Path = ROOT, *, check_build_dir: bool = True) -> None:
+    if os.environ.get("CI"):
+        return
+    if check_build_dir and os.name != "nt" and any(p.as_posix() == "/tmp" or p.as_posix().startswith("/tmp/") for p in (build_dir, build_dir.resolve())):
+        print(f"\nPREMERGE GATE FAILED: --build '{build_dir}' is in /tmp (tmpfs); use NVMe '<wt>/build/<preset>'", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    if not root.is_dir():
+        return
+    dumps = sorted(p.name for p in root.iterdir() if p.is_file() and p.name.endswith(_PROFILER_DUMP_SUFFIXES))
+    tracked = set(subprocess.run(["git", "ls-files", "--", *dumps], cwd=root, capture_output=True, text=True).stdout.splitlines()) if dumps else set()
+    if untracked := [d for d in dumps if d not in tracked]:
+        print(f"\nPREMERGE GATE FAILED: untracked profiler dumps in repo root: {', '.join(untracked)} (move to NVMe scratch or remove)", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+
 def has_nvidia_gpu() -> bool:
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -266,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Dry-run mode for --step release-gpu")
     args = ap.parse_args(argv)
     build_dir = Path(args.build) if Path(args.build).is_absolute() else (ROOT / args.build)
+    lint_only = args.step == "lint" or (args.step is None and args.mode == "lint")
+    check_local_hygiene(build_dir, ROOT, check_build_dir=not lint_only)
 
     if args.step == "release-gpu":
         if not args.manifest:

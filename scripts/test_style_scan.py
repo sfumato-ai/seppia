@@ -67,6 +67,8 @@ CASES = (
     Case("l0-fast-budget-ok", "l0_fast_budget_ok", ("--strict",), 0, ("4_tests_build_docs",)),
     Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name",)),
     Case("java-slop-name-ok", "java_slop_name_ok", ("--include-tests", "--strict"), 0, ("3_core_engine_cli", "0 /   3 dirty files")),
+    Case("perf-lint-allow-bad", "perf_lint_allow_bad", ("--strict",), 1, ("lint_pragma",)),
+    Case("perf-lint-allow-bench-ok", "perf_lint_allow_bench_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
 )
 
 
@@ -86,6 +88,11 @@ def make_repo(root: Path, layout: str) -> Path:
         kernels.mkdir(parents=True, exist_ok=True)
         body = CLEAN_CU if layout == "clean" else CLEAN_CU + "\n// T" + "ODO: tighten this kernel\n"
         (kernels / ("ok.cu" if layout == "clean" else "bad.cu")).write_text(body, encoding="utf-8")
+        return root
+    if layout in ("perf_lint_allow_bad", "perf_lint_allow_bench_ok"):
+        sub = root / ("src/kernels/bad.cu" if layout == "perf_lint_allow_bad" else "src/cli/bench.cpp")
+        sub.parent.mkdir(parents=True, exist_ok=True)
+        sub.write_text(CLEAN_CU + "\n// perf-lint: allow (bypass)\n", encoding="utf-8")
         return root
     if layout == "builds_parent":
         repo = root / "builds" / "seppia"

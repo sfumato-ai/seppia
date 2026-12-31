@@ -467,28 +467,119 @@ def verify_sdk_config_crt_guard(config_path: Path) -> list[str]:
     return errors
 
 
+UNSLOP_TRIGGER_LINES, UNSLOP_TRIGGER_SRC_FILES = 250, 5
+_UNSLOP_ARCH_PREFIXES: tuple[str, ...] = ("include/seppia/", ".github/workflows/", "src/models/common/")
+_AUDIT_SHA_RE = re.compile(r"\bAudit-SHA\*{0,2}:\*{0,2}\s*`?([0-9a-fA-F]{8,40})`?\b", re.IGNORECASE)
+_UNSLOP_VERDICT_PREFIX = r"(?:\b(?i:verdict)[*`]{0,3}\s*:[*`]{0,3}\s*|\bBIG_CHIEF_UNSLOP[*`]{0,3}(?:\s*[:—–\-]\s*|\s+))"
+_UNSLOP_APPROVE_LINE_RE = re.compile(rf"(?m)^[^\n]*{_UNSLOP_VERDICT_PREFIX}[*`]{{0,3}}APPROVE\b")
+_UNSLOP_REJECT_LINE_RE = re.compile(rf"(?m)^[^\n]*{_UNSLOP_VERDICT_PREFIX}[*`]{{0,3}}REQUEST\s+CHANGES\b")
+
+
+def _git_out(root: Path, *args: str) -> tuple[int, str, str]:
+    p = subprocess.run(["git", *args], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def parse_numstat_z(raw: str) -> list[tuple[str, int]]:
+    toks, out, i = raw.split("\0"), [], 0
+    while i < len(toks):
+        tok, i = toks[i], i + 1
+        if not tok:
+            continue
+        added, deleted, path = tok.split("\t", 2)
+        if not path and i + 1 < len(toks):
+            path, i = toks[i + 1], i + 2
+        out.append((path, (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)))
+    return out
+
+
+def diff_numstat(base_ref: str, repo_root: Path | None = None) -> list[tuple[str, int]]:
+    rc, out, err = _git_out(repo_root or ROOT, "diff", "--numstat", "-z", f"{base_ref}...HEAD")
+    if rc != 0:
+        raise ValueError(f"git diff --numstat {base_ref}...HEAD failed: {err.strip()}")
+    return parse_numstat_z(out)
+
+
+def check_unslop_trigger(base_ref: str, *, repo_root: Path | None = None) -> dict[str, object]:
+    root = repo_root or ROOT
+    entries = diff_numstat(base_ref, root)
+    rc, head_out, err = _git_out(root, "rev-parse", "HEAD")
+    if rc != 0:
+        raise ValueError(f"git rev-parse HEAD failed: {err.strip()}")
+    total_lines = sum(n for _, n in entries)
+    touched_src_files = sum(1 for rel, _ in entries if rel.startswith(("src/", "include/")))
+    arch_paths = [rel for rel, _ in entries if rel == "CMakeLists.txt" or rel.startswith(_UNSLOP_ARCH_PREFIXES)]
+    reasons = [
+        *([] if total_lines < UNSLOP_TRIGGER_LINES else [f"total_lines={total_lines} >= {UNSLOP_TRIGGER_LINES}"]),
+        *([] if touched_src_files < UNSLOP_TRIGGER_SRC_FILES else [f"touched_src_files={touched_src_files} >= {UNSLOP_TRIGGER_SRC_FILES}"]),
+        *([] if not arch_paths else [f"arch/api paths: {', '.join(arch_paths[:5])}"]),
+    ]
+    return {"triggered": bool(reasons), "reason": "; ".join(reasons), "total_lines": total_lines, "touched_src_files": touched_src_files, "head_sha": head_out.strip()}
+
+
+def verify_unslop_signoff(bodies: list[str], head_sha: str) -> tuple[bool, str]:
+    sha = head_sha.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,40}", sha):
+        return False, f"invalid head SHA {head_sha!r}"
+    for body in bodies:
+        if (
+            body
+            and re.search(r"\bBIG_CHIEF_UNSLOP\b", body)
+            and _UNSLOP_APPROVE_LINE_RE.search(body)
+            and not _UNSLOP_REJECT_LINE_RE.search(body)
+        ):
+            for m in _AUDIT_SHA_RE.finditer(body):
+                if sha.startswith(m.group(1).lower()):
+                    return True, f"BIG_CHIEF_UNSLOP APPROVE verified for Audit-SHA: {m.group(1)}"
+    return (
+        False,
+        f"missing BIG_CHIEF_UNSLOP APPROVE review/comment with Audit-SHA matching {sha[:8]} ({sha}); "
+        "submit a PR review (e.g. `gh pr review --comment`) to retrigger automatically",
+    )
+
+
+def _parse_signoff_bodies(raw: str) -> list[str]:
+    bodies: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            val = json.loads(s)
+        except json.JSONDecodeError:
+            bodies.append(ln)
+        else:
+            if isinstance(val, str):
+                bodies.append(val)
+    return bodies
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Shared fail-closed verification gate primitives for seppia")
-    ap.add_argument(
-        "--check-version",
-        action="store_true",
-        help="Verify CMakeLists.txt == include/seppia/version.h (and optional --tag) and print X.Y.Z",
-    )
-    ap.add_argument(
-        "--tag",
-        default=None,
-        help="Optional release tag or refs/tags/vX.Y.Z ref to verify with --check-version",
-    )
+    for flag in ("--check-version", "--check-unslop-trigger", "--verify-unslop-signoff"):
+        ap.add_argument(flag, action="store_true")
+    for flag in ("--tag", "--base", "--sha"):
+        ap.add_argument(flag, default=None)
     args = ap.parse_args(argv)
-    if not args.check_version:
-        ap.error("specify --check-version")
     try:
-        ver = verify_project_version(ROOT, expected_tag=args.tag)
+        if args.check_version:
+            print(verify_project_version(ROOT, expected_tag=args.tag))
+            return 0
+        if args.check_unslop_trigger:
+            if not args.base:
+                ap.error("--base is required")
+            print(json.dumps(check_unslop_trigger(args.base), sort_keys=True))
+            return 0
+        if args.verify_unslop_signoff:
+            if not args.sha:
+                ap.error("--sha is required")
+            ok, msg = verify_unslop_signoff(_parse_signoff_bodies(sys.stdin.read()), args.sha)
+            print(msg, file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        ap.error("specify --check-version, --check-unslop-trigger, or --verify-unslop-signoff")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(ver)
-    return 0
 
 
 if __name__ == "__main__":

@@ -648,12 +648,10 @@ def test_model_leak_muse_and_shared_layers() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_leak_") as td:
         root = Path(td)
         for rel in (
-            "src/kernels/norm/bad.cu",
-            "src/nn/bad.cpp",
-            "src/text/bad.cpp",
-            "src/models/common/bad.cpp",
-            "src/lora/bad.cpp",
-            "src/weights/bad.cpp",
+            "src/kernels/norm/bad.cu", "src/nn/bad.cpp", "src/text/bad.cpp", "src/models/common/bad.cpp",
+            "src/lora/bad.cpp", "src/weights/bad.cpp", "src/core/bad.cpp", "src/cuda/bad.cpp",
+            "src/mem/bad.cpp", "src/tier/bad.cpp", "src/spec/bad.cpp", "src/moe/bad.cpp",
+            "src/vision/bad.cpp", "src/engine/bad.cpp", "src/serve/bad.cpp", "include/seppia/bad.h",
         ):
             p = write_case(
                 root,
@@ -671,6 +669,7 @@ def test_model_leak_muse_and_shared_layers() -> None:
             )
             hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "model-leak-identifier"]
             assert [f.line for f in hits] == [2, 4], f"{rel} expected [2, 4], got {hits}"
+            assert all("in None" not in f.message for f in hits), hits
 
         for rel in ("src/models/common/registry.cpp", "src/models/common/model.h"):
             p = write_case(root, rel, "enum class ArchFamily { qwen4, muse, nemochonk };\n")
