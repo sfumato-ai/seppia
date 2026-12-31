@@ -30,6 +30,8 @@ FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
         "tier_host_disabled",
         "spill_mode_gpu_fallback",
         "kv_grow_oom_clamped",
+        "graph_live_capture_blocked",
+        "graph_cache_sealed",
     }
 )
 AUTO_MAX_CTX_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(

@@ -845,12 +845,22 @@ while True:
             out = Path(tmp) / "quality.json"
             paths = {"qwen4_iq4xs": Path("my model.gguf"), "qwen4_dflash2": Path("draft")}
             stats = {"model": "q4", "kv": {"format": "int8"},
+                     "batch": {"max": 4},
                      "drafter": {"kind": "hybrid", "label": "Tree-DFlash2 (int8) + Suffix"}}
+            plan_ok = {"is_feasible": True, "resolved_kv_format": "int8", "recommended_max_slots": 4,
+                       "spec": {"kind": "hybrid"}}
             out.write_text(json.dumps(raw), encoding="utf-8")
-            with mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(
-                    ("http://127.0.0.1:8000", Path(tmp)))) as srv, mock.patch.object(
-                    gate, "_http_json", return_value=stats), mock.patch.object(gate.subprocess, "run") as run:
-                self.assertEqual(gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out), expected)
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value=plan_ok),
+                mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(
+                    ("http://127.0.0.1:8000", Path(tmp)))) as srv,
+                mock.patch.object(gate, "_http_json", return_value=stats),
+                mock.patch.object(gate.subprocess, "run") as run,
+            ):
+                self.assertEqual(
+                    gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out),
+                    {**expected, "plan_stats_parity_ok": True},
+                )
                 self.assertEqual(srv.call_args.args[2], ["--drafter-path", "draft"])
                 self.assertEqual(run.call_count, 2)
                 cmd = run.call_args_list[0].args[0]
@@ -861,7 +871,7 @@ while True:
                 self.assertEqual(run.call_args.args[0], ["truetok", "verify", str(out)])
                 self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
                 stats["drafter"]["kind"] = "mtp"
-                with self.assertRaises(ValueError):
+                with self.assertRaises(RuntimeError):
                     gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out)
 
     def test_binary_digest_changes_on_same_size_replacement(self) -> None:
@@ -939,12 +949,11 @@ while True:
         z1 = {"decode_graph": "ON(replays=32)", "perf_warns": ["auto_embed_host(x1)"]}
         self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("Z1_zero_flag_defaults", z1)))
 
-    def test_b3_mistral5_vision_off_and_budgets(self) -> None:
+    def test_b3_mistral5_no_vision_off_and_budgets(self) -> None:
         b3 = gate.build_b3_subcase_args()
         for key, expected_budget in (("mxfp4_24g", "24gb"), ("q4kxl_12g", "12gb")):
             argv = b3[key]
-            self.assertIn("--vision", argv)
-            self.assertEqual(argv[argv.index("--vision") + 1], "off")
+            self.assertNotIn("--vision", argv)
             self.assertIn("--vram-budget", argv)
             self.assertEqual(argv[argv.index("--vram-budget") + 1], expected_budget)
 
@@ -1931,11 +1940,11 @@ while True:
             self.assertAlmostEqual(res["post_c4_c2_accept_rate"], 1.72, places=2)
             self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", res), [])
 
-    def test_c2_spilled_only_passes_allow_top2_tie_while_resident_and_c3_stay_strict(self) -> None:
-        for cid, spilled, expect_flag in (
-            ("C2_batch_matrix_nemochonk", True, True),
-            ("C2_batch_matrix_nemochonk", False, False),
-            ("C3_batch_matrix_qwen", True, False),
+    def test_c2_and_c3_never_pass_allow_top2_tie(self) -> None:
+        for cid, spilled in (
+            ("C2_batch_matrix_nemochonk", True),
+            ("C2_batch_matrix_nemochonk", False),
+            ("C3_batch_matrix_qwen", True),
         ):
             with self.subTest(cid=cid, spilled=spilled), tempfile.TemporaryDirectory(prefix="seppia_test_tie_") as tmp_s:
                 log_path = Path(tmp_s) / "srv.log"
@@ -1987,7 +1996,7 @@ while True:
                         Path("seppia"), Path("model"), [], 19997, "m", cid,
                     )
                 self.assertEqual(len(seen_cmds), 1)
-                self.assertEqual("--allow-top2-tie" in seen_cmds[0], expect_flag, seen_cmds[0])
+                self.assertNotIn("--allow-top2-tie", seen_cmds[0], seen_cmds[0])
 
     def test_v083_harness_fixes_mtp_qproj_spec_decode_na_and_e1_single_prompt(self) -> None:
         self.assertFalse(gate._is_language_q_proj_key("mtp.layers.0.self_attn.q_proj.weight"))
@@ -2327,7 +2336,9 @@ while True:
             gate.detect_gpu_tag({"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "cc": "sm_120"}),
             "pro6000",
         )
-        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_120a"}), "pro6000")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_120a"}), "sm120a")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_121"}), "sm121")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA L40S", "cc": "sm_89"}), "l40s")
 
         with tempfile.TemporaryDirectory(prefix="seppia_test_auto_base_") as tmp_s:
             tmp = Path(tmp_s)
@@ -3028,19 +3039,50 @@ while True:
                 p = tmp / f"{fid}.gguf"
                 p.write_bytes(b"GGUF_HF_STUB")
                 fake_hf[fid] = p
+            ink_ckpt = tmp / "Inkling-2-Mini-Q4_K_M.gguf"
+            ink_ckpt.write_bytes(b"GGUF_INK2")
+
+            def fake_self_validate(_bin: Path, model_path: Path, **_kw):
+                self.assertEqual(model_path, ink_ckpt)
+                return {
+                    "logit_oracle_mode": "self_validate_no_external_ref",
+                    "reference_oracle": "self_validate_no_external_ref",
+                    "logit_validate_pass": True,
+                    "logit_non_finite_stages": 0,
+                    "self_validate_determinism_ok": True,
+                    "self_validate_tokens": 16,
+                    "self_validate_non_argmax": 0,
+                    "self_validate_max_gap": 0.0,
+                    "decode_graph": "ON(replays=16)",
+                    "spec_graph": "N/A",
+                    "perf_warns": [],
+                }
 
             with (
                 mock.patch.object(fh, "fetch_fixtures", return_value=fake_hf),
                 mock.patch.object(gate, "run_validate_logits_json", side_effect=fake_validate),
+                mock.patch.object(gate, "run_self_validate_checkpoint", side_effect=fake_self_validate),
             ):
                 res = gate._run_case(
                     f1_spec,
                     seppia_bin=Path("seppia"),
-                    manifest={},
+                    manifest={"inkling2_q4km": ink_ckpt},
                     port=19993,
                     with_nsys=False,
                     with_truetok=False,
                 )
+
+                # Release tier MUST fail closed if inkling2 checkpoint is omitted (no silent skip!)
+                with self.assertRaisesRegex(RuntimeError, "refusing to skip live seppia validate"):
+                    gate._run_case(
+                        f1_spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={},
+                        port=19993,
+                        with_nsys=False,
+                        with_truetok=False,
+                        tier="release",
+                    )
 
         self.assertEqual(
             set(res["sub_cases"].keys()),
@@ -3050,15 +3092,13 @@ while True:
                 "tiny_qwen4_2l",
                 "tiny_nemochonk_2l",
                 "tiny_deepseek_2l",
+                "inkling2_real_validate",
             },
         )
         for fid, (magic, gpath) in validated.items():
             self.assertEqual(magic, b"GGUF", f"{fid}: generated/fetched model missing GGUF magic")
             self.assertTrue(gpath.name.startswith("tiny_"))
-        self.assertEqual(
-            res["fixed_dim_schema_only_families"],
-            {"inkling2": "verified_schema_only_fixed_dim_runtime"},
-        )
+        self.assertNotIn("fixed_dim_schema_only_families", res)
         self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
 
     def test_v1_vision_turn2_reused_pct_does_not_trip_text_95_floor(self) -> None:
@@ -4445,8 +4485,8 @@ while True:
         perf_line = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
         three_recs = perf_line + "\n" + perf_line + "\n" + perf_line + "\n"
 
-        # L1 & M6 append --vram-budget 24gb on >28 GiB GPUs (5090/PRO 6000) and omit it on 24 GiB
-        for vram_gib, expect_budget in ((24.0, False), (32.0, True), (96.0, True)):
+        # L1 & M6 NEVER clamp 32/96 GiB Blackwell GPUs down to --vram-budget 24gb
+        for vram_gib in (24.0, 32.0, 96.0):
             seen_l1_args: list[str] = []
 
             @contextlib.contextmanager
@@ -4484,21 +4524,23 @@ while True:
                     with_nsys=False,
                     with_truetok=False,
                 )
-            if expect_budget:
-                idx = seen_l1_args.index("--vram-budget")
-                self.assertEqual(seen_l1_args[idx + 1], "24gb")
-            else:
-                self.assertNotIn("--vram-budget", seen_l1_args)
+            self.assertNotIn("--vram-budget", seen_l1_args)
 
-            # A3 disables moe_slot_floor on >28 GiB GPUs (static resident) and keeps 200 on <=28 GiB
+            # A3 derives moe_slot_floor dynamically from seppia plan --json (not hardcoded 28.0 GiB)
             seen_a3_floors: list[int | None] = []
 
             def fake_run_reuse(*_a, moe_slot_floor=None, **_kw):
                 seen_a3_floors.append(moe_slot_floor)
                 return {"kv_format": "seal2"}
 
+            spilled = vram_gib <= 24.0
+            plan_a3 = {
+                "is_feasible": True,
+                "has_spilled_experts": spilled,
+                "expert_layers": [{"layer": 0, "primary_vram_slots": 212 if spilled else 256}],
+            }
             with (
-                mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": vram_gib}),
+                mock.patch.object(gate, "run_seppia_plan_json", return_value=plan_a3),
                 mock.patch.object(gate, "_run_reuse", side_effect=fake_run_reuse),
             ):
                 gate._run_case(
@@ -4509,9 +4551,9 @@ while True:
                     with_nsys=False,
                     with_truetok=False,
                 )
-            self.assertEqual(seen_a3_floors, [None if expect_budget else 200])
+            self.assertEqual(seen_a3_floors, [212 if spilled else None])
 
-            # M6 appends --vram-budget 24gb on >28 GiB GPUs
+            # M6 NEVER clamps 32/96 GiB GPUs to --vram-budget 24gb
             seen_m6_args: list[str] = []
 
             @contextlib.contextmanager
@@ -4561,11 +4603,7 @@ while True:
                     with_nsys=False,
                     with_truetok=False,
                 )
-            if expect_budget:
-                idx = seen_m6_args.index("--vram-budget")
-                self.assertEqual(seen_m6_args[idx + 1], "24gb")
-            else:
-                self.assertNotIn("--vram-budget", seen_m6_args)
+            self.assertNotIn("--vram-budget", seen_m6_args)
 
         # managed_server honors SEPPIA_GATE_STARTUP_TIMEOUT_S as a floor
         class FakeProc:
@@ -5187,8 +5225,9 @@ while True:
             # NemoChonk launches with zero extra flags and propagates live kv=int8, drafter=mtp
             out.write_text(json.dumps(self._make_truetok_receipt(model="nemochonk", drafter="mtp", quant="MXFP4", kv_dtype="int8")), encoding="utf-8")
             with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True, "resolved_kv_format": "int8", "recommended_max_slots": 8, "spec": {"kind": "mtp"}}),
                 mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))) as srv,
-                mock.patch.object(gate, "_http_json", return_value={"model": "nemochonk", "kv": {"format": "int8"}, "drafter": {"kind": "mtp", "label": "MTP-1"}}),
+                mock.patch.object(gate, "_http_json", return_value={"model": "nemochonk", "batch": {"max": 8}, "kv": {"format": "int8"}, "drafter": {"kind": "mtp", "label": "MTP-1"}}),
                 mock.patch.object(gate.subprocess, "run") as run,
             ):
                 res = gate._run_quality(Path("seppia"), {"mistral5_mxfp4": mxfp4}, 8000, "abcd1234", out, family="nemochonk", vram_gib=96.0, cc="sm_120a", check_exists=True)
@@ -5206,8 +5245,9 @@ while True:
             # Inkling2 NVFP4 safetensors in legacy inkling2_q4km slot: live /v1/stats k8v4 + dspark (NEVER seal2 / Q4_K_M!)
             out.write_text(json.dumps(self._make_truetok_receipt(model="inkling2", drafter="dspark", quant="NVFP4", kv_dtype="k8v4", mode="fast", c8_tps=0.0)), encoding="utf-8")
             with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True, "resolved_kv_format": "k8v4", "recommended_max_slots": 4, "spec": {"kind": "dspark"}}),
                 mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))) as srv,
-                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "kv": {"format": "k8v4"}, "drafter": {"kind": "dspark", "label": "inkling2-dspark"}}),
+                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "batch": {"max": 4}, "kv": {"format": "k8v4"}, "drafter": {"kind": "dspark", "label": "inkling2-dspark"}}),
                 mock.patch.object(gate.subprocess, "run") as run,
             ):
                 res_i = gate._run_quality(
@@ -5225,6 +5265,7 @@ while True:
             # Older binary omitting kv/drafter in /v1/stats falls back cleanly to "auto" (never fabricates "seal2")
             out.write_text(json.dumps(self._make_truetok_receipt(model="inkling2", drafter="auto", quant="NVFP4", kv_dtype="auto", mode="fast", c8_tps=0.0)), encoding="utf-8")
             with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True}),
                 mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))),
                 mock.patch.object(gate, "_http_json", return_value={"model": "inkling2"}),
                 mock.patch.object(gate.subprocess, "run") as run,
@@ -5242,8 +5283,9 @@ while True:
             plans, errs = gate.resolve_truetok_plans(["inkling2"], select_all=False, manifest={"inkling2_q4km": ink_st, "inkling2_dflash2": ink_dspark}, vram_gib=24.0, cc="sm_89", mode="fast", check_exists=True)
             self.assertEqual(errs, [])
             with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True, "resolved_kv_format": "k8v4", "recommended_max_slots": 4, "spec": {"kind": "hybrid"}}),
                 mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))),
-                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "kv": {"format": "k8v4"}, "drafter": {"kind": "hybrid", "label": "inkling2-dspark-hybrid"}}),
+                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "batch": {"max": 4}, "kv": {"format": "k8v4"}, "drafter": {"kind": "hybrid", "label": "inkling2-dspark-hybrid"}}),
                 mock.patch.object(gate.subprocess, "run", side_effect=lambda cmd, **_kw: (
                     Path(cmd[cmd.index("--out") + 1]).write_text(out.read_text(encoding="utf-8"), encoding="utf-8")
                     if cmd[:2] == ["truetok", "eval"] else None
@@ -5259,8 +5301,9 @@ while True:
             # Receipt kv_dtype mismatch against live /v1/stats fails closed
             out.write_text(json.dumps(self._make_truetok_receipt(model="inkling2", drafter="hybrid", quant="NVFP4", kv_dtype="int8", mode="fast", c8_tps=0.0)), encoding="utf-8")
             with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True, "resolved_kv_format": "k8v4", "recommended_max_slots": 4, "spec": {"kind": "hybrid"}}),
                 mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:8000", root))),
-                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "kv": {"format": "k8v4"}, "drafter": {"kind": "hybrid"}}),
+                mock.patch.object(gate, "_http_json", return_value={"model": "inkling2", "batch": {"max": 4}, "kv": {"format": "k8v4"}, "drafter": {"kind": "hybrid"}}),
                 mock.patch.object(gate.subprocess, "run"),
                 self.assertRaises(ValueError),
             ):
@@ -5533,6 +5576,431 @@ while True:
                 ws_rec[sect][fld] = "   "
                 with self.assertRaises(ValueError):
                     gate._quality_metrics(ws_rec, "m", "abcd1234")
+
+    def test_bidirectional_plan_vs_stats_parity_all_models_and_failure_modes(self) -> None:
+        gib = 1024 ** 3
+        moe_plan = {
+            "is_feasible": True,
+            "resolved_kv_format": "fp8",
+            "recommended_max_slots": 14,
+            "has_spilled_experts": True,
+            "elastic_layers": 40,
+            "total_layers": 40,
+            "spec": {"kind": "dflash2", "drafter_format": "int8", "max_verify_nodes": 16},
+            "layout_v1": {
+                "shape": {
+                    "verify_rows": 48,
+                    "expert_slots": [158] * 40,
+                    "vram_budget_bytes": 24 * gib,
+                }
+            },
+            "cards": [{
+                "device_id": 0,
+                "static_weights_bytes": 4 * gib,
+                "expert_vram_bytes": 12 * gib,
+                "kv_initial_mapped_bytes": 2 * gib,
+                "scratch_and_graph_bytes": 1 * gib,
+                "expert_slots_total": 158 * 40,
+            }],
+            "expert_layers": [{"layer": i, "primary_vram_slots": 158, "is_elastic": True} for i in range(40)],
+        }
+        moe_stats = {
+            "kv": {"format": "fp8"},
+            "batch": {"current": 0, "max": 14},
+            "verify_rows": 48,
+            "drafter": {"kind": "dflash2", "format": "int8", "max_verify_nodes": 16},
+            "gpu": {"process_vram_bytes": int(19.2 * gib)},
+            "moe_cache": {"live_slots": 158, "max_slots": 158},
+            "spill": {"active": True, "elastic_layers": 40, "min_layer_live_slots": 158},
+            "perf_gates": {
+                "decode_graph": "ON(replays=64)",
+                "spec_graph": "ON(replays=16)",
+                "graph_cache_sealed": 0,
+                "fallback_notes": [],
+            },
+        }
+        self.assertEqual(gate.check_plan_vs_stats_parity(moe_plan, moe_stats), [])
+
+        # Slot collapse (plan=14 -> live=2, #726) MUST fail closed
+        collapsed = copy.deepcopy(moe_stats)
+        collapsed["batch"]["max"] = 2
+        errs_col = gate.check_plan_vs_stats_parity(moe_plan, collapsed)
+        self.assertTrue(any("collapsed below" in e and "14" in e for e in errs_col), errs_col)
+
+        # Slot overshoot (plan=14 -> live=16) MUST fail closed
+        overshoot = copy.deepcopy(moe_stats)
+        overshoot["batch"]["max"] = 16
+        errs_over = gate.check_plan_vs_stats_parity(moe_plan, overshoot)
+        self.assertTrue(any("exceeds" in e and "14" in e for e in errs_over), errs_over)
+
+        # Explicit requested_slots overrides recommended_max_slots symmetrically
+        req4 = copy.deepcopy(moe_stats)
+        req4["batch"]["max"] = 4
+        self.assertEqual(gate.check_plan_vs_stats_parity(moe_plan, req4, expected_slots=4), [])
+        self.assertTrue(gate.check_plan_vs_stats_parity(moe_plan, req4, expected_slots=8))
+
+        # MoE live_slots loss (plan=158 -> live=122, #731 -24%) MUST fail closed
+        moe_loss = copy.deepcopy(moe_stats)
+        moe_loss["moe_cache"]["live_slots"] = 122
+        moe_loss["spill"]["min_layer_live_slots"] = 122
+        errs_moe = gate.check_plan_vs_stats_parity(moe_plan, moe_loss)
+        self.assertTrue(any("MoE live_slots collapsed" in e and "158" in e and "122" in e for e in errs_moe), errs_moe)
+
+        # VRAM drift (observed_owned_bytes / process_vram_bytes) MUST fail closed
+        vram_drift = copy.deepcopy(moe_stats)
+        vram_drift["observed_owned_bytes"] = int(23.5 * gib)
+        errs_vram = gate.check_plan_vs_stats_parity(moe_plan, vram_drift)
+        self.assertTrue(any("VRAM parity drift" in e for e in errs_vram), errs_vram)
+
+        # VRAM exceeding vram_budget_bytes MUST fail closed
+        vram_over_budget = copy.deepcopy(moe_stats)
+        vram_over_budget["gpu"]["process_vram_bytes"] = 25 * gib
+        errs_bud = gate.check_plan_vs_stats_parity(moe_plan, vram_over_budget)
+        self.assertTrue(any("vram_budget_bytes" in e for e in errs_bud), errs_bud)
+
+        # graph_cache_sealed > 0 and graph_live_capture_blocked note MUST fail closed
+        sealed_int = copy.deepcopy(moe_stats)
+        sealed_int["perf_gates"]["graph_cache_sealed"] = 1
+        self.assertTrue(any("graph_cache_sealed" in e for e in gate.check_plan_vs_stats_parity(moe_plan, sealed_int)))
+
+        sealed_note = copy.deepcopy(moe_stats)
+        sealed_note["perf_gates"]["fallback_notes"] = [{"tag": "graph_live_capture_blocked", "count": 2}]
+        self.assertTrue(any("graph_live_capture_blocked" in e for e in gate.check_plan_vs_stats_parity(moe_plan, sealed_note)))
+
+        sealed_str = copy.deepcopy(moe_stats)
+        sealed_str["perf_gates"]["decode_graph"] = "OFF(graph_cache_sealed)"
+        self.assertTrue(any("graph_cache_sealed" in e for e in gate.check_plan_vs_stats_parity(moe_plan, sealed_str)))
+
+        # KV format, drafter kind, and verify_rows mismatches MUST fail closed
+        for label, mutate, needle in (
+            ("kv", lambda s: s["kv"].__setitem__("format", "int8"), "kv.format"),
+            ("drafter", lambda s: s["drafter"].__setitem__("kind", "none"), "drafter.kind"),
+            ("verify_rows", lambda s: s.__setitem__("verify_rows", 16), "verify_rows"),
+        ):
+            mut = copy.deepcopy(moe_stats)
+            mutate(mut)
+            errs = gate.check_plan_vs_stats_parity(moe_plan, mut)
+            self.assertTrue(any(needle in e for e in errs), f"{label}: {errs}")
+
+        # Dense model (Muse-Glimmer): empty expert_layers, 0 moe_cache.live_slots MUST pass cleanly
+        dense_plan = {
+            "is_feasible": True,
+            "resolved_kv_format": "fp8",
+            "recommended_max_slots": 16,
+            "has_spilled_experts": False,
+            "spec": {"kind": "none"},
+            "layout_v1": {"shape": {"verify_rows": 16, "expert_slots": []}},
+            "cards": [{
+                "device_id": 0,
+                "static_weights_bytes": 16 * gib,
+                "expert_vram_bytes": 0,
+                "kv_initial_mapped_bytes": 2 * gib,
+                "scratch_and_graph_bytes": 1 * gib,
+                "expert_slots_total": 0,
+            }],
+            "expert_layers": [],
+        }
+        dense_stats = {
+            "kv": {"format": "fp8"},
+            "batch": {"current": 0, "max": 16},
+            "verify_rows": 16,
+            "drafter": {"kind": "none"},
+            "gpu": {"process_vram_bytes": int(19.1 * gib)},
+            "moe_cache": {"live_slots": 0, "max_slots": 0},
+            "spill": {"active": False, "min_layer_live_slots": 0},
+            "perf_gates": {"decode_graph": "ON(replays=32)", "graph_cache_sealed": 0, "fallback_notes": []},
+        }
+        self.assertEqual(gate.check_plan_vs_stats_parity(dense_plan, dense_stats), [])
+
+        dense_bad_moe = copy.deepcopy(dense_stats)
+        dense_bad_moe["moe_cache"]["live_slots"] = 4
+        self.assertTrue(
+            any("dense model reported unexpected MoE live_slots" in e for e in gate.check_plan_vs_stats_parity(dense_plan, dense_bad_moe))
+        )
+
+        # _verify_shipped_models_plan_parity checks ALL 5 shipped models and fails closed on any model mismatch
+        with tempfile.TemporaryDirectory(prefix="seppia_all5_parity_") as td:
+            root = Path(td)
+            all5_manifest = {
+                "qwen4_iq4xs": root / "qwen4.gguf",
+                "qwen36_fp8_or_nvfp4": root / "qwen36",
+                "mistral5_mxfp4": root / "nemochonk",
+                "muse_glimmer_checkpoint": root / "muse_glimmer",
+                "inkling2_q4km": root / "inkling2.gguf",
+            }
+            for p in all5_manifest.values():
+                if p.suffix == ".gguf":
+                    p.write_bytes(b"GGUF")
+                else:
+                    p.mkdir()
+
+            def fake_plan(_bin, mpath, _args=None, **_kw):
+                if "muse_glimmer" in str(mpath):
+                    return dense_plan
+                return moe_plan
+
+            def fake_stats(url, *_a, **_kw):
+                return dense_stats if "muse_glimmer" in url else moe_stats
+
+            @contextlib.contextmanager
+            def fake_srv(_bin, mpath, _args, _port, **_kw):
+                yield f"http://127.0.0.1/{Path(mpath).name}", root / "srv.log"
+
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", side_effect=fake_plan),
+                mock.patch.object(gate, "managed_server", fake_srv),
+                mock.patch.object(gate, "_http_json", side_effect=fake_stats),
+            ):
+                pmap, perrs, pwarns = gate._verify_shipped_models_plan_parity(
+                    Path("seppia"), all5_manifest, 18080, vram_gib=96.0, cc="sm_120a",
+                )
+            self.assertEqual(set(pmap.keys()), {"qwen4", "qwen36", "nemochonk", "muse_glimmer", "inkling2"})
+            self.assertEqual(perrs, [])
+            self.assertEqual(pwarns, [])
+
+            # Inject slot collapse on inkling2 ONLY -> MUST surface in perrs
+            def fake_stats_bad_ink(url, *_a, **_kw):
+                if "muse_glimmer" in url:
+                    return dense_stats
+                if "inkling2" in url:
+                    return collapsed
+                return moe_stats
+
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", side_effect=fake_plan),
+                mock.patch.object(gate, "managed_server", fake_srv),
+                mock.patch.object(gate, "_http_json", side_effect=fake_stats_bad_ink),
+            ):
+                _pmap2, perrs2, _pwarns2 = gate._verify_shipped_models_plan_parity(
+                    Path("seppia"), all5_manifest, 18080, vram_gib=96.0, cc="sm_120a",
+                )
+            self.assertTrue(any("[inkling2]" in e and "collapsed below" in e for e in perrs2), perrs2)
+
+    def test_dehardcode_ssot_no_stash4t_no_vram_clamps_gpu_tags_and_sm121(self) -> None:
+        import gate_contract
+        import gen_golden_logits as ggl
+
+        # CANONICAL_ARCH_FAMILIES and gen_golden_logits.CANONICAL_FAMILIES come from gate_contract SSOT
+        expected_fams = gate_contract.parse_runtime_families()
+        self.assertEqual(gate.CANONICAL_ARCH_FAMILIES, expected_fams)
+        self.assertEqual(ggl.CANONICAL_FAMILIES, expected_fams)
+
+        # Zero /mnt/stash4t hardcoded baseline default anywhere in release_gate_gpu.py
+        self.assertIsNone(gate.DEFAULT_BASELINE_DIR)
+        src_text = (Path(__file__).resolve().parent / "release_gate_gpu.py").read_text(encoding="utf-8")
+        self.assertNotIn("/mnt/stash4t", src_text)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(gate.resolve_baseline_dir(None))
+            self.assertEqual(gate.resolve_baseline_dir("/custom/dir"), Path("/custom/dir"))
+        with mock.patch.dict(os.environ, {"SEPPIA_BASELINE_DIR": "/env/ledger"}, clear=True):
+            self.assertEqual(gate.resolve_baseline_dir(None), Path("/env/ledger"))
+
+        # Dynamic M5 VRAM ladder never clamps 32/96 GiB Blackwell GPUs down to 24 GiB
+        rungs_24 = gate.compute_vram_ladder_budgets(24.0, tier="release")
+        rungs_32 = gate.compute_vram_ladder_budgets(32.0, tier="release")
+        rungs_96 = gate.compute_vram_ladder_budgets(96.0, tier="release")
+        self.assertEqual(rungs_24, gate.M5_RELEASE_BUDGETS_GB)
+        self.assertGreater(max(rungs_32), 28.0)
+        self.assertLessEqual(max(rungs_32), 32.0)
+        self.assertEqual(list(rungs_32), sorted(set(rungs_32)))
+        self.assertGreater(max(rungs_96), 80.0)
+        self.assertLessEqual(max(rungs_96), 96.0)
+        self.assertEqual(list(rungs_96), sorted(set(rungs_96)))
+
+        # Non-aliased GPU tags + sm_121 support
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA L40S", "cc": "sm_89"}), "l40s")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 5080", "cc": "sm_120"}), "rtx5080")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GB10", "cc": "sm_121"}), "gb10")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_89"}), "sm89")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_120"}), "sm120")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_121"}), "sm121")
+        self.assertEqual(gate.build_sm80_qwen4_gate_args({}, cc="sm_121"), [])
+        l0_plan, l0_errs = gate.build_multiarch_l0_plan({"sm_121": "build/sm121"})
+        self.assertEqual(l0_errs, [])
+        self.assertEqual([item["arch"] for item in l0_plan], ["sm_121"])
+
+        # L40S (sm_89) MUST NOT match a 4090 baseline
+        with tempfile.TemporaryDirectory(prefix="seppia_l40s_base_") as td:
+            bdir = Path(td)
+            b4090 = copy.deepcopy(SAMPLE_BASELINE)
+            (bdir / "v0.9.0_release_gate_4090_abc1234.json").write_text(json.dumps(b4090), encoding="utf-8")
+            self.assertIsNone(
+                gate.discover_latest_baseline(bdir, {"gpu_name": "NVIDIA L40S", "cc": "sm_89"})
+            )
+
+    def test_dehardcode_muse_glimmer_perf_c3_optional_slots_d1_geometry_and_z1_v1(self) -> None:
+        # Muse-Glimmer is in PERFORMANCE_CASES and --tier pr / release
+        self.assertIn("A8_muse_glimmer_reuse", gate.PERFORMANCE_CASES)
+        pr_ids = {s["id"] for s in gate.select_cases("pr")}
+        self.assertTrue({"A2_kv_fp8_reuse", "A5_kv_k8v4_tq4", "A8_muse_glimmer_reuse", "C2_batch_matrix_nemochonk", "C3_batch_matrix_qwen"} <= pr_ids)
+
+        # C3 executes optional_slots (Qwen3.6, Muse-Glimmer, Inkling-2) when present in manifest
+        c3_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C3_batch_matrix_qwen")
+        self.assertTrue({"qwen36_fp8_or_nvfp4", "muse_glimmer_checkpoint", "inkling2_q4km"} <= set(c3_spec["optional_slots"]))
+        with tempfile.TemporaryDirectory(prefix="seppia_c3_opts_") as td:
+            root = Path(td)
+            man = {
+                "qwen4_iq4xs": root / "q4.gguf",
+                "qwen36_fp8_or_nvfp4": root / "q36",
+                "muse_glimmer_checkpoint": root / "mg",
+                "inkling2_q4km": root / "ink.gguf",
+            }
+            for p in man.values():
+                if p.suffix == ".gguf":
+                    p.write_bytes(b"GGUF")
+                else:
+                    p.mkdir()
+            called_models: list[str] = []
+
+            def fake_bm(_bin, _mpath, _extra, _port, model_id, _cid="", **_kw):
+                called_models.append(model_id)
+                return {
+                    "model_id": model_id,
+                    "requested_slots": 4,
+                    "actual_slots": 4,
+                    "concurrency_levels": [2, 3, 4],
+                    "serve_identity_pass": True,
+                    "serve_identity_checks": {
+                        "repeat": "PASS", "post_batch_solo": "PASS",
+                        "long_prompt": "PASS", "tools": "PASS",
+                        "long_determinism": "PASS", "long_ctx_math": "PASS",
+                        "strict_perf": "PASS", "batch_c2": "PASS",
+                        "batch_c3": "PASS", "batch_c4": "PASS",
+                    },
+                    "serve_identity_failures": [],
+                    "require_spec_graph": model_id != "muse_glimmer_checkpoint",
+                    "decode_graph": "ON(replays=32)",
+                    "spec_graph": "N/A" if model_id == "muse_glimmer_checkpoint" else "ON(replays=16)",
+                    "c2_accept_rate": 1.8,
+                    "post_c4_c2_accept_rate": 1.8,
+                    "plan_stats_parity_errors": [],
+                    "perf_warns": [],
+                }
+
+            with mock.patch.object(gate, "_run_batch_matrix_case", side_effect=fake_bm):
+                c3_res = gate._run_case(
+                    c3_spec, seppia_bin=Path("seppia"), manifest=man, port=18080, with_nsys=False,
+                )
+            self.assertEqual(
+                called_models,
+                ["qwen4_iq4xs", "qwen36_fp8_or_nvfp4", "muse_glimmer_checkpoint", "inkling2_q4km"],
+            )
+            self.assertEqual(set(c3_res["sub_cases"].keys()), set(called_models))
+            self.assertEqual(gate.evaluate_case_floors("C3_batch_matrix_qwen", c3_res), [])
+
+        # C2 never forces --vision off
+        c2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C2_batch_matrix_nemochonk")
+        seen_c2_extra: list[list[str]] = []
+        with mock.patch.object(
+            gate, "_run_batch_matrix_case",
+            side_effect=lambda _b, _m, extra, *_a, **_kw: (seen_c2_extra.append(list(extra)) or {"serve_identity_pass": True}),
+        ):
+            gate._run_case(
+                c2_spec, seppia_bin=Path("seppia"), manifest={"mistral5_mxfp4": Path("nc")}, port=18080, with_nsys=False,
+            )
+        self.assertEqual(len(seen_c2_extra), 1)
+        self.assertNotIn("--vision", seen_c2_extra[0])
+
+        # D1 detect_model_geometry derives (hidden, layers) from config.json and GGUF headers (not hardcoded 2048/40)
+        import gen_golden_logits as ggl
+        with tempfile.TemporaryDirectory(prefix="seppia_geom_") as td:
+            root = Path(td)
+            cfg_dir = root / "custom_model"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"text_config": {"hidden_size": 3072, "num_hidden_layers": 32}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.detect_model_geometry(cfg_dir), (3072, 32))
+
+            gguf_p = ggl.build_tiny_gguf("qwen4", root / "tiny_q4.gguf")
+            self.assertEqual(gate.detect_model_geometry(gguf_p), (256, 2))
+
+            empty_dir = root / "empty_model"
+            empty_dir.mkdir()
+            with self.assertRaises(RuntimeError):
+                gate.detect_model_geometry(empty_dir)
+
+        # A8_muse_glimmer_reuse executes dense throughput + reuse + plan==live parity
+        a8_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A8_muse_glimmer_reuse")
+        with tempfile.TemporaryDirectory(prefix="seppia_a8_") as td:
+            root = Path(td)
+            mg_dir = root / "Muse-Glimmer-30B"
+            mg_dir.mkdir()
+            log_p = root / "a8.log"
+            log_p.write_text(
+                SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+                .replace("spec_graph=ON(replays=18)", "spec_graph=N/A")
+                .replace("spec_graph=ON(replays=16)", "spec_graph=N/A")
+                .replace("accept=4.25/rnd", "accept=N/A")
+                .replace("accept=4.30/rnd", "accept=N/A"),
+                encoding="utf-8",
+            )
+            dense_plan = {
+                "is_feasible": True,
+                "resolved_kv_format": "fp8",
+                "recommended_max_slots": 16,
+                "has_spilled_experts": False,
+                "spec": {"kind": "none"},
+                "expert_layers": [],
+            }
+            dense_stats = {
+                "kv": {"format": "fp8", "max_tokens": 32768},
+                "batch": {"current": 0, "max": 16},
+                "drafter": {"kind": "none"},
+                "moe_cache": {"live_slots": 0, "max_slots": 0},
+                "spill": {"active": False, "min_layer_live_slots": 0},
+                "last_request": {"generated_tokens": 64, "decode_s": 0.375, "spec_rounds": 0},
+                "perf_gates": {"decode_graph": "ON(replays=64)", "spec_graph": "N/A", "fallback_notes": []},
+            }
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value=dense_plan),
+                mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:18080", log_p))),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_http_json", return_value=dense_stats),
+            ):
+                a8_res = gate._run_case(
+                    a8_spec, seppia_bin=Path("seppia"), manifest={"muse_glimmer_checkpoint": mg_dir},
+                    port=18080, with_nsys=False,
+                )
+            self.assertEqual(a8_res["model_id"], "muse_glimmer_checkpoint")
+            self.assertEqual(a8_res["plan_stats_parity_errors"], [])
+            self.assertGreater(a8_res["decode_tok_s"], 0.0)
+            self.assertEqual(gate.evaluate_case_floors("A8_muse_glimmer_reuse", a8_res), [])
+
+        # _run_quality fails closed on slot collapse (plan=14 -> live=2) during --truetok-only / release
+        with tempfile.TemporaryDirectory(prefix="seppia_tt_parity_") as td:
+            root = Path(td)
+            q4 = root / "Qwen4-UD-IQ4_XS.gguf"
+            q4.write_bytes(b"GGUF")
+            out = root / "tt.json"
+            bad_plan = {"is_feasible": True, "resolved_kv_format": "fp8", "recommended_max_slots": 14}
+            bad_stats = {"model": "qwen4", "kv": {"format": "fp8"}, "batch": {"max": 2}}
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value=bad_plan),
+                mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(("http://127.0.0.1:18080", root))),
+                mock.patch.object(gate, "_http_json", return_value=bad_stats),
+                self.assertRaisesRegex(RuntimeError, "collapsed below"),
+            ):
+                gate._run_quality(Path("seppia"), {"qwen4_iq4xs": q4}, 18080, "abcd1234", out, family="qwen4", check_exists=True)
+
+        # main() fails closed (exit 2) when neither --baseline-dir nor $SEPPIA_BASELINE_DIR nor --allow-no-baseline is set
+        with tempfile.TemporaryDirectory(prefix="seppia_nobase_") as td:
+            root = Path(td)
+            fake_bin = root / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            q4 = root / "q4.gguf"
+            q4.write_bytes(b"GGUF")
+            df = root / "df"
+            df.mkdir()
+            mpath = root / "m.json"
+            mpath.write_text(json.dumps({"qwen4_iq4xs": str(q4), "qwen4_dflash2": str(df)}), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+            ):
+                rc = gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--tier", "quick", "--cases", "A1_kv_8bit_reuse"])
+            self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

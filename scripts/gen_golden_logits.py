@@ -19,16 +19,15 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import gate_contract  # noqa: E402
+
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-CANONICAL_FAMILIES: tuple[str, ...] = (
-    "inkling2",
-    "qwen35",
-    "qwen4",
-    "deepseek",
-    "nemochonk",
-    "muse_glimmer",
-)
+CANONICAL_FAMILIES: tuple[str, ...] = gate_contract.parse_runtime_families()
 
 DYNAMIC_DIM_RUNTIME_FAMILIES: tuple[str, ...] = (
     "muse_glimmer",
