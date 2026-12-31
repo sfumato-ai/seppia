@@ -422,8 +422,10 @@ constexpr bool valid_solo_commit(int live_rows, int keep_rows) noexcept {
     return keep_rows > 0 && keep_rows <= live_rows && live_rows <= k_max_step_rows;
 }
 
+inline constexpr int k_fp8_decode_strip_m = 16;
+
 constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
-                                           int fp8_a16_max_m) noexcept {
+                                           int fp8_a16_max_m = k_fp8_decode_strip_m) noexcept {
     return !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows <= k_max_step_rows;
 }
 

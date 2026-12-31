@@ -641,7 +641,7 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
         .probe_prefill_last = true,
         .has_fast_head = has_fast_head,
         .probe_solo_mega = true,
-        .max_pruned_rows = kernels::head::pruned::k_max_batch_rows,
+        .max_pruned_rows = cap_rows,
     };
     const auto measure_one = [&](int rows, nn::StepHeadKind hk, nn::StepKind mode,
                                  bool prefill_last) {

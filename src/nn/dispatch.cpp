@@ -321,13 +321,15 @@ LinearStepPlan pick_linear_step(const LinearDispatchArgs& a, int max_chunk_rows)
     const int mx_strip_m =
         (a.w.format == weights::QuantFormat::bf16)
             ? kernels::dense::k_max_decode_m
-            : ((a.w.format == weights::QuantFormat::nvfp4)
-                   ? kernels::dense::k_mx_mma_max_m
-                   : ((a.w.format == weights::QuantFormat::mxfp8 ||
-                       a.w.format == weights::QuantFormat::mxfp8_block32 ||
-                       a.w.format == weights::QuantFormat::fp8_block)
-                          ? kernels::dense::k_max_batch_decode_m
-                          : 0));
+            : ((a.w.format == weights::QuantFormat::fp8)
+                   ? (kernels::dense::k_max_decode_m * 2)
+                   : ((a.w.format == weights::QuantFormat::nvfp4)
+                          ? kernels::dense::k_mx_mma_max_m
+                          : ((a.w.format == weights::QuantFormat::mxfp8 ||
+                              a.w.format == weights::QuantFormat::mxfp8_block32 ||
+                              a.w.format == weights::QuantFormat::fp8_block)
+                                 ? kernels::dense::k_max_batch_decode_m
+                                 : 0)));
     const bool keep_block_scaled =
         (a.w.format == weights::QuantFormat::nvfp4 &&
          (path == LinearPath::nvfp4_lt || path == LinearPath::block_gemm_120a)) ||
@@ -339,7 +341,7 @@ LinearStepPlan pick_linear_step(const LinearDispatchArgs& a, int max_chunk_rows)
         chunk_args.rows = mx_strip_m;
         chunk_args.prefill_act = nullptr;
         const LinearPath chunk_path = pick_linear_path(chunk_args);
-        if (chunk_path == LinearPath::mx_mma ||
+        if (chunk_path == LinearPath::mx_mma || chunk_path == LinearPath::fp8_a16 ||
             (a.w.format == weights::QuantFormat::bf16 && chunk_path == LinearPath::gemv)) {
             step = mx_strip_m;
             path = chunk_path;

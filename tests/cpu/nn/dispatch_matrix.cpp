@@ -2189,6 +2189,21 @@ void test_nvfp4_decode_step_chunking() {
             }
         }
     }
+    auto w_fp8 = make_dense_weight(buf, weights::QuantFormat::fp8,
+                                   weights::DenseLayout::row_major, 4096, 4096);
+    for (int m : {20, 24, 32, 64, 128}) {
+        for (std::size_t gi : {k_sm89, k_sm120a_5090, k_sm120a_pro6000}) {
+            const nn::LinearStepPlan p_fp8 = nn::pick_linear_step(
+                {.w = w_fp8,
+                 .rows = m,
+                 .facts = profiles[gi].facts,
+                 .paths = profiles[gi].paths,
+                 .prefer_a16_decode = true},
+                0);
+            SEPPIA_TEST_EQ(p_fp8.path, nn::LinearPath::fp8_a16);
+            SEPPIA_TEST_EQ(p_fp8.step, kernels::dense::k_max_decode_m * 2);
+        }
+    }
 }
 
 }  // namespace
