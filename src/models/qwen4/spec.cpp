@@ -182,40 +182,19 @@ class Qwen4Verify final : public models::ModelVerify {
         const State& st = *rt_.state_;
         const Weights& w = *rt_.weights_;
         const seppia::kernels::head::SamplingParams sp = spec::to_sampling_params(sampling);
-        const bool ple_uva = st.has_ple && w.ple_uva.active();
-        const bool greedy = (sp.temperature <= 0.0f);
-        const bool exl3_greedy = seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1);
         const nn::StepHeadKind head_kind = pick_solo_head_kind(w, st, sp, has_modifiers, false);
         const bool fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
         const bool fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
-        const bool dense_tree =
-            !has_modifiers && st.dev_logits != nullptr && st.head_scratch != nullptr;
-        const int tree_top_k = greedy ? 1 : sp.top_k;
-        const nn::HeadSampleQuery hq{
-            .m = k_max_decode_m,
-            .top_k = tree_top_k,
-            .pruned_max_m = seppia::kernels::head::pruned::k_max_batch_rows,
-            .pruned_max_k = k_graph_top_k,
-            .has_pruned = st.pruned_head.ready,
-            .has_s8tc_q6k =
-                seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
-                                                               tree_top_k),
-            .has_exl3_topk = (tree_top_k == 1) && exl3_greedy,
-        };
-        const bool tree_kv_ok = kv::is_supported_format(st.kv.format);
-        const bool tree_ple_ok =
-            !st.has_ple || ple_uva ||
-            (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
-        const bool supports_tree = d.supports_tree_mode() && !w.embed_on_host && tree_ple_ok &&
-                                   tree_kv_ok && !has_modifiers &&
-                                   nn::supports_graphed_tree_verify(hq, dense_tree);
+        const SoloTreeVerifyInput tree_in =
+            rt_.solo_tree_verify_input(d, sampling, has_modifiers);
+        const bool supports_tree = can_solo_tree_verify(tree_in);
         if (d.supports_tree_mode() && !supports_tree && !tree_disabled_noted_) {
             tree_disabled_noted_ = true;
-            const char* reason = w.embed_on_host ? "embed_on_host (UVA unavailable)"
-                               : !tree_ple_ok    ? "PLE copy stream unavailable"
-                               : !tree_kv_ok     ? "unsupported KV format"
-                               : has_modifiers   ? "active logit modifiers"
-                                                 : "dense logits workspace unavailable";
+            const char* reason = tree_in.embed_on_host ? "embed_on_host (UVA unavailable)"
+                               : !tree_in.tree_ple_ok    ? "PLE copy stream unavailable"
+                               : !tree_in.tree_kv_ok     ? "unsupported KV format"
+                               : tree_in.has_modifiers   ? "active logit modifiers"
+                                                         : "dense logits workspace unavailable";
             perf::state().note("tree_verify_disabled", reason);
         }
 
@@ -226,7 +205,7 @@ class Qwen4Verify final : public models::ModelVerify {
             .supports_tree = supports_tree,
             .fast_greedy = fast_greedy,
             .fast_topk = fast_topk,
-            .dense_tree = dense_tree,
+            .dense_tree = tree_in.dense_tree,
             .sealed_kv_wide_ready = sealed_kv_wide_ready,
             .pos = pos,
             .indexer_compress_ratio = rt_.model_.indexer_compress_ratio,
@@ -857,6 +836,48 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
     moe_tier_.refresh_stats();
     return stats;
+}
+
+SoloTreeVerifyInput Model::solo_tree_verify_input(const spec::Drafter& drafter,
+                                                  const Sampling& sampling,
+                                                  bool has_modifiers) const noexcept {
+    const State& st = *state_;
+    const Weights& w = *weights_;
+    const seppia::kernels::head::SamplingParams sp = spec::to_sampling_params(sampling);
+    const bool ple_uva = st.has_ple && w.ple_uva.active();
+    const bool greedy = (sp.temperature <= 0.0f);
+    const int tree_top_k = greedy ? 1 : sp.top_k;
+    const bool exl3_greedy = seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1);
+    const nn::HeadSampleQuery head_query{
+        .m = k_max_decode_m,
+        .top_k = tree_top_k,
+        .pruned_max_m = seppia::kernels::head::pruned::k_max_batch_rows,
+        .pruned_max_k = k_graph_top_k,
+        .has_pruned = st.pruned_head.ready,
+        .has_s8tc_q6k = seppia::kernels::dense::supports_s8tc_q6k_topk(
+            w.lm_head, k_max_decode_m, tree_top_k),
+        .has_exl3_topk = (tree_top_k == 1) && exl3_greedy,
+    };
+    const bool tree_ple_ok =
+        !st.has_ple || ple_uva ||
+        (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
+    return SoloTreeVerifyInput{
+        .kv_resident_active = info_.kv_resident_active,
+        .drafter_supports_tree = drafter.supports_tree_mode(),
+        .embed_on_host = w.embed_on_host,
+        .tree_ple_ok = tree_ple_ok,
+        .tree_kv_ok = kv::is_supported_format(st.kv.format),
+        .has_modifiers = has_modifiers,
+        .head_query = head_query,
+        .dense_tree = !has_modifiers && st.dev_logits != nullptr && st.head_scratch != nullptr,
+    };
+}
+
+bool Model::supports_solo_fastpath(const spec::Drafter& drafter,
+                                   const Sampling& sampling) const noexcept {
+    if (info_.kv_resident_active || !state_ || !weights_) return false;
+    return allows_solo_fastpath(
+        solo_tree_verify_input(drafter, sampling, sampling.has_logit_modifiers()));
 }
 
 }  // namespace seppia::models::qwen4

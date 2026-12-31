@@ -2482,6 +2482,102 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
     SEPPIA_TEST_CHECK(!wide_ratio_boundary.allow_branching_tree);
 }
 
+void test_qwen4_solo_tree_capability_seam_and_embed_host_parity() {
+    const nn::HeadSampleQuery pruned_q{
+        .m = q4::k_max_decode_m,
+        .top_k = 1,
+        .pruned_max_m = 8,
+        .pruned_max_k = 64,
+        .has_pruned = true,
+    };
+    const q4::SoloTreeVerifyInput base{
+        .kv_resident_active = false,
+        .drafter_supports_tree = true,
+        .embed_on_host = false,
+        .tree_ple_ok = true,
+        .tree_kv_ok = true,
+        .has_modifiers = false,
+        .head_query = pruned_q,
+        .dense_tree = true,
+    };
+
+    SEPPIA_TEST_CHECK(q4::can_solo_tree_verify(base));
+    SEPPIA_TEST_CHECK(q4::allows_solo_fastpath(base));
+
+    {
+        q4::SoloTreeVerifyInput host_embed = base;
+        host_embed.embed_on_host = true;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(host_embed));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(host_embed));
+    }
+    {
+        q4::SoloTreeVerifyInput with_modifiers = base;
+        with_modifiers.has_modifiers = true;
+        with_modifiers.dense_tree = false;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(with_modifiers));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(with_modifiers));
+    }
+    {
+        q4::SoloTreeVerifyInput no_ple_ring = base;
+        no_ple_ring.tree_ple_ok = false;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(no_ple_ring));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(no_ple_ring));
+    }
+    {
+        q4::SoloTreeVerifyInput bad_kv = base;
+        bad_kv.tree_kv_ok = false;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(bad_kv));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(bad_kv));
+    }
+    {
+        q4::SoloTreeVerifyInput no_head = base;
+        no_head.dense_tree = false;
+        no_head.head_query.has_pruned = false;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(no_head));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(no_head));
+    }
+    {
+        q4::SoloTreeVerifyInput kv_res = base;
+        kv_res.kv_resident_active = true;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(kv_res));
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(kv_res));
+    }
+    {
+        q4::SoloTreeVerifyInput wide_suffix = base;
+        wide_suffix.drafter_supports_tree = false;
+        wide_suffix.embed_on_host = true;
+        wide_suffix.has_modifiers = true;
+        SEPPIA_TEST_CHECK(!q4::can_solo_tree_verify(wide_suffix));
+        SEPPIA_TEST_CHECK(q4::allows_solo_fastpath(wide_suffix));
+
+        wide_suffix.kv_resident_active = true;
+        SEPPIA_TEST_CHECK(!q4::allows_solo_fastpath(wide_suffix));
+    }
+
+    for (bool embed_on_host : {false, true}) {
+        for (bool has_modifiers : {false, true}) {
+            q4::SoloTreeVerifyInput in = base;
+            in.embed_on_host = embed_on_host;
+            in.has_modifiers = has_modifiers;
+            in.dense_tree = !has_modifiers;
+            const bool can_tree = q4::can_solo_tree_verify(in);
+            const spec::VerifyMode mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+                .supports_tree = can_tree,
+                .fast_greedy = !has_modifiers,
+                .fast_topk = false,
+                .dense_tree = in.dense_tree,
+                .sealed_kv_wide_ready = true,
+                .pos = 2048,
+                .indexer_compress_ratio = 4,
+                .wants_sparse_qsa = true,
+            });
+            SEPPIA_TEST_EQ(q4::allows_solo_fastpath(in), can_tree);
+            SEPPIA_TEST_EQ(spec::has_cap(mode.caps, spec::VerifyCaps::tree_greedy), can_tree);
+            SEPPIA_TEST_EQ(spec::has_cap(mode.caps, spec::VerifyCaps::solo_mega_graph), can_tree);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2514,5 +2610,6 @@ int main() {
         test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile();
         test_decode_linear_chunk_rows_and_dispatch_parity();
         test_solo_verify_mode_sparse_qsa_linear_guard();
+        test_qwen4_solo_tree_capability_seam_and_embed_host_parity();
     });
 }

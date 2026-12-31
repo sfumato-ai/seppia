@@ -524,6 +524,29 @@ constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple
     return !embed_on_host && (!has_ple || ple_uva);
 }
 
+struct SoloTreeVerifyInput {
+    bool kv_resident_active = false;
+    bool drafter_supports_tree = false;
+    bool embed_on_host = false;
+    bool tree_ple_ok = false;
+    bool tree_kv_ok = false;
+    bool has_modifiers = false;
+    nn::HeadSampleQuery head_query{};
+    bool dense_tree = false;
+};
+
+constexpr bool can_solo_tree_verify(const SoloTreeVerifyInput& in) noexcept {
+    return !in.kv_resident_active && in.drafter_supports_tree && !in.embed_on_host &&
+           in.tree_ple_ok && in.tree_kv_ok && !in.has_modifiers &&
+           nn::supports_graphed_tree_verify(in.head_query, in.dense_tree);
+}
+
+constexpr bool allows_solo_fastpath(const SoloTreeVerifyInput& in) noexcept {
+    if (in.kv_resident_active) return false;
+    if (!in.drafter_supports_tree) return true;
+    return can_solo_tree_verify(in);
+}
+
 struct SoloVerifyModeInput {
     bool supports_tree = false;
     bool fast_greedy = false;

@@ -436,6 +436,12 @@ class Model {
 
     virtual spec::Stats run_spec_decode(const SpecRequest& req,
                                         FunctionRef<bool(std::span<const int32_t>)> on_tokens) = 0;
+    virtual bool supports_solo_fastpath(const spec::Drafter& drafter,
+                                        const Sampling& sampling) const noexcept {
+        (void)drafter;
+        (void)sampling;
+        return !info_.kv_resident_active;
+    }
     virtual std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind, const spec::Settings&,
                                                                int) {
         return nullptr;

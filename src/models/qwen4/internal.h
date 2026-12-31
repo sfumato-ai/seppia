@@ -558,6 +558,8 @@ class Model final : public models::Model {
     using models::Model::prefill;
     spec::Stats run_spec_decode(const SpecRequest& req,
                                 FunctionRef<bool(std::span<const int32_t>)> on_tokens) override;
+    bool supports_solo_fastpath(const spec::Drafter& drafter,
+                                const Sampling& sampling) const noexcept override;
     void clear_caches(bool graphs_only = false) override;
 
     std::size_t measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens = -1) const;
@@ -568,6 +570,9 @@ class Model final : public models::Model {
     friend class Qwen4Verify;
 
     void sync_model_info() noexcept;
+    SoloTreeVerifyInput solo_tree_verify_input(const spec::Drafter& drafter,
+                                               const Sampling& sampling,
+                                               bool has_modifiers) const noexcept;
     nn::BatchSpec build_batch_spec() const noexcept;
     void reset_all_state();
     PrefillOut prefill_one(const PrefillRequest& req, spec::Drafter* drafter);
