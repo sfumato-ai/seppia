@@ -4413,11 +4413,22 @@ void test_issue589_vision_dynamic_preserves_checkpoint_slot() {
             SEPPIA_TEST_CHECK(plan.is_feasible);
             assert_plan_conservation(plan, devs, mg_fp);
             SEPPIA_TEST_EQ(plan.vision_mode, gpu::VisionMode::dynamic);
-            SEPPIA_TEST_CHECK(plan.pool.checkpoint_slots >= 1);
+            SEPPIA_TEST_CHECK(plan.pool.max_spec_verify_rows >= 2);
             if (saw_ckpt) SEPPIA_TEST_CHECK(plan.pool.checkpoint_slots >= 1);
-            saw_ckpt = true;
+            if (plan.pool.checkpoint_slots >= 1) saw_ckpt = true;
+            if (plan.pool.max_slots >= 2) SEPPIA_TEST_CHECK(plan.pool.checkpoint_slots >= 1);
         }
         SEPPIA_TEST_CHECK(saw_ckpt);
+
+        {
+            mem::PlanRequest explicit_ckpt_req = req;
+            explicit_ckpt_req.pool_limits->checkpoint_slots_explicit = true;
+            const std::array devs{make_wddm_4090(min_feasible_free + 144 * k_mib)};
+            const mem::MemoryPlan plan = mem::plan(devs, host, mg_fp, explicit_ckpt_req);
+            SEPPIA_TEST_CHECK(plan.is_feasible);
+            assert_plan_conservation(plan, devs, mg_fp);
+            SEPPIA_TEST_CHECK(plan.pool.checkpoint_slots >= 1);
+        }
 
         const std::size_t slot2_graph_delta =
             mem::prepare_graph_bytes(mg_fp.num_layers, true, true, mem::PoolConfig{.max_slots = 2},
@@ -7976,6 +7987,353 @@ void test_direct_dispatch_ranking_and_no_squeeze_auto_expand() {
     }
 }
 
+void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() {
+    {
+        std::vector<mem::ChoiceRank> ranks;
+        for (int spec_active : {0, 1}) {
+            for (int has_ckpt : {0, 1}) {
+                for (bool uses_kv_res : {false, true}) {
+                    for (int slots : {1, 2}) {
+                        for (int verify_rows : {0, 8, 16}) {
+                            mem::ChoiceRank r{};
+                            r.ctx_tokens = 65536;
+                            r.profile_order = 0;
+                            r.protected_work[0] = 2048;
+                            r.protected_work[1] = spec_active;
+                            r.protected_work[2] = has_ckpt;
+                            r.protected_work[3] = slots;
+                            r.protected_work[4] = verify_rows;
+                            r.protected_work[5] = slots;
+                            r.protected_work[6] = 128;
+                            r.uses_kv_resident = uses_kv_res;
+                            r.is_fully_resident = true;
+                            r.allows_direct_dispatch = true;
+                            ranks.push_back(r);
+                        }
+                    }
+                }
+            }
+        }
+        const std::size_t n = ranks.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            SEPPIA_TEST_EQ(mem::compare_choice_rank(ranks[i], ranks[i]), 0);
+            for (std::size_t j = 0; j < n; ++j) {
+                const int cmp_ij = mem::compare_choice_rank(ranks[i], ranks[j]);
+                const int cmp_ji = mem::compare_choice_rank(ranks[j], ranks[i]);
+                SEPPIA_TEST_EQ(cmp_ij, -cmp_ji);
+                if (cmp_ij > 0) {
+                    for (std::size_t k = 0; k < n; ++k) {
+                        if (mem::compare_choice_rank(ranks[j], ranks[k]) >= 0) {
+                            SEPPIA_TEST_EQ(mem::compare_choice_rank(ranks[i], ranks[k]), 1);
+                        }
+                    }
+                }
+                mem::ChoiceUpperBound ub{};
+                ub.max_ctx_tokens = ranks[i].ctx_tokens;
+                ub.min_profile_order = ranks[i].profile_order;
+                ub.can_beat_protected_work = false;
+                ub.must_use_kv_resident = ranks[i].uses_kv_resident;
+                ub.can_be_fully_resident = ranks[i].is_fully_resident;
+                ub.can_allow_direct_dispatch = ranks[i].allows_direct_dispatch;
+                const bool same_pw = std::equal(
+                    std::begin(ranks[i].protected_work), std::end(ranks[i].protected_work),
+                    std::begin(ranks[j].protected_work));
+                if (same_pw && cmp_ij > 0) {
+                    SEPPIA_TEST_CHECK(mem::can_outrank(ub, ranks[j]));
+                }
+            }
+        }
+
+        mem::ChoiceRank non_res_v8{};
+        non_res_v8.ctx_tokens = 65536;
+        non_res_v8.protected_work[0] = 2048;
+        non_res_v8.protected_work[1] = 1;
+        non_res_v8.protected_work[2] = 0;
+        non_res_v8.protected_work[3] = 1;
+        non_res_v8.protected_work[4] = 8;
+        non_res_v8.uses_kv_resident = false;
+
+        mem::ChoiceRank res_v16 = non_res_v8;
+        res_v16.protected_work[4] = 16;
+        res_v16.uses_kv_resident = true;
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(non_res_v8, res_v16), 1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(res_v16, non_res_v8), -1);
+    }
+
+    auto make_qwen4_iq4xs_fp = []() {
+        mem::ModelFootprint fp = make_sparse_moe_footprint(
+            40, 10, 256, 8, 1664 * k_kib, 4, 512, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512,
+            1500 * k_mib);
+        fp.embed_bytes = 960 * k_mib;
+        fp.lm_head_bytes = 512 * k_mib;
+        fp.vision_bytes = 440 * k_mib;
+        fp.vision_dynamic_peak_bytes = 440 * k_mib;
+        fp.aux_mmap_bytes = 10988 * k_mib;
+        fp.supports_embed_host = true;
+        fp.supports_ple_ram = true;
+        fp.supports_tier_parking = true;
+        fp.supports_cpu_miss_compute = true;
+        fp.has_slot_checkpoints = true;
+        fp.decode_scratch_bytes = 320 * k_mib;
+        fp.prefill = mem::WorkingSet{256 * k_mib, 450 * k_mib};
+        fp.aliases_prefill_decode_scratch = true;
+        fp.bytes_per_slot_state = 256 * k_mib;
+        fp.bytes_per_checkpoint = 256 * k_mib;
+        fp.bytes_per_verify_row = 12 * k_mib;
+        fp.default_kv_format = kv::Format::int8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
+            mem::KvFormatFootprint::layered(16, 10, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512);
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] =
+            mem::KvFormatFootprint::layered(16, 10, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512);
+        fp.kv_resident.supported = true;
+        fp.kv_resident.min_resident_pages = 64;
+        fp.kv_resident.max_selected_blocks_per_row = 64;
+        fp.kv_resident.sparse_block_tokens = 16;
+        fp.warm_graphs = models::qwen4::warm_graph_profile({
+            .has_drafter = true,
+            .record_taps = true,
+            .use_trees = true,
+            .has_sparse_attn = true,
+        });
+        fp.drafter.max_neural_slots = 4;
+        fp.drafter.neural_slot_bytes = 32 * k_mib;
+        fp.drafter.storage = mem::WorkingSet{420 * k_mib, 540 * k_mib};
+        fp.drafter.choices = {
+            spec::Placement{
+                .format = weights::QuantFormat::int8,
+                .compact_tier = 1,
+                .device_bytes = 540 * k_mib,
+                .load_peak_bytes = 540 * k_mib,
+                .pinned_host_bytes = 128 * k_mib,
+                .neural_slot_bytes = 32 * k_mib,
+                .max_neural_slots = 4,
+            },
+        };
+        return fp;
+    };
+
+    const mem::ModelFootprint qwen4_fp = make_qwen4_iq4xs_fp();
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 24, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    dev24.facts.can_map_host_memory = true;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+    const mem::PoolLimits auto_spec_lim = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 8,
+        .recommended_max_slots = 8,
+        .checkpoint_slots = 2,
+        .max_spec_verify_rows = 128,
+        .requested_max_batch_slots = 0,
+        .cache_isolation_enabled = true,
+        .use_multi_slot_spec = true,
+        .max_neural_slots = 4,
+        .max_suffix_slots = 8,
+        .auto_expand_slots = true,
+        .use_drafter_placement_neural_cap = true,
+    });
+
+    int prev_verify_rows = 0;
+    int verify_at_18g = 0;
+    int verify_at_20g = 0;
+    for (std::size_t budget_gib = 16; budget_gib <= 24; ++budget_gib) {
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+        req.kv_format = kv::Format::int8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = true;
+        req.max_decode_m = 16;
+        req.preferred_prefill_tokens = 2048;
+        req.kv_host_mode = tier::HostMode::auto_size;
+        req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+        req.vram_budget_bytes = budget_gib * k_gib;
+        req.pool_limits = auto_spec_lim;
+
+        const mem::MemoryPlan p = mem::plan(devs24, host, qwen4_fp, req);
+        if (!p.is_feasible) continue;
+        SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows != 1);
+        if (budget_gib >= 18) {
+            SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 16);
+            SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= prev_verify_rows);
+            prev_verify_rows = p.pool.max_spec_verify_rows;
+        }
+        if (budget_gib == 18) verify_at_18g = p.pool.max_spec_verify_rows;
+        if (budget_gib == 20) verify_at_20g = p.pool.max_spec_verify_rows;
+        if (budget_gib >= 20) SEPPIA_TEST_CHECK(!p.uses_kv_resident());
+    }
+    SEPPIA_TEST_CHECK(verify_at_18g >= 16);
+    SEPPIA_TEST_CHECK(verify_at_20g >= verify_at_18g);
+
+    {
+        mem::PlanRequest q4_fixed_ctx{};
+        q4_fixed_ctx.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
+        q4_fixed_ctx.kv_format = kv::Format::int8;
+        q4_fixed_ctx.is_kv_format_explicit = true;
+        q4_fixed_ctx.kv_grow = true;
+        q4_fixed_ctx.has_drafter = true;
+        q4_fixed_ctx.use_cuda_graphs = true;
+        q4_fixed_ctx.max_decode_m = 16;
+        q4_fixed_ctx.preferred_prefill_tokens = 2048;
+        q4_fixed_ctx.kv_host_mode = tier::HostMode::disabled;
+        q4_fixed_ctx.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+        q4_fixed_ctx.vram_budget_bytes = 20 * k_gib;
+        q4_fixed_ctx.pool_limits = auto_spec_lim;
+        const mem::MemoryPlan q4_fixed = mem::plan(devs24, host, qwen4_fp, q4_fixed_ctx);
+        SEPPIA_TEST_CHECK(q4_fixed.is_feasible);
+        SEPPIA_TEST_CHECK(!q4_fixed.uses_kv_resident());
+        SEPPIA_TEST_CHECK(q4_fixed.pool.max_spec_verify_rows >= 16);
+    }
+
+    {
+        mem::ModelFootprint tight_dense{};
+        tight_dense.num_layers = 32;
+        tight_dense.static_dense_bytes = 6 * k_gib;
+        tight_dense.embed_bytes = 256 * k_mib;
+        tight_dense.lm_head_bytes = 256 * k_mib;
+        tight_dense.decode_scratch_bytes = 128 * k_mib;
+        tight_dense.prefill = mem::WorkingSet{128 * k_mib, 128 * k_mib};
+        tight_dense.aliases_prefill_decode_scratch = true;
+        tight_dense.has_slot_checkpoints = true;
+        tight_dense.supports_tier_parking = true;
+        tight_dense.bytes_per_slot_state = 256 * k_mib;
+        tight_dense.bytes_per_checkpoint = 256 * k_mib;
+        tight_dense.bytes_per_verify_row = 12 * k_mib;
+        tight_dense.default_kv_format = kv::Format::fp8;
+        tight_dense.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] =
+            mem::KvFormatFootprint::layered(16, 32, 4 * k_kib, 4 * k_kib, 512, 256);
+        tight_dense.kv_resident.supported = true;
+        tight_dense.kv_resident.min_resident_pages = 64;
+        tight_dense.kv_resident.max_selected_blocks_per_row = 64;
+        tight_dense.kv_resident.sparse_block_tokens = 16;
+        tight_dense.warm_graphs = mem::default_warm_graph_profile(true);
+        tight_dense.drafter.max_neural_slots = 4;
+        tight_dense.drafter.neural_slot_bytes = 16 * k_mib;
+        tight_dense.drafter.storage = mem::WorkingSet{128 * k_mib, 128 * k_mib};
+        tight_dense.drafter.choices = {
+            spec::Placement{
+                .format = weights::QuantFormat::fp8,
+                .compact_tier = 1,
+                .device_bytes = 128 * k_mib,
+                .load_peak_bytes = 128 * k_mib,
+                .pinned_host_bytes = 32 * k_mib,
+                .neural_slot_bytes = 16 * k_mib,
+                .max_neural_slots = 4,
+            },
+        };
+
+        mem::DeviceSnapshot dev10 = make_dev(0, 10, 10, false, false, true);
+        dev10.vmm_granularity_bytes = 2 * k_mib;
+        const std::array<mem::DeviceSnapshot, 1> devs10{dev10};
+
+        mem::PlanRequest base_req{};
+        base_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
+        base_req.kv_format = kv::Format::fp8;
+        base_req.is_kv_format_explicit = true;
+        base_req.kv_grow = false;
+        base_req.use_cuda_graphs = false;
+        base_req.max_decode_m = 16;
+        base_req.preferred_prefill_tokens = 1024;
+        base_req.kv_host_mode = tier::HostMode::disabled;
+        base_req.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+
+        const mem::PoolLimits lim_auto_spec = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 4,
+            .recommended_max_slots = 4,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 32,
+            .requested_max_batch_slots = 0,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 4,
+            .max_suffix_slots = 4,
+            .auto_expand_slots = true,
+        });
+
+        mem::PlanRequest req_auto_spec = base_req;
+        req_auto_spec.has_drafter = true;
+        req_auto_spec.pool_limits = lim_auto_spec;
+        req_auto_spec.vram_budget_bytes = 8 * k_gib;
+        const mem::MemoryPlan p_auto_spec = mem::plan(devs10, host, tight_dense, req_auto_spec);
+        SEPPIA_TEST_CHECK(p_auto_spec.is_feasible);
+        SEPPIA_TEST_CHECK(!p_auto_spec.uses_kv_resident());
+        SEPPIA_TEST_CHECK(p_auto_spec.pool.max_spec_verify_rows >= 16);
+        SEPPIA_TEST_EQ(p_auto_spec.selected.preference.protected_work[1], 1);
+
+        mem::PlanRequest req_ckpt_explicit = req_auto_spec;
+        mem::PoolLimits lim_ckpt_explicit = lim_auto_spec;
+        lim_ckpt_explicit.checkpoint_slots_explicit = true;
+        lim_ckpt_explicit.target_checkpoint_slots = 1;
+        req_ckpt_explicit.pool_limits = lim_ckpt_explicit;
+        const mem::MemoryPlan p_ckpt_explicit =
+            mem::plan(devs10, host, tight_dense, req_ckpt_explicit);
+        SEPPIA_TEST_CHECK(p_ckpt_explicit.is_feasible);
+        SEPPIA_TEST_EQ(p_ckpt_explicit.pool.checkpoint_slots, 1);
+        SEPPIA_TEST_EQ(p_ckpt_explicit.selected.preference.protected_work[1], 1);
+        SEPPIA_TEST_EQ(p_ckpt_explicit.selected.preference.protected_work[2], 1);
+
+        mem::PlanRequest req_no_drafter = base_req;
+        req_no_drafter.has_drafter = false;
+        mem::PoolLimits lim_no_drafter = lim_auto_spec;
+        lim_no_drafter.max_spec_verify_rows = 0;
+        lim_no_drafter.max_neural_slots = 0;
+        lim_no_drafter.max_suffix_slots = 8;
+        req_no_drafter.pool_limits = lim_no_drafter;
+        req_no_drafter.vram_budget_bytes = 8 * k_gib;
+        const mem::MemoryPlan p_no_drafter = mem::plan(devs10, host, tight_dense, req_no_drafter);
+        SEPPIA_TEST_CHECK(p_no_drafter.is_feasible);
+        SEPPIA_TEST_EQ(p_no_drafter.pool.max_spec_verify_rows, 0);
+        SEPPIA_TEST_EQ(p_no_drafter.selected.preference.protected_work[2],
+                       std::min(2, p_no_drafter.pool.max_slots));
+
+        mem::PlanRequest req_explicit_batch = req_auto_spec;
+        req_explicit_batch.is_max_batch_explicit = true;
+        req_explicit_batch.max_batch_slots = 2;
+        mem::PoolLimits lim_explicit_batch = lim_auto_spec;
+        lim_explicit_batch.auto_expand_slots = false;
+        lim_explicit_batch.target_active_slots = 2;
+        req_explicit_batch.pool_limits = lim_explicit_batch;
+        const mem::MemoryPlan p_explicit_batch =
+            mem::plan(devs10, host, tight_dense, req_explicit_batch);
+        SEPPIA_TEST_CHECK(p_explicit_batch.is_feasible);
+        SEPPIA_TEST_EQ(p_explicit_batch.pool.max_slots, 2);
+        SEPPIA_TEST_EQ(p_explicit_batch.selected.preference.protected_work[1], 2);
+    }
+
+    {
+        mem::DeviceSnapshot dev96 = make_dev(0, 96, 96, false, false, true);
+        dev96.vmm_granularity_bytes = 2 * k_mib;
+        dev96.facts.can_map_host_memory = true;
+        const std::array<mem::DeviceSnapshot, 1> devs96{dev96};
+
+        mem::PlanRequest req96{};
+        req96.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+        req96.kv_format = kv::Format::fp8;
+        req96.is_kv_format_explicit = false;
+        req96.kv_grow = true;
+        req96.has_drafter = true;
+        req96.use_cuda_graphs = true;
+        req96.max_decode_m = 16;
+        req96.preferred_prefill_tokens = 4096;
+        req96.kv_host_mode = tier::HostMode::auto_size;
+        req96.kv_resident_mode = gpu::KvResidentMode::auto_pick;
+        req96.pool_limits = auto_spec_lim;
+
+        const mem::MemoryPlan p96 = mem::plan(devs96, host, qwen4_fp, req96);
+        SEPPIA_TEST_CHECK(p96.is_feasible);
+        SEPPIA_TEST_EQ(p96.pool.kv.ctx_tokens, 1048576);
+        SEPPIA_TEST_CHECK(!p96.uses_kv_resident());
+        SEPPIA_TEST_CHECK(!p96.has_spilled_experts);
+        SEPPIA_TEST_EQ(p96.pool.max_slots, 8);
+        SEPPIA_TEST_EQ(p96.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(p96.pool.checkpoint_slots, 1);
+    }
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -8039,5 +8397,6 @@ int main() {
         test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom();
         test_m5_verify_rows_never_one_and_auto_expand_order();
         test_direct_dispatch_ranking_and_no_squeeze_auto_expand();
+        test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity();
     });
 }

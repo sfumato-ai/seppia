@@ -354,11 +354,17 @@ enum class PoolFitMode : std::uint8_t {
     no_auto_expand = 2,
 };
 
+constexpr bool has_spec_verify_target(bool has_drafter, int max_verify_rows, int max_neural_slots,
+                                      int max_suffix_slots) noexcept {
+    return has_drafter ||
+           (max_verify_rows > 1 && (max_neural_slots > 0 || max_suffix_slots > 0));
+}
+
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                            PoolGeometry base_geom, int seal_tail_if_ckpt,
                            bool grow_initial_with_tail, int prefill_chunk_tokens,
-                           AcceptsFn&& accepts, PoolFitMode mode) {
+                           bool has_drafter, AcceptsFn&& accepts, PoolFitMode mode) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
@@ -429,15 +435,24 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         if (effective_cap > 1) maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
     };
 
+    const bool spec_verify_target =
+        has_spec_verify_target(has_drafter, max_verify_rows, max_neural_slots, max_suffix_slots);
     const bool protect_checkpoint = limits.checkpoint_slots_explicit || active_cap > 1;
     const int initial_verify_cap = limits.auto_expand_slots
                                        ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
                                        : max_verify_rows;
     if (limits.auto_expand_slots) {
-        if (protect_checkpoint) {
-            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+        if (spec_verify_target && !limits.checkpoint_slots_explicit) {
+            fit_verify_rows(initial_verify_cap);
+            if (protect_checkpoint) {
+                maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+            }
+        } else {
+            if (protect_checkpoint) {
+                maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+            }
+            fit_verify_rows(initial_verify_cap);
         }
-        fit_verify_rows(initial_verify_cap);
         maximize(&PoolConfig::max_slots, active_cap);
     } else {
         maximize(&PoolConfig::max_slots, active_cap);
@@ -813,32 +828,51 @@ struct Planner {
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
             const bool auto_expand =
                 request.pool_limits && request.pool_limits->auto_expand_slots;
+            const bool spec_verify_target = has_spec_verify_target(
+                request.has_drafter,
+                request.pool_limits ? request.pool_limits->max_spec_verify_rows : 0,
+                request.pool_limits ? request.pool_limits->max_neural_slots : 0,
+                request.pool_limits ? request.pool_limits->max_suffix_slots : 0);
             const int protected_verify_rows =
                 auto_expand
                     ? std::min(pool_candidate.max_spec_verify_rows,
                                k_initial_auto_expand_verify_rows)
                     : pool_candidate.max_spec_verify_rows;
-            const bool protect_checkpoint = !request.pool_limits ||
-                                            request.pool_limits->checkpoint_slots_explicit ||
-                                            pool_candidate.max_slots > 1;
+            const bool checkpoint_slots_explicit =
+                !request.pool_limits || request.pool_limits->checkpoint_slots_explicit;
+            const bool protect_checkpoint =
+                checkpoint_slots_explicit || pool_candidate.max_slots > 1;
             const int has_checkpoint =
                 protect_checkpoint ? std::min(1, pool_candidate.checkpoint_slots) : 0;
-            choice.preference.protected_work =
-                auto_expand
-                    ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
-                                         has_checkpoint,
-                                         protected_slots,
-                                         protected_verify_rows,
-                                         std::min(protected_slots, pool_candidate.neural_slots),
-                                         std::min(protected_slots, pool_candidate.suffix_slots),
-                                         pool_candidate.kv.initial_mapped_pages}
-                    : std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
-                                         protected_slots,
-                                         has_checkpoint,
-                                         protected_verify_rows,
-                                         std::min(protected_slots, pool_candidate.neural_slots),
-                                         std::min(protected_slots, pool_candidate.suffix_slots),
-                                         pool_candidate.kv.initial_mapped_pages};
+            const int spec_verify_active = (protected_verify_rows >= 2) ? 1 : 0;
+            if (auto_expand && spec_verify_target) {
+                choice.preference.protected_work = std::array<int, 7>{
+                    pool_candidate.prefill_chunk_tokens,
+                    checkpoint_slots_explicit ? has_checkpoint : spec_verify_active,
+                    checkpoint_slots_explicit ? spec_verify_active : has_checkpoint,
+                    protected_slots,
+                    protected_verify_rows,
+                    std::min(protected_slots, pool_candidate.neural_slots) +
+                        std::min(protected_slots, pool_candidate.suffix_slots),
+                    pool_candidate.kv.initial_mapped_pages};
+            } else {
+                choice.preference.protected_work =
+                    auto_expand
+                        ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                                             has_checkpoint,
+                                             protected_slots,
+                                             protected_verify_rows,
+                                             std::min(protected_slots, pool_candidate.neural_slots),
+                                             std::min(protected_slots, pool_candidate.suffix_slots),
+                                             pool_candidate.kv.initial_mapped_pages}
+                        : std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                                             protected_slots,
+                                             has_checkpoint,
+                                             protected_verify_rows,
+                                             std::min(protected_slots, pool_candidate.neural_slots),
+                                             std::min(protected_slots, pool_candidate.suffix_slots),
+                                             pool_candidate.kv.initial_mapped_pages};
+            }
             choice.id.preparation = PreparationId{
                 .ctx_tokens = ctx_tokens,
                 .max_slots = pool_candidate.max_slots,
@@ -1017,6 +1051,7 @@ struct Planner {
                      (can_dual_dispatch && !allow_dual_dispatch));
                 pool = fit_pool_config(
                     eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
+                    request.has_drafter,
                     [&](const PoolConfig& candidate) {
                         if (minimum_only &&
                             (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
@@ -1905,6 +1940,7 @@ PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefi
     base_geom.tail_pages = 0;
     return fit_pool_config(
         limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk_tokens,
+        plan.selected.id.path.has_drafter || plan.drafter_placement.has_value(),
         [&](const PoolConfig& candidate) { return !accepts || accepts(candidate); },
         prepare_only ? PoolFitMode::prepare_only : PoolFitMode::full);
 }
