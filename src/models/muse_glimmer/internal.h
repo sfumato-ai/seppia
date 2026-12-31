@@ -59,17 +59,6 @@ class MuseGlimmerVerify;
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_step_graph_cache_cap = 320;
 
-enum StepFlags : uint8_t {
-    k_step_paged_kv = 1u << 0,
-    k_step_has_edit = 1u << 1,
-    k_step_defer_swa = 1u << 2,
-    k_step_tree_verify = 1u << 3,
-    k_step_record_taps = 1u << 4,
-    k_step_swa_staged = 1u << 5,
-    k_step_batch_tree = 1u << 6,
-    k_step_device_handoff = 1u << 7,
-};
-
 struct StepOutDev {
     int32_t argmax_tokens[k_max_step_rows]{};
     seppia::kernels::TreeCommit tree_commit{};
@@ -171,19 +160,15 @@ class Model final : public models::Model {
     nn::StepKey make_step_key(int bucket_rows, int bucket_slots, nn::HeadSamplePath head_path,
                                  nn::StepKind step_kind, uint8_t flags,
                                  uint64_t family_bits = 0) const noexcept {
-        return nn::StepKey{
-            .bucket_rows = static_cast<uint16_t>(bucket_rows),
-            .bucket_slots = static_cast<uint16_t>(bucket_slots),
-            .head_kind = static_cast<uint8_t>(head_path),
-            .step_kind = static_cast<uint8_t>(step_kind),
-            .kv_format = static_cast<uint8_t>(kv_.format),
-            .flags = flags,
-            .kv_generation = kv_.generation,
-            .device_index = device_index_,
-            .active_lora_hash = active_lora_hash_,
-            .edit_plan_hash = edit_plan_.hash,
-            .family_bits = family_bits,
-        };
+        return muse_glimmer::make_step_key(
+            StepKeyContext{
+                .kv_format = kv_.format,
+                .kv_generation = kv_.generation,
+                .device_index = device_index_,
+                .active_lora_hash = active_lora_hash_,
+                .edit_plan_hash = edit_plan_.hash,
+            },
+            bucket_rows, bucket_slots, head_path, step_kind, flags, family_bits);
     }
 
     void forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, const int64_t* pos_dev,

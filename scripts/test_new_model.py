@@ -144,8 +144,17 @@ def assert_template_invariants(
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: sync_info must query dynamic slot_caps"
     assert "void Model::warm_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_graphs"
-    assert "models::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
-        f"{family}: warm_graphs must use models::warm_runtime_graphs with seal_after_warm = true"
+    arch_h = (fam_dir / "arch.h").read_text(encoding="utf-8")
+    assert "k_warm_seal_after" in arch_h and "warm_graph_profile(" in arch_h, (
+        f"{family}: arch.h must define k_base_warm_flags with k_warm_seal_after and warm_graph_profile()"
+    )
+    assert "k_warm_dense_decode" not in arch_h, f"{family}: arch.h must not use removed k_warm_dense_decode"
+    probe_cpp = (fam_dir / "probe.cpp").read_text(encoding="utf-8")
+    assert ".warm_graph_profile = &warm_graph_profile" in probe_cpp, (
+        f"{family}: probe.cpp must wire .warm_graph_profile"
+    )
+    assert "models::warm_runtime_graphs(" in state_cpp and "step_graphs_.set_max_entries(" in state_cpp, (
+        f"{family}: warm_graphs must use models::warm_runtime_graphs and step_graphs_.set_max_entries"
     )
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"

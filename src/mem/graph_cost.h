@@ -32,9 +32,7 @@ enum WarmFlag : std::uint32_t {
     k_warm_trees = 1u << 4,
     k_warm_second_slot = 1u << 5,
     k_warm_topk_verify = 1u << 6,
-    k_warm_dense_verify_slow = 1u << 7,
-    k_warm_dense_decode = 1u << 8,
-    k_warm_seal_after = 1u << 9,
+    k_warm_seal_after = 1u << 7,
 };
 using WarmFlags = std::uint32_t;
 
@@ -89,6 +87,7 @@ struct WarmGraphProfile {
     WarmFlags flags = k_warm_none;
     int max_decode_m = 0;
     int max_verify_rows_cap = -1;
+    int max_pruned_batch_rows = k_max_pruned_batch_rows;
     int graph_layers = 0;
     int extra_solo_graphs = 0;
     int extra_verify_solo_graphs = 0;
@@ -100,7 +99,8 @@ struct WarmGraphProfile {
 
     constexpr bool empty() const noexcept {
         return flags == k_warm_none && max_decode_m == 0 && max_verify_rows_cap == -1 &&
-               graph_layers == 0 && extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
+               max_pruned_batch_rows == k_max_pruned_batch_rows && graph_layers == 0 &&
+               extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
                extra_verify_solo_gpu_embed_graphs == 0 && step_row_bucket_count == 0 &&
                !doubles_sparse_batches && !solo_requires_unsealed_kv;
     }
@@ -128,13 +128,22 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
                          FunctionRef<void(const WarmBatch&)> emit);
 
 constexpr WarmGraphProfile default_warm_graph_profile(bool has_drafter) noexcept {
-    WarmFlags flags =
-        k_warm_fast_head | k_warm_second_slot | k_warm_topk_verify | k_warm_dense_decode;
+    WarmFlags flags = k_warm_fast_head | k_warm_second_slot | k_warm_topk_verify;
     if (has_drafter) flags |= k_warm_record_taps;
     return WarmGraphProfile{
         .flags = flags,
         .max_decode_m = 8,
     };
+}
+
+constexpr std::size_t step_graph_cache_capacity(std::size_t warm_graphs,
+                                                bool dual_dispatch) noexcept {
+    const std::size_t mult = dual_dispatch ? std::size_t{2} : std::size_t{1};
+    const std::size_t base = warm_graphs * mult;
+    const std::size_t margin = base / std::size_t{8} > std::size_t{16} ? (base / std::size_t{8})
+                                                                       : std::size_t{16};
+    const std::size_t total = base + margin;
+    return total > std::size_t{64} ? total : std::size_t{64};
 }
 
 std::uint64_t warm_batch_graph_key(const WarmBatch& batch,

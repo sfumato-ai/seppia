@@ -69,7 +69,7 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
+static_assert(k_evict_tree_m == spec::DraftCostModel::k_evict_tree_rows);
 inline constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_ple_prev_ring_slots = 64;
@@ -582,20 +582,16 @@ class Model final : public models::Model {
     nn::StepKey make_step_key(int bucket_rows, uint8_t head_kind, nn::StepKind mode,
                               uint8_t flags, int bucket_slots = 1,
                               uint8_t ple_active_slot = 0) const noexcept {
-        return nn::StepKey{
-            .bucket_rows = static_cast<uint16_t>(bucket_rows),
-            .bucket_slots = static_cast<uint16_t>(bucket_slots),
-            .head_kind = head_kind,
-            .step_kind = static_cast<uint8_t>(mode),
-            .kv_format = static_cast<uint8_t>(state_->kv.format),
-            .flags = flags,
-            .kv_generation = state_->kv.generation,
-            .device_index = state_->ple_device_id,
-            .active_lora_hash = weights_ ? weights_->hash : 0u,
-            .edit_plan_hash = edit_plan_.is_active() ? 1u : 0u,
-            .family_bits = static_cast<uint64_t>(ple_active_slot),
-            .direct_experts = moe_tier_.direct_experts,
-        };
+        return qwen4::make_step_key(
+            StepKeyContext{
+                .kv_format = state_->kv.format,
+                .kv_generation = state_->kv.generation,
+                .device_index = state_->ple_device_id,
+                .active_lora_hash = weights_ ? weights_->hash : 0u,
+                .edit_plan_hash = edit_plan_.is_active() ? 1u : 0u,
+                .direct_experts = moe_tier_.direct_experts,
+            },
+            bucket_rows, head_kind, mode, flags, bucket_slots, ple_active_slot);
     }
     models::ElasticKvArgs make_elastic_kv_args(std::array<Stream, 2>& aux_streams) noexcept;
 

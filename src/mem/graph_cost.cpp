@@ -26,18 +26,16 @@ void emit_verify_pass(int slots, int rows, bool force_verify, WarmFlags flags,
     const bool fast_head = has_warm_flag(flags, k_warm_fast_head);
     const bool rec_taps = has_warm_flag(flags, k_warm_record_taps);
     const bool with_tree = has_warm_flag(flags, k_warm_trees);
-    const bool with_dense = has_warm_flag(flags, k_warm_dense_decode);
     emit({slots, rows, WarmHead::greedy, rec_taps, false, true, 0, force_verify});
     if (fast_head) {
         emit({slots, rows, WarmHead::topk, rec_taps, false, true, 0, force_verify});
-    }
-    if (with_dense) {
         emit({slots, rows, WarmHead::dense, rec_taps, false, true, 0, force_verify});
     }
     if (with_tree) {
         emit({slots, rows, WarmHead::greedy, rec_taps, true, true, 0, force_verify});
         if (fast_head) {
             emit({slots, rows, WarmHead::topk, rec_taps, true, true, 0, force_verify});
+            emit({slots, rows, WarmHead::dense, rec_taps, true, true, 0, force_verify});
         }
     }
 }
@@ -48,18 +46,11 @@ void for_each_decode_graph(const WarmDecodeConfig& cfg,
                            FunctionRef<void(const WarmBatch&)> emit) {
     const bool fast_head = has_warm_flag(cfg.flags, k_warm_fast_head);
     const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
-    const bool warm_dense = has_warm_flag(cfg.flags, k_warm_dense_decode);
     WarmBatch batch{.slots = cfg.slots, .rows = cfg.slots, .first_slot = cfg.first_slot};
     emit(batch);
-    if (cfg.slots == 1 && cfg.first_slot == 0) {
-        batch.head = WarmHead::masked;
-        emit(batch);
-    }
     if (fast_head) {
-        if ((cfg.slots == 1 && cfg.first_slot == 0) || warm_dense) {
-            batch.head = WarmHead::dense;
-            emit(batch);
-        }
+        batch.head = WarmHead::dense;
+        emit(batch);
         batch.head = WarmHead::topk;
         emit(batch);
     }
@@ -70,10 +61,8 @@ void for_each_decode_graph(const WarmDecodeConfig& cfg,
         if (fast_head) {
             batch.head = WarmHead::topk;
             emit(batch);
-            if (warm_dense) {
-                batch.head = WarmHead::dense;
-                emit(batch);
-            }
+            batch.head = WarmHead::dense;
+            emit(batch);
         }
     }
 }
@@ -83,18 +72,14 @@ void for_each_verify_graph(const WarmVerifyConfig& cfg,
     const bool fast_head = has_warm_flag(cfg.flags, k_warm_fast_head);
     const bool record_taps = has_warm_flag(cfg.flags, k_warm_record_taps);
     const bool force_verify = (cfg.rows == cfg.slots);
-    const WarmFlags dense_flag =
-        (fast_head && has_warm_flag(cfg.flags, k_warm_dense_decode)) ? k_warm_dense_decode
-                                                                     : k_warm_none;
     const WarmFlags head_flag = fast_head ? k_warm_fast_head : k_warm_none;
     const WarmFlags tree_flag = has_warm_flag(cfg.flags, k_warm_trees) ? k_warm_trees : k_warm_none;
     if (record_taps) {
         emit_verify_pass(cfg.slots, cfg.rows, force_verify,
-                         head_flag | k_warm_record_taps | tree_flag | dense_flag, emit);
-        emit_verify_pass(cfg.slots, cfg.rows, force_verify, head_flag, emit);
+                         head_flag | k_warm_record_taps | tree_flag, emit);
+        emit_verify_pass(cfg.slots, cfg.rows, force_verify, head_flag | tree_flag, emit);
     } else {
-        emit_verify_pass(cfg.slots, cfg.rows, force_verify, head_flag | tree_flag | dense_flag,
-                         emit);
+        emit_verify_pass(cfg.slots, cfg.rows, force_verify, head_flag | tree_flag, emit);
     }
 }
 
@@ -105,14 +90,11 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
         !has_warm_flag(plan.flags, k_warm_pool_ready)) {
         return;
     }
-    const bool fast_head = has_warm_flag(plan.flags, k_warm_fast_head);
     const bool record_taps = has_warm_flag(plan.flags, k_warm_record_taps);
     const bool supports_trees = has_warm_flag(plan.flags, k_warm_trees);
     const bool warm_second = has_warm_flag(plan.flags, k_warm_second_slot);
     const bool warm_topk_verify = has_warm_flag(plan.flags, k_warm_topk_verify);
-    const bool warm_dense_slow = has_warm_flag(plan.flags, k_warm_dense_verify_slow);
-    const WarmFlags base_flags =
-        plan.flags & (k_warm_fast_head | k_warm_record_taps | k_warm_dense_decode);
+    const WarmFlags base_flags = plan.flags & (k_warm_fast_head | k_warm_record_taps);
     for (int slots : slot_buckets) {
         if (slots < 1 || slots > plan.max_slots) continue;
         for_each_decode_graph({.slots = slots, .first_slot = 0, .flags = base_flags}, emit);
@@ -137,19 +119,16 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
                               slots >= 2 && slots <= k_max_batch_tree_slots && rows >= slots * 4;
             if (warm_topk_verify) {
                 const WarmFlags verify_flags =
-                    suffix_burst_only ? (base_flags & k_warm_record_taps)
+                    suffix_burst_only ? base_flags
                                       : (base_flags | (tree ? k_warm_trees : k_warm_none));
                 for_each_verify_graph({.slots = slots, .rows = rows, .flags = verify_flags}, emit);
             } else {
                 const WarmFlags plain_flags =
-                    suffix_burst_only
-                        ? k_warm_none
-                        : ((tree ? k_warm_trees : k_warm_none) |
-                           ((!fast_head && warm_dense_slow) ? k_warm_dense_decode : k_warm_none));
+                    suffix_burst_only ? k_warm_none : (tree ? k_warm_trees : k_warm_none);
                 if (record_taps) {
                     emit_verify_pass(slots, rows, force_verify, k_warm_record_taps | plain_flags,
                                      emit);
-                    emit_verify_pass(slots, rows, force_verify, k_warm_none, emit);
+                    emit_verify_pass(slots, rows, force_verify, plain_flags, emit);
                 } else {
                     emit_verify_pass(slots, rows, force_verify, plain_flags, emit);
                 }
@@ -162,9 +141,11 @@ std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
                                    const WarmGraphProfile& profile) noexcept {
     const int eff_rows = snap_step_rows(batch.rows, profile);
     const bool fast_head = has_warm_flag(profile.flags, k_warm_fast_head);
+    const int pruned_cap = profile.max_pruned_batch_rows > 0 ? profile.max_pruned_batch_rows
+                                                             : k_max_pruned_batch_rows;
     const WarmHead eff_head =
         (batch.head == WarmHead::dense || batch.head == WarmHead::masked || !fast_head ||
-         eff_rows > k_max_pruned_batch_rows)
+         eff_rows > pruned_cap)
             ? WarmHead::dense
             : batch.head;
     const bool is_verify = (batch.rows > batch.slots) || batch.force_verify;

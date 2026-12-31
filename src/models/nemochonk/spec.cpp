@@ -121,18 +121,11 @@ class NemochonkVerify final : public models::ModelVerify {
                       });
         const bool fast_greedy_verify = (head_path == nn::HeadSamplePath::pruned_argmax);
         float* const logits_dst =
-            (rows > k_max_decode_m && !fast_greedy_verify && st.dev_wide_logits != nullptr)
-                ? st.dev_wide_logits
-                : st.dev_logits;
+            m_.solo_logits_dst(rows, head_path == nn::HeadSamplePath::dense_logits);
 
-        const uint8_t flags =
-            (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
-            (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
-            (m_.edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
-            (defer_gdp ? static_cast<uint8_t>(k_step_defer_gdp) : uint8_t{0}) |
-            (record_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
-            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
-            (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
+        const uint8_t flags = make_solo_step_flags(
+            bt != nullptr, sparse, m_.edit_plan_.is_active(), rows, record_dflash_taps, is_tree,
+            req.is_device_handoff);
         const nn::StepKey key = m_.make_step_key(
             rows, 1, static_cast<uint8_t>(head_path),
             static_cast<uint8_t>(rows > 1 ? nn::StepKind::wide_verify
@@ -394,7 +387,11 @@ int Model::ensure_wide_verify_ready(int want_tokens) {
     if (pruned_head_.ready) {
         return std::min(k_max_wide_verify_m, seppia::kernels::head::pruned::k_max_rows);
     }
-    if (state_->wide_verify_rows >= want_tokens && state_->dev_wide_logits != nullptr) {
+    const int capped = std::min(want_tokens, k_max_wide_verify_m);
+    if (state_->dev_batch_logits != nullptr && state_->batch_logits_rows >= capped) {
+        return std::min(k_max_wide_verify_m, state_->batch_logits_rows);
+    }
+    if (state_->wide_verify_rows >= capped && state_->dev_wide_logits != nullptr) {
         return state_->wide_verify_rows;
     }
     const spec::WideVerifyPlan plan{

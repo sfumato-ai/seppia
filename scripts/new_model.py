@@ -118,9 +118,23 @@ def _arch_h(spec: ScaffoldSpec) -> str:
         "    cfg.inter_size = k_default_inter_size;\n"
         f"    cfg.vocab_size = k_default_vocab_size;{moe_defaults}\n"
         "    return cfg;\n"
+        "}\n\n"
+        "inline constexpr int k_max_decode_m = 8;\n"
+        "inline constexpr mem::WarmFlags k_base_warm_flags =\n"
+        "    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_seal_after;\n\n"
+        "constexpr mem::WarmGraphProfile warm_graph_profile(\n"
+        "    const mem::WarmGraphProfileInput& in) noexcept {\n"
+        "    mem::WarmFlags flags = k_base_warm_flags;\n"
+        "    if (in.fast_head) flags |= mem::k_warm_fast_head;\n"
+        "    if (in.record_taps) flags |= mem::k_warm_record_taps;\n"
+        "    if (in.use_trees) flags |= mem::k_warm_trees;\n"
+        "    return mem::WarmGraphProfile{\n"
+        "        .flags = flags,\n"
+        "        .max_decode_m = k_max_decode_m,\n"
+        "    };\n"
         "}"
     )
-    return _unit(["seppia/model_config.h"], ["string_view"], spec.family, body, header=True)
+    return _unit(["mem/graph_cost.h", "seppia/model_config.h"], ["string_view"], spec.family, body, header=True)
 
 
 def _probe_h(spec: ScaffoldSpec) -> str:
@@ -202,6 +216,10 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "            .prefer_default_kv = true,\n"
         "        },\n"
         "        eff);\n"
+        "    fp.warm_graphs = warm_graph_profile({\n"
+        "        .has_drafter = in.has_drafter,\n"
+        "        .record_taps = in.has_drafter && fp.drafter.tap_count > 0,\n"
+        "    });\n"
         "    return fp;\n"
         "}\n\n"
         "}  // namespace\n\n"
@@ -215,6 +233,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "        .parse_gguf = &parse_gguf,\n"
         "        .chat_dialect = &chat_dialect,\n"
         "        .probe_footprint = &compute_footprint,\n"
+        "        .warm_graph_profile = &warm_graph_profile,\n"
         "        .caps =\n"
         "            FamilyCaps{\n"
         "                .has_runtime = true,\n"
@@ -552,12 +571,26 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
         void Model::warm_graphs(std::span<const int> slot_buckets,
                                 std::span<const int> verify_row_buckets,
                                 std::size_t vram_floor_bytes) {{
+            models::WarmFlags warm_flags = k_base_warm_flags;
+            if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
+            warm_flags |= models::k_warm_pool_ready;
+            const mem::WarmGraphProfile profile = warm_graph_profile({{
+                .fast_head = false,
+                .has_drafter = drafter_ != nullptr,
+            }});
+            const std::size_t need_entries = mem::step_graph_cache_capacity(
+                mem::count_warm_graphs(profile, mem::PoolConfig{{.max_slots = 1}},
+                                       drafter_ != nullptr),
+                false);
+            if (need_entries > step_graphs_.max_entries()) {{
+                step_graphs_.set_max_entries(need_entries);
+            }}
             const models::WarmGraphPlan plan{{
-                .graphs_enabled = cfg_.use_cuda_graphs,
-                .pool_initialized = true,
+                .flags = warm_flags,
                 .max_slots = 1,
+                .max_verify_rows = 0,
+                .max_decode_m = k_max_decode_m,
                 .vram_floor_bytes = vram_floor_bytes,
-                .seal_after_warm = true,
             }};
             models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets,
                                         verify_row_buckets);

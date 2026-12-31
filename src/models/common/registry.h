@@ -77,6 +77,8 @@ struct Family {
     void (*parse_gguf)(const weights::gguf::File& file, std::string_view prefix, ModelConfig& cfg) = nullptr;
     const text::ChatDialect& (*chat_dialect)() noexcept = nullptr;
     mem::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
+    mem::WarmGraphProfile (*warm_graph_profile)(const mem::WarmGraphProfileInput& in) noexcept =
+        nullptr;
     bool (*matches_json)(const JsonProbeView& view) noexcept = nullptr;
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};

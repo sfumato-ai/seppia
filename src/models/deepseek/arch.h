@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mem/graph_cost.h"
+#include "nn/batch.h"
 #include "seppia/engine.h"
 #include "seppia/model_config.h"
 #include "vision/image.h"
@@ -8,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace seppia::models::deepseek {
 
@@ -168,13 +171,184 @@ constexpr ModelConfig default_config() noexcept {
     };
 }
 
+enum ForwardFlag : std::uint32_t {
+    k_fwd_none = 0u,
+    k_fwd_embed = 1u << 0,
+    k_fwd_head = 1u << 1,
+    k_fwd_preuploaded_engram = 1u << 2,
+    k_fwd_record_verify_history = 1u << 3,
+    k_fwd_skip_ffn = 1u << 4,
+    k_fwd_prefill = 1u << 5,
+    k_fwd_record_taps = 1u << 6,
+    k_fwd_logits_last_row_only = 1u << 7,
+    k_fwd_allow_prompt_skip = 1u << 8,
+};
+using ForwardFlags = std::uint32_t;
+
+constexpr bool has_forward_flag(ForwardFlags flags, ForwardFlag f) noexcept {
+    return (flags & static_cast<ForwardFlags>(f)) != 0u;
+}
+
+inline constexpr std::array<int, 5> k_verify_widths = {1, 2, 3, 4, 5};
+inline constexpr int k_verify_width_count = static_cast<int>(k_verify_widths.size());
+
+struct StepKeySpec {
+    int m = 1;
+    int island = -1;
+    int batch_bucket_slots = 1;
+    ForwardFlags flags = k_fwd_none;
+    bool is_multi_slot = false;
+};
+
+struct StepKeyContext {
+    std::uint8_t kv_format = 0;
+    std::uint32_t kv_generation = 0;
+    int device_index = 0;
+    std::uint64_t active_lora_hash = 0;
+    std::uint64_t edit_plan_hash = 0;
+    bool kv_resident_active = false;
+    int pending_pos = 0;
+    int max_compress_ratio = 1;
+    std::uint32_t source_mode_mask = 0u;
+};
+
+constexpr int l2_select_threshold(const ModelConfig& cfg) noexcept {
+    const int topk_blocks =
+        cfg.candidate_topk_blocks > 0 ? cfg.candidate_topk_blocks : k_candidate_topk_blocks;
+    const int block_sz =
+        cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
+    return topk_blocks * block_sz;
+}
+
+constexpr std::uint32_t compute_source_mode_mask(std::span<const int> ratios,
+                                                 std::span<const int> compress_lens, int pos, int m,
+                                                 int l2_thresh) noexcept {
+    std::uint32_t mask = 0u;
+    const std::size_t n = std::min<std::size_t>(std::min(ratios.size(), compress_lens.size()), 16u);
+    for (std::size_t si = 0; si < n; ++si) {
+        const int r = std::max(1, ratios[si]);
+        const int delta = (pos + m) / r - pos / r;
+        const int post_comp = compress_lens[si] + delta;
+        const std::uint32_t mode = (post_comp > l2_thresh) ? 1u : 0u;
+        mask |= (mode << (static_cast<unsigned>(si) * 2u));
+    }
+    return mask;
+}
+
+inline std::vector<std::uint32_t> reachable_l2_source_masks(
+    std::span<const int> source_ratios, std::span<const int> source_max_comp_rows,
+    int l2_thresh) {
+    std::vector<std::uint32_t> masks;
+    masks.push_back(0u);
+    const std::size_t n =
+        std::min<std::size_t>(std::min(source_ratios.size(), source_max_comp_rows.size()), 16u);
+    std::vector<int> thresholds;
+    thresholds.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const int r = std::max(1, source_ratios[i]);
+        if (source_max_comp_rows[i] > l2_thresh) {
+            thresholds.push_back((l2_thresh + 1) * r);
+        }
+    }
+    std::sort(thresholds.begin(), thresholds.end());
+    thresholds.erase(std::unique(thresholds.begin(), thresholds.end()), thresholds.end());
+    for (int thresh_tok : thresholds) {
+        std::uint32_t mask = 0u;
+        for (std::size_t i = 0; i < n; ++i) {
+            const int r = std::max(1, source_ratios[i]);
+            if (source_max_comp_rows[i] > l2_thresh && (thresh_tok / r) > l2_thresh) {
+                mask |= (1u << (static_cast<unsigned>(i) * 2u));
+            }
+        }
+        if (std::find(masks.begin(), masks.end(), mask) == masks.end()) {
+            masks.push_back(mask);
+        }
+    }
+    return masks;
+}
+
+constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, const StepKeySpec& spec) noexcept {
+    std::uint32_t source_mode_mask = 0u;
+    std::uint16_t pos_mode = 0u;
+    if (!spec.is_multi_slot && spec.batch_bucket_slots <= 1) {
+        const int max_r = std::max(1, ctx.max_compress_ratio);
+        pos_mode = static_cast<std::uint16_t>(ctx.pending_pos % max_r);
+        source_mode_mask = ctx.source_mode_mask;
+    }
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (has_forward_flag(spec.flags, k_fwd_record_taps) ? 1u : 0u) |
+        (has_forward_flag(spec.flags, k_fwd_record_verify_history) ? 2u : 0u) | 4u |
+        (ctx.kv_resident_active ? 8u : 0u) | (spec.is_multi_slot ? 16u : 0u));
+    const std::uint8_t step_kind =
+        static_cast<std::uint8_t>((!spec.is_multi_slot && spec.batch_bucket_slots <= 1 && spec.m > 1)
+                                      ? nn::StepKind::solo_verify_only
+                                      : nn::StepKind::linear_decode);
+    const std::uint64_t family_bits =
+        static_cast<std::uint64_t>(source_mode_mask) |
+        (static_cast<std::uint64_t>(pos_mode) << 32u) |
+        (static_cast<std::uint64_t>(static_cast<std::uint16_t>(spec.island + 1)) << 48u);
+    return nn::StepKey{
+        .bucket_rows = static_cast<std::uint16_t>(spec.m),
+        .bucket_slots = static_cast<std::uint16_t>(spec.batch_bucket_slots),
+        .head_kind = static_cast<std::uint8_t>(nn::StepHeadKind::dense_logits),
+        .step_kind = step_kind,
+        .kv_format = ctx.kv_format,
+        .flags = flags,
+        .kv_generation = ctx.kv_generation,
+        .device_index = ctx.device_index,
+        .active_lora_hash = ctx.active_lora_hash,
+        .edit_plan_hash = ctx.edit_plan_hash,
+        .family_bits = family_bits,
+    };
+}
+
+struct SoloWarmSpec {
+    int width = 1;
+    int pos = 0;
+    bool record_verify_history = false;
+    std::uint32_t source_mode_mask = 0u;
+};
+
+struct SoloWarmConfig {
+    bool decode1 = true;
+    bool has_drafter = false;
+    int max_compress_ratio = 1;
+    std::span<const int> verify_row_buckets{};
+    std::span<const std::uint32_t> source_mode_masks{};
+};
+
+template <typename Fn>
+inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg, Fn&& emit) {
+    const int max_r = std::max(1, cfg.max_compress_ratio);
+    const std::array<std::uint32_t, 1> default_masks{0u};
+    const std::span<const std::uint32_t> masks =
+        cfg.source_mode_masks.empty() ? std::span<const std::uint32_t>(default_masks)
+                                      : cfg.source_mode_masks;
+    for (std::uint32_t mask : masks) {
+        for (int width : k_verify_widths) {
+            const bool requested =
+                std::ranges::find(cfg.verify_row_buckets, width) != cfg.verify_row_buckets.end();
+            if (width == 1 ? !cfg.decode1 : (!requested && !cfg.has_drafter)) continue;
+            for (int pos = 0; pos < max_r; ++pos) {
+                emit({width, pos, width > 1, mask});
+                if (width == 1 && cfg.has_drafter) {
+                    emit({1, pos, true, mask});
+                }
+            }
+        }
+    }
+}
+
 inline constexpr mem::WarmFlags k_base_warm_flags =
     mem::k_warm_second_slot | mem::k_warm_seal_after;
-inline constexpr int k_verify_width_count = 5;
 
 constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
     const int r = in.max_compress_ratio > 1 ? in.max_compress_ratio : 1;
-    const int extra_solo = (r - 1) + (in.has_drafter ? (k_verify_width_count - 1) * r : 0);
+    const int l2_masks = in.has_sparse_attn ? (r >= 4 ? 4 : 3) : 1;
+    const int islands =
+        in.staged_ple ? static_cast<int>(k_default_engram_layers.size()) + 1 : 1;
+    const int width_variants = in.has_drafter ? (k_verify_width_count + 1) : 1;
+    const int extra_solo = std::max(0, width_variants * r * l2_masks * islands - 1);
     return mem::WarmGraphProfile{
         .flags = k_base_warm_flags,
         .max_decode_m = 0,

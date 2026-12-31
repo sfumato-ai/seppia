@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/scope.h"
 #include "cuda/check.h"
 #include "kernels/blas/blas.h"
 #include "models/deepseek/engram.h"
@@ -39,38 +40,74 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         return;
     }
 
+    const int max_r = max_compress_ratio();
+    std::vector<int> src_ratios;
+    std::vector<int> src_max_comp;
+    src_ratios.reserve(state_->kv_sources.size());
+    src_max_comp.reserve(state_->kv_sources.size());
+    for (const KvSourceCache& src : state_->kv_sources) {
+        src_ratios.push_back(src.ratio);
+        src_max_comp.push_back(src.max_comp_rows);
+    }
+    const std::vector<std::uint32_t> l2_masks =
+        reachable_l2_source_masks(src_ratios, src_max_comp, l2_select_threshold(weights_->cfg));
+    int active_engram_count = 0;
+    for (int lid : schedule_.engram_layer_ids) {
+        if (lid >= 0 && static_cast<std::size_t>(lid) < weights_->layers.size() &&
+            weights_->layers[static_cast<std::size_t>(lid)].has_engram &&
+            weights_->layers[static_cast<std::size_t>(lid)].engram.table.loaded()) {
+            ++active_engram_count;
+        }
+    }
+
     models::WarmFlags warm_flags = k_base_warm_flags;
     if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
+    const int capped_slots = std::min(state_->max_slots, state_->mapped_kv_pages);
     const models::WarmGraphPlan warm_plan{
         .flags = warm_flags,
-        .max_slots = std::min(state_->max_slots, state_->mapped_kv_pages),
+        .max_slots = capped_slots,
         .max_verify_rows = 0,
         .vram_floor_bytes = vram_floor_bytes,
     };
+    const mem::WarmGraphProfile profile = warm_graph_profile({
+        .has_drafter = drafter_ != nullptr,
+        .has_sparse_attn = l2_masks.size() > 1u,
+        .staged_ple = active_engram_count > 0,
+        .max_compress_ratio = max_r,
+    });
+    const mem::PoolConfig warm_pool{
+        .max_slots = std::max(1, capped_slots),
+        .max_spec_verify_rows = 0,
+    };
+    const std::size_t warm_cap = mem::step_graph_cache_capacity(
+        mem::count_warm_graphs(profile, warm_pool, drafter_ != nullptr, mem::GraphCostFlags{}),
+        false);
+    step_graphs_.set_max_entries(std::max(step_graphs_.size(), warm_cap));
 
     try {
         const auto extra_warm = [&] {
-            const int max_r = max_compress_ratio();
-            for (int width : verify_widths_) {
-                const bool requested =
-                    std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
-                if (width == 1 ? !decode1 : !requested && !drafter_) continue;
-
-                const int pos_start = (width == 1) ? 1 : 0;
-                for (int pos = pos_start; pos < max_r; ++pos) {
-                    const auto run_solo = [&](std::span<const int32_t> tokens) {
-                        if (pos > 0) {
-                            set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
-                            (void)run_step_eager(pos);
-                            cuda::sync_setup(stream_.get());
-                        }
-                        set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
-                        (void)run_step_impl(width, true, width > 1);
-                    };
-                    prepare_solo(*this, pos + width, run_solo);
-                }
-            }
+            const SoloWarmConfig solo_cfg{
+                .decode1 = decode1,
+                .has_drafter = drafter_ != nullptr,
+                .max_compress_ratio = max_r,
+                .verify_row_buckets = verify_row_buckets,
+                .source_mode_masks = l2_masks,
+            };
+            for_each_solo_warm_spec(solo_cfg, [&](const SoloWarmSpec& spec) {
+                const core::ScopedRestore<std::uint32_t> mask_guard(force_l2_source_mask_,
+                                                                    spec.source_mode_mask);
+                const auto run_solo = [&](std::span<const int32_t> tokens) {
+                    if (spec.pos > 0) {
+                        set_inputs(tokens.first(static_cast<std::size_t>(spec.pos)), 0);
+                        (void)run_step_eager(spec.pos);
+                        cuda::sync_setup(stream_.get());
+                    }
+                    set_inputs(tokens.subspan(static_cast<std::size_t>(spec.pos)), spec.pos);
+                    (void)run_step_impl(spec.width, true, spec.record_verify_history);
+                };
+                prepare_solo(*this, spec.pos + spec.width, run_solo);
+            });
         };
         models::warm_runtime_graphs(*this, step_graphs_, warm_plan, valid_buckets,
                                     verify_row_buckets, extra_warm);

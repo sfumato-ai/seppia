@@ -239,21 +239,6 @@ struct DecodeOut {
     float* hist_v = nullptr;
 };
 
-inline constexpr std::uint8_t k_step_solo_decode =
-    static_cast<std::uint8_t>(nn::StepKind::linear_decode);
-inline constexpr std::uint8_t k_step_dflash_tree =
-    static_cast<std::uint8_t>(nn::StepKind::wide_verify);
-inline constexpr std::uint8_t k_step_batch_solo =
-    static_cast<std::uint8_t>(nn::StepKind::solo_verify_only);
-inline constexpr std::uint8_t k_step_batch_multi =
-    static_cast<std::uint8_t>(nn::StepKind::batch_verify);
-
-inline constexpr std::uint8_t k_step_flag_history = 1u << 0;
-inline constexpr std::uint8_t k_step_flag_record_taps = 1u << 1;
-inline constexpr std::uint8_t k_step_flag_is_spec = 1u << 2;
-inline constexpr std::uint8_t k_step_flag_copy_in_graph = 1u << 3;
-inline constexpr std::uint8_t k_step_flag_pruned_ready = 1u << 4;
-
 struct BatchStepIn {
     std::int64_t tokens[nn::k_max_spec_verify_rows]{};
     std::int64_t pos = 0;
@@ -263,21 +248,6 @@ struct BatchStepOut {
 };
 static_assert(std::is_trivially_copyable_v<BatchStepIn>);
 static_assert(std::is_trivially_copyable_v<BatchStepOut>);
-
-constexpr std::uint64_t pack_step_family_bits(int top_k, int solo_slot_id,
-                                              int max_ctx_tokens) noexcept {
-    return static_cast<std::uint64_t>(static_cast<std::uint16_t>(top_k)) |
-           (static_cast<std::uint64_t>(static_cast<std::uint16_t>(solo_slot_id + 1)) << 16) |
-           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(max_ctx_tokens)) << 32);
-}
-
-constexpr int unpack_step_top_k(std::uint64_t bits) noexcept {
-    return static_cast<int>(static_cast<std::uint16_t>(bits & 0xFFFFu));
-}
-
-constexpr int unpack_step_solo_slot(std::uint64_t bits) noexcept {
-    return static_cast<int>(static_cast<std::uint16_t>((bits >> 16) & 0xFFFFu)) - 1;
-}
 
 struct State {
     ArchParams arch = ArchParams::production();
@@ -574,8 +544,6 @@ struct TreeSpecRuntime {
     }
 };
 
-inline constexpr int k_inkling2_max_tree_nodes = 8;
-
 struct DFlashTreeOut {
     seppia::kernels::head::Acceptance accept;
     seppia::kernels::TreeCommit commit;
@@ -588,9 +556,9 @@ struct DFlashTreeRuntime {
     int32_t* argmax_dev = nullptr;
     int32_t* topk_ids_dev = nullptr;
     float* topk_vals_dev = nullptr;
+    seppia::kernels::TreeSpec* tree_spec_dev = nullptr;
     DFlashTreeOut* out_dev = nullptr;
     DFlashTreeOut* out_host = nullptr;
-    const seppia::kernels::TreeSpec* bound_tree_spec = nullptr;
     cuda::Event fork_event;
     cuda::Event join_event;
     bool ready = false;

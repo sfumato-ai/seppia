@@ -6,6 +6,7 @@
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
+#include "seppia/function_ref.h"
 #include "seppia/gpu_facts.h"
 #include "nn/dispatch.h"
 #include "seppia/kv.h"
@@ -74,6 +75,7 @@ inline constexpr int k_ple_conv_k = 4;
 inline constexpr int k_ple_conv_hist = (k_ple_conv_k - 1) * k_ple_ngram_size;
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_evict_tree_m = 5;
 inline constexpr int k_max_ple_ngram = 4;
 inline constexpr int k_max_ple_heads = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
@@ -580,7 +582,10 @@ constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) 
             if (rem <= k_max_decode_m) allow_branch = false;
         }
     }
-    return spec::VerifyMode{.caps = caps, .allow_branching_tree = allow_branch};
+    const int wide_rows = (!in.fast_greedy && in.fast_topk) ? mem::k_max_pruned_batch_rows : 0;
+    return spec::VerifyMode{.caps = caps,
+                            .allow_branching_tree = allow_branch,
+                            .prepared_wide_rows = wide_rows};
 }
 
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
@@ -602,22 +607,150 @@ constexpr int balanced_chunk_size(int total, int max_chunk, int chunk_index) noe
     return total / chunks + (chunk_index < (total % chunks) ? 1 : 0);
 }
 
+struct StepKeyContext {
+    kv::Format kv_format = kv::Format::bf16;
+    uint32_t kv_generation = 0;
+    int32_t device_index = 0;
+    uint64_t active_lora_hash = 0;
+    uint64_t edit_plan_hash = 0;
+    bool direct_experts = false;
+};
+
+constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, int bucket_rows, uint8_t head_kind,
+                                    nn::StepKind mode, uint8_t flags, int bucket_slots = 1,
+                                    uint8_t ple_active_slot = 0) noexcept {
+    return nn::StepKey{
+        .bucket_rows = static_cast<uint16_t>(bucket_rows),
+        .bucket_slots = static_cast<uint16_t>(bucket_slots),
+        .head_kind = head_kind,
+        .step_kind = static_cast<uint8_t>(mode),
+        .kv_format = static_cast<uint8_t>(ctx.kv_format),
+        .flags = flags,
+        .kv_generation = ctx.kv_generation,
+        .device_index = ctx.device_index,
+        .active_lora_hash = ctx.active_lora_hash,
+        .edit_plan_hash = ctx.edit_plan_hash,
+        .family_bits = static_cast<uint64_t>(ple_active_slot),
+        .direct_experts = ctx.direct_experts,
+    };
+}
+
+constexpr uint8_t make_step_flags(bool paged, bool has_edit, bool sparse_qsa, bool draft_ctx_proj,
+                                  bool kv_resident, bool batch_tree = false) noexcept {
+    return (paged ? k_step_flag_paged : uint8_t{0}) |
+           (has_edit ? k_step_flag_cvec_steer : uint8_t{0}) |
+           (sparse_qsa ? k_step_flag_sparse_qsa : uint8_t{0}) |
+           (draft_ctx_proj ? k_step_flag_draft_ctx_proj : uint8_t{0}) |
+           (batch_tree ? k_step_flag_batch_tree : uint8_t{0}) |
+           (kv_resident ? k_step_flag_kv_resident : uint8_t{0});
+}
+
+struct SoloWarmSpec {
+    int rows = 1;
+    nn::StepKind mode = nn::StepKind::linear_decode;
+    nn::StepHeadKind head = nn::StepHeadKind::dense_logits;
+    bool sparse_qsa = false;
+    bool overlap_ctx = false;
+    uint8_t ple_slot = 0;
+};
+
+struct SoloWarmConfig {
+    bool fast_head = false;
+    bool has_drafter = false;
+    bool supports_tree = false;
+    bool warm_sparse_qsa = false;
+    bool warm_ple_slot1 = false;
+    bool kv_resident = false;
+    int linear_limit = k_max_decode_m;
+    int solo_cap = k_max_step_rows;
+    bool can_overlap_ctx = false;
+};
+
+inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
+                                    FunctionRef<bool(int)> wants_sparse_for_rows,
+                                    FunctionRef<bool(int)> can_overlap_for_rows,
+                                    FunctionRef<void(const SoloWarmSpec&)> emit) {
+    if (cfg.kv_resident) return;
+    const auto emit_one = [&](int rows, nn::StepKind mode, nn::StepHeadKind head, bool sparse,
+                              uint8_t ple_slot) {
+        if (rows < 1 || rows > cfg.solo_cap) return;
+        if (head == nn::StepHeadKind::dense_logits && rows > k_max_decode_m) return;
+        const bool overlap_ctx = (mode != nn::StepKind::linear_decode && rows <= k_max_decode_m &&
+                                  cfg.can_overlap_ctx && can_overlap_for_rows(rows));
+        emit({rows, mode, head, sparse, overlap_ctx, ple_slot});
+    };
+    const auto emit_variants = [&](int rows, nn::StepKind mode, nn::StepHeadKind head,
+                                   bool with_ple_slot1 = false) {
+        const bool base_sparse = wants_sparse_for_rows(rows);
+        emit_one(rows, mode, head, base_sparse, 0);
+        if (with_ple_slot1) emit_one(rows, mode, head, base_sparse, 1);
+        if (cfg.warm_sparse_qsa && !base_sparse) {
+            emit_one(rows, mode, head, true, 0);
+            if (with_ple_slot1) emit_one(rows, mode, head, true, 1);
+        }
+    };
+
+    if (cfg.warm_sparse_qsa) {
+        if (cfg.fast_head) {
+            for (nn::StepHeadKind head :
+                 {nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk}) {
+                emit_one(1, nn::StepKind::linear_decode, head, true, 0);
+            }
+        }
+        emit_one(1, nn::StepKind::linear_decode, nn::StepHeadKind::dense_logits, true, 0);
+    }
+    if (!cfg.has_drafter) return;
+
+    const int limit = std::min(cfg.linear_limit, k_max_decode_m);
+    if (cfg.fast_head) {
+        for (nn::StepHeadKind head :
+             {nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk}) {
+            if (cfg.supports_tree) {
+                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                    emit_variants(rows, nn::StepKind::solo_drafter_mega, head, cfg.warm_ple_slot1);
+                    emit_variants(rows, nn::StepKind::solo_verify_only, head, cfg.warm_ple_slot1);
+                }
+            } else {
+                for (int rows = 2; rows <= limit; ++rows) {
+                    emit_variants(rows, nn::StepKind::solo_verify_only, head, false);
+                }
+            }
+            for (std::uint8_t br : k_step_row_buckets) {
+                const int rows = static_cast<int>(br);
+                if (rows <= k_max_decode_m) continue;
+                if (head == nn::StepHeadKind::pruned_topk &&
+                    rows > mem::k_max_pruned_batch_rows) {
+                    continue;
+                }
+                emit_variants(rows, nn::StepKind::solo_verify_only, head, false);
+            }
+        }
+    }
+    if (cfg.supports_tree) {
+        for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+            emit_variants(rows, nn::StepKind::solo_verify_only, nn::StepHeadKind::dense_logits,
+                          cfg.warm_ple_slot1);
+        }
+    } else {
+        for (int rows = 2; rows <= limit; ++rows) {
+            emit_variants(rows, nn::StepKind::solo_verify_only, nn::StepHeadKind::dense_logits,
+                          false);
+        }
+    }
+}
+
 inline constexpr int k_short_prefill_tokens = 16;
 inline constexpr mem::WarmFlags k_base_warm_flags =
-    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_dense_decode |
-    mem::k_warm_seal_after;
+    mem::k_warm_second_slot | mem::k_warm_topk_verify | mem::k_warm_seal_after;
 
 constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
     mem::WarmFlags flags = k_base_warm_flags;
     if (in.fast_head) flags |= mem::k_warm_fast_head;
-    if (in.record_taps) flags |= mem::k_warm_record_taps;
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_solo = 0;
     int extra_verify_solo = 0;
     if (in.has_sparse_attn) {
-        const int head_variants = in.fast_head ? 3 : 1;
-        extra_solo += head_variants;
-        extra_solo += in.record_taps ? (in.fast_head ? 6 : 2) : head_variants;
+        extra_solo += in.fast_head ? 3 : 1;
     }
     if (!in.staged_ple) {
         extra_solo += 1 + (in.has_sparse_attn ? 1 : 0);
@@ -640,31 +773,16 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
             wide_step_graphs *= sparse_mult;
         }
         const int solo_verify =
-            in.use_trees
-                ? (2 * (in.fast_head ? 5 : 1) * ple_slot_mult * sparse_mult)
-                : ((k_max_decode_m - 1) * (in.fast_head ? 3 : 1) * sparse_mult);
+            in.use_trees ? (2 * (in.fast_head ? 5 : 1) * ple_slot_mult * sparse_mult)
+                         : ((k_max_decode_m - 1) * (in.fast_head ? 3 : 1) * sparse_mult);
         extra_verify_solo += solo_verify + wide_step_graphs;
-    }
-    if (in.has_sparse_attn) {
-        int sparse_verify_widths = 0;
-        int prev_bucket = 0;
-        for (int rows : mem::k_verify_bucket_rows) {
-            if (rows <= 1 || rows > k_max_decode_m) continue;
-            const int bucket = static_cast<int>(pick_step_row_bucket(rows));
-            if (bucket != prev_bucket) {
-                ++sparse_verify_widths;
-                prev_bucket = bucket;
-            }
-        }
-        const int per_verify =
-            in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
-        extra_verify_solo += sparse_verify_widths * per_verify;
     }
     mem::WarmGraphProfile profile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
         .extra_solo_graphs = extra_solo,
         .extra_verify_solo_graphs = extra_verify_solo,
+        .doubles_sparse_batches = in.has_sparse_attn,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);
     return profile;

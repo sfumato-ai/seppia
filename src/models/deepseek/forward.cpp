@@ -788,7 +788,14 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                     const auto su = static_cast<std::size_t>(active_slot);
                     cache_view.compress_state = kv_src.compress_state_for_slot(
                         active_slot, cfg.head_dim, record_verify_history);
-                    cache_view.compress_len = kv_src.compress_lens[su];
+                    const int l2_thresh = l2_select_threshold(cfg);
+                    const bool force_l2 =
+                        (kv_src_idx < 16) &&
+                        (((args.force_l2_source_mask >>
+                           (static_cast<unsigned>(kv_src_idx) * 2u)) &
+                          3u) != 0u);
+                    cache_view.compress_len =
+                        force_l2 ? (l2_thresh + 1) : kv_src.compress_lens[su];
                     cache_view.compress_len_dev =
                         static_cast<const int32_t*>(kv_src.compress_len_dev.data()) + su;
                     cache_view.post_compress_len_dev =

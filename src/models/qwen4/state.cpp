@@ -517,7 +517,8 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
         nn::resolve_sampler_max_rows(slots, state_->fitted_spec_verify_rows,
                                          state_->gdn_stash_max_rows,
                                          cfg_.enable_spec || drafter_ != nullptr));
-    sampler_.init(model_.vocab_size, slots, sampler_rows, stream_.get(), 0.0f, sampler_rows,
+    sampler_.init(model_.vocab_size, slots, sampler_rows, stream_.get(), 0.0f,
+                  std::min(sampler_rows, seppia::kernels::head::pruned::k_max_batch_rows),
                   k_graph_top_k);
 }
 

@@ -352,24 +352,6 @@ struct RuntimeState {
                        models::Model* model, spec::Drafter* drafter, Stream stream);
 };
 
-enum ForwardFlag : uint32_t {
-    k_fwd_none = 0u,
-    k_fwd_embed = 1u << 0,
-    k_fwd_head = 1u << 1,
-    k_fwd_preuploaded_engram = 1u << 2,
-    k_fwd_record_verify_history = 1u << 3,
-    k_fwd_skip_ffn = 1u << 4,
-    k_fwd_prefill = 1u << 5,
-    k_fwd_record_taps = 1u << 6,
-    k_fwd_logits_last_row_only = 1u << 7,
-    k_fwd_allow_prompt_skip = 1u << 8,
-};
-using ForwardFlags = uint32_t;
-
-constexpr bool has_forward_flag(ForwardFlags flags, ForwardFlag f) noexcept {
-    return (flags & static_cast<ForwardFlags>(f)) != 0u;
-}
-
 struct ForwardArgs {
     int tokens = 0;
     int pos_base = 0;
@@ -378,6 +360,7 @@ struct ForwardArgs {
     int start_layer = 0;
     int end_layer = -1;
     ForwardFlags flags = k_fwd_embed | k_fwd_head;
+    std::uint32_t force_l2_source_mask = 0u;
     const int32_t* pos_dev = nullptr;
     const int64_t* pos_i64_dev = nullptr;
     const int32_t* tok_dev = nullptr;
@@ -480,13 +463,6 @@ class Model final : public models::Model {
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req);
     PrefillOut prefill_layer_major(const PrefillRequest& req,
                                    const std::vector<vision::EncodedImage>& img_embs);
-    struct StepKeySpec {
-        int m = 1;
-        int island = -1;
-        int batch_bucket_slots = 1;
-        ForwardFlags flags = k_fwd_none;
-        bool is_multi_slot = false;
-    };
     nn::StepKey make_step_key(const StepKeySpec& spec) const noexcept;
     int max_compress_ratio() const noexcept;
     std::size_t estimate_slot_state_bytes(bool bf16_kv) const noexcept;
@@ -533,6 +509,7 @@ class Model final : public models::Model {
     int init_kv_pages_ = 0;
     int mapped_kv_pages_ = 0;
     int device_index_ = 0;
+    std::uint32_t force_l2_source_mask_ = 0u;
     bool batch_pool_initialized_ = false;
 };
 

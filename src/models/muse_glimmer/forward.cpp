@@ -868,88 +868,107 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
     if (trees) warm_flags |= models::k_warm_trees;
+
+    const mem::WarmGraphProfile profile = warm_graph_profile({
+        .fast_head = fast,
+        .has_drafter = drafter_ != nullptr,
+        .record_taps = taps,
+        .use_trees = trees,
+    });
+    const mem::PoolConfig pool_cfg{
+        .max_slots = std::max(1, slots_.max_slots),
+        .max_spec_verify_rows = batch_logits_rows_,
+    };
+    const std::size_t need_entries = mem::step_graph_cache_capacity(
+        mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
+                               {.embed_on_host = embed_on_host_,
+                                .kv_is_sealed = kv::is_sealed(kv_.format)}),
+        false);
+    if (need_entries > step_graphs_.max_entries()) {
+        step_graphs_.set_max_entries(need_entries);
+    }
+
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
         .max_verify_rows = batch_logits_rows_,
-        .max_decode_m = 0,
+        .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
 
     const Stream stream = stream_.get();
     const auto extra_warm = [&] {
-        if (!drafter_) return;
         const int drafter_cap =
-            drafter_->max_verify_nodes() > 0 ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
-                                             : k_max_decode_m;
-        const int cap = std::min(
-            kv_.max_ctx,
+            (drafter_ != nullptr && drafter_->max_verify_nodes() > 0)
+                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
+                : k_max_decode_m;
+        const int bucket_cap =
             verify_row_buckets.empty()
                 ? drafter_cap
-                : std::max(drafter_cap, *std::ranges::max_element(verify_row_buckets)));
-        const auto solo = [&](int rows, bool tree, nn::HeadSamplePath head_path,
-                              bool device_handoff) {
-            if (rows > cap || (kv::is_sealed(kv_.format) && rows > k_max_decode_m)) return;
-            uint8_t flags = k_step_paged_kv;
-            if (edit_plan_.is_active()) flags |= k_step_has_edit;
-            if (rows > 1) flags |= static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged);
-            if (taps) flags |= k_step_record_taps;
-            if (tree) flags |= k_step_tree_verify;
-            if (device_handoff) flags |= k_step_device_handoff;
+                : std::max(drafter_cap, *std::ranges::max_element(verify_row_buckets));
+        const int wide_cap =
+            (fast && !kv::is_sealed(kv_.format)) ? std::max(bucket_cap, k_max_step_rows)
+                                                 : bucket_cap;
+        const SoloWarmConfig solo_cfg{
+            .fast_head = fast,
+            .has_drafter = drafter_ != nullptr,
+            .has_taps = taps,
+            .supports_tree = drafter_ != nullptr && drafter_->supports_tree_mode() &&
+                             dev_tree_spec_ != nullptr,
+            .embed_on_host = embed_on_host_,
+            .kv_is_sealed = kv::is_sealed(kv_.format),
+            .verify_cap = wide_cap,
+            .max_ctx = kv_.max_ctx,
+        };
+        const auto run_solo_spec = [&](const SoloWarmSpec& sp) {
+            SEPPIA_CHECK(sp.head_path != nn::HeadSamplePath::dense_logits ||
+                             sp.rows <= k_max_decode_m,
+                         "muse_glimmer::warm_graphs: wide solo dense_logits would overflow "
+                         "dev_logits_");
+            const uint8_t flags = make_solo_step_flags(true, edit_plan_.is_active(), sp.rows,
+                                                       sp.record_taps, sp.is_tree,
+                                                       sp.is_device_handoff);
             const nn::StepKey key = make_step_key(
-                rows, 1, head_path,
-                rows > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
+                sp.rows, 1, sp.head_path,
+                sp.rows > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
+            if (step_graphs_.contains(key)) return;
             const LmHeadEmitArgs head_args{
-                .path = head_path,
+                .path = sp.head_path,
                 .top_k = 1,
                 .pruned = pruned_head_.ready ? &pruned_head_ : nullptr,
-                .logits_dev = dev_logits_,
+                .logits_dev = sp.rows <= k_max_decode_m ? dev_logits_ : nullptr,
                 .solo_ids_out = dev_argmax_,
             };
             const auto run_solo = [&](std::span<const int32_t> tokens) {
                 set_inputs(tokens, 0);
-                if (device_handoff) stage_step_in(stream);
+                if (sp.is_device_handoff) stage_step_in(stream);
                 if (embed_on_host_) {
                     auto c = nn::Ctx::over(decode_scratch_.data(),
                                            decode_scratch_.capacity_bytes(), stream);
                     nn::Embedding{embed_, nullptr, &paths(), arch_.rms_norm_eps}.forward_host(
-                        c, tokens, {dev_embed_stage_, rows, model_.hidden});
+                        c, tokens, {dev_embed_stage_, sp.rows, model_.hidden});
                 }
-                const auto proposal = seppia::kernels::make_linear_tree_spec(rows);
-                if (tree) {
+                const auto proposal = seppia::kernels::make_linear_tree_spec(sp.rows);
+                if (sp.is_tree) {
                     CUDA_CHECK(cudaMemcpyAsync(dev_tree_spec_, &proposal, sizeof(proposal),
                                                cudaMemcpyHostToDevice, stream));
                 }
                 const int32_t* const tok_dev =
-                    tree ? dev_tree_spec_->tokens : step_in_dev_->tokens;
+                    sp.is_tree ? dev_tree_spec_->tokens : step_in_dev_->tokens;
                 const auto emit_solo = [&](nn::Ctx& c) {
-                    forward_step(c, flags, rows, 0, step_in_dev_->pos, tok_dev,
+                    forward_step(c, flags, sp.rows, 0, step_in_dev_->pos, tok_dev,
                                  embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false,
-                                 rows > 1, slots_.dev_block_tables, slots_.max_pages_per_slot,
+                                 sp.rows > 1, slots_.dev_block_tables, slots_.max_pages_per_slot,
                                  false, false, head_args, dev_y_final_, 0,
-                                 taps ? dev_taps_ : nullptr, tree ? dev_tree_spec_ : nullptr);
+                                 sp.record_taps ? dev_taps_ : nullptr,
+                                 sp.is_tree ? dev_tree_spec_ : nullptr);
                 };
-                (void)run_or_replay_step(key, true, !device_handoff, emit_solo);
+                (void)run_or_replay_step(key, true, !sp.is_device_handoff, emit_solo);
                 cuda::sync_setup(stream);
             };
-            prepare_solo(*this, rows, run_solo);
+            prepare_solo(*this, sp.rows, run_solo);
         };
-        const nn::HeadSamplePath fast_path =
-            fast ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
-        for (int rows : verify_widths_) {
-            solo(rows, false, fast_path, false);
-            if (fast) {
-                solo(rows, false, nn::HeadSamplePath::dense_logits, false);
-                if (rows > 1 && rows <= k_max_decode_m && !embed_on_host_) {
-                    solo(rows, false, nn::HeadSamplePath::pruned_argmax, true);
-                }
-            }
-        }
-        if (fast && taps && dev_tree_spec_ != nullptr && drafter_->supports_tree_mode()) {
-            for (int rows : {8, 12, 16}) {
-                solo(rows, true, nn::HeadSamplePath::pruned_argmax, false);
-            }
-        }
+        for_each_solo_warm_spec(solo_cfg, run_solo_spec);
     };
     models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
                                 extra_warm);

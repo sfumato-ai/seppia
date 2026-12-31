@@ -355,9 +355,10 @@ class Qwen4Verify final : public models::ModelVerify {
             }
             st.cur_pos = req.pos;
 
-            last_tree_ctx_preproj_ = need_taps && rt.can_overlap_draft_ctx_proj(tree_m);
+            const bool overlap_ctx_proj = rt.can_overlap_draft_ctx_proj(tree_m);
+            last_tree_ctx_preproj_ = need_taps && overlap_ctx_proj;
             const uint8_t tree_flags = rt.current_step_flags(
-                paged_slot0, rt.wants_sparse_qsa(req.pos + tree_m), last_tree_ctx_preproj_);
+                paged_slot0, rt.wants_sparse_qsa(req.pos + tree_m), overlap_ctx_proj);
             const nn::StepHeadKind tree_head =
                 (req.head_path == nn::HeadSamplePath::pruned_argmax)
                     ? nn::StepHeadKind::pruned_argmax
@@ -476,7 +477,8 @@ class Qwen4Verify final : public models::ModelVerify {
             pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
         const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
         const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
-        const bool overlap_ctx_proj = need_taps && rt.can_overlap_draft_ctx_proj(exec_rows);
+        const bool overlap_ctx_proj =
+            exec_rows <= k_max_decode_m && rt.can_overlap_draft_ctx_proj(exec_rows);
         const uint8_t step_flags = rt.current_step_flags(
             paged_slot0, rt.wants_sparse_qsa(req.pos + exec_rows), overlap_ctx_proj);
         const nn::StepKey verify_key = rt.make_step_key(
@@ -499,9 +501,13 @@ class Qwen4Verify final : public models::ModelVerify {
                                 stream, false);
         }
 
+        const bool tree_ctx_tail_eager =
+            d.supports_tree_mode() && req.path != spec::VerifyPath::wide &&
+            req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
+            tree_linear_bucket > rem_ctx;
         const cuda::GraphOutcome replay =
-            rt.run_step_graph(verify_key, rt.allow_staged_ple_graph());
-        if (overlap_ctx_proj && rt.drafter_ != nullptr && st.dev_taps != nullptr) {
+            rt.run_step_graph(verify_key, !tree_ctx_tail_eager && rt.allow_staged_ple_graph());
+        if (need_taps && overlap_ctx_proj && rt.drafter_ != nullptr && st.dev_taps != nullptr) {
             rt.drafter_->note_context_preprojected(st.dev_taps, exec_rows);
         }
         if (st.has_ple && !ple_uva) {

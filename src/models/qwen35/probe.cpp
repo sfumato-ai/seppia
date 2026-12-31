@@ -356,6 +356,7 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_footprint,
+        .warm_graph_profile = &warm_graph_profile,
         .caps =
             FamilyCaps{
                 .has_runtime = true,

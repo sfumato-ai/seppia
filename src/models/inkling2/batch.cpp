@@ -457,8 +457,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     const bool is_solo_c1 =
         (req.active_slots == 1 && !req.is_spec_verify() && !req.slots.empty() &&
-         !req.sampling.empty() && req.slots[0].slot_id >= 0 &&
-         req.slots[0].slot_id < state_->slots.max_slots && req.slots[0].draft_tokens == 0 &&
+         !req.sampling.empty() && req.slots[0].slot_id == 0 && req.slots[0].draft_tokens == 0 &&
          req.slots[0].offset_rows == 0);
 
     nn::BatchRequest plan_in = req;
@@ -540,13 +539,29 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (fast_head) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
     if (state_->slots.max_slots > 1) warm_flags |= models::k_warm_second_slot;
+    const int max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows);
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = state_->slots.max_slots,
-        .max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows),
+        .max_verify_rows = max_verify_rows,
         .max_decode_m = seppia::kernels::control::k_max_decode_rows,
         .vram_floor_bytes = vram_floor_bytes,
     };
+    const mem::WarmGraphProfile profile = warm_graph_profile({
+        .fast_head = fast_head,
+        .has_drafter = cfg_.enable_spec,
+        .record_taps = taps,
+        .use_trees = cfg_.enable_spec && drafter_ != nullptr && drafter_->supports_tree_mode(),
+        .graph_layers = arch_.visits,
+    });
+    const mem::PoolConfig warm_pool{
+        .max_slots = std::max(1, state_->slots.max_slots),
+        .max_spec_verify_rows = std::max(0, max_verify_rows),
+    };
+    const std::size_t warm_cap = mem::step_graph_cache_capacity(
+        mem::count_warm_graphs(profile, warm_pool, cfg_.enable_spec, mem::GraphCostFlags{}),
+        false);
+    step_graphs_.set_max_entries(std::max(step_graphs_.size(), warm_cap));
     const auto extra_warm = [&] {
         prepare_single_stream_graphs();
         state_->reset(stream_.get());

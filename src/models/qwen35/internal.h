@@ -62,35 +62,8 @@ namespace seppia::models::qwen35 {
 
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
-inline constexpr int k_evict_tree_m = spec::DraftCostModel::k_evict_tree_rows;
+static_assert(k_evict_tree_m == spec::DraftCostModel::k_evict_tree_rows);
 inline constexpr int k_step_graph_cache_cap = 256;
-
-constexpr uint8_t step_row_bucket_for(int rows) noexcept {
-    if (rows <= 1) return 1;
-    if (rows <= k_max_decode_m) return static_cast<uint8_t>(rows);
-    if (rows <= 12) return 12;
-    if (rows <= 16) return 16;
-    if (rows <= 20) return 20;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    if (rows <= 64) return 64;
-    if (rows <= 80) return 80;
-    if (rows <= 96) return 96;
-    if (rows <= 112) return 112;
-    return 128;
-}
-
-inline constexpr uint8_t k_step_flag_paged = 1u << 0;
-inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
-inline constexpr uint8_t k_step_flag_batch_tree = 1u << 2;
-inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 3;
-inline constexpr uint8_t k_step_flag_solo_tree = 1u << 4;
-inline constexpr uint8_t k_step_flag_prefill_last = 1u << 5;
-
-constexpr bool has_step_flag(const nn::StepKey& k, uint8_t bit) noexcept {
-    return (k.flags & bit) != 0u;
-}
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};

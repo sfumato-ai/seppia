@@ -21,7 +21,6 @@ namespace seppia::models::muse_glimmer {
 namespace {
 
 constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
-constexpr std::array<uint8_t, 12> k_row_buckets{1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
 
 bool record_batch_pages(models::KvSlots& slots, const nn::BatchRequest& req) {
     bool any_draft = false;
@@ -65,15 +64,6 @@ void advance_batch_slot_positions(models::KvSlots& slots, int& cur_pos, const nn
     }
 }
 
-constexpr uint8_t make_batch_step_flags(bool has_edit, bool defer_swa, bool record_taps,
-                                        bool use_batch_tree) noexcept {
-    return static_cast<uint8_t>(k_step_paged_kv) |
-           (has_edit ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
-           (defer_swa ? static_cast<uint8_t>(k_step_defer_swa) : uint8_t{0}) |
-           (record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
-           (use_batch_tree ? static_cast<uint8_t>(k_step_batch_tree) : uint8_t{0});
-}
-
 }  // namespace
 
 nn::SlotSample Model::sample_logits(const SampleRequest& req) {
@@ -106,7 +96,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     const spec::BatchStepPlan plan = spec::plan_batch_step(
         req, slots_.max_slots, batch_logits_rows_, batch_spec().supports_batch_trees,
-        !embed_on_host_, k_row_buckets);
+        !embed_on_host_, k_step_row_buckets);
     SEPPIA_CHECK(req.active_slots <= plan.capture_slots && plan.capture_slots >= 1 &&
                      plan.exec_rows <= batch_logits_rows_,
                  "muse_glimmer::step_batch: bucket dimensions out of range");

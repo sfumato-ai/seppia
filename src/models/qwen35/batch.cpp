@@ -126,6 +126,15 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     const bool fast =
         pruned_head_.ready || kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool taps = drafter_ && drafter_->has_taps();
+    bool any_overlap_ctx = false;
+    if (taps && num_taps_ > 0) {
+        for (std::uint8_t br : k_step_row_buckets) {
+            if (can_overlap_draft_ctx_proj(static_cast<int>(br))) {
+                any_overlap_ctx = true;
+                break;
+            }
+        }
+    }
     const bool trees =
         fast && batch_spec().supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
@@ -133,8 +142,29 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
-    if (taps) warm_flags |= models::k_warm_record_taps;
+    if (any_overlap_ctx) warm_flags |= models::k_warm_record_taps;
     if (trees) warm_flags |= models::k_warm_trees;
+
+    const mem::WarmGraphProfile profile = warm_graph_profile({
+        .fast_head = fast,
+        .has_drafter = drafter_ != nullptr,
+        .record_taps = any_overlap_ctx,
+        .use_trees = drafter_ != nullptr && drafter_->supports_tree_mode(),
+    });
+    const mem::PoolConfig pool_cfg{
+        .max_slots = std::max(1, slots_.max_slots),
+        .max_spec_verify_rows = batch_logits_rows_,
+    };
+    const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
+    const std::size_t need_entries = mem::step_graph_cache_capacity(
+        mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
+                               {.embed_on_host = weights_ != nullptr && weights_->embed_on_host,
+                                .kv_is_sealed = kv::is_sealed(kv_.format)}),
+        has_dual_dispatch);
+    if (need_entries > step_graphs_.max_entries()) {
+        step_graphs_.set_max_entries(need_entries);
+    }
+
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
@@ -143,12 +173,6 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
         .vram_floor_bytes = vram_floor_bytes,
     };
     const auto extra_warm = [&] {
-        if (!fast) {
-            for (int slots : slot_buckets) {
-                if (slots < 1 || slots > slots_.max_slots) continue;
-                models::prepare_batch(*this, {slots, slots, models::WarmHead::dense, taps});
-            }
-        }
         if (!drafter_ || std::ranges::find(slot_buckets, 1) == slot_buckets.end()) return;
         const int linear_limit =
             (drafter_->kind() == spec::Kind::hybrid)
@@ -157,37 +181,46 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
         for (int rows = 2; rows <= linear_limit; ++rows) {
             if (std::ranges::find(verify_row_buckets, rows) == verify_row_buckets.end()) {
                 const models::WarmFlags verify_flags =
-                    models::k_warm_dense_decode | (fast ? models::k_warm_fast_head : models::k_warm_none) |
-                    (taps ? models::k_warm_record_taps : models::k_warm_none);
+                    (fast ? models::k_warm_fast_head : models::k_warm_none) |
+                    (any_overlap_ctx ? models::k_warm_record_taps : models::k_warm_none);
                 models::prepare_verify(*this, {.slots = 1, .rows = rows, .flags = verify_flags});
             }
         }
-        if (weights_->embed_on_host || kv::is_sealed(kv_.format)) return;
         const int bucket_max =
             verify_row_buckets.empty()
                 ? k_max_decode_m
                 : std::max(k_max_decode_m, *std::ranges::max_element(verify_row_buckets));
         const int cap =
             std::min({batch_logits_rows_, gdn_stash_max_rows_, kv_.max_ctx, bucket_max});
-        const auto solo = [&](int rows, nn::StepKind mode, nn::StepHeadKind head,
-                              bool with_solo_tree) {
-            if (rows > cap) return;
-            uint8_t solo_flags = current_step_flags(true, can_overlap_draft_ctx_proj(rows));
-            if (with_solo_tree) solo_flags |= k_step_flag_solo_tree;
+        const SoloWarmConfig solo_cfg{
+            .fast_head = fast,
+            .has_drafter = drafter_ != nullptr,
+            .supports_tree = drafter_->supports_tree_mode(),
+            .embed_on_host = weights_->embed_on_host,
+            .kv_is_sealed = kv::is_sealed(kv_.format),
+            .can_overlap_ctx = any_overlap_ctx,
+            .linear_limit = linear_limit,
+            .cap = cap,
+        };
+        const auto check_overlap = [&](int rows) { return can_overlap_draft_ctx_proj(rows); };
+        const auto run_solo_spec = [&](const SoloWarmSpec& sp) {
+            uint8_t solo_flags = current_step_flags(true, sp.overlap_ctx);
+            if (sp.with_solo_tree) solo_flags |= k_step_flag_solo_tree;
             const nn::StepKey key =
-                make_step_key(static_cast<uint16_t>(rows), 1u, head, mode, solo_flags);
+                make_step_key(static_cast<uint16_t>(sp.rows), 1u, sp.head, sp.mode, solo_flags);
+            if (step_graphs_.contains(key)) return;
             const auto run_solo = [&](std::span<const int32_t>) {
                 step_io_.wait_in_consumed();
                 StepInDev in{};
-                in.active_rows = rows;
+                in.active_rows = sp.rows;
                 in.cur_gdn_bank = pending_gdn_.next_bank();
                 in.solo_args.top_k =
-                    head == nn::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
+                    sp.head == nn::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
                 in.solo_args.top_p = 1.0f;
                 std::ranges::fill(in.draft_src_idx, -1);
                 *step_io_.in_host() = in;
-                const auto proposal = kernels::make_linear_tree_spec(rows);
-                if (with_solo_tree) {
+                const auto proposal = kernels::make_linear_tree_spec(sp.rows);
+                if (sp.with_solo_tree) {
                     CUDA_CHECK(cudaMemcpyAsync(dev_tree_spec_, &proposal, sizeof(proposal),
                                                cudaMemcpyHostToDevice, stream));
                 }
@@ -195,50 +228,9 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
                 cuda::sync_setup(stream);
                 step_io_.in_flight = false;
             };
-            prepare_solo(*this, rows, run_solo);
+            prepare_solo(*this, sp.rows, run_solo);
         };
-        const std::array<nn::StepHeadKind, 2> fast_heads = {
-            nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk};
-        const std::array<nn::StepHeadKind, 1> dense_heads = {nn::StepHeadKind::dense_logits};
-        const std::span<const nn::StepHeadKind> heads =
-            fast ? std::span<const nn::StepHeadKind>(fast_heads)
-                 : std::span<const nn::StepHeadKind>(dense_heads);
-        for (nn::StepHeadKind head : heads) {
-            if (drafter_->supports_tree_mode()) {
-                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                    if (head != nn::StepHeadKind::dense_logits) {
-                        solo(rows, nn::StepKind::solo_drafter_mega, head, true);
-                    }
-                    solo(rows, nn::StepKind::solo_verify_only, head, true);
-                }
-            }
-            for (int rows = 2; rows <= linear_limit; ++rows) {
-                solo(rows, nn::StepKind::solo_verify_only, head, false);
-            }
-            for (int rows : k_step_row_buckets) {
-                if (rows > k_max_decode_m) {
-                    solo(rows, nn::StepKind::solo_verify_only, head, false);
-                }
-            }
-        }
-        if (fast) {
-            if (drafter_->supports_tree_mode()) {
-                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                    solo(rows, nn::StepKind::solo_verify_only,
-                         nn::StepHeadKind::dense_logits, true);
-                }
-            }
-            for (int rows = 2; rows <= linear_limit; ++rows) {
-                solo(rows, nn::StepKind::solo_verify_only, nn::StepHeadKind::dense_logits,
-                     false);
-            }
-            for (int rows : k_step_row_buckets) {
-                if (rows > k_max_decode_m) {
-                    solo(rows, nn::StepKind::solo_verify_only,
-                         nn::StepHeadKind::dense_logits, false);
-                }
-            }
-        }
+        for_each_solo_warm_spec(solo_cfg, check_overlap, run_solo_spec);
     };
     models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
                                 extra_warm);

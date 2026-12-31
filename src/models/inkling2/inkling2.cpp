@@ -5,6 +5,7 @@
 #include "cuda/buffer.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
+#include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "models/common/registry.h"
 #include "vision/layout.h"
@@ -228,20 +229,15 @@ models::ElasticKvArgs Model::elastic_kv_args() {
 nn::StepKey Model::make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
                                     int rows, std::uint8_t flags, int top_k,
                                     int solo_slot_id) const noexcept {
-    if (pruned_head_.ready) flags |= k_step_flag_pruned_ready;
-    return nn::StepKey{
-        .bucket_rows = static_cast<std::uint16_t>(rows),
-        .bucket_slots = static_cast<std::uint16_t>(bucket_slots),
-        .head_kind = static_cast<std::uint8_t>(head_path),
-        .step_kind = step_kind,
-        .kv_format = static_cast<std::uint8_t>(state_->kv.format),
-        .flags = flags,
+    const StepKeyContext ctx{
+        .pruned_ready = pruned_head_.ready,
+        .kv_format = state_->kv.format,
         .kv_generation = state_->kv.generation,
-        .device_index = 0,
-        .active_lora_hash = 0,
         .edit_plan_hash = edit_plan_hash_,
-        .family_bits = pack_step_family_bits(top_k, solo_slot_id, cfg_.max_ctx_tokens),
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
     };
+    return inkling2::make_step_key(ctx, step_kind, head_path, bucket_slots, rows, flags, top_k,
+                                   solo_slot_id);
 }
 
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
@@ -279,7 +275,6 @@ void Model::invalidate_kv_graphs() {
     }
     tree_spec_.reset_graphs();
     dflash_tree_.warmed = false;
-    dflash_tree_.bound_tree_spec = nullptr;
     step_graphs_.clear(stream_.get());
 }
 
@@ -350,7 +345,7 @@ void Model::prepare_single_stream_graphs() {
                           (weights_->unembed.format == weights::QuantFormat::bf16 &&
                            seppia::kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
             nn::Ctx c = make_decode_ctx();
-            emit_topk_head1(c, 1, pruned_head_.ready);
+            emit_topk_head1(c, pruned_head_.ready ? k_graph_top_k : 1, pruned_head_.ready);
         }
         cuda::sync_setup(stream_.get());
 
@@ -372,6 +367,12 @@ void Model::prepare_single_stream_graphs() {
             (void)cuda::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
                 nn::Ctx c = make_decode_ctx();
                 forward_step(c, greedy_key);
+            });
+            const nn::StepKey topk_key = make_step_key(
+                k_step_solo_decode, nn::HeadSamplePath::pruned_topk, 1, 1, g_flags, k_graph_top_k);
+            (void)cuda::prepare_graph(step_graphs_, topk_key, stream_.get(), [&] {
+                nn::Ctx c = make_decode_ctx();
+                forward_step(c, topk_key);
             });
         }
 
@@ -482,38 +483,33 @@ void Model::prepare_single_stream_graphs() {
 #endif
         if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
             has_width(k_inkling2_max_tree_nodes)) {
-            const spec::TreeModeScope tg{*drafter_};
-            drafter_->set_tree_config(spec::TreeConfig{
-                .enabled = true,
-                .target_nodes = k_inkling2_max_tree_nodes,
-                .evict_nodes = 0,
-                .temp = 1.25f,
-                .depth_decay = 0.95f,
-                .max_width = 4,
-            });
-            const spec::Proposal tprop = drafter_->proposal_buffers();
-            if (const auto* tree_spec =
-                    static_cast<const seppia::kernels::TreeSpec*>(tprop.tree_spec_dev)) {
-                ensure_dflash_tree(stream_.get());
-                dflash_tree_.bound_tree_spec = tree_spec;
-                const bool copy_in_graph = dflash_tree_.host_pinned;
-                const std::uint8_t tflags = static_cast<std::uint8_t>(
-                    k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
-                    (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
-                const nn::HeadSamplePath hp =
-                    pruned_head_.ready ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
+            ensure_dflash_tree(stream_.get());
+            const seppia::kernels::TreeSpec linear_ts =
+                seppia::kernels::make_linear_tree_spec(k_inkling2_max_tree_nodes);
+            CUDA_CHECK(cudaMemcpyAsync(dflash_tree_.tree_spec_dev, &linear_ts, sizeof(linear_ts),
+                                       cudaMemcpyHostToDevice, stream_.get()));
+            ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev, scratch_->pos_dev,
+                                  stream_.get());
+            const SoloWarmConfig solo_cfg{
+                .enable_spec = true,
+                .pruned_ready = pruned_head_.ready,
+                .record_taps = record_taps,
+                .supports_tree = true,
+                .tree_copy_in_graph = dflash_tree_.host_pinned,
+            };
+            for_each_solo_warm_spec(solo_cfg, [&](const SoloWarmSpec& spec) {
+                if (spec.step_kind != k_step_dflash_tree) return;
                 const nn::StepKey tree_key =
-                    make_step_key(k_step_dflash_tree, hp, 1, k_inkling2_max_tree_nodes, tflags, 0);
-                ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
-                                      scratch_->pos_dev, stream_.get());
+                    make_step_key(spec.step_kind, spec.head_path, 1, spec.rows, spec.flags,
+                                  spec.top_k);
                 (void)cuda::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
                     nn::Ctx c = make_decode_ctx();
-                    forward_step(c, tree_key, nullptr, tree_spec);
+                    forward_step(c, tree_key, nullptr, dflash_tree_.tree_spec_dev);
                 });
-                dflash_tree_.warmed = true;
-                dflash_tree_.warmed_kv = state_->kv.format;
-                perf::state().spec_graph().hit(true);
-            }
+            });
+            dflash_tree_.warmed = true;
+            dflash_tree_.warmed_kv = state_->kv.format;
+            perf::state().spec_graph().hit(true);
         }
     }
 

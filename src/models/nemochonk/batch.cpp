@@ -227,12 +227,41 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
+    const bool supports_tree =
+        fast && taps && drafter_ != nullptr && drafter_->supports_tree_mode() &&
+        weights_->moe_host_layers == 0 && !weights_->embed_on_host &&
+        state_->dev_tree_spec != nullptr && state_->dev_tree_commit != nullptr &&
+        state_->dev_tree_emitted != nullptr && state_->dev_taps_compact != nullptr;
+    const bool warm_sparse_dsa =
+        model_.indexer_budget > 0 && kv_.max_ctx > model_.indexer_budget;
     const Stream stream = stream_.get();
     models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
+
+    const mem::WarmGraphProfile profile = warm_graph_profile({
+        .fast_head = fast,
+        .has_drafter = drafter_ != nullptr,
+        .record_taps = taps,
+        .use_trees = supports_tree,
+        .has_sparse_attn = warm_sparse_dsa,
+    });
+    const mem::PoolConfig pool_cfg{
+        .max_slots = std::max(1, slots_.max_slots),
+        .max_spec_verify_rows = state_->batch_logits_rows,
+    };
+    const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
+    const std::size_t need_entries = mem::step_graph_cache_capacity(
+        mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
+                               {.embed_on_host = weights_ != nullptr && weights_->embed_on_host,
+                                .kv_is_sealed = kv::is_sealed(kv_.format)}),
+        has_dual_dispatch);
+    if (need_entries > step_graphs_.max_entries()) {
+        step_graphs_.set_max_entries(need_entries);
+    }
+
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
@@ -240,12 +269,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
-    const bool warm_sparse_dsa =
-        model_.indexer_budget > 0 && kv_.max_ctx > model_.indexer_budget;
     const auto extra_warm = [&] {
-        const auto warm_sparse_batch = [&](int slots, int rows, models::WarmHead head,
-                                           bool rec_taps, bool force_verify = false) {
-            if (!warm_sparse_dsa || slots < 1 || slots > slots_.max_slots) return;
+        const auto warm_sparse_batch = [&](int first_slot, int slots, int rows,
+                                           models::WarmHead head, bool rec_taps,
+                                           bool force_verify = false) {
+            if (!warm_sparse_dsa || slots < 1 || first_slot < 0 ||
+                first_slot + slots > slots_.max_slots) {
+                return;
+            }
             if (kv_.page_tokens <= 0 || kv_.mapped_pages <= 0) return;
             const int active_slots =
                 (force_verify && rows == slots && slots >= 2) ? (slots - 1) : slots;
@@ -264,13 +295,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             const int read_mod = read_pool > 0 ? read_pool : kv_.mapped_pages;
 
             const auto clear = [&] {
-                for (int i = 0; i < active_slots; ++i) reset_slot(i);
+                for (int i = 0; i < active_slots; ++i) reset_slot(first_slot + i);
             };
             try {
                 std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(active_slots));
                 int offset = 0;
                 int write_page_cursor = read_pool;
                 for (int i = 0; i < active_slots; ++i) {
+                    const int sid = first_slot + i;
                     const int count = rows / active_slots + (i < rows % active_slots ? 1 : 0);
                     const int slot_pages_n = math::ceil_div(seq_tokens + count, kv_.page_tokens);
                     std::vector<int32_t> pages(static_cast<std::size_t>(slot_pages_n));
@@ -280,10 +312,10 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                     for (int p = shared_pages; p < slot_pages_n; ++p) {
                         pages[static_cast<std::size_t>(p)] = write_page_cursor++;
                     }
-                    reset_slot(i);
-                    set_slot_pages(i, pages);
+                    reset_slot(sid);
+                    set_slot_pages(sid, pages);
                     inputs[static_cast<std::size_t>(i)] = {
-                        .slot_id = i,
+                        .slot_id = sid,
                         .seq_tokens = seq_tokens,
                         .draft_tokens = count - 1,
                         .offset_rows = offset,
@@ -333,35 +365,57 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
 
         if (warm_sparse_dsa) {
             const auto emit_sparse = [&](const mem::WarmBatch& b) {
-                warm_sparse_batch(b.slots, b.rows, b.head, b.record_taps, b.force_verify);
+                warm_sparse_batch(b.first_slot, b.slots, b.rows, b.head, b.record_taps,
+                                  b.force_verify);
             };
             mem::for_each_warm_graph(plan, slot_buckets, verify_row_buckets, emit_sparse);
         }
 
-        const auto warm_solo = [&](int rows, nn::HeadSamplePath head_path, bool sparse_dsa,
-                                   bool rec_taps, bool device_handoff) {
-            if (rows < 1 || rows > kv_.max_ctx) return;
+        const int drafter_cap =
+            (drafter_ && drafter_->max_verify_nodes() > 0)
+                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
+                : 0;
+        const int bucket_cap =
+            verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);
+        const int solo_cap = std::min(kv_.max_ctx, std::max(drafter_cap, bucket_cap));
+        int wide_cap = std::min(kv_.max_ctx, k_max_wide_verify_m);
+        if (solo_cap > 1 && !fast && !kv::is_sealed(kv_.format) && wide_cap > k_max_decode_m) {
+            wide_cap = std::min(wide_cap, ensure_wide_verify_ready(wide_cap));
+        }
+
+        const SoloWarmConfig solo_cfg{
+            .fast_head = fast,
+            .has_drafter = drafter_ != nullptr,
+            .has_taps = taps,
+            .supports_tree = supports_tree,
+            .warm_sparse_dsa = warm_sparse_dsa,
+            .embed_on_host = weights_->embed_on_host,
+            .kv_is_sealed = kv::is_sealed(kv_.format),
+            .solo_cap = solo_cap,
+            .wide_cap = wide_cap,
+            .max_ctx = kv_.max_ctx,
+        };
+        const auto run_solo_spec = [&](const SoloWarmSpec& sp) {
             if (kv_.page_tokens <= 0 || kv_.mapped_pages <= 0) return;
-            const int pos = sparse_dsa ? model_.indexer_budget : 0;
-            if (pos + rows > kv_.max_ctx) return;
+            const int pos = sp.sparse_dsa ? model_.indexer_budget : 0;
+            if (pos + sp.rows > kv_.max_ctx) return;
             const int shared_pages = pos / kv_.page_tokens;
-            const int need_pages = math::ceil_div(pos + rows, kv_.page_tokens);
+            const int need_pages = math::ceil_div(pos + sp.rows, kv_.page_tokens);
             const int write_pages = need_pages - shared_pages;
             if (write_pages <= 0 || write_pages > kv_.mapped_pages) return;
             const int read_pool = kv_.mapped_pages - write_pages;
             const int read_mod = read_pool > 0 ? read_pool : kv_.mapped_pages;
-            uint8_t flags = k_step_paged_kv;
-            if (sparse_dsa) flags |= k_step_sparse_dsa;
-            if (edit_plan_.is_active()) flags |= k_step_has_edit;
-            if (rows > 1) flags |= k_step_defer_gdp;
-            if (rec_taps) flags |= k_step_record_taps;
-            if (device_handoff) flags |= k_step_device_handoff;
+            const uint8_t flags = make_solo_step_flags(
+                true, sp.sparse_dsa, edit_plan_.is_active(), sp.rows, sp.record_taps, sp.is_tree,
+                sp.is_device_handoff);
             const nn::StepKey key = make_step_key(
-                rows, 1, static_cast<uint8_t>(head_path),
-                static_cast<uint8_t>(rows > 1 ? nn::StepKind::wide_verify
-                                              : nn::StepKind::linear_decode),
+                sp.rows, 1, static_cast<uint8_t>(sp.head_path),
+                static_cast<uint8_t>(sp.rows > 1 ? nn::StepKind::wide_verify
+                                                 : nn::StepKind::linear_decode),
                 flags);
             if (step_graphs_.contains(key)) return;
+            float* const logits_dst =
+                solo_logits_dst(sp.rows, sp.head_path == nn::HeadSamplePath::dense_logits);
             const auto clear = [&] { reset_slot(0); };
             try {
                 reset_slot(0);
@@ -373,81 +427,38 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                     pages[static_cast<std::size_t>(p)] = read_pool + (p - shared_pages);
                 }
                 set_slot_pages(0, pages);
-                const std::vector<int32_t> tokens(static_cast<std::size_t>(rows), 0);
+                const std::vector<int32_t> tokens(static_cast<std::size_t>(sp.rows), 0);
                 set_inputs(tokens, pos);
-                if (device_handoff) stage_step_in(stream);
+                if (sp.is_device_handoff) stage_step_in(stream);
+                if (sp.is_tree) {
+                    const auto proposal = seppia::kernels::make_linear_tree_spec(sp.rows);
+                    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &proposal, sizeof(proposal),
+                                               cudaMemcpyHostToDevice, stream));
+                }
                 if (weights_->embed_on_host) {
                     auto c = nn::Ctx::over(state_->decode_scratch.data(),
                                            state_->decode_scratch.capacity_bytes(), stream);
                     nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
-                        .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
+                        .forward_host(c, tokens, {state_->dev_embed_stage, sp.rows, model_.hidden});
                 }
+                const int32_t* const tok_dev =
+                    sp.is_tree ? state_->dev_tree_spec->tokens : state_->step_in_dev->tokens;
                 auto emit_warm = [&](nn::Ctx& c) {
-                    emit_step_body(c, key, rows, pos, state_->step_in_dev->pos,
-                                   state_->step_in_dev->tokens,
+                    emit_step_body(c, key, sp.rows, pos, state_->step_in_dev->pos, tok_dev,
                                    weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
-                                   nullptr, 1, false, rows > 1, slots_.dev_block_tables,
-                                   slots_.max_pages_per_slot, state_->dev_logits,
-                                   state_->dev_y_final, 0, rec_taps ? state_->dev_taps : nullptr,
-                                   nullptr);
+                                   nullptr, 1, false, sp.rows > 1, slots_.dev_block_tables,
+                                   slots_.max_pages_per_slot, logits_dst, state_->dev_y_final, 0,
+                                   sp.record_taps ? state_->dev_taps : nullptr,
+                                   sp.is_tree ? state_->dev_tree_spec : nullptr);
                 };
-                (void)run_step_graphed(key, true, !device_handoff, emit_warm);
+                (void)run_step_graphed(key, true, !sp.is_device_handoff, emit_warm);
             } catch (...) {
                 clear();
                 throw;
             }
             clear();
         };
-
-        const auto warm_solo_for_row = [&](int rows, bool rec_taps) {
-            warm_solo(rows, nn::HeadSamplePath::dense_logits, false, rec_taps, false);
-            if (warm_sparse_dsa) {
-                warm_solo(rows, nn::HeadSamplePath::dense_logits, true, rec_taps, false);
-            }
-            if (fast) {
-                const nn::HeadSamplePath hp = nn::pick_head_path(nn::HeadSampleQuery{
-                    .m = rows,
-                    .top_k = 1,
-                    .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
-                    .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
-                    .has_pruned = true,
-                });
-                if (hp != nn::HeadSamplePath::dense_logits) {
-                    warm_solo(rows, hp, false, rec_taps, false);
-                    if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps, false);
-                    if (rows > 1 && rows <= k_max_decode_m && drafter_ &&
-                        !weights_->embed_on_host) {
-                        warm_solo(rows, hp, false, rec_taps, true);
-                        if (warm_sparse_dsa) warm_solo(rows, hp, true, rec_taps, true);
-                    }
-                }
-            }
-        };
-
-        warm_solo_for_row(1, false);
-        if (taps) warm_solo_for_row(1, true);
-        const int drafter_cap =
-            (drafter_ && drafter_->max_verify_nodes() > 0)
-                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
-                : 0;
-        const int bucket_cap =
-            verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);
-        const int solo_cap = std::min(kv_.max_ctx, std::max(drafter_cap, bucket_cap));
-        if (solo_cap > 1) {
-            for (int rows : verify_widths_) {
-                if (rows <= 1 || rows > solo_cap) continue;
-                warm_solo_for_row(rows, false);
-                if (taps) warm_solo_for_row(rows, true);
-            }
-            if (!pruned_head_.ready && !kv::is_sealed(kv_.format)) {
-                const int wide_cap = std::min(kv_.max_ctx, k_max_step_rows);
-                for (int rows : {16, 32, 64}) {
-                    if (rows > wide_cap) break;
-                    warm_solo_for_row(rows, false);
-                    if (taps) warm_solo_for_row(rows, true);
-                }
-            }
-        }
+        for_each_solo_warm_spec(solo_cfg, run_solo_spec);
     };
     models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
                                 extra_warm);

@@ -705,6 +705,7 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &compute_footprint,
+        .warm_graph_profile = &warm_graph_profile,
         .matches_json = nullptr,
         .default_sampling = &default_sampling,
         .caps =

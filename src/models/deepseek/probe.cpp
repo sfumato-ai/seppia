@@ -1051,8 +1051,12 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
     fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
+    const int l2_thresh = l2_select_threshold(cfg);
+    const bool has_l2_sparse = num_kv_sources > 0 && (probe_ctx / min_ratio) > l2_thresh;
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
+        .has_sparse_attn = has_l2_sparse,
+        .staged_ple = !sched.engram_layer_ids.empty(),
         .max_compress_ratio = max_ratio,
     });
     return fp;
@@ -1106,6 +1110,7 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_deepseek_footprint,
+        .warm_graph_profile = &warm_graph_profile,
         .caps =
             FamilyCaps{
                 .has_runtime = true,

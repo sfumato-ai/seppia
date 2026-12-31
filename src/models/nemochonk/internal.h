@@ -70,35 +70,11 @@ class NemochonkVerify;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
-inline constexpr int k_nemochonk_max_tree_nodes = 8;
-inline constexpr int k_max_step_rows = 128;
-static_assert(k_max_step_rows == nn::k_max_spec_verify_rows);
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 
-inline constexpr std::array<uint8_t, 13> k_step_row_buckets{
-    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
-
-constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
-    for (uint8_t b : k_step_row_buckets) {
-        if (rows <= static_cast<int>(b)) return b;
-    }
-    return k_step_row_buckets.back();
-}
-
 inline constexpr uint8_t k_head_none = 0xFEu;
 inline constexpr uint8_t k_head_prefill_last = 0xFFu;
-
-enum StepFlags : uint8_t {
-    k_step_paged_kv = 1u << 0,
-    k_step_sparse_dsa = 1u << 1,
-    k_step_has_edit = 1u << 2,
-    k_step_defer_gdp = 1u << 3,
-    k_step_tree_verify = 1u << 4,
-    k_step_record_taps = 1u << 5,
-    k_step_kv_resident = 1u << 6,
-    k_step_device_handoff = 1u << 7,
-};
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
     const int capped = needed_tokens < max_ctx ? needed_tokens : max_ctx;
@@ -416,25 +392,46 @@ class Model final : public models::Model {
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }  // dead-wiring-ok: test-hook
 
+    float* solo_logits_dst(int rows, bool is_dense) const {
+        if (!is_dense) return nullptr;
+        if (rows <= k_max_decode_m) {
+            SEPPIA_CHECK(state_->dev_logits != nullptr,
+                         "nemochonk::solo_logits_dst: null dev_logits");
+            return state_->dev_logits;
+        }
+        const std::size_t need_bytes = static_cast<std::size_t>(rows) *
+                                       static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
+        if (state_->dev_batch_logits != nullptr && rows <= state_->batch_logits_rows) {
+            SEPPIA_CHECK(
+                static_cast<std::size_t>(state_->batch_logits_rows) *
+                        static_cast<std::size_t>(model_.vocab_size) * sizeof(float) >=
+                    need_bytes,
+                "nemochonk::solo_logits_dst: batch logits buffer too small");
+            return state_->dev_batch_logits;
+        }
+        SEPPIA_CHECK(state_->dev_wide_logits != nullptr && rows <= state_->wide_verify_rows &&
+                         static_cast<const void*>(state_->dev_wide_logits) ==
+                             state_->wide_verify_buf.data() &&
+                         state_->wide_verify_buf.bytes() >= need_bytes,
+                     "nemochonk::solo_logits_dst: wide logits buffer missing or undersized");
+        return state_->dev_wide_logits;
+    }
+
     nn::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
                                  uint8_t step_kind, uint8_t flags,
                                  uint64_t family_bits = 0) const noexcept {
-        return nn::StepKey{
-            .bucket_rows = static_cast<uint16_t>(bucket_rows),
-            .bucket_slots = static_cast<uint16_t>(bucket_slots),
-            .head_kind = head_kind,
-            .step_kind = step_kind,
-            .kv_format = static_cast<uint8_t>(kv_.format),
-            .flags = static_cast<uint8_t>(
-                flags |
-                (kv_.resident.is_active() ? static_cast<uint8_t>(k_step_kv_resident) : uint8_t{0})),
-            .kv_generation = kv_.generation,
-            .device_index = cfg_.memory_plan.cards.empty() ? 0 : cfg_.memory_plan.cards[0].device_id,
-            .active_lora_hash = weights_ ? weights_->active_lora_hash : uint64_t{0},
-            .edit_plan_hash = edit_plan_.hash,
-            .family_bits = family_bits,
-            .direct_experts = moe_tier_.direct_experts,
-        };
+        return nemochonk::make_step_key(
+            StepKeyContext{
+                .kv_format = kv_.format,
+                .kv_resident = kv_.resident.is_active(),
+                .kv_generation = kv_.generation,
+                .device_index =
+                    cfg_.memory_plan.cards.empty() ? 0 : cfg_.memory_plan.cards[0].device_id,
+                .active_lora_hash = weights_ ? weights_->active_lora_hash : uint64_t{0},
+                .edit_plan_hash = edit_plan_.hash,
+                .direct_experts = moe_tier_.direct_experts,
+            },
+            bucket_rows, bucket_slots, head_kind, step_kind, flags, family_bits);
     }
 
     nn::LmHead make_lm_head(const weights::Dense* head_override = nullptr) const noexcept {

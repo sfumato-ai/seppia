@@ -572,50 +572,36 @@ void Model::reserve_state_engram_stages() {
 }
 
 nn::StepKey Model::make_step_key(const StepKeySpec& spec) const noexcept {
-    const int l2_thresh =
-        (weights_->cfg.candidate_topk_blocks > 0 ? weights_->cfg.candidate_topk_blocks
-                                                 : k_candidate_topk_blocks) *
-        (weights_->cfg.candidate_block_size > 0 ? weights_->cfg.candidate_block_size
-                                                : k_candidate_block_size);
-    uint32_t source_mode_mask = 0u;
-    uint16_t pos_mode = 0u;
+    const int l2_thresh = l2_select_threshold(weights_->cfg);
+    std::uint32_t source_mode_mask = 0u;
     if (!spec.is_multi_slot && spec.batch_bucket_slots <= 1) {
-        const int max_r = max_compress_ratio();
-        pos_mode = static_cast<uint16_t>(pending_pos_ % max_r);
-        for (std::size_t si = 0; si < state_->kv_sources.size() && si < 16u; ++si) {
-            const auto& kv = state_->kv_sources[si];
-            const int r = std::max(1, kv.ratio);
-            const int delta = (pending_pos_ + spec.m) / r - pending_pos_ / r;
-            const int post_comp = kv.compress_lens[0] + delta;
-            const uint32_t mode = (post_comp > l2_thresh) ? 1u : 0u;
-            source_mode_mask |= (mode << (static_cast<unsigned>(si) * 2u));
+        if (force_l2_source_mask_ != 0u) {
+            source_mode_mask = force_l2_source_mask_;
+        } else {
+            std::array<int, 16> ratios{};
+            std::array<int, 16> lens{};
+            const std::size_t n = std::min<std::size_t>(state_->kv_sources.size(), 16u);
+            for (std::size_t si = 0; si < n; ++si) {
+                ratios[si] = state_->kv_sources[si].ratio;
+                lens[si] = state_->kv_sources[si].compress_lens[0];
+            }
+            source_mode_mask = compute_source_mode_mask(
+                std::span<const int>(ratios.data(), n), std::span<const int>(lens.data(), n),
+                pending_pos_, spec.m, l2_thresh);
         }
     }
-    const uint8_t flags = static_cast<uint8_t>(
-        (has_forward_flag(spec.flags, k_fwd_record_taps) ? 1u : 0u) |
-        (has_forward_flag(spec.flags, k_fwd_record_verify_history) ? 2u : 0u) | 4u |
-        ((state_ != nullptr && state_->kv_resident_active()) ? 8u : 0u) |
-        (spec.is_multi_slot ? 16u : 0u));
-    const uint8_t step_kind =
-        static_cast<uint8_t>((!spec.is_multi_slot && spec.batch_bucket_slots <= 1 && spec.m > 1)
-                                 ? nn::StepKind::solo_verify_only
-                                 : nn::StepKind::linear_decode);
-    const uint64_t family_bits =
-        static_cast<uint64_t>(source_mode_mask) | (static_cast<uint64_t>(pos_mode) << 32u) |
-        (static_cast<uint64_t>(static_cast<uint16_t>(spec.island + 1)) << 48u);
-    return nn::StepKey{
-        .bucket_rows = static_cast<uint16_t>(spec.m),
-        .bucket_slots = static_cast<uint16_t>(spec.batch_bucket_slots),
-        .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
-        .step_kind = step_kind,
-        .kv_format = static_cast<uint8_t>(state_->kv_fmt),
-        .flags = flags,
+    const StepKeyContext ctx{
+        .kv_format = static_cast<std::uint8_t>(state_->kv_fmt),
         .kv_generation = state_ ? state_->kv_generation : 0u,
         .device_index = device_index_,
         .active_lora_hash = weights_->active_lora_hash,
         .edit_plan_hash = edit_plan_.hash,
-        .family_bits = family_bits,
+        .kv_resident_active = (state_ != nullptr && state_->kv_resident_active()),
+        .pending_pos = pending_pos_,
+        .max_compress_ratio = max_compress_ratio(),
+        .source_mode_mask = source_mode_mask,
     };
+    return deepseek::make_step_key(ctx, spec);
 }
 
 const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
@@ -687,6 +673,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
         fargs.start_layer = start_layer;
         fargs.end_layer = end_layer;
         fargs.flags = flags | step_flags;
+        fargs.force_l2_source_mask = force_l2_source_mask_;
         fargs.pos_dev = step_in_dev->pos.data();
         fargs.pos_i64_dev = step_in_dev->pos64.data();
         fargs.tok_dev = step_in_dev->tokens.data();

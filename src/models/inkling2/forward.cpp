@@ -265,13 +265,16 @@ void Model::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned) {
 void Model::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParams& params,
                            head::SamplerRng& rng) {
     if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+    SEPPIA_CHECK(top_k >= 1 && top_k <= k_graph_top_k,
+                 "inkling2::Model::run_topk_step1: top_k out of range");
     const Stream s = stream_.get();
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const std::uint8_t flags =
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
     const nn::StepKey key = make_step_key(
-        k_step_solo_decode, use_pruned ? nn::HeadSamplePath::pruned_topk : nn::HeadSamplePath::gemv_topk, 1, 1, flags,
-        top_k);
+        k_step_solo_decode,
+        use_pruned ? nn::HeadSamplePath::pruned_topk : nn::HeadSamplePath::gemv_topk, 1, 1, flags,
+        k_graph_top_k);
     (void)dispatch_step_graph(key, cfg_.use_cuda_graphs, false, nullptr, nullptr,
                               "topk_graph_fallback");
     head::SamplingParams sp_topk = params;

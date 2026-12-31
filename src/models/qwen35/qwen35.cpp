@@ -319,32 +319,24 @@ bool Model::can_overlap_draft_ctx_proj(int rows) const noexcept {
 }
 
 uint8_t Model::current_step_flags(bool paged, bool draft_ctx_proj) const noexcept {
-    uint8_t f = 0;
-    if (paged) f |= k_step_flag_paged;
-    if (edit_plan_.is_active()) f |= k_step_flag_cvec_steer;
-    if (draft_ctx_proj) f |= k_step_flag_draft_ctx_proj;
-    return f;
+    return make_step_flags(paged, edit_plan_.is_active(), draft_ctx_proj);
 }
 
 nn::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
                                      nn::StepHeadKind head_kind, nn::StepKind step_kind,
                                      uint8_t flags) const noexcept {
-    const uint64_t fam_bits =
-        (num_taps_ > 0 ? uint64_t{1} : uint64_t{0}) | (wants_final_h_ ? uint64_t{2} : uint64_t{0});
-    return nn::StepKey{
-        .bucket_rows = bucket_rows,
-        .bucket_slots = bucket_slots,
-        .head_kind = static_cast<uint8_t>(head_kind),
-        .step_kind = static_cast<uint8_t>(step_kind),
-        .kv_format = static_cast<uint8_t>(kv_.format),
-        .flags = flags,
-        .kv_generation = kv_.generation,
-        .device_index = device_index_,
-        .active_lora_hash = lora_hash_,
-        .edit_plan_hash = edit_plan_hash_,
-        .family_bits = fam_bits,
-        .direct_experts = moe_tier_.direct_experts,
-    };
+    return qwen35::make_step_key(
+        StepKeyContext{
+            .kv_format = kv_.format,
+            .kv_generation = kv_.generation,
+            .device_index = device_index_,
+            .active_lora_hash = lora_hash_,
+            .edit_plan_hash = edit_plan_hash_,
+            .has_taps = num_taps_ > 0,
+            .wants_final_h = wants_final_h_,
+            .direct_experts = moe_tier_.direct_experts,
+        },
+        bucket_rows, bucket_slots, head_kind, step_kind, flags);
 }
 
 void Model::clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }

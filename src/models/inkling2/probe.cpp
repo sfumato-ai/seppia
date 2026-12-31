@@ -382,6 +382,7 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
         .record_taps = in.has_drafter,
+        .use_trees = in.has_drafter,
         .graph_layers = visits,
     });
     return fp;
@@ -416,6 +417,7 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_inkling2_footprint,
+        .warm_graph_profile = &warm_graph_profile,
         .caps =
             FamilyCaps{
                 .has_runtime = true,

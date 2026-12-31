@@ -2,7 +2,10 @@
 
 #include "core/math.h"
 #include "kernels/attn/attn.h"
+#include "kernels/head/pruned_unembed.h"
 #include "mem/graph_cost.h"
+#include "nn/batch.h"
+#include "nn/dispatch.h"
 #include "seppia/model_config.h"
 
 #include <algorithm>
@@ -444,20 +447,129 @@ constexpr int plan_dspark_ctx_tokens(int max_ctx_tokens, std::size_t usable_vram
     return static_cast<int>(clamped);
 }
 
+inline constexpr int k_inkling2_max_tree_nodes = 8;
+inline constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
+
+inline constexpr std::uint8_t k_step_solo_decode =
+    static_cast<std::uint8_t>(nn::StepKind::linear_decode);
+inline constexpr std::uint8_t k_step_dflash_tree =
+    static_cast<std::uint8_t>(nn::StepKind::wide_verify);
+inline constexpr std::uint8_t k_step_batch_solo =
+    static_cast<std::uint8_t>(nn::StepKind::solo_verify_only);
+inline constexpr std::uint8_t k_step_batch_multi =
+    static_cast<std::uint8_t>(nn::StepKind::batch_verify);
+
+inline constexpr std::uint8_t k_step_flag_history = 1u << 0;
+inline constexpr std::uint8_t k_step_flag_record_taps = 1u << 1;
+inline constexpr std::uint8_t k_step_flag_is_spec = 1u << 2;
+inline constexpr std::uint8_t k_step_flag_copy_in_graph = 1u << 3;
+inline constexpr std::uint8_t k_step_flag_pruned_ready = 1u << 4;
+
+constexpr std::uint64_t pack_step_family_bits(int top_k, int solo_slot_id,
+                                              int max_ctx_tokens) noexcept {
+    return static_cast<std::uint64_t>(static_cast<std::uint16_t>(top_k)) |
+           (static_cast<std::uint64_t>(static_cast<std::uint16_t>(solo_slot_id + 1)) << 16) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(max_ctx_tokens)) << 32);
+}
+
+constexpr int unpack_step_top_k(std::uint64_t bits) noexcept {
+    return static_cast<int>(static_cast<std::uint16_t>(bits & 0xFFFFu));
+}
+
+constexpr int unpack_step_solo_slot(std::uint64_t bits) noexcept {
+    return static_cast<int>(static_cast<std::uint16_t>((bits >> 16) & 0xFFFFu)) - 1;
+}
+
+struct StepKeyContext {
+    bool pruned_ready = false;
+    kv::Format kv_format = kv::Format::bf16;
+    std::uint32_t kv_generation = 0;
+    std::uint64_t edit_plan_hash = 0;
+    int max_ctx_tokens = 0;
+};
+
+constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, std::uint8_t step_kind,
+                                    nn::HeadSamplePath head_path, int bucket_slots, int rows,
+                                    std::uint8_t flags, int top_k = 0,
+                                    int solo_slot_id = -1) noexcept {
+    if (ctx.pruned_ready) flags |= k_step_flag_pruned_ready;
+    return nn::StepKey{
+        .bucket_rows = static_cast<std::uint16_t>(rows),
+        .bucket_slots = static_cast<std::uint16_t>(bucket_slots),
+        .head_kind = static_cast<std::uint8_t>(head_path),
+        .step_kind = step_kind,
+        .kv_format = static_cast<std::uint8_t>(ctx.kv_format),
+        .flags = flags,
+        .kv_generation = ctx.kv_generation,
+        .device_index = 0,
+        .active_lora_hash = 0,
+        .edit_plan_hash = ctx.edit_plan_hash,
+        .family_bits = pack_step_family_bits(top_k, solo_slot_id, ctx.max_ctx_tokens),
+    };
+}
+
+struct SoloWarmSpec {
+    std::uint8_t step_kind = k_step_solo_decode;
+    nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
+    int rows = 1;
+    std::uint8_t flags = 0;
+    int top_k = 0;
+};
+
+struct SoloWarmConfig {
+    bool enable_spec = false;
+    bool pruned_ready = false;
+    bool record_taps = false;
+    bool supports_tree = false;
+    bool tree_copy_in_graph = false;
+};
+
+template <typename Fn>
+inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg, Fn&& emit) {
+    const std::uint8_t tap_flag = cfg.record_taps ? k_step_flag_record_taps : 0u;
+    for (std::size_t slot = 0; slot < k_decode_widths.size(); ++slot) {
+        if (slot > 0 && !cfg.enable_spec) break;
+        const int m = k_decode_widths[slot];
+        const std::uint8_t hist_flag = (slot > 0) ? k_step_flag_history : 0u;
+        emit({k_step_solo_decode, nn::HeadSamplePath::dense_logits, m,
+              static_cast<std::uint8_t>(hist_flag | tap_flag), 0});
+        if (slot == 0 && cfg.pruned_ready) {
+            emit({k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, tap_flag, 0});
+            emit({k_step_solo_decode, nn::HeadSamplePath::pruned_topk, 1, tap_flag, k_graph_top_k});
+        }
+    }
+    if (cfg.enable_spec && cfg.supports_tree) {
+        const auto emit_tree = [&](bool rec_taps) {
+            const std::uint8_t rt_flag = rec_taps ? k_step_flag_record_taps : 0u;
+            const std::uint8_t copy_flag = cfg.tree_copy_in_graph ? k_step_flag_copy_in_graph : 0u;
+            const nn::HeadSamplePath greedy_hp = cfg.pruned_ready
+                                                     ? nn::HeadSamplePath::pruned_argmax
+                                                     : nn::HeadSamplePath::dense_logits;
+            emit({k_step_dflash_tree, greedy_hp, k_inkling2_max_tree_nodes,
+                  static_cast<std::uint8_t>(k_step_flag_history | rt_flag | copy_flag), 0});
+            if (cfg.pruned_ready) {
+                emit({k_step_dflash_tree, nn::HeadSamplePath::pruned_topk,
+                      k_inkling2_max_tree_nodes,
+                      static_cast<std::uint8_t>(k_step_flag_history | rt_flag), k_graph_top_k});
+            }
+        };
+        emit_tree(false);
+        if (cfg.record_taps) emit_tree(true);
+    }
+}
+
 inline constexpr mem::WarmFlags k_base_warm_flags =
-    mem::k_warm_topk_verify | mem::k_warm_dense_verify_slow | mem::k_warm_dense_decode |
-    mem::k_warm_seal_after;
+    mem::k_warm_topk_verify | mem::k_warm_seal_after;
 
 constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
     mem::WarmFlags flags = k_base_warm_flags | mem::k_warm_second_slot;
     if (in.fast_head) flags |= mem::k_warm_fast_head;
     if (in.record_taps) flags |= mem::k_warm_record_taps;
-    const int extra_solo = 1 + (in.fast_head ? 1 : 0);
+    const int extra_solo = 1 + (in.fast_head ? 2 : 0);
+    const int tree_graphs =
+        in.use_trees ? ((1 + (in.fast_head ? 1 : 0)) * (in.record_taps ? 2 : 1)) : 0;
     const int extra_verify_solo =
-        in.has_drafter
-            ? (static_cast<int>(k_decode_widths.size()) - 1 +
-               static_cast<int>(k_verify_widths.size()))
-            : 0;
+        in.has_drafter ? (static_cast<int>(k_decode_widths.size()) - 1 + tree_graphs) : 0;
     return mem::WarmGraphProfile{
         .flags = flags,
         .max_decode_m = k_decode_widths.back(),

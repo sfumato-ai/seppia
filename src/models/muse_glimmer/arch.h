@@ -6,6 +6,8 @@
 #include "kernels/head/pruned_unembed.h"
 #include "mem/graph_cost.h"
 #include "nn/batch.h"
+#include "nn/dispatch.h"
+#include "seppia/function_ref.h"
 #include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "seppia/engine.h"
@@ -13,6 +15,7 @@
 #include "seppia/model_config.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -470,6 +473,134 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
     return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
 }
 
+inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
+    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
+inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
+inline constexpr std::array<int, 3> k_solo_tree_widths{8, 12, 16};
+
+enum StepFlags : uint8_t {
+    k_step_paged_kv = 1u << 0,
+    k_step_has_edit = 1u << 1,
+    k_step_defer_swa = 1u << 2,
+    k_step_tree_verify = 1u << 3,
+    k_step_record_taps = 1u << 4,
+    k_step_swa_staged = 1u << 5,
+    k_step_batch_tree = 1u << 6,
+    k_step_device_handoff = 1u << 7,
+};
+
+constexpr uint8_t make_solo_step_flags(bool paged_kv, bool has_edit, int rows, bool record_taps,
+                                       bool is_tree, bool is_device_handoff,
+                                       bool defer_swa = true) noexcept {
+    return (paged_kv ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
+           (has_edit ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
+           (rows > 1 ? static_cast<uint8_t>((defer_swa ? static_cast<uint8_t>(k_step_defer_swa)
+                                                       : uint8_t{0}) |
+                                            static_cast<uint8_t>(k_step_swa_staged))
+                     : uint8_t{0}) |
+           (record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
+           (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
+           (is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
+}
+
+constexpr uint8_t make_batch_step_flags(bool has_edit, bool defer_swa, bool record_taps,
+                                        bool use_batch_tree) noexcept {
+    return static_cast<uint8_t>(k_step_paged_kv) |
+           (has_edit ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
+           (defer_swa ? static_cast<uint8_t>(k_step_defer_swa) : uint8_t{0}) |
+           (record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
+           (use_batch_tree ? static_cast<uint8_t>(k_step_batch_tree) : uint8_t{0});
+}
+
+struct StepKeyContext {
+    kv::Format kv_format = kv::Format::bf16;
+    uint32_t kv_generation = 0;
+    int32_t device_index = 0;
+    uint64_t active_lora_hash = 0;
+    uint64_t edit_plan_hash = 0;
+};
+
+constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, int bucket_rows, int bucket_slots,
+                                    nn::HeadSamplePath head_path, nn::StepKind step_kind,
+                                    uint8_t flags, uint64_t family_bits = 0) noexcept {
+    return nn::StepKey{
+        .bucket_rows = static_cast<uint16_t>(bucket_rows),
+        .bucket_slots = static_cast<uint16_t>(bucket_slots),
+        .head_kind = static_cast<uint8_t>(head_path),
+        .step_kind = static_cast<uint8_t>(step_kind),
+        .kv_format = static_cast<uint8_t>(ctx.kv_format),
+        .flags = flags,
+        .kv_generation = ctx.kv_generation,
+        .device_index = ctx.device_index,
+        .active_lora_hash = ctx.active_lora_hash,
+        .edit_plan_hash = ctx.edit_plan_hash,
+        .family_bits = family_bits,
+    };
+}
+
+struct SoloWarmSpec {
+    int rows = 1;
+    bool is_tree = false;
+    nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
+    bool record_taps = false;
+    bool is_device_handoff = false;
+};
+
+struct SoloWarmConfig {
+    bool fast_head = false;
+    bool has_drafter = false;
+    bool has_taps = false;
+    bool supports_tree = false;
+    bool embed_on_host = false;
+    bool kv_is_sealed = false;
+    int verify_cap = k_max_decode_m;
+    int max_ctx = 0;
+};
+
+inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
+                                    FunctionRef<void(const SoloWarmSpec&)> emit) {
+    if (cfg.max_ctx >= 1) {
+        emit({.rows = 1,
+              .is_tree = false,
+              .head_path = nn::HeadSamplePath::dense_logits,
+              .record_taps = false,
+              .is_device_handoff = false});
+    }
+    if (!cfg.has_drafter) return;
+    const int cap = std::min(cfg.max_ctx, cfg.verify_cap);
+    const nn::HeadSamplePath fast_path =
+        cfg.fast_head ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
+    const auto emit_taps_pair = [&](int rows, bool is_tree, nn::HeadSamplePath hp, bool handoff) {
+        if (rows < 1 || rows > cap) return;
+        if (cfg.kv_is_sealed && rows > k_max_decode_m) return;
+        if (hp == nn::HeadSamplePath::dense_logits && rows > k_max_decode_m) return;
+        emit({rows, is_tree, hp, false, handoff});
+        if (cfg.has_taps) emit({rows, is_tree, hp, true, handoff});
+    };
+    for (int rows = 1; rows <= k_max_decode_m; ++rows) {
+        emit_taps_pair(rows, false, fast_path, false);
+        if (cfg.fast_head) {
+            emit_taps_pair(rows, false, nn::HeadSamplePath::dense_logits, false);
+            if (rows > 1 && !cfg.embed_on_host) {
+                emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, true);
+            }
+        }
+    }
+    if (cfg.fast_head && !cfg.kv_is_sealed) {
+        for (int rows : k_wide_solo_widths) {
+            emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, false);
+            if (!cfg.embed_on_host) {
+                emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, true);
+            }
+        }
+    }
+    if (cfg.fast_head && cfg.has_taps && cfg.supports_tree && !cfg.embed_on_host) {
+        for (int rows : k_solo_tree_widths) {
+            emit_taps_pair(rows, true, nn::HeadSamplePath::pruned_argmax, false);
+        }
+    }
+}
+
 inline constexpr mem::WarmFlags k_base_warm_flags =
     mem::k_warm_topk_verify | mem::k_warm_seal_after;
 
@@ -478,19 +609,32 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.fast_head) flags |= mem::k_warm_fast_head;
     if (in.record_taps) flags |= mem::k_warm_record_taps;
     if (in.use_trees) flags |= mem::k_warm_trees;
+    const int tap_mult = in.record_taps ? 2 : 1;
     int extra_verify_solo = 0;
     int extra_verify_solo_gpu_embed = 0;
     if (in.has_drafter) {
-        extra_verify_solo = k_max_decode_m * (in.fast_head ? 2 : 1);
-        if (in.fast_head) extra_verify_solo_gpu_embed = k_max_decode_m - 1;
-        if (in.fast_head && in.record_taps && in.use_trees) extra_verify_solo += 3;
+        extra_verify_solo = (tap_mult - 1) + (in.fast_head ? tap_mult : 0) +
+                            (k_max_decode_m - 1) * (in.fast_head ? 2 : 1) * tap_mult +
+                            (in.fast_head ? static_cast<int>(k_wide_solo_widths.size()) * tap_mult
+                                          : 0);
+        if (in.fast_head) {
+            extra_verify_solo_gpu_embed =
+                (k_max_decode_m - 1 + static_cast<int>(k_wide_solo_widths.size())) * tap_mult;
+            if (in.record_taps && in.use_trees) {
+                extra_verify_solo_gpu_embed +=
+                    static_cast<int>(k_solo_tree_widths.size()) * tap_mult;
+            }
+        }
     }
-    return mem::WarmGraphProfile{
+    mem::WarmGraphProfile profile{
         .flags = flags,
-        .max_decode_m = 0,
+        .max_decode_m = k_max_decode_m,
+        .extra_solo_graphs = 1,
         .extra_verify_solo_graphs = extra_verify_solo,
         .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
     };
+    mem::set_step_row_buckets(profile, k_step_row_buckets);
+    return profile;
 }
 
 }  // namespace seppia::models::muse_glimmer

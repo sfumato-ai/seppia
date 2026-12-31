@@ -75,6 +75,7 @@ void layout_dflash_tree(Bump& b, DFlashTreeRuntime& dt) {
     dt.argmax_dev = b.alloc<int32_t>(k_nodes);
     dt.topk_ids_dev = b.alloc<int32_t>(k_nodes * head::pruned::k_max_top_k);
     dt.topk_vals_dev = b.alloc<float>(k_nodes * head::pruned::k_max_top_k);
+    dt.tree_spec_dev = b.alloc<seppia::kernels::TreeSpec>(1);
     dt.out_dev = b.alloc<DFlashTreeOut>(1);
 }
 
@@ -328,12 +329,8 @@ void Model::verify_dflash_tree_round(const seppia::kernels::TreeSpec* tree_spec_
     constexpr int k_m = k_inkling2_max_tree_nodes;
     const bool use_pruned = pruned_head_.ready;
     const bool copy_in_graph = is_greedy && dflash_tree_.host_pinned;
-    if (dflash_tree_.bound_tree_spec != nullptr && dflash_tree_.bound_tree_spec != tree_spec_dev) {
-        step_graphs_.trim_where(
-            [](const auto& entry) { return entry.key.step_kind == k_step_dflash_tree; }, s);
-        dflash_tree_.warmed = false;
-    }
-    dflash_tree_.bound_tree_spec = tree_spec_dev;
+    CUDA_CHECK(cudaMemcpyAsync(dflash_tree_.tree_spec_dev, tree_spec_dev,
+                               sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToDevice, s));
     const std::uint8_t flags = static_cast<std::uint8_t>(
         k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
         (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
@@ -341,26 +338,49 @@ void Model::verify_dflash_tree_round(const seppia::kernels::TreeSpec* tree_spec_
         is_greedy ? (use_pruned ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits)
                   : nn::HeadSamplePath::pruned_topk;
     const nn::StepKey key =
-        make_step_key(k_step_dflash_tree, hp, 1, k_m, flags, is_greedy ? 0 : sp.top_k);
+        make_step_key(k_step_dflash_tree, hp, 1, k_m, flags, is_greedy ? 0 : k_graph_top_k);
 
     const bool warmed_ok = dflash_tree_.warmed && (dflash_tree_.warmed_kv == state_->kv.format);
     if (cfg_.use_cuda_graphs && warmed_ok) {
-        (void)dispatch_step_graph(key, true, true, nullptr, tree_spec_dev,
+        (void)dispatch_step_graph(key, true, true, nullptr, dflash_tree_.tree_spec_dev,
                                   "dflash_tree_graph_fallback");
     } else {
         nn::Ctx c = make_decode_ctx(s);
-        forward_step(c, key, nullptr, tree_spec_dev);
+        forward_step(c, key, nullptr, dflash_tree_.tree_spec_dev);
         dflash_tree_.warmed = true;
         dflash_tree_.warmed_kv = state_->kv.format;
     }
 
     if (!is_greedy) {
+        SEPPIA_CHECK(sp.top_k >= 1 && sp.top_k <= k_graph_top_k,
+                     "inkling2::verify_dflash_tree_round: sp.top_k out of range");
         head::SamplingParams sp_topk = sp;
         sp_topk.softcap = 0.0f;
-        head::verify_accept_tree_topk(dflash_tree_.topk_ids_dev, dflash_tree_.topk_vals_dev,
-                                      sp.top_k, tree_spec_dev, sp_topk, rng.seed, rng.counter,
-                                      &dflash_tree_.out_dev->accept, &dflash_tree_.out_dev->commit,
-                                      dflash_tree_.out_dev->emitted, s);
+        nn::Ctx sc = make_decode_ctx(s);
+        const int32_t* ids_ptr = dflash_tree_.topk_ids_dev;
+        const float* vals_ptr = dflash_tree_.topk_vals_dev;
+        if (sp.top_k < k_graph_top_k) {
+            auto p_ids = sc.alloc<int32_t>(k_m, sp.top_k);
+            auto p_vals = sc.alloc<float>(k_m, sp.top_k);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                p_ids.data, static_cast<std::size_t>(sp.top_k) * sizeof(int32_t),
+                dflash_tree_.topk_ids_dev,
+                static_cast<std::size_t>(k_graph_top_k) * sizeof(int32_t),
+                static_cast<std::size_t>(sp.top_k) * sizeof(int32_t), k_m,
+                cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                p_vals.data, static_cast<std::size_t>(sp.top_k) * sizeof(float),
+                dflash_tree_.topk_vals_dev,
+                static_cast<std::size_t>(k_graph_top_k) * sizeof(float),
+                static_cast<std::size_t>(sp.top_k) * sizeof(float), k_m,
+                cudaMemcpyDeviceToDevice, s));
+            ids_ptr = p_ids.data;
+            vals_ptr = p_vals.data;
+        }
+        head::verify_accept_tree_topk(ids_ptr, vals_ptr, sp.top_k, dflash_tree_.tree_spec_dev,
+                                      sp_topk, rng.seed, rng.counter, &dflash_tree_.out_dev->accept,
+                                      &dflash_tree_.out_dev->commit, dflash_tree_.out_dev->emitted,
+                                      s);
     }
 
     if (!copy_in_graph) {

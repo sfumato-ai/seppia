@@ -16,8 +16,6 @@ namespace seppia::models {
 class Model;
 
 using mem::has_warm_flag;
-using mem::k_warm_dense_decode;
-using mem::k_warm_dense_verify_slow;
 using mem::k_warm_fast_head;
 using mem::k_warm_graphs_enabled;
 using mem::k_warm_none;

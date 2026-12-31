@@ -104,13 +104,11 @@ class MuseGlimmerVerify final : public models::ModelVerify {
         const nn::HeadSamplePath head_path = (is_tree || fast_greedy)
                                                  ? nn::HeadSamplePath::pruned_argmax
                                                  : nn::HeadSamplePath::dense_logits;
-        const uint8_t flags =
-            (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
-            (m_.edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
-            (defer_swa ? static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged) : uint8_t{0}) |
-            (req.record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
-            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
-            (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
+        SEPPIA_CHECK(head_path != nn::HeadSamplePath::dense_logits || m <= k_max_decode_m,
+                     "muse_glimmer::verify_step: wide dense_logits exceeds dev_logits_ rows");
+        const uint8_t flags = make_solo_step_flags(bt != nullptr, m_.edit_plan_.is_active(), m,
+                                                   req.record_taps, is_tree,
+                                                   req.is_device_handoff);
         const nn::StepKey key = m_.make_step_key(
             m, 1, head_path,
             m > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
@@ -118,7 +116,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
             .path = head_path,
             .top_k = 1,
             .pruned = m_.pruned_head_.ready ? &m_.pruned_head_ : nullptr,
-            .logits_dev = m_.dev_logits_,
+            .logits_dev = m <= k_max_decode_m ? m_.dev_logits_ : nullptr,
             .solo_ids_out = m_.dev_argmax_,
         };
         const int32_t* const tok_dev =
