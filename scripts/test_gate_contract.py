@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -321,6 +322,123 @@ class GateContractTest(unittest.TestCase):
         self.assertIn(r".\stage\bin\seppia.exe --version", wf_text)
         self.assertIn("ConvertFrom-Json", wf_text)
         self.assertIn("needs.preflight.outputs.version", wf_text)
+
+    def test_cuda_compile_warms_release_sccache_matrix(self) -> None:
+        rel_text = (gc.ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        ci_text = (gc.ROOT / ".github" / "workflows" / "cuda-compile.yml").read_text(encoding="utf-8")
+        cmake_text = (gc.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+
+        self.assertIn('tags:\n      - "v*"', rel_text)
+        self.assertIn("branches:\n      - main", rel_text)
+        self.assertIn("workflow_dispatch:", rel_text)
+        for required_path in (
+            '"web/**"',
+            '"src/models/inkling2/shortlist.bin"',
+            '"third_party/**"',
+            '".github/actions/**"',
+            '".github/workflows/release.yml"',
+        ):
+            self.assertIn(required_path, rel_text)
+
+        self.assertRegex(rel_text, r"(?m)^permissions:\n  contents: read\s*$")
+        self.assertRegex(
+            rel_text,
+            r"(?ms)^  release:\n(?:    [^\n]+\n)*?    permissions:\n      contents: write\s*$",
+        )
+        self.assertEqual(
+            rel_text.count("!(github.event_name == 'push' && github.ref == 'refs/heads/main')"),
+            4,
+            "release.yml must gate Linux/Windows packaging, upload-artifact, and release job off push: main",
+        )
+
+        m_archs = re.search(r'-DCMAKE_CUDA_ARCHITECTURES="([^"]+)"', rel_text)
+        self.assertIsNotNone(m_archs)
+        release_archs = tuple(a.strip() for a in m_archs.group(1).split(";") if a.strip())
+        self.assertEqual(release_archs, ("86-real", "89", "120"))
+
+        self.assertIn("-DSEPPIA_STATIC_CRT=ON", rel_text)
+        self.assertIn("-DSEPPIA_BUILD_TESTS=ON", rel_text)
+        self.assertIn("-DSEPPIA_ENABLE_FAULT_INJECTION=OFF", rel_text)
+        self.assertNotRegex(
+            cmake_text,
+            r"target_compile_definitions\s*\(\s*seppia_core\s+PUBLIC\b[^)]*SEPPIA_ENABLE_FAULT_INJECTION",
+        )
+        self.assertIn("prefix: cuda-linux-${{ matrix.cuda_tag }}", ci_text)
+        self.assertIn("prefix: cuda-win-${{ matrix.cuda_tag }}", ci_text)
+        for prefix in ("cuda-linux-cu134", "cuda-linux-cu128", "cuda-win-cu134", "cuda-win-cu128"):
+            self.assertIn(f"cache_prefix: {prefix}", rel_text)
+
+        linux_block, win_block = ci_text.split("\n  windows-cuda:\n", 1)
+        fault_flag = "-DSEPPIA_ENABLE_FAULT_INJECTION=${{ matrix.run_tests == 'true' && 'ON' || 'OFF' }}"
+        self.assertIn(fault_flag, linux_block)
+        self.assertIn(fault_flag, win_block)
+        self.assertIn("-DSEPPIA_BUILD_TESTS=ON", linux_block)
+        self.assertNotIn("-DSEPPIA_BUILD_TESTS=${{", linux_block)
+
+        def parse_matrix_entries(block: str) -> list[dict[str, str]]:
+            entries: list[dict[str, str]] = []
+            cur: dict[str, str] | None = None
+            for line in block.splitlines():
+                m_new = re.match(r"^\s+-\s+cuda_tag:\s*\"?([^\"]+)\"?\s*$", line)
+                if m_new:
+                    cur = {"cuda_tag": m_new.group(1).strip()}
+                    entries.append(cur)
+                elif cur is not None:
+                    m_kv = re.match(r"^\s+([a-z_]+):\s*\"?([^\"]*)\"?\s*$", line)
+                    if m_kv:
+                        cur[m_kv.group(1)] = m_kv.group(2).strip()
+                    elif re.match(r"^\s{4}[a-z_]+:", line):
+                        cur = None
+            return entries
+
+        linux_entries = parse_matrix_entries(linux_block)
+        win_entries = parse_matrix_entries(win_block)
+
+        self.assertEqual(len(linux_entries), 6)
+        for tag in ("cu128", "cu134"):
+            for arch in ("86-real", "89-real", "120"):
+                self.assertTrue(
+                    any(
+                        e.get("cuda_tag") == tag
+                        and e.get("archs") == arch
+                        and e.get("spill_flag") == "--strict-hot"
+                        for e in linux_entries
+                    ),
+                    f"linux-cuda missing strict-spill entry for ({tag}, {arch})",
+                )
+
+        self.assertEqual(len(win_entries), 4)
+        self.assertTrue(
+            any(
+                e.get("cuda_tag") == "cu128"
+                and e.get("archs") == "89-real"
+                and e.get("static_crt") == "ON"
+                and e.get("run_dispatch_smoke") == "true"
+                for e in win_entries
+            ),
+            "windows-cuda must keep cu128 sm_89 /MT dispatch smoke job",
+        )
+        for tag in ("cu128", "cu134"):
+            self.assertTrue(
+                any(
+                    e.get("cuda_tag") == tag
+                    and e.get("archs") == "120"
+                    and e.get("static_crt") == "ON"
+                    for e in win_entries
+                ),
+                f"windows-cuda must keep ({tag}, 120) /MT job",
+            )
+        self.assertTrue(
+            any(
+                e.get("cuda_tag") == "cu134"
+                and e.get("archs") == "89-real"
+                and e.get("static_crt") == "OFF"
+                and e.get("run_sdk_check") == "true"
+                and e.get("run_tests") == "true"
+                for e in win_entries
+            ),
+            "windows-cuda must preserve cu134 sm_89 /MD SDK verification job",
+        )
 
 
 if __name__ == "__main__":

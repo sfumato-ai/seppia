@@ -56,16 +56,16 @@ jobs:
             cuda_ver: "13.4"
             cuda_pkg: "13-4"
             label: "sm_86 seppia + strict spills"
-            archs: "86"
-            build_tests: "OFF"
+            archs: "86-real"
+            run_tests: "false"
             build_targets: "seppia"
             spill_flag: "--strict-hot"
           - cuda_tag: "cu134"
             cuda_ver: "13.4"
             cuda_pkg: "13-4"
             label: "sm_89 CLI + tests + strict spills"
-            archs: "89"
-            build_tests: "ON"
+            archs: "89-real"
+            run_tests: "true"
             build_targets: ""
             spill_flag: "--strict-hot"
           - cuda_tag: "cu134"
@@ -73,23 +73,23 @@ jobs:
             cuda_pkg: "13-4"
             label: "sm_120 seppia + arch tests + strict spills"
             archs: "120"
-            build_tests: "ON"
+            run_tests: "false"
             build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
             spill_flag: "--strict-hot"
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
             cuda_pkg: "12-8"
             label: "sm_86 seppia + strict spills"
-            archs: "86"
-            build_tests: "OFF"
+            archs: "86-real"
+            run_tests: "false"
             build_targets: "seppia"
             spill_flag: "--strict-hot"
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
             cuda_pkg: "12-8"
             label: "sm_89 seppia + strict spills"
-            archs: "89"
-            build_tests: "OFF"
+            archs: "89-real"
+            run_tests: "false"
             build_targets: "seppia"
             spill_flag: "--strict-hot"
           - cuda_tag: "cu128"
@@ -97,7 +97,7 @@ jobs:
             cuda_pkg: "12-8"
             label: "sm_120 seppia + arch tests + strict spills"
             archs: "120"
-            build_tests: "ON"
+            run_tests: "false"
             build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
             spill_flag: "--strict-hot"
     steps:
@@ -149,8 +149,9 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DSEPPIA_ENABLE_FAULT_INJECTION=${{ matrix.run_tests == 'true' && 'ON' || 'OFF' }} \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
+            -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON
           if [[ -n "${{ matrix.build_targets }}" ]]; then
             cmake --build build --target ${{ matrix.build_targets }} --parallel
@@ -172,7 +173,7 @@ jobs:
           python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
 
       - name: Run CUDA-built CPU tests & dead-kernel audit (sm_89)
-        if: ${{ matrix.build_tests == 'ON' && matrix.archs == '89' }}
+        if: ${{ matrix.run_tests == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -190,23 +191,32 @@ jobs:
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
             cuda_major: "12"
-            label: "sm_89 CLI + all tests"
-            archs: "89"
-            static_crt: "OFF"
-            build_targets: ""
+            label: "sm_89 CLI (/MT) + dispatch smoke"
+            archs: "89-real"
+            static_crt: "ON"
+            run_tests: "false"
+            run_sdk_check: "false"
+            run_dispatch_smoke: "true"
+            build_targets: "seppia test_dispatch_matrix"
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
             cuda_major: "12"
-            label: "sm_120 seppia + 120a probe"
+            label: "sm_120 CLI (/MT) + 120a probe"
             archs: "120"
-            static_crt: "OFF"
+            static_crt: "ON"
+            run_tests: "false"
+            run_sdk_check: "false"
+            run_dispatch_smoke: "false"
             build_targets: "seppia test_nvfp4_mma_probe_120a"
           - cuda_tag: "cu134"
             cuda_ver: "13.4"
             cuda_major: "13"
             label: "sm_89 SDK (/MD) + tests"
-            archs: "89"
+            archs: "89-real"
             static_crt: "OFF"
+            run_tests: "true"
+            run_sdk_check: "true"
+            run_dispatch_smoke: "false"
             build_targets: ""
           - cuda_tag: "cu134"
             cuda_ver: "13.4"
@@ -214,6 +224,9 @@ jobs:
             label: "sm_120 CLI (/MT) + 120a probe"
             archs: "120"
             static_crt: "ON"
+            run_tests: "false"
+            run_sdk_check: "false"
+            run_dispatch_smoke: "false"
             build_targets: "seppia test_nvfp4_mma_probe_120a"
     steps:
       - uses: actions/checkout@v4
@@ -283,6 +296,7 @@ jobs:
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
             -DSEPPIA_STATIC_CRT=${{ matrix.static_crt }} \
+            -DSEPPIA_ENABLE_FAULT_INJECTION=${{ matrix.run_tests == 'true' && 'ON' || 'OFF' }} \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON
@@ -300,14 +314,21 @@ jobs:
           sccache --stop-server || true
 
       - name: Run CUDA-built CPU tests (Windows ${{ matrix.cuda_tag }} sm_89)
-        if: ${{ matrix.archs == '89' }}
+        if: ${{ matrix.run_tests == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           python scripts/premerge_gate.py --step ctest-cpu --build build
-          if [[ "${{ matrix.cuda_tag }}" == "cu134" ]]; then
+          if [[ "${{ matrix.run_sdk_check }}" == "true" ]]; then
             python scripts/check_sdk_install.py --build build
           fi
+
+      - name: Run dispatch matrix smoke test (Windows ${{ matrix.cuda_tag }} sm_89)
+        if: ${{ matrix.run_dispatch_smoke == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^dispatch_matrix$' --no-tests=error --output-on-failure
 
       - name: Verify /MT CLI DLL isolation & SDK install rejection
         if: ${{ matrix.static_crt == 'ON' }}

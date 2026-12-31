@@ -4,6 +4,22 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - main
+    paths:
+      - "src/**/*.cu"
+      - "src/**/*.cuh"
+      - "src/**/*.cpp"
+      - "src/**/*.h"
+      - "src/**/*.hpp"
+      - "include/**"
+      - "web/**"
+      - "src/models/inkling2/shortlist.bin"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       warm_cache_only:
@@ -11,8 +27,12 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   preflight:
@@ -180,15 +200,16 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real;89;120" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DSEPPIA_ENABLE_FAULT_INJECTION=OFF \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
-          cmake --build build --target seppia test_dispatch_matrix --parallel 4
+          cmake --build build --target seppia test_dispatch_matrix --parallel
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}
@@ -211,7 +232,7 @@ jobs:
           ctest --test-dir build -R '^dispatch_matrix$' --no-tests=error --output-on-failure
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
-        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true }}
+        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -259,7 +280,7 @@ jobs:
           tar -czf "dist/seppia-linux-x86_64-${{ matrix.cuda_tag }}.tar.gz" -C stage bin lib LICENSE THIRD_PARTY_NOTICES.txt
 
       - name: Install and verify portable Windows artifacts (${{ matrix.cuda_tag }})
-        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true }}
+        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -322,7 +343,7 @@ jobs:
           }
 
       - name: Upload build artifacts
-        if: ${{ inputs.warm_cache_only != true }}
+        if: ${{ inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os_label }}-${{ matrix.cuda_tag }}
@@ -332,9 +353,11 @@ jobs:
   release:
     name: Package SHA256SUMS & Publish Release
     needs: build
-    if: ${{ inputs.warm_cache_only != true }}
+    if: ${{ inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

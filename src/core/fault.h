@@ -8,7 +8,7 @@
 #include <utility>
 
 #ifndef SEPPIA_ENABLE_FAULT_INJECTION
-#define SEPPIA_ENABLE_FAULT_INJECTION 0
+#error "Target including core/fault.h must define SEPPIA_ENABLE_FAULT_INJECTION (0 or 1)"
 #endif
 
 namespace seppia::fault {

@@ -88,6 +88,12 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CheckCXXCompilerFlag)
+if(UNIX AND NOT APPLE AND (CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize="))
+  find_program(_seppia_lld_exe NAMES ld.lld)
+  if(_seppia_lld_exe)
+    add_link_options(-fuse-ld=lld)
+  endif()
+endif()
 add_subdirectory(third_party)
 
 function(seppia_apply_warnings target)
@@ -246,7 +252,7 @@ seppia_static_library(seppia_core
   src/core/url.cpp
 )
 seppia_link(seppia_core PUBLIC Threads::Threads)
-target_compile_definitions(seppia_core PUBLIC
+target_compile_definitions(seppia_core PRIVATE
   SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
 )
 seppia_link(seppia_core PRIVATE spdlog::spdlog $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
@@ -308,6 +314,9 @@ seppia_static_library(seppia_tier_slab
   src/tier/slab.cpp
 )
 seppia_link(seppia_tier_slab PUBLIC seppia_core)
+target_compile_definitions(seppia_tier_slab PRIVATE
+  SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
+)
 
 seppia_static_library(seppia_text
   src/text/channels.cpp
@@ -332,6 +341,9 @@ seppia_static_library(seppia_lora
 )
 target_link_libraries(seppia_lora PUBLIC seppia_core seppia_weights_io)
 target_link_libraries(seppia_lora PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(seppia_lora PRIVATE
+  SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
+)
 
 seppia_static_library(seppia_vision_prep
   src/vision/image.cpp
@@ -473,6 +485,9 @@ seppia_link(seppia_engine PUBLIC
   seppia_spec_plan
   seppia_models_probe
   seppia_weights_io
+)
+target_compile_definitions(seppia_engine PRIVATE
+  SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
 )
 
 seppia_static_library(seppia_serve
@@ -1180,6 +1195,7 @@ if(SEPPIA_BUILD_TESTS)
   enable_testing()
 
   add_custom_target(seppia_cpu_tests)
+  add_custom_target(seppia_mt_tests)
 
   find_program(SEPPIA_CBMC_EXECUTABLE cbmc)
   find_program(SEPPIA_PYTHON_EXECUTABLE NAMES python3 python)
@@ -1201,6 +1217,9 @@ if(SEPPIA_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/tests/common
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
+  )
+  target_compile_definitions(seppia_test_support INTERFACE
+    SEPPIA_ENABLE_FAULT_INJECTION=$<BOOL:${SEPPIA_ENABLE_FAULT_INJECTION}>
   )
 
   add_library(seppia_contract_runtime STATIC tests/common/contract_runtime.cpp)

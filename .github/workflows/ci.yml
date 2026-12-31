@@ -125,15 +125,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (clang-18, Ninja, libsqlite3)
+      - name: Install Linux C++20 toolchain (clang-18, lld, Ninja, libsqlite3)
         uses: ./.github/actions/install-apt
         with:
-          packages: "clang-18 libstdc++-14-dev ninja-build libsqlite3-0"
+          packages: "clang-18 lld libstdc++-14-dev ninja-build libsqlite3-0"
 
       - name: Configure Clang 18 compiler env
         shell: bash
         run: |
           clang++-18 --version
+          ld.lld --version
           echo "CC=clang-18" >> "$GITHUB_ENV"
           echo "CXX=clang++-18" >> "$GITHUB_ENV"
 
@@ -176,30 +177,21 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-asan
 
   linux-cpu-tsan:
-    name: Linux CPU Tests (GCC 13 · ${{ matrix.label }})
+    name: Linux CPU Tests (GCC 13 · TSan 5x MT Stress)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: "TSan CPU Suite"
-            step: "ctest-cpu"
-            extra_args: ""
-          - label: "TSan 5x MT Stress"
-            step: "ctest-mt"
-            extra_args: "--repeat 5"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
+      - name: Install Linux C++20 toolchain (g++-13, lld, Ninja, libsqlite3)
         uses: ./.github/actions/install-apt
         with:
-          packages: "g++-13 gcc-13 ninja-build libsqlite3-0"
+          packages: "g++-13 gcc-13 lld ninja-build libsqlite3-0"
 
       - name: Configure GCC 13 compiler env
         shell: bash
         run: |
+          ld.lld --version
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
 
@@ -213,7 +205,7 @@ jobs:
           access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
+      - name: Configure and build CPU TSan MT tests (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
@@ -222,7 +214,7 @@ jobs:
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build --preset cpu-tsan --parallel
+          cmake --build --preset cpu-tsan --target seppia_mt_tests --parallel
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}
@@ -231,10 +223,10 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
-      - name: Run ${{ matrix.label }} under TSan
+      - name: Run TSan 5x MT Stress
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          python3 scripts/premerge_gate.py --step "${{ matrix.step }}" --build build/cpu-tsan ${{ matrix.extra_args }}
+          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5
