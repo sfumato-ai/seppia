@@ -58,9 +58,10 @@ static_assert(std::is_trivially_copyable_v<FusedColG32Scratch>);
 constexpr std::array<float, 256> make_e8m0_lut() noexcept {
     std::array<float, 256> lut{};
     for (int i = 0; i < 256; ++i) {
-        const uint32_t u = (i == 0xFF) ? 0x7FC00000u
-                         : (i == 0x00) ? 0x00400000u
-                                       : (static_cast<uint32_t>(i) << 23);
+        const uint32_t b = std::min(static_cast<uint32_t>(i), uint32_t{0xFCu});
+        const uint32_t u = (i == 0xFF) ? 0u
+                         : (b == 0u)   ? 0x00400000u
+                                       : (b << 23);
         lut[static_cast<std::size_t>(i)] = std::bit_cast<float>(u);
     }
     return lut;
@@ -69,9 +70,10 @@ constexpr std::array<float, 256> make_e8m0_lut() noexcept {
 constexpr std::array<float, 256> make_e8m0_half_lut() noexcept {
     std::array<float, 256> lut{};
     for (int i = 0; i < 256; ++i) {
-        const uint32_t u = (i == 0xFF) ? 0x7FC00000u
-                         : (i < 2)     ? (0x00200000u << static_cast<unsigned>(i))
-                                       : (static_cast<uint32_t>(i - 1) << 23);
+        const uint32_t b = std::min(static_cast<uint32_t>(i), uint32_t{0xFCu});
+        const uint32_t u = (i == 0xFF) ? 0u
+                         : (b < 2u)    ? (0x00200000u << b)
+                                       : ((b - 1u) << 23);
         lut[static_cast<std::size_t>(i)] = std::bit_cast<float>(u);
     }
     return lut;

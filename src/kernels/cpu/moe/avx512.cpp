@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -240,43 +241,28 @@ inline __m512 round_bf16_avx512(__m512 x) noexcept {
 }
 
 inline __m512 tanh_avx512(__m512 x) noexcept {
-    const __m512 hi = _mm512_set1_ps(7.90531110763549805f);
-    const __m512 lo = _mm512_set1_ps(-7.90531110763549805f);
-    const __m512 xc = _mm512_max_ps(lo, _mm512_min_ps(hi, x));
-    const __m512 x2 = _mm512_mul_ps(xc, xc);
-    __m512 p = _mm512_fmadd_ps(x2, _mm512_set1_ps(-2.76076847742355e-16f),
-                               _mm512_set1_ps(2.00018790482477e-13f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(-8.60467152213735e-11f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(5.12229709037114e-08f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(1.48572235717979e-05f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(6.37261928875436e-04f));
-    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(4.89352455891786e-03f));
-    p = _mm512_mul_ps(xc, p);
-
-    __m512 q = _mm512_fmadd_ps(x2, _mm512_set1_ps(1.19825839466702e-06f),
-                               _mm512_set1_ps(1.18534705686654e-04f));
-    q = _mm512_fmadd_ps(x2, q, _mm512_set1_ps(2.26843463243900e-03f));
-    q = _mm512_fmadd_ps(x2, q, _mm512_set1_ps(4.89352518554385e-03f));
-    const __m512 res = _mm512_div_ps(p, q);
-    const __mmask16 is_nan = _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q);
-    return _mm512_mask_mov_ps(res, is_nan, x);
+    alignas(64) float v[16];
+    _mm512_store_ps(v, x);
+    for (float& e : v) e = std::tanh(e);
+    return _mm512_load_ps(v);
 }
 
 inline __m512 decode_e8m0_half_avx512(__m512i e) noexcept {
-    const __m512i normal = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
-    const __mmask16 m_zero = _mm512_cmpeq_epi32_mask(e, _mm512_setzero_si512());
-    const __mmask16 m_one = _mm512_cmpeq_epi32_mask(e, _mm512_set1_epi32(1));
-    const __mmask16 m_nan = _mm512_cmpeq_epi32_mask(e, _mm512_set1_epi32(255));
+    const __m512i b = _mm512_min_epu32(e, _mm512_set1_epi32(0xFC));
+    const __m512i normal = _mm512_slli_epi32(_mm512_sub_epi32(b, _mm512_set1_epi32(1)), 23);
+    const __mmask16 m_zero = _mm512_cmpeq_epi32_mask(b, _mm512_setzero_si512());
+    const __mmask16 m_one = _mm512_cmpeq_epi32_mask(b, _mm512_set1_epi32(1));
+    const __mmask16 m_nan = _mm512_cmpeq_epi32_mask(e, _mm512_set1_epi32(0xFF));
     __m512i bits = _mm512_mask_mov_epi32(normal, m_zero, _mm512_set1_epi32(0x00200000));
     bits = _mm512_mask_mov_epi32(bits, m_one, _mm512_set1_epi32(0x00400000));
-    bits = _mm512_mask_mov_epi32(bits, m_nan, _mm512_set1_epi32(0x7FC00000));
+    bits = _mm512_mask_mov_epi32(bits, m_nan, _mm512_setzero_si512());
     return _mm512_castsi512_ps(bits);
 }
 
 inline void decode_e8m0_pair_avx512(__m256i sc32, __m256i byte_lo_mask, __m512& sc_e,
                                     __m512& sc_o) noexcept {
     const __m256i sub2 = _mm256_sub_epi8(sc32, _mm256_set1_epi8(2));
-    const __m256i cap = _mm256_set1_epi8(static_cast<char>(252));
+    const __m256i cap = _mm256_set1_epi8(static_cast<char>(250));
     const __m512i ev = _mm512_cvtepu16_epi32(_mm256_and_si256(sc32, byte_lo_mask));
     const __m512i od = _mm512_cvtepu16_epi32(_mm256_srli_epi16(sc32, 8));
     if (_mm256_cmpgt_epu8_mask(sub2, cap) == 0u) {
@@ -294,14 +280,13 @@ inline uint32_t eval_sqrelu_group32_avx512(const float* raw, float act_clamp,
     const __m512 zero = _mm512_setzero_ps();
     const bool has_clamp = act_clamp > 0.0f;
     const __m512 vclamp = _mm512_set1_ps(act_clamp);
-    const __m512 vinv_clamp = _mm512_set1_ps(has_clamp ? (1.0f / act_clamp) : 1.0f);
     uint32_t nz_mask = 0u;
     for (int c = 0; c < k_mxfp4_qk; c += 16) {
         const __m512 g = _mm512_loadu_ps(raw + c);
         const __m512 x = round_bf16_avx512(g);
         if (_mm512_cmp_ps_mask(x, zero, _CMP_NLE_UQ) == 0u) continue;
         const __m512 t =
-            has_clamp ? _mm512_mul_ps(vclamp, tanh_avx512(_mm512_mul_ps(x, vinv_clamp))) : x;
+            has_clamp ? _mm512_mul_ps(vclamp, tanh_avx512(_mm512_div_ps(x, vclamp))) : x;
         const __m512 r = _mm512_max_ps(zero, t);
         const __m512 sq = _mm512_mul_ps(r, r);
         const __mmask16 gt_zero = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);

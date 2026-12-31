@@ -1475,6 +1475,8 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                     content += " CACHED_DRIFT"
                 elif mode == "det_cold_near_tie" and idx == 2:
                     content = "They arrive 137.5 minutes after Train A departs, at 171.875 km from Station X."
+                elif mode == "det_cold_large_gap" and idx == 2:
+                    content = "They arrive 137.5 minutes after Train A departs, at 171.875 km from Station X."
                 elif mode == "det_cached_near_tie" and idx == 5:
                     content = "They arrive 137.5 minutes after Train A departs, at 171.875 km from Station X."
                 det_choice: dict[str, Any] = {
@@ -1483,10 +1485,13 @@ def _start_wave5_mock(mode: str) -> tuple[ThreadingHTTPServer, str, dict[str, An
                     "finish_reason": "stop",
                 }
                 if req.get("logprobs"):
+                    alt_lp = -1.50 if mode == "det_cold_large_gap" else -0.70
                     det_choice["logprobs"] = {
                         "content": [
+                            {"token": reason, "logprob": -0.01, "top_logprobs": [{"token": reason, "logprob": -0.01}]},
+                            {"token": "</think>", "logprob": -0.01, "top_logprobs": [{"token": "</think>", "logprob": -0.01}]},
                             {"token": "They", "logprob": -0.01, "top_logprobs": [{"token": "They", "logprob": -0.01}]},
-                            {"token": " meet", "logprob": -0.69, "top_logprobs": [{"token": " meet", "logprob": -0.69}, {"token": " arrive", "logprob": -0.70}]},
+                            {"token": " meet", "logprob": -0.69, "top_logprobs": [{"token": " meet", "logprob": -0.69}, {"token": " arrive", "logprob": alt_lp}]},
                             {"token": " 137.5 minutes after Train A departs, at 171.875 km from Station X.", "logprob": -0.01, "top_logprobs": [{"token": " 137.5 minutes after Train A departs, at 171.875 km from Station X.", "logprob": -0.01}]},
                         ]
                     }
@@ -1684,8 +1689,10 @@ def test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie() -> None:
 
 def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
     srv_t, url_t, st_t = _start_wave5_mock("tools_repeat_near_tie")
+    srv_cs, url_cs, st_cs = _start_wave5_mock("det_cold_near_tie")
     srv_c, url_c, st_c = _start_wave5_mock("det_cold_near_tie")
     srv_k, url_k, st_k = _start_wave5_mock("det_cached_near_tie")
+    srv_lg, url_lg, st_lg = _start_wave5_mock("det_cold_large_gap")
     try:
         rep_t = csi.run_identity_suite(
             url_t,
@@ -1699,6 +1706,18 @@ def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
         assert any("tools_ag_nested[repeat]" in f for f in rep_t["failures"]), rep_t["failures"]
         assert st_t["logprobs_requests"] == 0, st_t
 
+        rep_cs = csi.run_identity_suite(
+            url_cs,
+            concurrency=2,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_long_determinism=True,
+            strict_batch_exact=True,
+        )
+        assert not rep_cs["passed"] and rep_cs["checks"]["long_determinism"] == "FAIL", rep_cs
+        assert any("long_determinism[cold[1]]" in f for f in rep_cs["failures"]), rep_cs["failures"]
+        assert st_cs["logprobs_requests"] == 0, st_cs
+
         rep_c = csi.run_identity_suite(
             url_c,
             concurrency=2,
@@ -1707,9 +1726,8 @@ def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
             run_long_determinism=True,
             strict_batch_exact=False,
         )
-        assert not rep_c["passed"] and rep_c["checks"]["long_determinism"] == "FAIL", rep_c
-        assert any("long_determinism[cold[1]]" in f for f in rep_c["failures"]), rep_c["failures"]
-        assert st_c["logprobs_requests"] == 0, st_c
+        assert rep_c["passed"] and rep_c["checks"]["long_determinism"] == "PASS", rep_c
+        assert st_c["logprobs_requests"] >= 1, st_c
 
         rep_k = csi.run_identity_suite(
             url_k,
@@ -1719,11 +1737,22 @@ def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
             run_long_determinism=True,
             strict_batch_exact=False,
         )
-        assert not rep_k["passed"] and rep_k["checks"]["long_determinism"] == "FAIL", rep_k
-        assert any("long_determinism[cached[1]]" in f for f in rep_k["failures"]), rep_k["failures"]
-        assert st_k["logprobs_requests"] == 0, st_k
+        assert rep_k["passed"] and rep_k["checks"]["long_determinism"] == "PASS", rep_k
+        assert st_k["logprobs_requests"] >= 1, st_k
+
+        rep_lg = csi.run_identity_suite(
+            url_lg,
+            concurrency=2,
+            run_long_prompt=False,
+            require_concurrency=False,
+            run_long_determinism=True,
+            strict_batch_exact=False,
+        )
+        assert not rep_lg["passed"] and rep_lg["checks"]["long_determinism"] == "FAIL", rep_lg
+        assert any("long_determinism[cold[1]]" in f for f in rep_lg["failures"]), rep_lg["failures"]
+        assert st_lg["logprobs_requests"] >= 1, st_lg
     finally:
-        for s in (srv_t, srv_c, srv_k):
+        for s in (srv_t, srv_cs, srv_c, srv_k, srv_lg):
             s.shutdown()
             s.server_close()
 

@@ -147,8 +147,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     const bool any_sparse = slot_flags.any_sparse;
     const bool any_draft = slot_flags.any_draft;
 
-    const bool has_pruned =
-        pruned_head_.ready && exec_rows <= seppia::kernels::head::pruned::k_max_rows;
+    const bool has_pruned = pruned_head_.ready && exec_rows <= k_max_step_rows;
     const nn::SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, has_pruned, false);
     const nn::HeadSamplePath head_path = sk.head_path;
 

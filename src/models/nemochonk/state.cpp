@@ -486,7 +486,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     const int sampler_rows = nn::resolve_sampler_max_rows(
         slots_.max_slots, st.batch_logits_rows, k_max_decode_m, drafter_ != nullptr);
     sampler_.init(model_.vocab_size, slots_.max_slots, sampler_rows, stream_.get(), 0.0f,
-                  seppia::kernels::head::pruned::k_max_batch_rows,
+                  std::max(sampler_rows, seppia::kernels::head::pruned::k_max_batch_rows),
                   seppia::kernels::head::pruned::k_max_top_k);
 
     if (weights_->moe_host_layers > 0 && weights_->spill_moe == nullptr &&

@@ -2141,6 +2141,54 @@ void test_nvfp4_decode_step_chunking() {
             SEPPIA_TEST_EQ(p_bg.step, m);
         }
     }
+
+    auto w_bf16 =
+        make_dense_weight(buf, weights::QuantFormat::bf16, weights::DenseLayout::row_major, 4096,
+                          4096);
+    for (int m : {12, 16, 48, 128}) {
+        for (std::size_t gi : {k_sm89, k_sm120a_5090, k_sm120a_pro6000}) {
+            const nn::LinearStepPlan p_bf_auto = nn::pick_linear_step(
+                {.w = w_bf16,
+                 .rows = m,
+                 .facts = profiles[gi].facts,
+                 .paths = profiles[gi].paths,
+                 .prefer_a16_decode = true},
+                0);
+            SEPPIA_TEST_EQ(p_bf_auto.path, nn::LinearPath::gemv);
+            SEPPIA_TEST_EQ(p_bf_auto.step, kernels::dense::k_max_decode_m);
+
+            gpu::Paths tc_paths = profiles[gi].paths;
+            tc_paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+            const nn::LinearStepPlan p_bf_tc = nn::pick_linear_step(
+                {.w = w_bf16,
+                 .rows = m,
+                 .facts = profiles[gi].facts,
+                 .paths = tc_paths,
+                 .prefer_a16_decode = true},
+                0);
+            SEPPIA_TEST_EQ(p_bf_tc.path, nn::LinearPath::mx_mma);
+            SEPPIA_TEST_EQ(p_bf_tc.step, kernels::dense::k_max_decode_m);
+        }
+    }
+
+    for (weights::QuantFormat fmt :
+         {weights::QuantFormat::mxfp8, weights::QuantFormat::fp8_block}) {
+        auto w_mx =
+            make_dense_weight(buf, fmt, weights::DenseLayout::row_major, 4096, 4096);
+        for (int m : {48, 64, 128}) {
+            for (std::size_t gi : {k_sm89, k_sm120a_5090, k_sm120a_pro6000}) {
+                const nn::LinearStepPlan p_mx = nn::pick_linear_step(
+                    {.w = w_mx,
+                     .rows = m,
+                     .facts = profiles[gi].facts,
+                     .paths = profiles[gi].paths,
+                     .prefer_a16_decode = true},
+                    0);
+                SEPPIA_TEST_EQ(p_mx.path, nn::LinearPath::mx_mma);
+                SEPPIA_TEST_EQ(p_mx.step, kernels::dense::k_max_batch_decode_m);
+            }
+        }
+    }
 }
 
 }  // namespace

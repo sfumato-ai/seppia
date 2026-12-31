@@ -527,29 +527,38 @@ void test_mxfp4_quant_and_isa_parity() {
     std::vector<float> x_one(32, 1.0f);
     std::vector<uint16_t> x_one_bf16(32);
     convert_row_bf16(x_one.data(), 32, x_one_bf16.data());
-    float y_nan = 0.0f;
+    float y_nan = 1.0f;
     kernels::cpu::moe::mxfp4_matvec_scalar_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
-    SEPPIA_TEST_CHECK(std::isnan(y_nan));
-    y_nan = 0.0f;
+    SEPPIA_TEST_EQ(y_nan, 0.0f);
+    y_nan = 1.0f;
     kernels::cpu::moe::mxfp4_matvec_scalar_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
-    SEPPIA_TEST_CHECK(std::isnan(y_nan));
+    SEPPIA_TEST_EQ(y_nan, 0.0f);
     if (feats.has_avx2 && feats.has_fma) {
-        y_nan = 0.0f;
+        y_nan = 1.0f;
         kernels::cpu::moe::mxfp4_matvec_avx2(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
-        SEPPIA_TEST_CHECK(std::isnan(y_nan));
+        SEPPIA_TEST_EQ(y_nan, 0.0f);
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_vnni) {
-        y_nan = 0.0f;
+        y_nan = 1.0f;
         kernels::cpu::moe::mxfp4_matvec_avx512_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
-        SEPPIA_TEST_CHECK(std::isnan(y_nan));
+        SEPPIA_TEST_EQ(y_nan, 0.0f);
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_bf16 && feats.has_avx512_vbmi) {
-        y_nan = 0.0f;
+        y_nan = 1.0f;
         kernels::cpu::moe::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
-        SEPPIA_TEST_CHECK(std::isnan(y_nan));
+        SEPPIA_TEST_EQ(y_nan, 0.0f);
     }
+    std::vector<uint8_t> cap_blk(k_mxfp4_block_bytes, 0x11u);
+    cap_blk[0] = 0xFEu;
+    std::vector<uint8_t> ref_cap_blk = cap_blk;
+    ref_cap_blk[0] = 0xFCu;
+    float y_cap = 0.0f;
+    float y_ref_cap = 0.0f;
+    kernels::cpu::moe::mxfp4_matvec_scalar_f32(cap_blk.data(), 0, 1, 32, x_one.data(), 1, &y_cap, 1);
+    kernels::cpu::moe::mxfp4_matvec_scalar_f32(ref_cap_blk.data(), 0, 1, 32, x_one.data(), 1, &y_ref_cap, 1);
+    SEPPIA_TEST_EQ(y_cap, y_ref_cap);
 
     SEPPIA_TEST_EQ(kernels::cpu::moe::eval_up_act_host(kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
                                     10.0f),

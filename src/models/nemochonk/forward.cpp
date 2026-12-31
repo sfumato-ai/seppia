@@ -1474,20 +1474,23 @@ void Model::measure_and_alloc_decode_scratch() {
             for (bool paged : {false, true}) {
                 if (paged && dummy_slots == nullptr) continue;
                 const int b_slots = paged ? std::min(r, slots_.max_slots) : 1;
-                const nn::HeadSamplePath hp = (r > k_max_decode_m && !paged && pruned_head_.ready)
-                                                  ? nn::HeadSamplePath::pruned_argmax
-                                                  : nn::HeadSamplePath::dense_logits;
                 const nn::StepKind sk =
                     paged ? nn::StepKind::batch_verify
                           : (r > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode);
-                const nn::StepKey key = make_step_key(
-                    r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
-                    sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
-                nn::Ctx m = nn::Ctx::measure();
-                emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
-                               paged ? dummy_slots : nullptr, b_slots, false, false, nullptr, 0,
-                               state_->dev_logits, state_->dev_y_final, 0);
-                peak = std::max(peak, m.total_bytes());
+                const auto measure_with = [&](nn::HeadSamplePath hp) {
+                    const nn::StepKey key = make_step_key(
+                        r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
+                        sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
+                    nn::Ctx m = nn::Ctx::measure();
+                    emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
+                                   paged ? dummy_slots : nullptr, b_slots, false, false, nullptr, 0,
+                                   state_->dev_logits, state_->dev_y_final, 0);
+                    peak = std::max(peak, m.total_bytes());
+                };
+                measure_with(nn::HeadSamplePath::dense_logits);
+                if (r > k_max_decode_m && pruned_head_.ready) {
+                    measure_with(nn::HeadSamplePath::pruned_argmax);
+                }
             }
         }
     }

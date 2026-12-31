@@ -1011,7 +1011,7 @@ void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end,
             float acc[k_spill_tile_nt]{};
             for (int b = 0; b < nblocks; ++b) {
                 const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-                const float sc = ue8m0_to_f32(blk[0]);
+                const float sc = k_e8m0_lut[blk[0]];
                 const uint8_t* qs = blk + 1;
                 const int x_off = b * k_mxfp4_qk;
                 for (int dt = 0; dt < sub_nt; ++dt) {

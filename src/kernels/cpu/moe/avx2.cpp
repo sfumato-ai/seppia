@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -253,25 +254,10 @@ inline __m256 exp_avx2(__m256 x) noexcept {
 }
 
 inline __m256 tanh_avx2(__m256 x) noexcept {
-    const __m256 hi = _mm256_set1_ps(7.90531110763549805f);
-    const __m256 lo = _mm256_set1_ps(-7.90531110763549805f);
-    const __m256 xc = _mm256_max_ps(lo, _mm256_min_ps(hi, x));
-    const __m256 x2 = _mm256_mul_ps(xc, xc);
-    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(-2.76076847742355e-16f),
-                               _mm256_set1_ps(2.00018790482477e-13f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(-8.60467152213735e-11f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(5.12229709037114e-08f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(1.48572235717979e-05f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(6.37261928875436e-04f));
-    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(4.89352455891786e-03f));
-    p = _mm256_mul_ps(xc, p);
-
-    __m256 q = _mm256_fmadd_ps(x2, _mm256_set1_ps(1.19825839466702e-06f),
-                               _mm256_set1_ps(1.18534705686654e-04f));
-    q = _mm256_fmadd_ps(x2, q, _mm256_set1_ps(2.26843463243900e-03f));
-    q = _mm256_fmadd_ps(x2, q, _mm256_set1_ps(4.89352518554385e-03f));
-    const __m256 res = _mm256_div_ps(p, q);
-    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    alignas(32) float v[8];
+    _mm256_store_ps(v, x);
+    for (float& e : v) e = std::tanh(e);
+    return _mm256_load_ps(v);
 }
 
 inline __m256 eval_gated_vec(__m256 g_raw, __m256 u_raw, bool is_softcap, float swiglu_limit) noexcept {
@@ -303,20 +289,21 @@ inline __m256 eval_gated_vec(__m256 g_raw, __m256 u_raw, bool is_softcap, float 
 inline float round_bf16_scalar(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 
 inline __m256 decode_e8m0_half_avx2(__m256i e) noexcept {
-    const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
-    const __m256i m_zero = _mm256_cmpeq_epi32(e, _mm256_setzero_si256());
-    const __m256i m_one = _mm256_cmpeq_epi32(e, _mm256_set1_epi32(1));
-    const __m256i m_nan = _mm256_cmpeq_epi32(e, _mm256_set1_epi32(255));
+    const __m256i b = _mm256_min_epu32(e, _mm256_set1_epi32(0xFC));
+    const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(b, _mm256_set1_epi32(1)), 23);
+    const __m256i m_zero = _mm256_cmpeq_epi32(b, _mm256_setzero_si256());
+    const __m256i m_one = _mm256_cmpeq_epi32(b, _mm256_set1_epi32(1));
+    const __m256i m_nan = _mm256_cmpeq_epi32(e, _mm256_set1_epi32(0xFF));
     __m256i bits = _mm256_blendv_epi8(normal, _mm256_set1_epi32(0x00200000), m_zero);
     bits = _mm256_blendv_epi8(bits, _mm256_set1_epi32(0x00400000), m_one);
-    bits = _mm256_blendv_epi8(bits, _mm256_set1_epi32(0x7FC00000), m_nan);
+    bits = _mm256_blendv_epi8(bits, _mm256_setzero_si256(), m_nan);
     return _mm256_castsi256_ps(bits);
 }
 
 inline void decode_e8m0_pair_avx2(__m128i sc16, __m128i byte_lo_mask, __m256& sc_e,
                                   __m256& sc_o) noexcept {
     const __m128i sub2 = _mm_sub_epi8(sc16, _mm_set1_epi8(2));
-    const __m128i cap = _mm_set1_epi8(static_cast<char>(252));
+    const __m128i cap = _mm_set1_epi8(static_cast<char>(250));
     const __m256i ev = _mm256_cvtepu16_epi32(_mm_and_si128(sc16, byte_lo_mask));
     const __m256i od = _mm256_cvtepu16_epi32(_mm_srli_epi16(sc16, 8));
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(sub2, cap), cap)) == 0xFFFF) {
@@ -334,14 +321,13 @@ inline uint32_t eval_sqrelu_group32_avx2(const float* raw, float act_clamp,
     const __m256 zero = _mm256_setzero_ps();
     const bool has_clamp = act_clamp > 0.0f;
     const __m256 vclamp = _mm256_set1_ps(act_clamp);
-    const __m256 vinv_clamp = _mm256_set1_ps(has_clamp ? (1.0f / act_clamp) : 1.0f);
     uint32_t nz_mask = 0u;
     for (int c = 0; c < k_mxfp4_qk; c += 8) {
         const __m256 g = _mm256_loadu_ps(raw + c);
         const __m256 x = round_bf16_avx2(g);
         if (_mm256_movemask_ps(_mm256_cmp_ps(x, zero, _CMP_NLE_UQ)) == 0) continue;
         const __m256 t =
-            has_clamp ? _mm256_mul_ps(vclamp, tanh_avx2(_mm256_mul_ps(x, vinv_clamp))) : x;
+            has_clamp ? _mm256_mul_ps(vclamp, tanh_avx2(_mm256_div_ps(x, vclamp))) : x;
         const __m256 r = _mm256_max_ps(zero, t);
         const __m256 sq = _mm256_mul_ps(r, r);
         __m256 res = _mm256_and_ps(sq, _mm256_cmp_ps(x, zero, _CMP_GT_OQ));
@@ -397,7 +383,6 @@ void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, in
         const __m256 zero = _mm256_setzero_ps();
         const bool has_clamp = act_clamp > 0.0f;
         const __m256 vclamp = _mm256_set1_ps(act_clamp);
-        const __m256 vinv_clamp = _mm256_set1_ps(has_clamp ? (1.0f / act_clamp) : 1.0f);
         for (; c + 8 <= count; c += 8) {
             const __m256 g = _mm256_loadu_ps(gate + c);
             const __m256 x = round_bf16_avx2(g);
@@ -406,7 +391,7 @@ void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, in
                 continue;
             }
             const __m256 t =
-                has_clamp ? _mm256_mul_ps(vclamp, tanh_avx2(_mm256_mul_ps(x, vinv_clamp))) : x;
+                has_clamp ? _mm256_mul_ps(vclamp, tanh_avx2(_mm256_div_ps(x, vclamp))) : x;
             const __m256 r = _mm256_max_ps(zero, t);
             const __m256 sq = _mm256_mul_ps(r, r);
             __m256 res = _mm256_and_ps(sq, _mm256_cmp_ps(x, zero, _CMP_GT_OQ));
