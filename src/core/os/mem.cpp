@@ -177,18 +177,19 @@ std::size_t saturating_add_bytes(std::size_t a, std::size_t b) noexcept {
     return a <= k_max - b ? a + b : k_max;
 }
 
-std::size_t reclaimable_file_bytes(std::size_t inactive_file, std::size_t dirty,
+std::size_t reclaimable_file_bytes(std::size_t file_bytes, std::size_t dirty,
                                    std::size_t writeback) noexcept {
     const std::size_t unreclaim = saturating_add_bytes(dirty, writeback);
-    return inactive_file > unreclaim ? inactive_file - unreclaim : std::size_t{0};
+    return file_bytes > unreclaim ? file_bytes - unreclaim : std::size_t{0};
 }
 
 std::size_t read_cgroup_v2_reclaimable_file(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
+        std::size_t active_file = 0;
         std::size_t inactive_file = 0;
+        bool has_active_or_inactive = false;
         std::optional<std::size_t> file_total;
-        std::optional<std::size_t> file_mapped;
         std::size_t shmem = 0;
         std::size_t unevictable = 0;
         std::size_t file_dirty = 0;
@@ -201,12 +202,14 @@ std::size_t read_cgroup_v2_reclaimable_file(const fs::path& path) noexcept {
             const auto parsed = parse_u64(sv.substr(sp + 1));
             if (!parsed) continue;
             const std::size_t val = *parsed;
-            if (key == "inactive_file") {
+            if (key == "active_file") {
+                active_file = val;
+                has_active_or_inactive = true;
+            } else if (key == "inactive_file") {
                 inactive_file = val;
+                has_active_or_inactive = true;
             } else if (key == "file") {
                 file_total = val;
-            } else if (key == "file_mapped") {
-                file_mapped = val;
             } else if (key == "shmem") {
                 shmem = val;
             } else if (key == "unevictable") {
@@ -217,13 +220,14 @@ std::size_t read_cgroup_v2_reclaimable_file(const fs::path& path) noexcept {
                 file_wb = val;
             }
         }
-        std::size_t reclaimable_base = inactive_file;
-        if (file_total.has_value() && file_mapped.has_value()) {
-            const std::size_t non_reclaimable =
-                saturating_add_bytes(*file_mapped, saturating_add_bytes(shmem, unevictable));
-            const std::size_t unmapped_file =
+        const std::size_t listed_file = saturating_add_bytes(active_file, inactive_file);
+        std::size_t reclaimable_base = listed_file;
+        if (file_total.has_value()) {
+            const std::size_t non_reclaimable = saturating_add_bytes(shmem, unevictable);
+            const std::size_t clean_cap =
                 *file_total > non_reclaimable ? *file_total - non_reclaimable : std::size_t{0};
-            reclaimable_base = std::max(inactive_file, unmapped_file);
+            reclaimable_base =
+                has_active_or_inactive ? std::min(listed_file, clean_cap) : clean_cap;
         }
         return reclaimable_file_bytes(reclaimable_base, file_dirty, file_wb);
     } catch (...) {
@@ -234,9 +238,11 @@ std::size_t read_cgroup_v2_reclaimable_file(const fs::path& path) noexcept {
 std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
+        std::optional<std::size_t> total_active;
         std::optional<std::size_t> total_inactive;
         std::optional<std::size_t> total_dirty;
         std::optional<std::size_t> total_wb;
+        std::size_t local_active = 0;
         std::size_t local_inactive = 0;
         std::size_t local_dirty = 0;
         std::size_t local_wb = 0;
@@ -248,12 +254,16 @@ std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
             const auto parsed = parse_u64(sv.substr(sp + 1));
             if (!parsed) continue;
             const std::size_t val = *parsed;
-            if (key == "total_inactive_file") {
+            if (key == "total_active_file") {
+                total_active = val;
+            } else if (key == "total_inactive_file") {
                 total_inactive = val;
             } else if (key == "total_dirty") {
                 total_dirty = val;
             } else if (key == "total_writeback") {
                 total_wb = val;
+            } else if (key == "active_file") {
+                local_active = val;
             } else if (key == "inactive_file") {
                 local_inactive = val;
             } else if (key == "dirty") {
@@ -262,7 +272,9 @@ std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
                 local_wb = val;
             }
         }
-        return reclaimable_file_bytes(total_inactive.value_or(local_inactive),
+        const std::size_t active = total_active.value_or(local_active);
+        const std::size_t inactive = total_inactive.value_or(local_inactive);
+        return reclaimable_file_bytes(saturating_add_bytes(active, inactive),
                                       total_dirty.value_or(local_dirty),
                                       total_wb.value_or(local_wb));
     } catch (...) {

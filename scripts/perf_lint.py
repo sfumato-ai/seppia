@@ -78,7 +78,6 @@ RAW_VRAM_INFO_SIZING_RE = re.compile(r"\b(?:try_)?device_vram_info\s*\(")
 PROBE_LIVE_OS_QUERY_RE = re.compile(
     r"\bos::(?:host_mem_info|ram_available_bytes|ram_total_bytes|host_capacity)\s*\("
 )
-CGROUP_ACTIVE_FILE_RE = re.compile(r"\b(?:total_)?active_file\b")
 FAIL_OPEN_RAM_HEADROOM_RE = re.compile(r"\bif\s*\(\s*mem\.total_bytes\s*==\s*0\s*\)\s*return\s+true\s*;")
 RAW_OS_RAM_PAIR_DIRS = ("src/core/", "src/cuda/", "src/mem/", "src/tier/", "src/nn/", "src/models/", "src/engine/")
 CONSERVATION_SLACK_RE = re.compile(
@@ -3036,15 +3035,6 @@ def scan_file(
                 )
             )
         if rel == "src/core/os/mem.cpp":
-            if CGROUP_ACTIVE_FILE_RE.search(no_comment):
-                out.append(
-                    Finding(
-                        rel,
-                        ln,
-                        "cgroup-active-file-reclaim",
-                        "active_file must not be counted as reclaimable in cgroup memory accounting",
-                    )
-                )
             if FAIL_OPEN_RAM_HEADROOM_RE.search(code):
                 out.append(
                     Finding(

@@ -746,7 +746,7 @@ void test_cgroup_mem_parsers_and_clamp() {
         SEPPIA_TEST_EQ(cap.available_bytes, std::size_t{0});
     }
     {
-        const auto cap = run_v2("v2_active_file_not_reclaimable", "0::/mmap_weights\n",
+        const auto cap = run_v2("v2_active_file_reclaimable_no_file_total", "0::/mmap_weights\n",
                                 [&](const fs::path& cg) {
                                     test::write_text_file(cg / "mmap_weights" / "memory.max",
                                                           std::to_string(8 * k_gib) + "\n");
@@ -754,15 +754,60 @@ void test_cgroup_mem_parsers_and_clamp() {
                                                           std::to_string(6 * k_gib) + "\n");
                                     test::write_text_file(
                                         cg / "mmap_weights" / "memory.stat",
-                                        "active_file " + std::to_string(4 * k_gib) +
-                                            "\ninactive_file " + std::to_string(1 * k_gib) +
+                                        "anon " + std::to_string(1 * k_gib) + "\nactive_file " +
+                                            std::to_string(4 * k_gib) + "\ninactive_file " +
+                                            std::to_string(1 * k_gib) +
                                             "\nfile_dirty 0\nfile_writeback 0\n");
                                 });
         SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 3 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 7 * k_gib);
     }
     {
-        const auto cap = run_v2("v2_unmapped_file_reclaimable", "0::/clean_pagecache\n",
+        const auto cap_cold = run_v2("v2_mmap_lru_cold", "0::/gguf_ple\n", [&](const fs::path& cg) {
+            test::write_text_file(cg / "gguf_ple" / "memory.max", std::to_string(40 * k_gib) + "\n");
+            test::write_text_file(cg / "gguf_ple" / "memory.current",
+                                  std::to_string(31 * k_gib) + "\n");
+            test::write_text_file(
+                cg / "gguf_ple" / "memory.stat",
+                "anon " + std::to_string(8 * k_gib) + "\nfile " + std::to_string(23 * k_gib) +
+                    "\nfile_mapped " + std::to_string(11 * k_gib) + "\ninactive_file " +
+                    std::to_string(12 * k_gib) + "\nactive_file " + std::to_string(11 * k_gib) +
+                    "\nshmem 0\nunevictable 0\nfile_dirty 0\nfile_writeback 0\n");
+        });
+        const auto cap_promoted =
+            run_v2("v2_mmap_lru_promoted", "0::/gguf_ple\n", [&](const fs::path& cg) {
+                test::write_text_file(cg / "gguf_ple" / "memory.max",
+                                      std::to_string(40 * k_gib) + "\n");
+                test::write_text_file(cg / "gguf_ple" / "memory.current",
+                                      std::to_string(31 * k_gib) + "\n");
+                test::write_text_file(
+                    cg / "gguf_ple" / "memory.stat",
+                    "anon " + std::to_string(8 * k_gib) + "\nfile " + std::to_string(23 * k_gib) +
+                        "\nfile_mapped " + std::to_string(11 * k_gib) + "\ninactive_file " +
+                        std::to_string(9 * k_gib) + "\nactive_file " +
+                        std::to_string(14 * k_gib) +
+                        "\nshmem 0\nunevictable 0\nfile_dirty 0\nfile_writeback 0\n");
+            });
+        const auto cap_all_active =
+            run_v2("v2_mmap_lru_all_active", "0::/gguf_ple\n", [&](const fs::path& cg) {
+                test::write_text_file(cg / "gguf_ple" / "memory.max",
+                                      std::to_string(40 * k_gib) + "\n");
+                test::write_text_file(cg / "gguf_ple" / "memory.current",
+                                      std::to_string(31 * k_gib) + "\n");
+                test::write_text_file(
+                    cg / "gguf_ple" / "memory.stat",
+                    "anon " + std::to_string(8 * k_gib) + "\nfile " + std::to_string(23 * k_gib) +
+                        "\nfile_mapped " + std::to_string(11 * k_gib) + "\ninactive_file 0" +
+                        "\nactive_file " + std::to_string(23 * k_gib) +
+                        "\nshmem 0\nunevictable 0\nfile_dirty 0\nfile_writeback 0\n");
+            });
+        SEPPIA_TEST_EQ(cap_cold.limit_bytes, 40 * k_gib);
+        SEPPIA_TEST_EQ(cap_cold.available_bytes, 32 * k_gib);
+        SEPPIA_TEST_EQ(cap_promoted.available_bytes, cap_cold.available_bytes);
+        SEPPIA_TEST_EQ(cap_all_active.available_bytes, cap_cold.available_bytes);
+    }
+    {
+        const auto cap = run_v2("v2_excludes_non_reclaimable", "0::/clean_pagecache\n",
                                 [&](const fs::path& cg) {
                                     test::write_text_file(cg / "clean_pagecache" / "memory.max",
                                                           std::to_string(38 * k_gib) + "\n");
@@ -770,15 +815,91 @@ void test_cgroup_mem_parsers_and_clamp() {
                                                           std::to_string(30 * k_gib) + "\n");
                                     test::write_text_file(
                                         cg / "clean_pagecache" / "memory.stat",
-                                        "file " + std::to_string(22 * k_gib) + "\ninactive_file " +
+                                        "file " + std::to_string(22 * k_gib) + "\nactive_file " +
+                                            std::to_string(18 * k_gib) + "\ninactive_file " +
                                             std::to_string(2 * k_gib) + "\nfile_mapped " +
                                             std::to_string(4 * k_gib) + "\nshmem " +
                                             std::to_string(1 * k_gib) + "\nunevictable " +
                                             std::to_string(1 * k_gib) + "\nfile_dirty " +
-                                            std::to_string(1 * k_gib) + "\nfile_writeback 0\n");
+                                            std::to_string(1 * k_gib) + "\nfile_writeback " +
+                                            std::to_string(1 * k_gib) + "\n");
                                 });
         SEPPIA_TEST_EQ(cap.limit_bytes, 38 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 23 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 26 * k_gib);
+    }
+    {
+        const auto cap = run_v2("v2_file_only_clean_cap", "0::/file_only\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "file_only" / "memory.max",
+                                                          std::to_string(38 * k_gib) + "\n");
+                                    test::write_text_file(cg / "file_only" / "memory.current",
+                                                          std::to_string(30 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "file_only" / "memory.stat",
+                                        "file " + std::to_string(22 * k_gib) + "\nfile_mapped " +
+                                            std::to_string(11 * k_gib) + "\nshmem " +
+                                            std::to_string(1 * k_gib) + "\nunevictable " +
+                                            std::to_string(1 * k_gib) + "\nfile_dirty " +
+                                            std::to_string(1 * k_gib) + "\nfile_writeback " +
+                                            std::to_string(1 * k_gib) + "\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 38 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 26 * k_gib);
+    }
+    {
+        const auto cap = run_v2("v2_listed_clamped_by_clean_cap", "0::/clamped\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "clamped" / "memory.max",
+                                                          std::to_string(20 * k_gib) + "\n");
+                                    test::write_text_file(cg / "clamped" / "memory.current",
+                                                          std::to_string(15 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "clamped" / "memory.stat",
+                                        "file " + std::to_string(10 * k_gib) + "\nactive_file " +
+                                            std::to_string(8 * k_gib) + "\ninactive_file " +
+                                            std::to_string(6 * k_gib) + "\nshmem " +
+                                            std::to_string(2 * k_gib) + "\nunevictable " +
+                                            std::to_string(1 * k_gib) + "\nfile_dirty " +
+                                            std::to_string(1 * k_gib) + "\nfile_writeback 0\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 20 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 11 * k_gib);
+    }
+    {
+        const auto cap = run_v2("v2_dirty_writeback_saturate_zero", "0::/dirty_sat\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "dirty_sat" / "memory.max",
+                                                          std::to_string(16 * k_gib) + "\n");
+                                    test::write_text_file(cg / "dirty_sat" / "memory.current",
+                                                          std::to_string(10 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "dirty_sat" / "memory.stat",
+                                        "file " + std::to_string(5 * k_gib) + "\nactive_file " +
+                                            std::to_string(3 * k_gib) + "\ninactive_file " +
+                                            std::to_string(2 * k_gib) + "\nfile_dirty " +
+                                            std::to_string(4 * k_gib) + "\nfile_writeback " +
+                                            std::to_string(2 * k_gib) + "\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
+    }
+    {
+        const auto cap = run_v2("v2_shmem_unevictable_exceed_file", "0::/nonreclaim_sat\n",
+                                [&](const fs::path& cg) {
+                                    test::write_text_file(cg / "nonreclaim_sat" / "memory.max",
+                                                          std::to_string(16 * k_gib) + "\n");
+                                    test::write_text_file(cg / "nonreclaim_sat" / "memory.current",
+                                                          std::to_string(10 * k_gib) + "\n");
+                                    test::write_text_file(
+                                        cg / "nonreclaim_sat" / "memory.stat",
+                                        "file " + std::to_string(3 * k_gib) + "\nactive_file " +
+                                            std::to_string(1 * k_gib) + "\ninactive_file " +
+                                            std::to_string(1 * k_gib) + "\nshmem " +
+                                            std::to_string(2 * k_gib) + "\nunevictable " +
+                                            std::to_string(2 * k_gib) + "\n");
+                                });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
     }
 #ifndef _WIN32
     {
@@ -872,7 +993,7 @@ void test_cgroup_mem_parsers_and_clamp() {
                                "\ntotal_writeback " + std::to_string(512ULL << 20) + "\n");
                    });
         SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 4 * k_gib + (512ULL << 20));
+        SEPPIA_TEST_EQ(cap.available_bytes, 12 * k_gib + (512ULL << 20));
     }
     {
         const auto cap =
@@ -885,12 +1006,15 @@ void test_cgroup_mem_parsers_and_clamp() {
                                              std::to_string(10 * k_gib) + "\n");
                        test::write_text_file(
                            pod / "memory.stat",
-                           "inactive_file " + std::to_string(1 * k_gib) + "\nactive_file " +
+                           "rss " + std::to_string(2 * k_gib) + "\nshmem " +
+                               std::to_string(1 * k_gib) + "\nunevictable " +
+                               std::to_string(1 * k_gib) + "\ninactive_file " +
+                               std::to_string(1 * k_gib) + "\nactive_file " +
                                std::to_string(6 * k_gib) + "\ndirty " + std::to_string(1 * k_gib) +
                                "\nwriteback " + std::to_string(1 * k_gib) + "\n");
                    });
         SEPPIA_TEST_EQ(cap.limit_bytes, 16 * k_gib);
-        SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 11 * k_gib);
     }
     {
         const auto cap =

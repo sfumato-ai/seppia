@@ -1975,10 +1975,9 @@ def test_c2b_capacity_os_mem_rules() -> None:
         p_mem = write_case(
             root,
             "src/core/os/mem.cpp",
-            'bool f(HostMemInfo mem) { const char* k = "active_file"; (void)k; if (mem.total_bytes == 0) return true; return false; }\n',
+            "bool f(HostMemInfo mem) { if (mem.total_bytes == 0) return true; return false; }\n",
         )
         mem_rules = {f.rule for f in perf_lint.scan_file(p_mem, root=root)}
-        assert "cgroup-active-file-reclaim" in mem_rules, mem_rules
         assert "fail-open-ram-headroom" in mem_rules, mem_rules
 
         p_pair = write_case(
