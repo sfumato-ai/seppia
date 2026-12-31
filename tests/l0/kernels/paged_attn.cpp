@@ -2757,7 +2757,7 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_gqa_paged_wave_r6a_dense_m_and_hetero(GpuContext& ctx, Rng& rng) {
+bool test_gqa_paged_wave_r6a_dense_m_and_hetero(GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
     constexpr int k_d = 256;
@@ -2883,10 +2883,10 @@ bool test_gqa_paged_wave_r6a_dense_m_and_hetero(GpuContext& ctx, Rng& rng) {
                     kv::name_of(fmt).data());
     };
 
-    run_case(kv::Format::bf16, {8, 8, 8, 8, 8, 8, 8, 8}, 0, "c8_draft7");
+    if (!fast) run_case(kv::Format::bf16, {8, 8, 8, 8, 8, 8, 8, 8}, 0, "c8_draft7");
     run_case(kv::Format::fp8, {8, 8, 8, 8, 8, 8, 8, 8}, 8, "c8_draft7_explicit");
     run_case(kv::Format::bf16, {20, 6, 6, 6, 6, 6, 6, 8}, 0, "c8_hetero_implicit");
-    run_case(kv::Format::bf16, {20, 6, 6, 6, 6, 6, 6, 8}, 20, "c8_hetero_explicit");
+    if (!fast) run_case(kv::Format::bf16, {20, 6, 6, 6, 6, 6, 6, 8}, 20, "c8_hetero_explicit");
     return ok;
 }
 
@@ -2903,7 +2903,7 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     constexpr int k_window = 1024;
     constexpr int k_page_tokens = 16;
     constexpr int k_pre_len = 80;
-    constexpr int k_max_test_rows = 64;
+    const int k_max_test_rows = fast ? 17 : 64;
     constexpr int k_pages_per_slot = 12;
     const std::size_t q_row_elems = static_cast<std::size_t>(k_q_heads) * k_head_dim;
 
@@ -2940,7 +2940,8 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     gpu::Paths paths = ctx.paths;
     paths.pdl = false;
 
-    const std::array<int, 5> row_counts = {1, 16, 17, 32, 64};
+    const std::vector<int> row_counts =
+        fast ? std::vector<int>{1, 16, 17} : std::vector<int>{1, 16, 17, 32, 64};
 
     {
         const std::size_t ring_elems = static_cast<std::size_t>(k_window) * k_kv_dim;
@@ -3259,10 +3260,11 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     return ok;
 }
 
-bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng) {
+bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng, bool fast) {
     VramScope vram;
     bool ok = true;
-    for (const int hd : {128, 256}) {
+    const std::vector<int> hds = fast ? std::vector<int>{256} : std::vector<int>{128, 256};
+    for (const int hd : hds) {
         const int q_heads = 16;
         const int kv_heads = 2;
         const attn::GqaShape shape{q_heads, kv_heads, hd};
@@ -3403,7 +3405,7 @@ bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng) {
+bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_prefill = 500;
     constexpr int k_wide_acc = 32;
     constexpr int k_solo_m = 8;
@@ -3419,7 +3421,12 @@ bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng) {
             h_solo_pos[static_cast<std::size_t>(step)] = k_prefill + k_wide_acc + step * k_solo_m;
         }
         DeviceArray<int64_t> d_solo_pos(h_solo_pos);
-        for (int hd : {128, 256}) {
+        const std::vector<int> hds = fast ? std::vector<int>{128} : std::vector<int>{128, 256};
+        const std::vector<kv::Format> seal_fmts =
+            fast ? std::vector<kv::Format>{kv::Format::seal4}
+                 : std::vector<kv::Format>{kv::Format::seal4, kv::Format::seal42,
+                                           kv::Format::seal3, kv::Format::seal2};
+        for (int hd : hds) {
             const attn::GqaShape shape{16, 2, hd};
             const std::size_t tok_elems = static_cast<std::size_t>(shape.kv_heads) * hd;
             const std::vector<uint16_t> h_k = to_bf16(randn_bf16(rng, k_total * tok_elems, 0.35));
@@ -3429,8 +3436,7 @@ bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng) {
             for (int p = 0; p < k_pages; ++p) pages[static_cast<std::size_t>(p)] = k_pages - 1 - p;
             DeviceArray<int32_t> d_bt(pages);
 
-        for (kv::Format fmt :
-             {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        for (kv::Format fmt : seal_fmts) {
             const std::size_t k_bytes =
                 static_cast<std::size_t>(shape.kv_heads) *
                 static_cast<std::size_t>(attn::gqa_seal_k_block_bytes(fmt, hd));
@@ -3588,7 +3594,7 @@ bool test_gqa_seal_wide_to_solo_handoff(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
+bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_prefill = 500;
     constexpr int k_batch_acc = 16;
     constexpr int k_solo_m = 4;
@@ -3613,8 +3619,11 @@ bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
     DeviceArray<int64_t> d_pos1(h_pos1), d_pos2(h_pos2);
 
     bool ok = true;
-    for (kv::Format fmt :
-         {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+    const std::vector<kv::Format> seal_fmts =
+        fast ? std::vector<kv::Format>{kv::Format::seal4}
+             : std::vector<kv::Format>{kv::Format::seal4, kv::Format::seal42, kv::Format::seal3,
+                                       kv::Format::seal2};
+    for (kv::Format fmt : seal_fmts) {
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
         const std::size_t k_bytes = static_cast<std::size_t>(cfg.kv_heads) * sp.k_block_bytes;
         const std::size_t v_bytes = static_cast<std::size_t>(cfg.kv_heads) * sp.v_block_bytes;
@@ -3753,7 +3762,7 @@ bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng) {
+bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
     constexpr int k_d = 256;
@@ -3772,13 +3781,17 @@ bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng) {
     static_assert(kv::seal_boundary(336 + 47) > kv::seal_boundary(336));
 
     bool ok = true;
-    for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal4, kv::Format::seal2}) {
+    const std::vector<kv::Format> seal_fmts =
+        fast ? std::vector<kv::Format>{kv::Format::seal4}
+             : std::vector<kv::Format>{kv::Format::seal42, kv::Format::seal4, kv::Format::seal2};
+    for (kv::Format fmt : seal_fmts) {
         const auto [k_page_bytes, v_page_bytes, aux_page_bytes] =
             gqa_page_strides(fmt, k_kv_heads, k_d);
         const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
         const std::size_t win_bytes = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
 
         for (const Span sp : k_spans) {
+            if (fast && sp.m > 8) continue;
             const int total = sp.pos0 + sp.m;
             std::vector<int32_t> h_bt(k_max_pages, -1);
             for (int p = 0; p < k_max_pages; ++p) {
@@ -4134,7 +4147,7 @@ bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng) {
 
         // Adversarial 2: heterogeneous C=4 batch simultaneously straddling sink(128), 368->369,
         // wide M=48 (336..383), and 512.
-        {
+        if (!fast) {
             constexpr int k_c = 4;
             constexpr std::array<int, k_c> k_pos0 = {125, 366, 336, 510};
             constexpr std::array<int, k_c> k_rows = {5, 5, 48, 4};
@@ -4424,7 +4437,7 @@ bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng) {
         }
 
         // Adversarial 4: prefill(384) -> poison bi>=12 -> 2x solo gqa_seal_step (pos0=386) -> wide M=48.
-        {
+        if (!fast) {
             constexpr int k_pre = 384;
             constexpr int k_solo = 2;
             constexpr int k_pos0 = k_pre + k_solo;
@@ -4879,21 +4892,20 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
 
         const std::vector<kv::Format> test_fmts =
             under_san
-                ? std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                                          kv::Format::k8v4, kv::Format::seal4}
+                ? std::vector<kv::Format>{kv::Format::fp8, kv::Format::int8, kv::Format::seal4}
                 : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
                                           kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
                                           kv::Format::tq4, kv::Format::tq3, kv::Format::seal4,
                                           kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
 
-        const std::vector<int> b1_positions =
-            under_san
-                ? std::vector<int>{0, 15, 366, 517}
-                : std::vector<int>{0, 1, 15, 16, 17, 63, 64, 127, 128, 129, 366, 367, 368, 512,
-                                   517, 4096};
+        const std::vector<int> b1_full = {0,   1,   15,  16,  17,  63,  64,  127,
+                                          128, 129, 366, 367, 368, 512, 517, 4096};
 
         for (kv::Format fmt : test_fmts) {
-            for (int pos0 : b1_positions) {
+            const std::vector<int> fmt_b1_pos =
+                under_san ? (kv::is_sealed(fmt) ? std::vector<int>{15} : std::vector<int>{15, 144})
+                          : b1_full;
+            for (int pos0 : fmt_b1_pos) {
                 const std::vector<SlotInput> s1 = {
                     {.slot_id = 0, .seq_tokens = pos0, .draft_tokens = 0, .offset_rows = 0}};
                 ok &= run_case(fmt, 1, 1, s1, false, ctx.paths, "b1");
@@ -4905,10 +4917,11 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
                     {.slot_id = 0, .seq_tokens = 25800, .draft_tokens = 0, .offset_rows = 0}};
                 ok &= run_case(fmt, 1, 1, s_long, false, ctx.paths, "b1_25800");
             }
+            const int mix_pos = under_san ? (kv::is_sealed(fmt) ? 400 : 144) : 517;
             const std::vector<SlotInput> s_mix3 = {
                 {.slot_id = 0, .seq_tokens = 15, .draft_tokens = 3, .offset_rows = 0},
                 {.slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = 0},
-                {.slot_id = 2, .seq_tokens = 517, .draft_tokens = 3, .offset_rows = 4},
+                {.slot_id = 2, .seq_tokens = mix_pos, .draft_tokens = 3, .offset_rows = 4},
             };
             ok &= run_case(fmt, 3, 8, s_mix3, false, ctx.paths, "b3_mix");
             if (fmt == kv::Format::seal4) {
@@ -4925,7 +4938,7 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             }
         }
 
-        if (!under_san) {
+        {
             constexpr int k_win = attn::k_window;
             const std::size_t ring_elems = static_cast<std::size_t>(k_win) * k_kv_dim;
             const auto h_proj_s = randn(rng, attn::k_proj_cols_sliding, 0.25);
@@ -4998,10 +5011,11 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
         }
 
         const std::vector<kv::Format> ro_fmts =
-            under_san ? std::vector<kv::Format>{kv::Format::bf16, kv::Format::k8v4, kv::Format::seal4}
+            under_san ? std::vector<kv::Format>{kv::Format::fp8, kv::Format::seal4}
                       : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::k8v4,
                                                 kv::Format::seal4};
         for (kv::Format fmt : ro_fmts) {
+            const int ro_hi = under_san ? 144 : 517;
             const std::vector<SlotInput> ro1 = {
                 {.slot_id = 0, .seq_tokens = 127, .draft_tokens = 3, .offset_rows = 0}};
             ok &= run_case(fmt, 1, 4, ro1, true, ctx.paths, "ro_b1");
@@ -5009,15 +5023,16 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
                 {.slot_id = 0, .seq_tokens = 0, .draft_tokens = 1, .offset_rows = 0},
                 {.slot_id = 1, .seq_tokens = 15, .draft_tokens = 1, .offset_rows = 2},
                 {.slot_id = 2, .seq_tokens = 127, .draft_tokens = 1, .offset_rows = 4},
-                {.slot_id = 3, .seq_tokens = 517, .draft_tokens = 1, .offset_rows = 6},
+                {.slot_id = 3, .seq_tokens = ro_hi, .draft_tokens = 1, .offset_rows = 6},
             };
             ok &= run_case(fmt, 4, 8, ro4, true, ctx.paths, "ro_b4");
         }
 
         for (kv::Format fmt : ro_fmts) {
+            const int t_pos = under_san ? 144 : 517;
             const std::vector<SlotInput> s1 = {
-                {.slot_id = 0, .seq_tokens = 517, .draft_tokens = 0, .offset_rows = 0}};
-            const int pages_per_slot = math::ceil_div(517 + k_page_tokens, k_page_tokens);
+                {.slot_id = 0, .seq_tokens = t_pos, .draft_tokens = 0, .offset_rows = 0}};
+            const int pages_per_slot = math::ceil_div(t_pos + k_page_tokens, k_page_tokens);
             const std::size_t k_pb = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
             const std::size_t v_pb = kv::v_bytes(fmt, k_page_tokens, kv_cfg);
             const std::size_t a_pb = kv::aux_bytes(fmt, k_page_tokens, kv_cfg);
@@ -5044,13 +5059,15 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             d_vs.zero(ctx.stream.get());
             d_kw.zero(ctx.stream.get());
             d_vw.zero(ctx.stream.get());
-            const DeviceArray<uint16_t> d_k_pre(to_bf16(randn_bf16(rng, 517 * k_kv_dim, 0.35)));
-            const DeviceArray<uint16_t> d_v_pre(to_bf16(randn_bf16(rng, 517 * k_kv_dim, 0.35)));
+            const DeviceArray<uint16_t> d_k_pre(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(t_pos) * k_kv_dim, 0.35)));
+            const DeviceArray<uint16_t> d_v_pre(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(t_pos) * k_kv_dim, 0.35)));
             attn::PackKvPaged pkp{};
             pkp.format = fmt;
             pkp.k = d_k_pre.get();
             pkp.v = d_v_pre.get();
-            pkp.tokens = 517;
+            pkp.tokens = t_pos;
             pkp.pos0 = 0;
             pkp.block_table = d_bt.get();
             pkp.max_pages = pages_per_slot;
@@ -5070,43 +5087,45 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             DeviceArray<uint8_t> d_sc(std::max<std::size_t>(sc_b, 256u));
             DeviceArray<uint16_t> d_out(k_q_dim);
             std::vector<uint16_t> baseline;
-            for (bool l2_on : {false, true}) {
-                for (bool pdl_on : {false, true}) {
-                    gpu::Paths tp = ctx.paths;
-                    tp.l2_evict_first = l2_on;
-                    tp.pdl = pdl_on;
-                    d_sc.poison(0xFF, ctx.stream.get());
-                    d_out.poison(0xFF, ctx.stream.get());
-                    attn::DecodePaged dp = make_base_dp(
-                        fmt, 1, 1, d_proj.get(), d_sl.get(),
-                        const_cast<float*>(d_ck0.get()), const_cast<float*>(d_cv0.get()),
-                        d_kc.get(), d_vc.get(), d_ac.get(), d_ks.get(), d_vs.get(), d_kw.get(),
-                        d_vw.get(), d_bt.get(), pages_per_slot, d_out.get());
-                    dp.read_only_verify = true;
-                    dp.scratch = d_sc.get();
-                    dp.scratch_bytes = sc_b;
-                    attn::decode_paged(dp, ctx.facts, tp, ctx.stream.get());
-                    ctx.sync();
-                    const auto cur = d_out.download();
-                    if (baseline.empty()) {
-                        baseline = cur;
-                    } else {
-                        const bool eq = (std::memcmp(cur.data(), baseline.data(),
-                                                     cur.size() * sizeof(uint16_t)) == 0);
-                        ok &= eq;
-                    }
+            const std::vector<std::pair<bool, bool>> toggle_pairs =
+                under_san ? std::vector<std::pair<bool, bool>>{{false, false}, {true, true}}
+                          : std::vector<std::pair<bool, bool>>{
+                                {false, false}, {false, true}, {true, false}, {true, true}};
+            for (const auto& [l2_on, pdl_on] : toggle_pairs) {
+                gpu::Paths tp = ctx.paths;
+                tp.l2_evict_first = l2_on;
+                tp.pdl = pdl_on;
+                d_sc.poison(0xFF, ctx.stream.get());
+                d_out.poison(0xFF, ctx.stream.get());
+                attn::DecodePaged dp = make_base_dp(
+                    fmt, 1, 1, d_proj.get(), d_sl.get(),
+                    const_cast<float*>(d_ck0.get()), const_cast<float*>(d_cv0.get()),
+                    d_kc.get(), d_vc.get(), d_ac.get(), d_ks.get(), d_vs.get(), d_kw.get(),
+                    d_vw.get(), d_bt.get(), pages_per_slot, d_out.get());
+                dp.read_only_verify = true;
+                dp.scratch = d_sc.get();
+                dp.scratch_bytes = sc_b;
+                attn::decode_paged(dp, ctx.facts, tp, ctx.stream.get());
+                ctx.sync();
+                const auto cur = d_out.download();
+                if (baseline.empty()) {
+                    baseline = cur;
+                } else {
+                    const bool eq = (std::memcmp(cur.data(), baseline.data(),
+                                                 cur.size() * sizeof(uint16_t)) == 0);
+                    ok &= eq;
                 }
             }
         }
 
         const std::vector<kv::Format> graph_fmts =
-            under_san ? std::vector<kv::Format>{kv::Format::bf16, kv::Format::k8v4}
+            under_san ? std::vector<kv::Format>{kv::Format::bf16}
                       : std::vector<kv::Format>{kv::Format::bf16, kv::Format::k8v4,
                                                 kv::Format::seal4};
         for (kv::Format fmt : graph_fmts) {
             constexpr int k_gb = 2;
             constexpr int k_gr = 4;
-            constexpr int k_pre = 1040;
+            const int k_pre = under_san ? 160 : 1040;
             const int pages_per_slot = math::ceil_div(k_pre + k_gr, k_page_tokens);
             const int total_pages = k_gb * pages_per_slot;
             const std::size_t k_pb = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
@@ -5193,13 +5212,10 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
                 });
                 graph.instantiate(ctx.stream.get());
 
-                const std::array<std::pair<int, int>, 5> seq_pairs = {{
-                    {0, -1},
-                    {15, 64},
-                    {517, 1033},
-                    {15, -1},
-                    {0, 366},
-                }};
+                const std::vector<std::pair<int, int>> seq_pairs =
+                    under_san ? std::vector<std::pair<int, int>>{{0, -1}, {144, 152}}
+                              : std::vector<std::pair<int, int>>{
+                                    {0, -1}, {15, 64}, {517, 1033}, {15, -1}, {0, 366}};
                 for (const auto& [p0, p1] : seq_pairs) {
                     std::vector<SlotInput> hs(k_gb);
                     hs[0] = {.slot_id = 0, .seq_tokens = p0, .draft_tokens = 1, .offset_rows = 0};
@@ -5421,11 +5437,11 @@ int main(int argc, char** argv) {
         }
         ok &= test_gqa_paged_fp8_outliers(ctx, rng);
         ok &= test_gqa_paged_tree_64_and_compact(ctx, rng);
-        ok &= test_gqa_paged_wave_r6a_dense_m_and_hetero(ctx, rng);
-        ok &= test_gqa_row_shared_q8_split_kv_parity(ctx, rng);
-        ok &= test_gqa_seal_wide_to_solo_handoff(ctx, rng);
-        ok &= test_inkling2_seal_paged_to_solo_handoff(ctx, rng);
-        ok &= test_gqa_paged_seal_spec_boundary_invariance(ctx, rng);
+        ok &= test_gqa_paged_wave_r6a_dense_m_and_hetero(ctx, rng, fast);
+        ok &= test_gqa_row_shared_q8_split_kv_parity(ctx, rng, fast);
+        ok &= test_gqa_seal_wide_to_solo_handoff(ctx, rng, fast);
+        ok &= test_inkling2_seal_paged_to_solo_handoff(ctx, rng, fast);
+        ok &= test_gqa_paged_seal_spec_boundary_invariance(ctx, rng, fast);
         ok &= test_gqa_paged_fail_closed_unsupported(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
