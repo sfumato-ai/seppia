@@ -530,6 +530,9 @@ struct SoloVerifyModeInput {
     bool fast_topk = false;
     bool dense_tree = false;
     bool sealed_kv_wide_ready = false;
+    int pos = 0;
+    int indexer_compress_ratio = k_idx_compress;
+    bool wants_sparse_qsa = false;
 };
 
 constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) noexcept {
@@ -545,7 +548,16 @@ constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) 
         if (in.fast_topk) caps = caps | spec::VerifyCaps::wide_sampled;
         if (in.sealed_kv_wide_ready) caps = caps | spec::VerifyCaps::sealed_kv_wide;
     }
-    return spec::VerifyMode{.caps = caps, .allow_branching_tree = in.supports_tree};
+    bool allow_branch = in.supports_tree;
+    if (allow_branch && in.wants_sparse_qsa) {
+        const int ratio =
+            in.indexer_compress_ratio > 0 ? in.indexer_compress_ratio : k_idx_compress;
+        if (ratio > 1) {
+            const int rem = ratio - (in.pos >= 0 ? (in.pos % ratio) : 0);
+            if (rem <= k_max_decode_m) allow_branch = false;
+        }
+    }
+    return spec::VerifyMode{.caps = caps, .allow_branching_tree = allow_branch};
 }
 
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {

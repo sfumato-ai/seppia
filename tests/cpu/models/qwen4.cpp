@@ -2379,7 +2379,7 @@ void test_decode_linear_chunk_rows_and_dispatch_parity() {
     }
 }
 
-void test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries() {
+void test_solo_verify_mode_sparse_qsa_linear_guard() {
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     const int ratio = cfg.indexer_compress_ratio;
     const int budget = cfg.indexer_budget;
@@ -2387,20 +2387,18 @@ void test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries() {
     SEPPIA_TEST_EQ(budget, 2048);
     SEPPIA_TEST_EQ(q4::k_max_decode_m, 8);
 
-    const std::array<int, 8> positions = {0, 2040, 2041, 2048, 3920, 3923, 3924, 32768};
-    for (int pos : positions) {
+    for (int pos : {0, 2040}) {
         const bool sparse_qsa = (pos + q4::k_max_decode_m) > budget;
-        const int rem = ratio - (pos % ratio);
-        SEPPIA_TEST_CHECK(rem >= 1 && rem <= ratio);
-        SEPPIA_TEST_CHECK(rem <= q4::k_max_decode_m);
-        SEPPIA_TEST_EQ(sparse_qsa, pos >= 2041);
-
+        SEPPIA_TEST_CHECK(!sparse_qsa);
         const spec::VerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
             .fast_greedy = true,
             .fast_topk = false,
             .dense_tree = true,
             .sealed_kv_wide_ready = true,
+            .pos = pos,
+            .indexer_compress_ratio = ratio,
+            .wants_sparse_qsa = sparse_qsa,
         });
         SEPPIA_TEST_CHECK(greedy_mode.allow_branching_tree);
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::tree_greedy));
@@ -2408,6 +2406,25 @@ void test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries() {
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::solo_mega_graph));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::wide_linear_verify));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::sealed_kv_wide));
+    }
+
+    for (int pos : {2041, 2048, 3920, 3923, 3924, 32768}) {
+        const bool sparse_qsa = (pos + q4::k_max_decode_m) > budget;
+        SEPPIA_TEST_CHECK(sparse_qsa);
+        const spec::VerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+            .supports_tree = true,
+            .fast_greedy = true,
+            .fast_topk = false,
+            .dense_tree = true,
+            .sealed_kv_wide_ready = true,
+            .pos = pos,
+            .indexer_compress_ratio = ratio,
+            .wants_sparse_qsa = sparse_qsa,
+        });
+        SEPPIA_TEST_CHECK(!greedy_mode.allow_branching_tree);
+        SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::tree_greedy));
+        SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::solo_mega_graph));
+        SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::wide_linear_verify));
 
         const spec::VerifyMode sampled_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
@@ -2415,10 +2432,12 @@ void test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries() {
             .fast_topk = true,
             .dense_tree = true,
             .sealed_kv_wide_ready = false,
+            .pos = pos,
+            .indexer_compress_ratio = ratio,
+            .wants_sparse_qsa = sparse_qsa,
         });
-        SEPPIA_TEST_CHECK(sampled_mode.allow_branching_tree);
+        SEPPIA_TEST_CHECK(!sampled_mode.allow_branching_tree);
         SEPPIA_TEST_CHECK(spec::has_cap(sampled_mode.caps, spec::VerifyCaps::tree_topk));
-        SEPPIA_TEST_CHECK(spec::has_cap(sampled_mode.caps, spec::VerifyCaps::solo_mega_graph));
         SEPPIA_TEST_CHECK(spec::has_cap(sampled_mode.caps, spec::VerifyCaps::wide_sampled));
         SEPPIA_TEST_CHECK(!spec::has_cap(sampled_mode.caps, spec::VerifyCaps::sealed_kv_wide));
 
@@ -2428,12 +2447,39 @@ void test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries() {
             .fast_topk = false,
             .dense_tree = true,
             .sealed_kv_wide_ready = true,
+            .pos = pos,
+            .indexer_compress_ratio = ratio,
+            .wants_sparse_qsa = sparse_qsa,
         });
         SEPPIA_TEST_CHECK(!no_tree_mode.allow_branching_tree);
         SEPPIA_TEST_CHECK(!spec::has_cap(no_tree_mode.caps, spec::VerifyCaps::tree_greedy));
         SEPPIA_TEST_CHECK(!spec::has_cap(no_tree_mode.caps, spec::VerifyCaps::solo_mega_graph));
         SEPPIA_TEST_CHECK(spec::has_cap(no_tree_mode.caps, spec::VerifyCaps::wide_linear_verify));
     }
+
+    const spec::VerifyMode wide_ratio_far = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        .supports_tree = true,
+        .fast_greedy = true,
+        .fast_topk = false,
+        .dense_tree = true,
+        .sealed_kv_wide_ready = true,
+        .pos = 2048,
+        .indexer_compress_ratio = 16,
+        .wants_sparse_qsa = true,
+    });
+    SEPPIA_TEST_CHECK(wide_ratio_far.allow_branching_tree);
+
+    const spec::VerifyMode wide_ratio_boundary = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        .supports_tree = true,
+        .fast_greedy = true,
+        .fast_topk = false,
+        .dense_tree = true,
+        .sealed_kv_wide_ready = true,
+        .pos = 2056,
+        .indexer_compress_ratio = 16,
+        .wants_sparse_qsa = true,
+    });
+    SEPPIA_TEST_CHECK(!wide_ratio_boundary.allow_branching_tree);
 }
 
 }  // namespace
@@ -2467,6 +2513,6 @@ int main() {
         test_qwen4_exl3_indexer_k_proj_lora_and_hybrid_spill_moe_lora();
         test_gqa_dense_slot_and_balanced_s8tc_chunks_and_warm_profile();
         test_decode_linear_chunk_rows_and_dispatch_parity();
-        test_solo_verify_mode_keeps_branching_trees_across_qsa_boundaries();
+        test_solo_verify_mode_sparse_qsa_linear_guard();
     });
 }

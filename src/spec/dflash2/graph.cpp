@@ -955,13 +955,15 @@ void run_draft_graph(const Config& cfg, const WeightSet& w, const nn::Embedding&
                                    v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
                                    c.stream, max_nodes_tier);
         } else {
+            const float step_cost_ratio =
+                solo_linear_step_cost_ratio(cfg.supports_tree_mode(), v.step_cost_ratio);
             kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, &v.params->block_ids[0], 0,
                                    &v.params->temperature, 0.0f, num_pred, top_k, rank, post_cap,
                                    v.params->draft_tokens, &v.params->draft_count,
                                    v.params->draft_confidences, v.min_confidence, c.stream,
                                    &v.params->top_k, &v.params->top_p, &v.params->seed,
-                                   v.params->sparse_ids, v.params->sparse_probs, v.step_cost_ratio,
+                                   v.params->sparse_ids, v.params->sparse_probs, step_cost_ratio,
                                    v.c0_ratio);
         }
     }

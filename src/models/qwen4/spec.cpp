@@ -178,7 +178,7 @@ class Qwen4Verify final : public models::ModelVerify {
     }
 
     spec::VerifyMode mode(const Sampling& sampling, bool has_modifiers, const spec::Drafter& d,
-                          int /*pos*/, int) override {
+                          int pos, int) override {
         const State& st = *rt_.state_;
         const Weights& w = *rt_.weights_;
         const seppia::kernels::head::SamplingParams sp = spec::to_sampling_params(sampling);
@@ -228,6 +228,9 @@ class Qwen4Verify final : public models::ModelVerify {
             .fast_topk = fast_topk,
             .dense_tree = dense_tree,
             .sealed_kv_wide_ready = sealed_kv_wide_ready,
+            .pos = pos,
+            .indexer_compress_ratio = rt_.model_.indexer_compress_ratio,
+            .wants_sparse_qsa = rt_.wants_sparse_qsa(pos + k_max_decode_m),
         });
     }
 

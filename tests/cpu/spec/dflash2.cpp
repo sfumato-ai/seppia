@@ -526,6 +526,34 @@ void test_shortlist_map_payloads() {
     }
 }
 
+void test_solo_linear_step_cost_ratio_policy() {
+    static_assert(solo_linear_step_cost_ratio(true, k_default_step_cost_ratio) == 0.0f);
+    static_assert(solo_linear_step_cost_ratio(true, 0.25f) == 0.0f);
+    static_assert(solo_linear_step_cost_ratio(false, k_default_step_cost_ratio) ==
+                  k_default_step_cost_ratio);
+    static_assert(solo_linear_step_cost_ratio(false, 0.0f) == 0.0f);
+
+    const Config tree_cfg = parse_config_json(k_qwen4_dflash2_json);
+    SEPPIA_TEST_CHECK(tree_cfg.supports_tree_mode());
+    SEPPIA_TEST_EQ(solo_linear_step_cost_ratio(tree_cfg.supports_tree_mode(),
+                                               k_default_step_cost_ratio),
+                   0.0f);
+
+    Config non_tree_cfg = tree_cfg;
+    non_tree_cfg.selector_rank = 0;
+    SEPPIA_TEST_CHECK(!non_tree_cfg.supports_tree_mode());
+    SEPPIA_TEST_EQ(solo_linear_step_cost_ratio(non_tree_cfg.supports_tree_mode(),
+                                               k_default_step_cost_ratio),
+                   k_default_step_cost_ratio);
+
+    Config small_block_cfg = tree_cfg;
+    small_block_cfg.block_size = 3;
+    SEPPIA_TEST_CHECK(!small_block_cfg.supports_tree_mode());
+    SEPPIA_TEST_EQ(solo_linear_step_cost_ratio(small_block_cfg.supports_tree_mode(),
+                                               k_default_step_cost_ratio),
+                   k_default_step_cost_ratio);
+}
+
 #ifdef SEPPIA_HAS_CUDA
 enum class CheckpointKind { bf16, packed, split, mixed, malformed };
 
@@ -1972,6 +2000,7 @@ int main() {
         test_external_ring_cap();
         test_mixed_rings_nope_and_vram_ssot();
         test_concurrent_dflash2_config_and_discovery();
+        test_solo_linear_step_cost_ratio_policy();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
         test_measured_placements();

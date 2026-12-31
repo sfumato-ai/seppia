@@ -8,8 +8,6 @@
 namespace seppia::spec::dflash2 {
 
 inline constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
-inline constexpr float k_default_step_cost_ratio = 0.095f;
-inline constexpr float k_default_c0_ratio = 0.80f;
 inline constexpr int k_min_selector_top_k = 16;
 inline constexpr int k_suffix_t1_min_len = 8;
 

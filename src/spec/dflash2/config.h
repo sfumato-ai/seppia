@@ -42,6 +42,13 @@ inline constexpr int k_max_batch_draft_graphs = 96;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr float k_slot_tau_slope = 0.02f;
+inline constexpr float k_default_step_cost_ratio = 0.095f;
+inline constexpr float k_default_c0_ratio = 0.80f;
+
+constexpr float solo_linear_step_cost_ratio(bool supports_tree_mode,
+                                            float configured_ratio) noexcept {
+    return supports_tree_mode ? 0.0f : configured_ratio;
+}
 inline constexpr int k_max_top_k = seppia::kernels::head::k_topk_max_k;
 inline constexpr int k_max_selector_rank = 1024;
 inline constexpr int k_max_conv_taps = 4;
@@ -295,6 +302,9 @@ struct Config {
     }
     int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
     int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
+    bool supports_tree_mode() const noexcept {
+        return block_size >= 4 && selector_rank > 0 && selector_top_k <= k_max_top_k;
+    }
     int q_dim() const noexcept { return num_attention_heads * head_dim; }
     int kv_dim() const noexcept { return num_kv_heads * head_dim; }
     int conv_num_groups() const noexcept {

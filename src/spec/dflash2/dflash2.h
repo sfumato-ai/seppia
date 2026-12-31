@@ -236,10 +236,7 @@ class DFlash2 final : public spec::Drafter {
                           Stream stream) override;
     spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
     void set_sampling(int32_t top_k, float top_p) noexcept override;
-    bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size >= 4 && cfg_.selector_rank > 0 &&
-               cfg_.selector_top_k <= k_max_top_k;
-    }
+    bool supports_tree_mode() const noexcept override { return cfg_.supports_tree_mode(); }
     void set_tree_config(const spec::TreeConfig& cfg) noexcept override;
     void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
