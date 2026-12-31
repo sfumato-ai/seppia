@@ -748,6 +748,7 @@ struct Planner {
             .uses_kv_resident = uses_kv_resident,
             .has_pinned_host_table = has_pinned_host_table,
             .downgraded_host_table_mmap = downgraded_host_table_mmap,
+            .allows_direct_dispatch = true,
             .vision_order = policy.vision_order,
         };
 
@@ -871,6 +872,8 @@ struct Planner {
             const bool keep_dual_graphs =
                 pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
+            choice.preference.allows_direct_dispatch =
+                !can_dual_dispatch || !keep_dual_graphs || allow_dual_dispatch;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
                 footprint.warm_graphs,
@@ -1009,7 +1012,9 @@ struct Planner {
                     eff_limits.target_checkpoint_slots = 0;
                 }
                 const bool suppress_auto_expand =
-                    eff_limits.auto_expand_slots && !inventory.capacity.is_fully_resident;
+                    eff_limits.auto_expand_slots &&
+                    (!inventory.capacity.is_fully_resident ||
+                     (can_dual_dispatch && !allow_dual_dispatch));
                 pool = fit_pool_config(
                     eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
                     [&](const PoolConfig& candidate) {
@@ -1031,7 +1036,7 @@ struct Planner {
         };
 
         auto is_protected_pool_squeezed = [&](const PoolConfig& pool) -> bool {
-            if (!request.pool_limits || fixed_pool != nullptr) return false;
+            if (minimum_only || !request.pool_limits || fixed_pool != nullptr) return false;
             if (pool.kv.reserved_pages <= pool.kv.initial_mapped_pages) return false;
             const PoolLimits& lim = *request.pool_limits;
             const int protected_slots_target =
@@ -1190,6 +1195,7 @@ struct Planner {
                 !spec.placement.uses_tier && spec.placement.backing == ExpertBacking::pinned_ram;
             bound.can_have_pinned_host_table =
                 footprint.aux_mmap_bytes > 0 && spec.variant.ple_io == PleIoPreference::ram;
+            bound.can_allow_direct_dispatch = true;
             bound.must_use_kv_resident = is_resident;
             bound.min_working_set_order = spec.variant.working_set_order;
             bound.max_resident_experts = total_moe_experts;

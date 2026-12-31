@@ -509,6 +509,7 @@ int main() {
     winner.is_fully_resident = flag1;
     winner.tier_order = d & static_cast<std::size_t>(0x7);
     winner.has_pinned_host_table = flag2;
+    winner.allows_direct_dispatch = ((a >> 24) & static_cast<std::size_t>(1)) != 0;
     winner.working_set_order = b & static_cast<std::size_t>(0x7);
     winner.resident_experts = e & static_cast<std::size_t>(0xFF);
     winner.min_cached_slots = static_cast<int>(a & static_cast<std::size_t>(0xFF));
@@ -521,12 +522,12 @@ int main() {
     ub.max_ctx_tokens = static_cast<int>(b & static_cast<std::size_t>(0xFFFF));
     ub.min_profile_order = c & static_cast<std::size_t>(0xF);
     ub.can_beat_protected_work = flag1;
-    ub.loses_protected_work = false;
     ub.must_use_kv_resident = !flag2 && flag3;
     ub.can_be_fully_resident = flag2;
     ub.min_tier_order = base_tier;
     ub.can_promote_direct_elastic_gpu = flag0;
     ub.can_have_pinned_host_table = flag3;
+    ub.can_allow_direct_dispatch = ((b >> 24) & static_cast<std::size_t>(1)) != 0;
     ub.min_working_set_order = e & static_cast<std::size_t>(0x7);
     ub.max_resident_experts = total_ex;
     ub.max_min_cached_slots = static_cast<int>(d & static_cast<std::size_t>(0xFF));
@@ -547,6 +548,8 @@ int main() {
     cand.is_fully_resident = ub.can_be_fully_resident && (res_ex == total_ex);
     cand.tier_order = eff_tier;
     cand.has_pinned_host_table = ub.can_have_pinned_host_table && flag1;
+    cand.allows_direct_dispatch =
+        ub.can_allow_direct_dispatch && (((c >> 24) & static_cast<std::size_t>(1)) != 0);
     cand.working_set_order = ub.min_working_set_order + (b & static_cast<std::size_t>(0x3));
     cand.resident_experts = res_ex;
     cand.min_cached_slots =
@@ -559,6 +562,45 @@ int main() {
     __CPROVER_assert(seppia::mem::compare_choice_rank(cand, winner) < 0 ||
                          seppia::mem::can_outrank(ub, winner),
                      "can_outrank is sound over all bounded candidates including >= 85% tier promotion");
+
+    seppia::mem::ChoiceRank dual_off_winner{};
+    dual_off_winner.ctx_tokens = 1048576;
+    dual_off_winner.profile_order = 0;
+    dual_off_winner.protected_work[0] = 4096;
+    dual_off_winner.protected_work[1] = 1;
+    dual_off_winner.protected_work[2] = 2;
+    dual_off_winner.protected_work[3] = 48;
+    dual_off_winner.is_fully_resident = true;
+    dual_off_winner.tier_order = 1;
+    dual_off_winner.has_pinned_host_table = true;
+    dual_off_winner.allows_direct_dispatch = false;
+    dual_off_winner.working_set_order = 0;
+    dual_off_winner.active_slots = 4;
+    dual_off_winner.upgrade_order = 0;
+    dual_off_winner.checkpoint_slots = 2;
+    seppia::mem::ChoiceRank dual_on_cand = dual_off_winner;
+    dual_on_cand.allows_direct_dispatch = true;
+    dual_on_cand.working_set_order = 1;
+    dual_on_cand.active_slots = 2;
+    dual_on_cand.upgrade_order = 2;
+    dual_on_cand.checkpoint_slots = 1;
+    __CPROVER_assert(seppia::mem::compare_choice_rank(dual_on_cand, dual_off_winner) > 0,
+                     "allows_direct_dispatch outranks working_set_order, active_slots, upgrade_order, and checkpoint_slots");
+    seppia::mem::ChoiceUpperBound dual_on_ub{};
+    dual_on_ub.max_ctx_tokens = 1048576;
+    dual_on_ub.min_profile_order = 0;
+    dual_on_ub.can_beat_protected_work = false;
+    dual_on_ub.must_use_kv_resident = false;
+    dual_on_ub.can_be_fully_resident = true;
+    dual_on_ub.min_tier_order = 1;
+    dual_on_ub.can_have_pinned_host_table = true;
+    dual_on_ub.can_allow_direct_dispatch = true;
+    dual_on_ub.min_working_set_order = 2;
+    dual_on_ub.max_active_slots = 2;
+    dual_on_ub.min_upgrade_order = 2;
+    dual_on_ub.max_checkpoint_slots = 1;
+    __CPROVER_assert(seppia::mem::can_outrank(dual_on_ub, dual_off_winner),
+                     "can_outrank never prunes direct-dispatch-ready candidate against non-direct winner with more active slots");
 
     seppia::mem::ChoiceRank kv_res_winner{};
     kv_res_winner.ctx_tokens = 1048576;

@@ -293,6 +293,7 @@ ChoiceRank choice_rank(const Choice& choice) noexcept {
     rank.is_fully_resident = cap.is_fully_resident;
     rank.tier_order = pref.tier_order;
     rank.has_pinned_host_table = pref.has_pinned_host_table;
+    rank.allows_direct_dispatch = pref.allows_direct_dispatch;
     rank.working_set_order = pref.working_set_order;
     rank.resident_experts = cap.resident_experts;
     rank.min_cached_slots = cap.min_cached_slots;

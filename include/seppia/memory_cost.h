@@ -962,6 +962,7 @@ struct ChoiceRank {
     bool is_fully_resident = false;
     std::size_t tier_order = 0;
     bool has_pinned_host_table = false;
+    bool allows_direct_dispatch = true;
     std::size_t working_set_order = 0;
     std::size_t resident_experts = 0;
     int min_cached_slots = 0;
@@ -990,6 +991,9 @@ constexpr int compare_choice_rank(const ChoiceRank& a, const ChoiceRank& b) noex
     if (a.has_pinned_host_table != b.has_pinned_host_table) {
         return a.has_pinned_host_table ? 1 : -1;
     }
+    if (a.allows_direct_dispatch != b.allows_direct_dispatch) {
+        return a.allows_direct_dispatch ? 1 : -1;
+    }
     if (a.working_set_order != b.working_set_order) {
         return a.working_set_order < b.working_set_order ? 1 : -1;
     }
@@ -1012,12 +1016,12 @@ struct ChoiceUpperBound {
     int max_ctx_tokens = 0;
     std::size_t min_profile_order = 0;
     bool can_beat_protected_work = true;
-    bool loses_protected_work = false;
     bool must_use_kv_resident = false;
     bool can_be_fully_resident = true;
     std::size_t min_tier_order = 0;
     bool can_promote_direct_elastic_gpu = false;
     bool can_have_pinned_host_table = true;
+    bool can_allow_direct_dispatch = true;
     std::size_t min_working_set_order = 0;
     std::size_t max_resident_experts = k_size_max;
     int max_min_cached_slots = 2147483647;
@@ -1048,13 +1052,15 @@ constexpr bool can_outrank(const ChoiceUpperBound& ub, const ChoiceRank& winner)
         return ub.min_profile_order < winner.profile_order;
     }
     if (ub.can_beat_protected_work) return true;
-    if (ub.loses_protected_work) return false;
     if (ub.must_use_kv_resident != winner.uses_kv_resident) return !ub.must_use_kv_resident;
     if (ub.can_be_fully_resident != winner.is_fully_resident) return ub.can_be_fully_resident;
     const std::size_t eff_tier = choice_effective_min_tier_order(ub);
     if (eff_tier != winner.tier_order) return eff_tier < winner.tier_order;
     if (ub.can_have_pinned_host_table != winner.has_pinned_host_table) {
         return ub.can_have_pinned_host_table;
+    }
+    if (ub.can_allow_direct_dispatch != winner.allows_direct_dispatch) {
+        return ub.can_allow_direct_dispatch;
     }
     if (ub.min_working_set_order != winner.working_set_order) {
         return ub.min_working_set_order < winner.working_set_order;
