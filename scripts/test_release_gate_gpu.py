@@ -5003,6 +5003,17 @@ while True:
                     self.assertEqual(ink_st["quant"], expected_q)
                     self.assertNotEqual(ink_st["quant"], "Q4_K_M")
 
+            # ModelOpt hf_quant_config.json takes precedence over plain config.json dtype=bfloat16
+            hfq_dir = root / "fp8_cache" / "Inkling-2-HfQuant"
+            hfq_dir.mkdir(parents=True, exist_ok=True)
+            (hfq_dir / "config.json").write_text(json.dumps({"dtype": "bfloat16"}), encoding="utf-8")
+            (hfq_dir / "hf_quant_config.json").write_text(
+                json.dumps({"quantization": {"quant_algo": "W4A16_NVFP4"}}),
+                encoding="utf-8",
+            )
+            (hfq_dir / "model.safetensors").write_bytes(b"st")
+            self.assertEqual(gate._infer_quant_label(hfq_dir, "Q4_K_M"), "NVFP4")
+
             # Safetensors dir WITHOUT config.json still never falls back to legacy slot GGUF label Q4_K_M
             raw_st_dir = root / "Inkling-2-NoConfig"
             raw_st_dir.mkdir()
@@ -5329,6 +5340,109 @@ while True:
                     "--compare-baseline", str(legacy_base),
                 ])
             self.assertEqual(rc_reg, 1)
+
+            # --truetok-only --record-baseline produces a baseline accepted by --truetok-only --compare-baseline
+            tt_base = root / "tt_only_baseline.json"
+            def fake_good_q4(_bin, _man, _port, _rev, output, *, family, **_kw):
+                output.write_text("{}", encoding="utf-8")
+                return {
+                    "truetok_pass_rates": dict.fromkeys(gate.QUALITY_TRACKS, 0.9),
+                    "truetok_counts": dict.fromkeys(gate.QUALITY_TRACKS, 10),
+                    "truetok_manifest": "a" * 64,
+                    "truetok_receipt_sha256": "b" * 64,
+                    "truetok_mode": "core",
+                    "truetok_quality_pct": 90.0,
+                    "solo_decode_tps": 500.0,
+                    "cold_prefill_tps": 20000.0,
+                    "warm_ttft_ms": 30.0,
+                    "c1_agg_tps": 400.0,
+                    "c4_agg_tps": 900.0,
+                    "c8_agg_tps": None,
+                }
+            with (
+                mock.patch.object(gate.shutil, "which", return_value="/usr/bin/truetok"),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+                mock.patch.object(gate, "_run_quality", side_effect=fake_good_q4),
+            ):
+                self.assertEqual(gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath),
+                    "--truetok-only", "--truetok-models", "qwen4",
+                    "--record-baseline", str(tt_base),
+                ]), 0)
+                self.assertEqual(gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath),
+                    "--truetok-only", "--truetok-models", "qwen4",
+                    "--compare-baseline", str(tt_base),
+                ]), 0)
+            with (
+                mock.patch.object(gate.shutil, "which", return_value="/usr/bin/truetok"),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+                mock.patch.object(gate, "_run_quality", side_effect=fake_regressed_q4),
+            ):
+                self.assertEqual(gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath),
+                    "--truetok-only", "--truetok-models", "qwen4",
+                    "--compare-baseline", str(tt_base),
+                ]), 1)
+            # Non-truetok-only _baseline_errors still rejects empty cases; empty truetok_models fails closed under --require-truetok
+            tt_base_doc = json.loads(tt_base.read_text(encoding="utf-8"))
+            self.assertTrue(gate._baseline_errors(tt_base_doc))
+            self.assertEqual(gate._baseline_errors(tt_base_doc, allow_empty_cases=True), [])
+            empty_tt_base = root / "empty_tt_base.json"
+            empty_tt_base.write_text(json.dumps({
+                "schema_version": 1,
+                "tag": "v0.9.0",
+                "hardware": {"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                "ratchet_policy": dict(gate.DEFAULT_RATCHET_POLICY),
+                "cases": {"A1_kv_8bit_reuse": {"status": "RUN"}},
+                "truetok_models": {},
+            }), encoding="utf-8")
+            with (
+                mock.patch.object(gate.shutil, "which", return_value="/usr/bin/truetok"),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+                mock.patch.object(gate, "_run_quality", side_effect=fake_good_q4),
+            ):
+                self.assertEqual(gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath),
+                    "--truetok-only", "--truetok-models", "qwen4", "--require-truetok",
+                    "--compare-baseline", str(empty_tt_base),
+                ]), 1)
+
+            # Non-E1 case run + --with-truetok against legacy E1 baseline still catches qwen4 regression (no silent skip)
+            # Also verify HWM discovery ignores sibling *.truetok.json / *.<family>.truetok.json sidecar receipts
+            hwm_dir = root / "hwm_ledger"
+            hwm_dir.mkdir()
+            legacy_a1 = json.loads(legacy_base.read_text(encoding="utf-8"))
+            legacy_a1["cases"]["A1_kv_8bit_reuse"] = dict(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])
+            legacy_a1_path = hwm_dir / "v0.9.0_release_gate_4090_abc1234.json"
+            legacy_a1_path.write_text(json.dumps(legacy_a1), encoding="utf-8")
+            (hwm_dir / "v0.9.0_release_gate_4090_abc1234.truetok.json").write_text(json.dumps({"receipt_sha256": "x" * 64}), encoding="utf-8")
+            (hwm_dir / "v0.9.0_release_gate_4090_abc1234.qwen4.truetok.json").write_text(json.dumps({"receipt_sha256": "y" * 64}), encoding="utf-8")
+            self.assertIsNotNone(gate.discover_hwm_baseline(hwm_dir, "4090", "v0.9"))
+            mpath_a1 = root / "manifest_a1.json"
+            df = root / "Qwen4-DFlash2"
+            df.mkdir()
+            mpath_a1.write_text(json.dumps({"qwen4_iq4xs": str(q4), "qwen4_dflash2": str(df)}), encoding="utf-8")
+            with (
+                mock.patch.object(gate.shutil, "which", return_value="/usr/bin/truetok"),
+                mock.patch.object(gate, "_build_hardware", return_value={"gpu_name": "RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1}),
+                mock.patch.object(gate, "_run_case", return_value=dict(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])),
+                mock.patch.object(gate, "_run_quality", side_effect=fake_regressed_q4),
+            ):
+                self.assertEqual(gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(mpath_a1),
+                    "--tier", "release", "--cases", "A1_kv_8bit_reuse",
+                    "--with-truetok", "--truetok-models", "qwen4",
+                    "--baseline-dir", str(hwm_dir),
+                    "--compare-baseline", str(legacy_a1_path),
+                ]), 1)
+
+            # Whitespace-only receipt drafter/kv_dtype/quant fail closed in _quality_metrics
+            for fld, sect in (("drafter", "engine"), ("kv_dtype", "model"), ("quant", "model")):
+                ws_rec = self._make_truetok_receipt(model="m", drafter="hybrid", quant="NVFP4", kv_dtype="fp8")
+                ws_rec[sect][fld] = "   "
+                with self.assertRaises(ValueError):
+                    gate._quality_metrics(ws_rec, "m", "abcd1234")
 
 
 if __name__ == "__main__":

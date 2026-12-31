@@ -2144,7 +2144,10 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
 
 
 def _baseline_errors(
-    baseline_doc: dict[str, Any], policy_override: dict[str, float] | None = None,
+    baseline_doc: dict[str, Any],
+    policy_override: dict[str, float] | None = None,
+    *,
+    allow_empty_cases: bool = False,
 ) -> list[str]:
     if not isinstance(baseline_doc, dict) or type(baseline_doc.get("schema_version")) is not int:
         return ["invalid baseline schema_version"]
@@ -2153,8 +2156,12 @@ def _baseline_errors(
     if baseline_doc.get("dry_run"):
         return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
     base_cases = baseline_doc.get("cases")
-    if not isinstance(base_cases, dict) or not base_cases:
+    if not isinstance(base_cases, dict):
         return ["baseline JSON missing non-empty 'cases' object"]
+    if not base_cases:
+        base_tt = baseline_doc.get("truetok_models")
+        if not (allow_empty_cases and isinstance(base_tt, dict) and base_tt):
+            return ["baseline JSON missing non-empty 'cases' object"]
     if any(not isinstance(cid, str) or not cid.strip() for cid in base_cases):
         return ["invalid baseline case ID"]
     policy = baseline_doc.get("ratchet_policy", {})
@@ -2459,7 +2466,7 @@ def discover_latest_baseline(
     seen: set[Path] = set()
     for pat in patterns:
         for path in baseline_dir.glob(pat):
-            if not path.is_file() or path in seen:
+            if not path.is_file() or path in seen or path.name.lower().endswith(".truetok.json"):
                 continue
             seen.add(path)
             try:
@@ -2575,7 +2582,7 @@ def discover_hwm_baseline(
 
     matched_docs: list[tuple[tuple[int, int, int], str, str, Path, dict[str, Any]]] = []
     for path in sorted(baseline_dir.glob("*.json")):
-        if not path.is_file():
+        if not path.is_file() or path.name.lower().endswith(".truetok.json"):
             continue
         if "_release_gate_" not in path.stem.lower():
             continue
@@ -3849,7 +3856,7 @@ def _match_quant_token(text: str) -> str | None:
     return None
 
 
-def _infer_quant_from_config(cfg_path: Path) -> str | None:
+def _infer_quant_from_config(cfg_path: Path, *, allow_dtype_fallback: bool = True) -> str | None:
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
@@ -3857,9 +3864,15 @@ def _infer_quant_from_config(cfg_path: Path) -> str | None:
     if not isinstance(cfg, dict):
         return None
     text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
-    qc = cfg.get("quantization_config")
-    if not isinstance(qc, dict):
-        qc = text_cfg.get("quantization_config")
+    qc = next(
+        (cand for cand in (
+            cfg.get("quantization_config"),
+            cfg.get("quantization"),
+            text_cfg.get("quantization_config"),
+            text_cfg.get("quantization"),
+        ) if isinstance(cand, dict)),
+        None,
+    )
     if isinstance(qc, dict):
         for key in ("quant_algo", "format", "quant_method", "weights_dtype", "dtype"):
             val = qc.get(key)
@@ -3893,6 +3906,8 @@ def _infer_quant_from_config(cfg_path: Path) -> str | None:
         bits = qc.get("bits")
         if type(bits) is int and bits in (4, 8):
             return "FP8" if (bits == 8 and "fp" in method) else f"INT{bits}"
+    if not allow_dtype_fallback:
+        return None
     raw_dtype = str(
         cfg.get("torch_dtype") or cfg.get("dtype") or text_cfg.get("torch_dtype") or text_cfg.get("dtype") or ""
     ).strip().lower()
@@ -3914,9 +3929,10 @@ def _infer_quant_label(path: Path, fallback: str = "GGUF") -> str:
     if not is_gguf:
         cfg_dir = path if path.is_dir() else (path.parent if path.suffix.lower() == ".safetensors" else None)
         if cfg_dir is not None:
-            cfg_path = cfg_dir / "config.json"
-            if cfg_path.is_file() and (lbl := _infer_quant_from_config(cfg_path)):
-                return lbl
+            for fname, allow_dtype in (("config.json", False), ("hf_quant_config.json", False), ("config.json", True)):
+                cfg_path = cfg_dir / fname
+                if cfg_path.is_file() and (lbl := _infer_quant_from_config(cfg_path, allow_dtype_fallback=allow_dtype)):
+                    return lbl
     if is_gguf or path.suffix.lower() == ".safetensors":
         if lbl := _match_quant_token(path.parent.name):
             return lbl
@@ -4031,10 +4047,10 @@ def _quality_metrics(
     if mode not in ("core", "fast"):
         raise ValueError(f"unsupported truetok mode: {mode!r}")
     engine, target = receipt["engine"], receipt["model"]
-    drafter = str(engine.get("drafter") or "")
+    drafter = str(engine.get("drafter") or "").strip()
     if engine["name"] != "seppia" or engine["version"] != revision or not drafter or (expected_drafter and drafter != expected_drafter):
         raise ValueError("truetok measured a different engine, revision or drafter")
-    quant, kv_dtype = str(target.get("quant") or ""), str(target.get("kv_dtype") or "")
+    quant, kv_dtype = str(target.get("quant") or "").strip(), str(target.get("kv_dtype") or "").strip()
     if target["name"] != model or not quant or not kv_dtype or (expected_quant and quant != expected_quant) or (expected_kv_dtype and kv_dtype != expected_kv_dtype):
         raise ValueError("truetok model or precision mismatch")
     tracks, scores, counts = receipt["tracks"], {}, {}
@@ -4119,7 +4135,7 @@ def _compare_truetok_row(label: str, b: dict[str, Any], cur: dict[str, Any], max
 
 def _baseline_truetok_models(baseline_doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
     models = baseline_doc.get("truetok_models")
-    if isinstance(models, dict):
+    if isinstance(models, dict) and any(isinstance(v, dict) and v.get("truetok_pass_rates") for v in models.values()):
         return models
     cases = baseline_doc.get("cases")
     e1 = cases.get("E1_mem_leak_and_quality") if isinstance(cases, dict) else None
@@ -4182,9 +4198,8 @@ def _run_case(
     manifest: dict[str, Path],
     port: int,
     with_nsys: bool,
-    with_truetok: bool,
+    with_truetok: bool = False,
     build_sha: str = "unknown",
-    quality_out: Path | None = None,
     check_growth: bool = False,
     tier: str = "release",
     vram_gib: float = 0.0,
@@ -4616,11 +4631,7 @@ def _run_case(
                 out["reference_oracle"] = val["reference_oracle"]
                 out["perf_warns"].extend(val.get("perf_warns", []))
             if with_truetok:
-                path = Path(tmp_s) / "truetok-core.json"
-                out.update(_run_quality(seppia_bin, manifest, port, build_sha, path, vram_gib=vram_gib, check_exists=True))
-                if quality_out:
-                    quality_out.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, quality_out)
+                raise ValueError("truetok evaluation runs via _run_truetok_sweep, not inside _run_case")
             if with_nsys:
                 trace_prefix = Path(tmp_s) / "e1_nsys"
                 nsys_env = dict(os.environ)
@@ -6185,7 +6196,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: invalid baseline JSON ({baseline_path}): {exc}", file=sys.stderr)
             return 2
 
-        errors = _baseline_errors(baseline_doc)
+        errors = _baseline_errors(baseline_doc, allow_empty_cases=bool(args.truetok_only))
         if errors:
             print(f"ERROR: {errors[0]}", file=sys.stderr)
             return 2
@@ -6416,12 +6427,21 @@ def main(argv: list[str] | None = None) -> int:
         )
     if baseline_doc is not None and tt_models_out:
         base_tt = baseline_doc.get("truetok_models")
-        if isinstance(base_tt, dict):
+        has_base_tt = isinstance(base_tt, dict) and any(
+            isinstance(v, dict) and v.get("truetok_pass_rates") for v in base_tt.values()
+        )
+        e1_compared = (
+            isinstance(cases_out.get("E1_mem_leak_and_quality"), dict)
+            and cases_out["E1_mem_leak_and_quality"].get("status") == "RUN"
+            and isinstance(baseline_doc.get("cases"), dict)
+            and "E1_mem_leak_and_quality" in baseline_doc["cases"]
+        )
+        if has_base_tt:
             failures.extend(compare_truetok_models(
                 tt_models_out, base_tt, merge_ratchet_policy(baseline_doc.get("ratchet_policy")),
                 require_all=full_release,
             ))
-        elif not cases_out:
+        elif not e1_compared:
             legacy_tt = _baseline_truetok_models(baseline_doc)
             if legacy_tt:
                 failures.extend(compare_truetok_models(
