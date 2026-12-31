@@ -88,7 +88,8 @@ std::size_t estimate_balanced_slots(const Snapshot& snapshot,
         request.is_kv_format_explicit ? request.kv_format : footprint.default_kv_format;
     const std::size_t graph_bytes = prepare_graph_bytes(
         footprint.num_layers, request.use_cuda_graphs, request.has_drafter, min_pool,
-        footprint.warm_graphs, false, !embed_on_gpu, kv::is_sealed(est_kv_fmt));
+        footprint.warm_graphs,
+        {.embed_on_host = !embed_on_gpu, .kv_is_sealed = kv::is_sealed(est_kv_fmt)});
     const std::size_t non_expert = sat_add(
         sat_add(sat_add(footprint.static_dense_bytes, footprint.lm_head_bytes),
                 sat_add(embed_on_gpu ? footprint.embed_bytes : std::size_t{0}, drafter_bytes)),

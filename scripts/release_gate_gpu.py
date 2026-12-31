@@ -1644,7 +1644,9 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
         if not duration or generated < 2 or row.get("decode_tok_s") != round((generated - 1) / duration, 2):
             errors.append(f"{cid}: decode_tok_s inconsistent with generated_tokens and decode_s")
         if not duration or (rounds and row.get("verify_rounds_s") != total_rounds / duration):
-            errors.append(f"{cid}: verify_rounds_s inconsistent with spec_rounds / decode_s")
+            errors.append(
+                f"{cid}: verify_rounds_s inconsistent with (spec_rounds + spec_plain_rounds) / decode_s"
+            )
         if rounds == 0 and ("verify_rounds_s" in row or row.get("accept_rate", 0) > 0):
             errors.append(f"{cid}: positive speculation metrics with zero spec_rounds")
     return errors
@@ -4821,7 +4823,6 @@ def _run_case(
         mid_prompt = make_reuse_prompt(16384)
         pid_box: list[int] = []
         gpu_mon = profile_mem.GpuMonitor(None)
-        nsys_rep: dict[str, Any] | None = None
         try:
             with managed_server(
                 seppia_bin,
@@ -4882,10 +4883,10 @@ def _run_case(
                 f"base={base_direct_raw!r}, post={post_direct_raw!r}"
             )
         log_delta = full_log[len(base_log):]
-        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta, nsys_rep=nsys_rep)
+        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta)
         if live_graph_inst is None:
             raise RuntimeError(
-                "M6 live_graph_inst_count unmeasured (enable --with-nsys or expose "
+                "M6 live_graph_inst_count unmeasured (expose "
                 "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
             )
         fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)

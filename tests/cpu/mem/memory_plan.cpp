@@ -5228,8 +5228,10 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     pool.max_slots = 8;
     pool.max_spec_verify_rows = 32;
     pool.neural_slots = 4;
-    const std::size_t single_b = mem::prepare_graph_bytes(40, true, true, pool, q4_prof, false);
-    const std::size_t dual_b = mem::prepare_graph_bytes(40, true, true, pool, q4_prof, true);
+    const std::size_t single_b =
+        mem::prepare_graph_bytes(40, true, true, pool, q4_prof, {.dual_dispatch = false});
+    const std::size_t dual_b =
+        mem::prepare_graph_bytes(40, true, true, pool, q4_prof, {.dual_dispatch = true});
     SEPPIA_TEST_CHECK(dual_b > single_b);
 
     auto make_elastic_fp = [&](int experts_per_layer) {
@@ -5286,10 +5288,10 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     SEPPIA_TEST_CHECK(plan_spilled.expert_layers[0].is_elastic);
     SEPPIA_TEST_CHECK(plan_spilled.cards[0].expert_slots_total < 40 * 300);
 
-    const std::size_t expected_single =
-        mem::prepare_graph_bytes(40, true, false, plan_spilled.pool, nodraft_prof, false);
-    const std::size_t expected_dual =
-        mem::prepare_graph_bytes(40, true, false, plan_full.pool, nodraft_prof, true);
+    const std::size_t expected_single = mem::prepare_graph_bytes(
+        40, true, false, plan_spilled.pool, nodraft_prof, {.dual_dispatch = false});
+    const std::size_t expected_dual = mem::prepare_graph_bytes(
+        40, true, false, plan_full.pool, nodraft_prof, {.dual_dispatch = true});
     SEPPIA_TEST_EQ(plan_full.pool.max_slots, plan_spilled.pool.max_slots);
     SEPPIA_TEST_EQ(plan_full.cards[0].scratch_and_graph_bytes -
                        plan_spilled.cards[0].scratch_and_graph_bytes,
@@ -5322,8 +5324,9 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s2_v48.max_spec_verify_rows = 48;
     mem::PoolConfig s2_v128 = s2_v48;
     s2_v128.max_spec_verify_rows = 128;
-    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, s2_v128, q4_prof, true),
-                   mem::prepare_graph_bytes(40, true, true, s2_v48, q4_prof, true));
+    SEPPIA_TEST_EQ(
+        mem::prepare_graph_bytes(40, true, true, s2_v128, q4_prof, {.dual_dispatch = true}),
+        mem::prepare_graph_bytes(40, true, true, s2_v48, q4_prof, {.dual_dispatch = true}));
 
     mem::PoolConfig s4_v48{};
     s4_v48.max_slots = 4;
@@ -5332,9 +5335,12 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s4_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s4_v128 = s4_v48;
     s4_v128.max_spec_verify_rows = 128;
-    const std::size_t b4_48 = mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, true);
-    const std::size_t b4_64 = mem::prepare_graph_bytes(40, true, true, s4_v64, q4_prof, true);
-    const std::size_t b4_128 = mem::prepare_graph_bytes(40, true, true, s4_v128, q4_prof, true);
+    const std::size_t b4_48 =
+        mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, {.dual_dispatch = true});
+    const std::size_t b4_64 =
+        mem::prepare_graph_bytes(40, true, true, s4_v64, q4_prof, {.dual_dispatch = true});
+    const std::size_t b4_128 =
+        mem::prepare_graph_bytes(40, true, true, s4_v128, q4_prof, {.dual_dispatch = true});
     SEPPIA_TEST_CHECK(b4_64 > b4_48);
     SEPPIA_TEST_EQ(b4_128, b4_64);
 
@@ -5343,8 +5349,9 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s8_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s8_v128 = s8_v64;
     s8_v128.max_spec_verify_rows = 128;
-    SEPPIA_TEST_CHECK(mem::prepare_graph_bytes(40, true, true, s8_v128, q4_prof, true) >
-                      mem::prepare_graph_bytes(40, true, true, s8_v64, q4_prof, true));
+    SEPPIA_TEST_CHECK(
+        mem::prepare_graph_bytes(40, true, true, s8_v128, q4_prof, {.dual_dispatch = true}) >
+        mem::prepare_graph_bytes(40, true, true, s8_v64, q4_prof, {.dual_dispatch = true}));
 
     const std::array<mem::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
     mem::ModelFootprint capped_fp{};
@@ -5425,9 +5432,9 @@ void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
             SEPPIA_TEST_CHECK(!lp.is_elastic);
         }
         const std::size_t single_graph =
-            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, false);
+            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, {.dual_dispatch = false});
         const std::size_t dual_graph =
-            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, true);
+            mem::prepare_graph_bytes(40, true, true, plan.pool, q4_prof, {.dual_dispatch = true});
         SEPPIA_TEST_CHECK(dual_graph > single_graph);
         const int verify_rows =
             std::max({plan.pool.max_spec_verify_rows, plan.pool.max_slots, req.max_decode_m});
@@ -5457,8 +5464,8 @@ void test_issue663a_static_resident_moe_no_dual_dispatch_graphs() {
     SEPPIA_TEST_EQ(elastic_plan.expert_backing, mem::ExpertBacking::pinned_ram);
     SEPPIA_TEST_CHECK(elastic_plan.expert_layers[0].is_elastic);
     if (!elastic_plan.has_spilled_experts) {
-        const std::size_t dual_g =
-            mem::prepare_graph_bytes(40, true, false, elastic_plan.pool, q4_prof, true);
+        const std::size_t dual_g = mem::prepare_graph_bytes(
+            40, true, false, elastic_plan.pool, q4_prof, {.dual_dispatch = true});
         SEPPIA_TEST_CHECK(elastic_plan.cards[0].scratch_and_graph_bytes >= dual_g);
     }
 }
@@ -5484,10 +5491,14 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
         mem::PoolConfig p128 = p32;
         p128.max_spec_verify_rows = 128;
 
-        const std::size_t e0_32 = mem::prepare_graph_bytes(40, true, true, p32, {}, false);
-        const std::size_t e0_48 = mem::prepare_graph_bytes(40, true, true, p48, {}, false);
-        const std::size_t e0_64 = mem::prepare_graph_bytes(40, true, true, p64, {}, false);
-        const std::size_t e0_128 = mem::prepare_graph_bytes(40, true, true, p128, {}, false);
+        const std::size_t e0_32 =
+            mem::prepare_graph_bytes(40, true, true, p32, {}, {.dual_dispatch = false});
+        const std::size_t e0_48 =
+            mem::prepare_graph_bytes(40, true, true, p48, {}, {.dual_dispatch = false});
+        const std::size_t e0_64 =
+            mem::prepare_graph_bytes(40, true, true, p64, {}, {.dual_dispatch = false});
+        const std::size_t e0_128 =
+            mem::prepare_graph_bytes(40, true, true, p128, {}, {.dual_dispatch = false});
         SEPPIA_TEST_CHECK(e0_48 >= e0_32);
         SEPPIA_TEST_CHECK(e0_64 >= e0_48);
         SEPPIA_TEST_CHECK(e0_128 >= e0_64);
@@ -5501,10 +5512,14 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
             SEPPIA_TEST_CHECK(e0_128 > e0_64);
         }
 
-        const std::size_t q_32 = mem::prepare_graph_bytes(40, true, true, p32, q4_prof, false);
-        const std::size_t q_48 = mem::prepare_graph_bytes(40, true, true, p48, q4_prof, false);
-        const std::size_t q_64 = mem::prepare_graph_bytes(40, true, true, p64, q4_prof, false);
-        const std::size_t q_128 = mem::prepare_graph_bytes(40, true, true, p128, q4_prof, false);
+        const std::size_t q_32 =
+            mem::prepare_graph_bytes(40, true, true, p32, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_48 =
+            mem::prepare_graph_bytes(40, true, true, p48, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_64 =
+            mem::prepare_graph_bytes(40, true, true, p64, q4_prof, {.dual_dispatch = false});
+        const std::size_t q_128 =
+            mem::prepare_graph_bytes(40, true, true, p128, q4_prof, {.dual_dispatch = false});
         SEPPIA_TEST_CHECK(q_48 >= q_32 && q_64 >= q_48 && q_128 >= q_64);
         if (slots <= 2) {
             SEPPIA_TEST_EQ(q_128, q_32);
@@ -6698,8 +6713,8 @@ void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
         SEPPIA_TEST_CHECK(!p_hi.has_spilled_experts);
         SEPPIA_TEST_EQ(p_hi.pool.max_slots, 4);
         SEPPIA_TEST_CHECK(!p_hi.expert_layers[0].is_elastic);
-        const std::size_t single_g =
-            mem::prepare_graph_bytes(40, true, true, p_hi.pool, fp.warm_graphs, false);
+        const std::size_t single_g = mem::prepare_graph_bytes(
+            40, true, true, p_hi.pool, fp.warm_graphs, {.dual_dispatch = false});
         SEPPIA_TEST_CHECK(p_hi.cards[0].scratch_and_graph_bytes >= single_g);
     }
 
@@ -6707,10 +6722,10 @@ void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
     q4_pool.max_slots = 2;
     q4_pool.max_spec_verify_rows = 48;
     q4_pool.neural_slots = 2;
-    const std::size_t q4_single_graph_bytes =
-        mem::prepare_graph_bytes(40, true, true, q4_pool, fp.warm_graphs, false);
-    const std::size_t q4_dual_graph_bytes =
-        mem::prepare_graph_bytes(40, true, true, q4_pool, fp.warm_graphs, true);
+    const std::size_t q4_single_graph_bytes = mem::prepare_graph_bytes(
+        40, true, true, q4_pool, fp.warm_graphs, {.dual_dispatch = false});
+    const std::size_t q4_dual_graph_bytes = mem::prepare_graph_bytes(
+        40, true, true, q4_pool, fp.warm_graphs, {.dual_dispatch = true});
     SEPPIA_TEST_CHECK(q4_single_graph_bytes >= 512 * k_mib);
     SEPPIA_TEST_CHECK(q4_dual_graph_bytes > q4_single_graph_bytes);
 
@@ -6727,13 +6742,13 @@ void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
     mem::PoolConfig a5_pool{};
     a5_pool.max_slots = 14;
     a5_pool.max_spec_verify_rows = 0;
-    const std::size_t a5_base_graph_bytes =
-        mem::prepare_graph_bytes(24, true, false, a5_pool, ink_fp_base.warm_graphs, false);
+    const std::size_t a5_base_graph_bytes = mem::prepare_graph_bytes(
+        24, true, false, a5_pool, ink_fp_base.warm_graphs, {.dual_dispatch = false});
     mem::PoolConfig a5_draft_pool = a5_pool;
     a5_draft_pool.max_spec_verify_rows = 48;
     a5_draft_pool.neural_slots = 8;
-    const std::size_t a5_draft_graph_bytes =
-        mem::prepare_graph_bytes(24, true, true, a5_draft_pool, ink_fp_draft.warm_graphs, false);
+    const std::size_t a5_draft_graph_bytes = mem::prepare_graph_bytes(
+        24, true, true, a5_draft_pool, ink_fp_draft.warm_graphs, {.dual_dispatch = false});
     SEPPIA_TEST_CHECK(a5_base_graph_bytes >= 110 * k_mib);
     SEPPIA_TEST_EQ(a5_base_graph_bytes,
                    mem::k_prepare_graph_context_baseline_bytes +
@@ -6964,21 +6979,23 @@ void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
     SEPPIA_TEST_CHECK(q35_prof.extra_verify_solo_gpu_embed_graphs > 0);
     SEPPIA_TEST_CHECK(q35_prof.solo_requires_unsealed_kv);
 
-    const std::size_t q35_gpu_unsealed =
-        mem::count_warm_graphs(q35_prof, verify_pool, true, false, false);
-    const std::size_t q35_host_unsealed =
-        mem::count_warm_graphs(q35_prof, verify_pool, true, true, false);
-    const std::size_t q35_gpu_sealed =
-        mem::count_warm_graphs(q35_prof, verify_pool, true, false, true);
+    const std::size_t q35_gpu_unsealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = false, .kv_is_sealed = false});
+    const std::size_t q35_host_unsealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = true, .kv_is_sealed = false});
+    const std::size_t q35_gpu_sealed = mem::count_warm_graphs(
+        q35_prof, verify_pool, true, {.embed_on_host = false, .kv_is_sealed = true});
     SEPPIA_TEST_EQ(q35_gpu_unsealed,
                    q35_host_unsealed +
                        static_cast<std::size_t>(q35_prof.extra_verify_solo_gpu_embed_graphs));
     SEPPIA_TEST_EQ(q35_gpu_sealed, q35_host_unsealed);
 
-    const std::size_t q35_gpu_bytes =
-        mem::prepare_graph_bytes(40, true, true, verify_pool, q35_prof, false, false, false);
-    const std::size_t q35_host_bytes =
-        mem::prepare_graph_bytes(40, true, true, verify_pool, q35_prof, false, true, false);
+    const std::size_t q35_gpu_bytes = mem::prepare_graph_bytes(
+        40, true, true, verify_pool, q35_prof,
+        {.dual_dispatch = false, .embed_on_host = false, .kv_is_sealed = false});
+    const std::size_t q35_host_bytes = mem::prepare_graph_bytes(
+        40, true, true, verify_pool, q35_prof,
+        {.dual_dispatch = false, .embed_on_host = true, .kv_is_sealed = false});
     SEPPIA_TEST_CHECK(q35_gpu_bytes > q35_host_bytes);
 
     const mem::WarmGraphProfile mg_prof = models::muse_glimmer::warm_graph_profile({
@@ -6988,8 +7005,11 @@ void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
     });
     SEPPIA_TEST_CHECK(mg_prof.extra_verify_solo_gpu_embed_graphs > 0);
     SEPPIA_TEST_CHECK(!mg_prof.solo_requires_unsealed_kv);
-    SEPPIA_TEST_CHECK(mem::count_warm_graphs(mg_prof, verify_pool, true, false, true) >
-                      mem::count_warm_graphs(mg_prof, verify_pool, true, true, true));
+    SEPPIA_TEST_CHECK(
+        mem::count_warm_graphs(mg_prof, verify_pool, true,
+                               {.embed_on_host = false, .kv_is_sealed = true}) >
+        mem::count_warm_graphs(mg_prof, verify_pool, true,
+                               {.embed_on_host = true, .kv_is_sealed = true}));
 
     const mem::WarmGraphProfile nc_prof = models::nemochonk::warm_graph_profile({
         .has_drafter = true,
@@ -6997,8 +7017,11 @@ void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
         .has_sparse_attn = true,
     });
     SEPPIA_TEST_CHECK(nc_prof.extra_verify_solo_gpu_embed_graphs > 0);
-    SEPPIA_TEST_CHECK(mem::count_warm_graphs(nc_prof, verify_pool, true, false, false) >
-                      mem::count_warm_graphs(nc_prof, verify_pool, true, true, false));
+    SEPPIA_TEST_CHECK(
+        mem::count_warm_graphs(nc_prof, verify_pool, true,
+                               {.embed_on_host = false, .kv_is_sealed = false}) >
+        mem::count_warm_graphs(nc_prof, verify_pool, true,
+                               {.embed_on_host = true, .kv_is_sealed = false}));
 
     const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
     SEPPIA_TEST_CHECK(q35_fam != nullptr);

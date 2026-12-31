@@ -140,23 +140,26 @@ constexpr WarmGraphProfile default_warm_graph_profile(bool has_drafter) noexcept
 std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
                                    const WarmGraphProfile& profile) noexcept;
 
+struct GraphCostFlags {
+    bool dual_dispatch = false;
+    bool trim_inactive = false;
+    bool embed_on_host = false;
+    bool kv_is_sealed = false;
+};
+
 std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
-                              bool has_drafter, bool embed_on_host = false,
-                              bool kv_is_sealed = false);
+                              bool has_drafter, GraphCostFlags flags = {});
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                 const PoolConfig& pool, const WarmGraphProfile& profile = {},
-                                bool dual_dispatch_graphs = false, bool embed_on_host = false,
-                                bool kv_is_sealed = false);
+                                GraphCostFlags flags = {});
 
 std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                             const PoolConfig& pool,
                                             const WarmGraphProfile& profile,
                                             std::size_t measured_first_set_bytes,
                                             int extra_resident_verify_pairs = 0,
-                                            bool trim_inactive = false,
-                                            bool embed_on_host = false,
-                                            bool kv_is_sealed = false);
+                                            GraphCostFlags flags = {});
 
 std::size_t elastic_fill_headroom_bytes(
     std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,

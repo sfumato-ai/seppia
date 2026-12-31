@@ -868,8 +868,10 @@ struct Planner {
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.warm_graphs, dual_dispatch_graphs, policy.is_embed_host,
-                kv::is_sealed(format));
+                footprint.warm_graphs,
+                {.dual_dispatch = dual_dispatch_graphs,
+                 .embed_on_host = policy.is_embed_host,
+                 .kv_is_sealed = kv::is_sealed(format)});
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())
@@ -1917,6 +1919,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         json["runtime_pin_overhead_bytes"] = plan.runtime_pin_overhead_bytes;
         json["resolved_spill_mode"] = seppia::name_of(plan.resolved_spill_mode);
         json["has_spilled_experts"] = plan.has_spilled_experts;
+        json["allow_dual_dispatch"] = plan.allow_dual_dispatch;
         json["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;
         if (plan.spec_plan) {
             const SpecPlanSummary& spec = *plan.spec_plan;

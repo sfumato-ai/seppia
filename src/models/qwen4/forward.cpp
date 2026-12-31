@@ -39,7 +39,8 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-static_assert(k_fp8_decode_strip_m == kernels::k_hc_norm_down_max_tokens);
+static_assert(seppia::kernels::dense::k_fp8_decode_strip_m ==
+              kernels::k_hc_norm_down_max_tokens);
 
 bool any_fp8_decode_chunked(bool is_prefill, int rows,
                             std::initializer_list<const weights::Dense*> ws) noexcept {

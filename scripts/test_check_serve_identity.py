@@ -1687,7 +1687,7 @@ def test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie() -> None:
         raise AssertionError("expected SystemExit(2) when both --strict-batch-exact and --allow-top2-tie are passed")
 
 
-def test_solo_repeats_hard_fail_even_under_allow_top2_tie() -> None:
+def test_tools_repeat_hard_fails_and_long_determinism_respects_top2_tie() -> None:
     srv_t, url_t, st_t = _start_wave5_mock("tools_repeat_near_tie")
     srv_cs, url_cs, st_cs = _start_wave5_mock("det_cold_near_tie")
     srv_c, url_c, st_c = _start_wave5_mock("det_cold_near_tie")
@@ -1780,7 +1780,7 @@ def main() -> int:
     test_wave5f2_tools_determinism_and_long_ctx_math()
     test_multi_wave_namespace_isolation_and_1024_floors()
     test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie()
-    test_solo_repeats_hard_fail_even_under_allow_top2_tie()
+    test_tools_repeat_hard_fails_and_long_determinism_respects_top2_tie()
     print("PASS test_check_serve_identity (23/23)")
     return 0
 

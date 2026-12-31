@@ -322,7 +322,7 @@ LinearStepPlan pick_linear_step(const LinearDispatchArgs& a, int max_chunk_rows)
         (a.w.format == weights::QuantFormat::bf16)
             ? kernels::dense::k_max_decode_m
             : ((a.w.format == weights::QuantFormat::fp8)
-                   ? (kernels::dense::k_max_decode_m * 2)
+                   ? kernels::dense::k_fp8_decode_strip_m
                    : ((a.w.format == weights::QuantFormat::nvfp4)
                           ? kernels::dense::k_mx_mma_max_m
                           : ((a.w.format == weights::QuantFormat::mxfp8 ||

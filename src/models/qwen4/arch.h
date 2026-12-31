@@ -5,6 +5,7 @@
 #include "nn/batch.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
 #include "seppia/gpu_facts.h"
 #include "nn/dispatch.h"
 #include "seppia/kv.h"
@@ -422,7 +423,7 @@ constexpr bool valid_solo_commit(int live_rows, int keep_rows) noexcept {
     return keep_rows > 0 && keep_rows <= live_rows && live_rows <= k_max_step_rows;
 }
 
-inline constexpr int k_fp8_decode_strip_m = 16;
+inline constexpr int k_fp8_decode_strip_m = seppia::kernels::dense::k_fp8_decode_strip_m;
 
 constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
                                            int fp8_a16_max_m = k_fp8_decode_strip_m) noexcept {
@@ -476,11 +477,13 @@ inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int
     return out;
 }
 
+inline constexpr std::size_t k_decode_scratch_bf16_hidden_vecs = 176u;
+
 constexpr std::size_t decode_scratch_row_bytes(const ModelConfig& cfg) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t logits_row =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
-    return logits_row + hidden * 176u * sizeof(uint16_t);
+    return logits_row + hidden * k_decode_scratch_bf16_hidden_vecs * sizeof(uint16_t);
 }
 
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
