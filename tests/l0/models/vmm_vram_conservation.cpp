@@ -219,6 +219,102 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
     vram.check_clean("vmm_kv_only_shrink_bisect_releases_donated");
 }
 
+void test_grow_excess_moe_donated_chunk_releases_to_driver(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    const std::size_t gran = cuda::vmm_granularity_bytes();
+    if (gran == 0) return;
+
+    auto& ledger = cuda::memory_ledger();
+    const mem::Resource dev_res{mem::ResourceKind::device, 0};
+
+    for (std::size_t pre_pool_chunks : {std::size_t{0}, std::size_t{1}}) {
+        VramScope vram;
+        {
+            namespace cache = kernels::moe::cache;
+            constexpr int k_init_pages = 8;
+            constexpr int k_target_pages = 16;
+            constexpr int k_max_pages = 32;
+            constexpr int k_experts = 4;
+            const std::size_t page_stride = gran / 4u;
+
+            cuda::Heap kv_heap;
+            kv_heap.reserve(static_cast<std::size_t>(k_max_pages) * page_stride);
+            kv_heap.grow(static_cast<std::size_t>(k_init_pages) * page_stride, gran);
+            SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), 2u * gran);
+
+            cuda::Arena table_arena(cache::bytes(k_experts, k_experts, 0));
+            auto table = cache::bind(table_arena.data(), k_experts, k_experts, 0, 2);
+            cache::seed(table, ctx.stream.get());
+            ctx.sync();
+
+            moe::Cache moe_bank;
+            moe_bank.layers.push_back({0, 1, k_experts, 2});
+            moe_bank.tables.push_back(&table);
+            moe_bank.layer_live_slots.push_back(2);
+            moe_bank.layer_max_slots.push_back(k_experts);
+            for (int p = 0; p < 3; ++p) {
+                auto& plane = moe_bank.planes.emplace_back();
+                plane.layer_index = 0;
+                plane.max_slots = k_experts;
+                plane.stride_bytes = gran;
+                plane.chunk_bytes = gran;
+                plane.heap.reserve(static_cast<std::size_t>(k_experts) * gran);
+                plane.heap.grow(2u * gran, gran);
+            }
+            moe_bank.floor_slots = 1;
+            moe_bank.live_slots = 2;
+            moe_bank.max_slots = k_experts;
+
+            cuda::VmmReservoir reservoir;
+            if (pre_pool_chunks > 0) {
+                std::vector<cuda::VmmChunk> seed;
+                for (std::size_t c = 0; c < pre_pool_chunks; ++c) {
+                    seed.emplace_back(gran, 0);
+                }
+                reservoir.deposit(std::move(seed));
+            }
+            SEPPIA_TEST_EQ(reservoir.cached_bytes(), pre_pool_chunks * gran);
+
+            ledger.refresh(cuda::observe_memory);
+            const std::size_t owned_before = ledger.probe(dev_res)->account.owned_bytes;
+            std::optional<mem::CeilingScope> tight_budget;
+            tight_budget.emplace(ledger,
+                                 std::vector<mem::Ceiling>{{dev_res, 0, owned_before}});
+
+            const std::array<models::KvVmmPlane, 1> planes{{
+                {.heap = &kv_heap, .base = kv_heap.base(), .page_stride_bytes = page_stride},
+            }};
+            models::ElasticVmmContext step_ctx{};
+            step_ctx.kv_planes = planes;
+            step_ctx.reservoir = &reservoir;
+            step_ctx.moe_cache = &moe_bank;
+            step_ctx.stream = ctx.stream.get();
+            step_ctx.init_mapped_pages = k_init_pages;
+            step_ctx.max_pages = k_max_pages;
+            step_ctx.current_mapped_pages = k_init_pages;
+            step_ctx.release_to_driver = false;
+            step_ctx.log_prefix = "m6_excess_donate";
+
+            const models::ElasticVmmOutcome grown =
+                models::elastic_vmm_grow(step_ctx, k_target_pages);
+            SEPPIA_TEST_EQ(grown.mapped_pages, k_target_pages);
+            SEPPIA_TEST_EQ(grown.next_moe_slots, 1);
+            SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), 4u * gran);
+            SEPPIA_TEST_EQ(reservoir.cached_bytes(), pre_pool_chunks * gran);
+
+            tight_budget.reset();
+            reservoir.clear();
+            kv_heap.release();
+            for (auto& plane : moe_bank.planes) plane.heap.release();
+            ctx.sync();
+        }
+
+        ledger.verify();
+        vram.check_clean(pre_pool_chunks == 0 ? "vmm_grow_excess_donated_pre0"
+                                              : "vmm_grow_excess_donated_pre1");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -227,5 +323,6 @@ int main() {
         GpuContext ctx;
         test_m5_m6_physical_vram_conservation(ctx);
         test_kv_only_shrink_bisect_releases_leftover_donated_chunks(ctx);
+        test_grow_excess_moe_donated_chunk_releases_to_driver(ctx);
     });
 }

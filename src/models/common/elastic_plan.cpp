@@ -429,17 +429,15 @@ bool is_partial_full_restore(const ElasticRequest& req, const ElasticState& stat
     return false;
 }
 
-ElasticCmd finish_elastic(const ElasticRequest& req, ElasticState& state,
-                          bool release_donated) noexcept {
+ElasticCmd finish_elastic(const ElasticRequest& req, ElasticState& state) noexcept {
     state.phase = ElasticPhase::finished;
     ElasticCmd cmd{};
     cmd.kind = ElasticCmdKind::done;
-    cmd.release_donated = release_donated;
+    cmd.release_donated = true;
     cmd.release_all_pool =
-        release_donated &&
-        (req.release_to_driver ||
-         (req.shrink &&
-          state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages)));
+        req.release_to_driver ||
+        (req.shrink &&
+         state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages));
     cmd.trim_pools = cmd.release_all_pool && !state.pools_trimmed;
     if (cmd.trim_pools) state.pools_trimmed = true;
     return cmd;
@@ -477,13 +475,13 @@ ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& stat
         return cmd;
     }
     state.outcome.plan.counts = std::move(state.bisect_committed_counts);
-    return finish_elastic(req, state, true);
+    return finish_elastic(req, state);
 }
 
 ElasticCmd start_bisect_moe_restore(const ElasticRequest& req, ElasticState& state,
                                     int mapped_pages_now) {
     if (state.moe_planes.empty() || req.layers.empty()) {
-        return finish_elastic(req, state, true);
+        return finish_elastic(req, state);
     }
     const mem::CacheSchedule schedule(req.layers);
     std::size_t live_prefix = 0;
@@ -649,13 +647,7 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
     switch (state.phase) {
         case ElasticPhase::initial: {
             refresh_and_plan();
-            if (state.outcome.plan.is_noop) {
-                const bool full_shrink_release =
-                    req.release_to_driver ||
-                    (req.shrink &&
-                     state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages));
-                return finish_elastic(req, state, full_shrink_release);
-            }
+            if (state.outcome.plan.is_noop) return finish_elastic(req, state);
             if (!req.is_initial_map && is_partial_full_restore(req, state)) {
                 ElasticCmd cmd{};
                 cmd.kind = ElasticCmdKind::reclaim;
@@ -674,20 +666,14 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
         case ElasticPhase::after_partial_restore_reclaim:
         case ElasticPhase::after_reclaim_or_settle: {
             refresh_and_plan();
-            if (state.outcome.plan.is_noop) {
-                const bool full_shrink_release =
-                    req.release_to_driver ||
-                    (req.shrink &&
-                     state.outcome.plan.clamped_target_pages <= std::max(1, req.init_mapped_pages));
-                return finish_elastic(req, state, full_shrink_release);
-            }
+            if (state.outcome.plan.is_noop) return finish_elastic(req, state);
             return evaluate_elastic_plan(req, state);
         }
         case ElasticPhase::primary_vmm_committed: {
             if (!state.vmm_commit_failed) {
                 state.outcome.applied = true;
                 state.outcome.graphs_invalidated = true;
-                return finish_elastic(req, state, req.shrink || req.release_to_driver);
+                return finish_elastic(req, state);
             }
             state.outcome.shortfall_bytes = state.failed_shortfall_bytes;
             state.outcome.plan.fit = {.status = mem::FitStatus::exhausted,
@@ -734,7 +720,7 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
                 state.outcome.plan.counts = std::move(state.bisect_pending_counts);
                 state.outcome.applied = true;
                 state.outcome.graphs_invalidated = true;
-                return finish_elastic(req, state, true);
+                return finish_elastic(req, state);
             }
             state.bisect_hi = state.bisect_pending_mid - 1;
             return step_bisect_moe_restore(req, state);

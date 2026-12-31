@@ -3124,7 +3124,8 @@ void test_m2_apply_elastic_step_matrix() {
         SEPPIA_TEST_CHECK(partial_res.plan.clamped_target_pages >= 32);
         SEPPIA_TEST_CHECK(partial_res.plan.clamped_target_pages < 48);
         SEPPIA_TEST_CHECK(partial_res.oom_clamped);
-        SEPPIA_TEST_CHECK(!env.returned_release_donated);
+        SEPPIA_TEST_CHECK(env.returned_release_donated);
+        SEPPIA_TEST_CHECK(!env.returned_release_all_pool);
 
         env.before_remap_calls = 0;
         env.reclaim_calls = 0;
@@ -4494,6 +4495,153 @@ void test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom() 
     SEPPIA_TEST_CHECK(roomy_plan.second_graph_est_bytes >= 600 * k_mib);
 }
 
+void test_elastic_grow_releases_unborrowed_donated_chunks_and_rollback() {
+    constexpr std::size_t k_gran = 2 * k_mib;
+    constexpr std::size_t k_kv_stride = 512 * std::size_t{1024};
+    constexpr std::size_t k_moe_stride = 4 * k_mib;
+
+    const std::array<mem::CacheLayer, 1> layers{mem::CacheLayer{0, 1, 4, 1}};
+    const std::array<int, 1> live{2};
+    const std::vector<std::size_t> kv_chunks(2, k_gran);
+    const std::vector<std::size_t> moe_chunks(4, k_gran);
+    const std::array<models::KvPlaneSpec, 1> kv{models::KvPlaneSpec{
+        .mapped_bytes = 4 * k_mib,
+        .page_stride_bytes = k_kv_stride,
+        .granularity_bytes = k_gran,
+        .is_fallback = false,
+        .chunks = kv_chunks,
+    }};
+    const std::array<moe::PlaneSpec, 1> moe{moe::PlaneSpec{
+        .mapped_bytes = 8 * k_mib,
+        .stride_bytes = k_moe_stride,
+        .granularity_bytes = k_gran,
+        .max_slots = 4,
+        .is_fallback = false,
+        .chunks = moe_chunks,
+        .layer_index = 0,
+    }};
+
+    auto make_tight_budget = [&] {
+        mem::Snapshot budget{};
+        budget.limits.push_back({
+            {mem::ResourceKind::device, 0},
+            mem::Account{
+                .free_bytes = 16 * k_mib,
+                .floor_bytes = 16 * k_mib,
+                .owned_bytes = 12 * k_mib,
+                .cap_bytes = 12 * k_mib,
+            },
+            true,
+        });
+        return budget;
+    };
+
+    for (std::size_t pre_pool_chunks : {std::size_t{0}, std::size_t{1}}) {
+        const std::vector<cuda::VmmExtent> pool(pre_pool_chunks, {k_gran, 0});
+        const models::ElasticRequest grow_req{
+            .current_mapped_pages = 8,
+            .init_mapped_pages = 8,
+            .max_pages = 32,
+            .target_pages = 12,
+            .shrink = false,
+            .release_to_driver = false,
+            .device = 0,
+            .layers = layers,
+            .live = live,
+        };
+        models::ElasticState state{};
+        state.budget = make_tight_budget();
+        state.pool = pool;
+        state.kv_planes = kv;
+        state.moe_planes = moe;
+
+        const models::ElasticCmd commit_cmd = models::step_elastic(grow_req, state);
+        SEPPIA_TEST_EQ(commit_cmd.kind, models::ElasticCmdKind::commit_vmm);
+        SEPPIA_TEST_EQ(commit_cmd.targets.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(commit_cmd.targets[0].bytes, 6 * k_mib);
+        if (pre_pool_chunks == 0) {
+            SEPPIA_TEST_EQ(commit_cmd.targets[1].donated, std::size_t{2});
+            SEPPIA_TEST_EQ(commit_cmd.targets[0].borrowed.size(), std::size_t{1});
+        }
+
+        const models::ElasticCmd done_cmd = models::step_elastic(grow_req, state);
+        SEPPIA_TEST_EQ(done_cmd.kind, models::ElasticCmdKind::done);
+        SEPPIA_TEST_CHECK(done_cmd.release_donated);
+        SEPPIA_TEST_CHECK(!done_cmd.release_all_pool);
+        SEPPIA_TEST_CHECK(!done_cmd.trim_pools);
+        SEPPIA_TEST_CHECK(state.outcome.applied);
+
+        models::ElasticState fail_state{};
+        fail_state.budget = make_tight_budget();
+        fail_state.pool = pool;
+        fail_state.kv_planes = kv;
+        fail_state.moe_planes = moe;
+        const models::ElasticCmd fail_commit = models::step_elastic(grow_req, fail_state);
+        SEPPIA_TEST_EQ(fail_commit.kind, models::ElasticCmdKind::commit_vmm);
+        fail_state.vmm_commit_failed = true;
+        fail_state.failed_resource = {mem::ResourceKind::device, 0};
+        fail_state.failed_shortfall_bytes = k_gran;
+        const models::ElasticCmd fail_cmd = models::step_elastic(grow_req, fail_state);
+        SEPPIA_TEST_EQ(fail_cmd.kind, models::ElasticCmdKind::fail_oom);
+        SEPPIA_TEST_CHECK(!fail_cmd.release_donated);
+        SEPPIA_TEST_CHECK(!fail_cmd.release_all_pool);
+        SEPPIA_TEST_CHECK(!fail_state.outcome.applied);
+    }
+
+    {
+        const std::vector<std::size_t> grown_kv_chunks(4, k_gran);
+        const std::array<models::KvPlaneSpec, 1> grown_kv{models::KvPlaneSpec{
+            .mapped_bytes = 8 * k_mib,
+            .page_stride_bytes = k_kv_stride,
+            .granularity_bytes = k_gran,
+            .is_fallback = false,
+            .chunks = grown_kv_chunks,
+        }};
+        const models::ElasticRequest shrink_full{
+            .current_mapped_pages = 16,
+            .init_mapped_pages = 8,
+            .max_pages = 32,
+            .target_pages = 8,
+            .shrink = true,
+            .release_to_driver = false,
+            .device = 0,
+            .layers = layers,
+            .live = live,
+        };
+        models::ElasticState full_state{};
+        full_state.budget = make_tight_budget();
+        full_state.kv_planes = grown_kv;
+        full_state.moe_planes = moe;
+        models::ElasticCmd c1{};
+        for (int s = 0; s < 4; ++s) {
+            c1 = models::step_elastic(shrink_full, full_state);
+            if (c1.kind != models::ElasticCmdKind::reclaim) break;
+        }
+        SEPPIA_TEST_EQ(c1.kind, models::ElasticCmdKind::commit_vmm);
+        const models::ElasticCmd d1 = models::step_elastic(shrink_full, full_state);
+        SEPPIA_TEST_EQ(d1.kind, models::ElasticCmdKind::done);
+        SEPPIA_TEST_CHECK(d1.release_donated);
+        SEPPIA_TEST_CHECK(d1.release_all_pool);
+
+        models::ElasticRequest shrink_partial = shrink_full;
+        shrink_partial.target_pages = 12;
+        models::ElasticState partial_state{};
+        partial_state.budget = make_tight_budget();
+        partial_state.kv_planes = grown_kv;
+        partial_state.moe_planes = moe;
+        models::ElasticCmd c2{};
+        for (int s = 0; s < 4; ++s) {
+            c2 = models::step_elastic(shrink_partial, partial_state);
+            if (c2.kind != models::ElasticCmdKind::reclaim) break;
+        }
+        SEPPIA_TEST_EQ(c2.kind, models::ElasticCmdKind::commit_vmm);
+        const models::ElasticCmd d2 = models::step_elastic(shrink_partial, partial_state);
+        SEPPIA_TEST_EQ(d2.kind, models::ElasticCmdKind::done);
+        SEPPIA_TEST_CHECK(d2.release_donated);
+        SEPPIA_TEST_CHECK(!d2.release_all_pool);
+    }
+}
+
 void test_kv_memory_stats_reservoir_observability() {
     constexpr int k_init_pages = 32;
     constexpr int k_reserved_pages = 512;
@@ -4626,6 +4774,7 @@ int main(int argc, char** argv) {
             test_systemic_class_law3_startup_fill_and_direct_dispatch_floors();
             test_spill_vmm_startup_cap_grows_above_planner_vram_slots();
             test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom();
+            test_elastic_grow_releases_unborrowed_donated_chunks_and_rollback();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

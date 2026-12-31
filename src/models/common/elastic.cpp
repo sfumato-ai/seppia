@@ -211,6 +211,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const moe::CacheView& cache,
                     if (!ledger.snapshot().healthy) {
                         throw std::logic_error("failed VMM backing cleanup");
                     }
+                    pool_scope.pre_pool_size = std::min(pool_scope.pre_pool_size, pool.size());
                     state.vmm_commit_failed = true;
                     state.failed_resource = e.resource;
                     state.failed_shortfall_bytes = e.shortfall_bytes;
@@ -310,6 +311,9 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
         .invalidate_before_remap = ctx.invalidate_before_remap,
     };
     const ElasticOutcome applied = apply_elastic(req, cache, kv, heaps, ctx.reservoir, driver);
+    if (ctx.model != nullptr && ctx.reservoir != nullptr) {
+        ctx.model->set_kv_reservoir_bytes(ctx.reservoir->cached_bytes());
+    }
     const bool reclaimed_graphs =
         applied.caches_reclaimed && !ctx.invalidate_before_remap &&
         (ctx.model != nullptr || ctx.kv_generation != nullptr);

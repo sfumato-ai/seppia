@@ -4896,6 +4896,8 @@ def _run_case(
         post_mapped_pages = post_kv.get("mapped_pages") if isinstance(post_kv, dict) else None
         base_vmm_bytes = base_kv.get("vmm_committed_bytes") if isinstance(base_kv, dict) else None
         post_vmm_bytes = post_kv.get("vmm_committed_bytes") if isinstance(post_kv, dict) else None
+        base_reservoir_bytes = base_kv.get("reservoir_bytes") if isinstance(base_kv, dict) else None
+        post_reservoir_bytes = post_kv.get("reservoir_bytes") if isinstance(post_kv, dict) else None
         kv_vmm_delta_mib = 0.0
         if (
             type(base_mapped_pages) is int
@@ -4921,6 +4923,8 @@ def _run_case(
             "post_direct_experts": post_direct_raw,
             "baseline_mapped_pages": base_mapped_pages,
             "post_mapped_pages": post_mapped_pages,
+            "baseline_kv_reservoir_bytes": base_reservoir_bytes,
+            "post_kv_reservoir_bytes": post_reservoir_bytes,
             "kv_vmm_committed_delta_mib": round(kv_vmm_delta_mib, 3),
             "baseline_decode_tok_s": base_dec,
             "post_decode_tok_s": post_dec,
