@@ -4897,12 +4897,12 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
                                           kv::Format::seal4, kv::Format::seal42, kv::Format::seal3,
                                           kv::Format::seal2};
 
-        const std::vector<int> b1_full = {0,   1,   15,  16,  17,  63,  64,  127,
+        const std::vector<int> b1_full = {0,   1,   15,  16,  17,  37,  63,  64,  127,
                                           128, 129, 366, 367, 368, 512, 517, 4096};
 
         for (kv::Format fmt : test_fmts) {
             const std::vector<int> fmt_b1_pos =
-                under_san ? (kv::is_sealed(fmt) ? std::vector<int>{15} : std::vector<int>{15, 144})
+                under_san ? (kv::is_sealed(fmt) ? std::vector<int>{37} : std::vector<int>{37, 144})
                           : b1_full;
             for (int pos0 : fmt_b1_pos) {
                 const std::vector<SlotInput> s1 = {

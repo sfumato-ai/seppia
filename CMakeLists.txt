@@ -1260,6 +1260,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu mem_wsl2_wddm_matrix tests/cpu/mem/wsl2_wddm_matrix.cpp seppia_engine seppia_mem)
   seppia_add_test(cpu mem_ple_pin_priority tests/cpu/mem/ple_pin_priority.cpp seppia_mem seppia_engine seppia_models_plan seppia_models_probe)
   seppia_add_test(cpu mem_memory_plan tests/cpu/mem/memory_plan.cpp seppia_cli seppia_mem seppia_engine seppia_models_plan seppia_models_probe seppia_text nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu mem_planner_policy_matrix tests/cpu/mem/planner_policy_matrix.cpp seppia_cli seppia_mem seppia_engine seppia_models_plan seppia_models_probe seppia_text nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu mem_mla_paged_plan tests/cpu/mem/mla_paged_plan.cpp seppia_mem seppia_models_plan seppia_models_probe seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu mem_admission_regressions tests/cpu/mem/admission_regressions.cpp
                   seppia_cli seppia_mem seppia_engine seppia_models_plan seppia_models_probe

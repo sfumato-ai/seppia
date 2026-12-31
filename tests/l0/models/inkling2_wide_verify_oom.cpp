@@ -178,6 +178,52 @@ void test_measure_batch_scratch_dominates_all_buckets() {
     }
 }
 
+void test_inkling2_scratch_arena_fixed_ssot(GpuContext& ctx) {
+    VramScope vram;
+    ModelConfig synth_cfg = ModelConfig::inkling2_mini();
+    synth_cfg.num_layers = 8;
+    synth_cfg.loop_start = 2;
+    synth_cfg.loop_end = 6;
+    synth_cfg.loop_passes = 2;
+    synth_cfg.hidden = 512;
+    synth_cfg.q_heads = 8;
+    synth_cfg.kv_heads = 2;
+    synth_cfg.head_dim = 64;
+    synth_cfg.inter_size = 256;
+    synth_cfg.experts = 8;
+    synth_cfg.top_k = 2;
+    synth_cfg.vocab_size = 4096;
+    synth_cfg.vocab_padded = 4096;
+    const ArchParams synth_arch = ArchParams::from_config(synth_cfg, {}, 2);
+    SEPPIA_TEST_CHECK(!synth_arch.is_prod());
+
+    mem::Profile profile{};
+    profile.prefill_chunk_tokens = 256;
+    profile.precision.kv = kv::Format::int8;
+    profile.precision.paths = ctx.paths;
+
+    for (const ArchParams& arch : {ArchParams::production(), synth_arch}) {
+        for (const bool enable_spec : {false, true}) {
+            State st{};
+            st.arch = arch;
+            st.init_layout();
+            st.kv.max_ctx = 4096;
+            st.kv.format = kv::Format::int8;
+            const int max_m = enable_spec ? k_decode_widths.back() : 1;
+            const std::size_t dec_bytes = estimate_decode_scratch_bytes(arch, max_m);
+            const std::size_t pf_bytes = std::max(dec_bytes, std::size_t{4} << 20);
+            auto arena = ScratchArena::create(ctx.facts, profile, st, enable_spec, pf_bytes,
+                                              dec_bytes, ctx.stream.get());
+            SEPPIA_TEST_CHECK(arena != nullptr);
+            SEPPIA_TEST_CHECK(arena->arena.capacity_bytes() >=
+                              std::max(pf_bytes, dec_bytes));
+            arena.reset();
+        }
+    }
+    ctx.sync();
+    vram.check_clean("inkling2_scratch_arena_fixed_ssot");
+}
+
 }  // namespace
 
 int main() {
@@ -190,5 +236,6 @@ int main() {
         GpuContext ctx;
         test_wide_verify_oom_atomic_and_unpoisoned(ctx);
         test_measure_batch_scratch_dominates_all_buckets();
+        test_inkling2_scratch_arena_fixed_ssot(ctx);
     });
 }

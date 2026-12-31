@@ -520,6 +520,13 @@ int main(int argc, char** argv) {
         if (!fast) ok &= run_decode_lb(ctx, rng, 3, 4637, false);
         ok &= run_prefill_lb(ctx, rng, 0, 77);
         if (!fast) ok &= run_prefill_lb(ctx, rng, 1500, 256);
+        {
+            gpu::Facts amp_facts = ctx.facts;
+            amp_facts.cc_major = 8;
+            amp_facts.cc_minor = 6;
+            amp_facts.sms = 82;
+            ok &= run_prefill_lb(ctx, rng, 0, 512, &amp_facts);
+        }
 
         SEPPIA_TEST_CHECK(ok);
     });

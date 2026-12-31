@@ -39,12 +39,12 @@ class TestTrace(unittest.TestCase):
 
     def test_device_capture(self):
         peaks = verify(EVENTS)
-        self.assertEqual(len(EVENTS), 478)
-        self.assertEqual(peaks["device"]["bytes"], 566231040)
+        self.assertEqual(len(EVENTS), 566)
+        self.assertEqual(peaks["device"]["bytes"], 583008256)
         self.assertEqual(peaks["pinned"]["bytes"], 565248)
         self.assertEqual(peaks["transfer"], {
-            "bytes": 29360128, "event": 415,
-            "backing_events": [399, 401, 403, 407, 415],
+            "bytes": 29360128, "event": 503,
+            "backing_events": [487, 489, 491, 495, 503],
         })
 
     def test_dynamic_ssot_parsing_and_scaling(self):
@@ -170,7 +170,7 @@ class TestTrace(unittest.TestCase):
             ("aliased rings", fills[0], fills[1], 1),
             ("shifted checkpoint", fills[2], fills[7], 1),
             ("wrong retained handle", maps[-1], maps[-2], 4),
-            ("different KV split", reserves[1], reserves[2], 2),
+            ("different KV split", reserves[0], reserves[1], 2),
             ("wrong upload source", indexes["copy"][-2], indexes["copy"][-1], 2),
             ("different host mapping", indexes["alias"][1], indexes["alias"][0], 1),
         ):

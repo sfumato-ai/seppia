@@ -323,7 +323,7 @@ void test_decode_paged_splitk_planner_and_dispatch() {
         SEPPIA_TEST_CHECK(dominates_r40);
     }
 
-    std::array<int, static_cast<std::size_t>(K::seal2) + 1> kernel_hits{};
+    std::array<int, static_cast<std::size_t>(K::lb_int8) + 1> kernel_hits{};
     const auto all7 = make_all7_gpu_profiles();
     for (const GpuProfile& gp : all7) {
         for (const auto& [fmt_name, fmt] : kv::k_format_names) {

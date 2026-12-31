@@ -277,9 +277,8 @@ class Trace:
         tokens = granule // width + 1
         pages = (tokens + g.page_tokens - 1) // g.page_tokens
         head_blocks = g.kv_heads * pages
-        k8_block = g.page_tokens * g.head_dim + 2 * g.page_tokens
-        v4_block = (g.page_tokens * g.head_dim) // 2
-        sizes = [round_up(head_blocks * size, granule) for size in (k8_block, v4_block)]
+        i8_block = g.page_tokens * g.head_dim + 2 * g.page_tokens
+        sizes = [round_up(head_blocks * i8_block, granule)] * 2
         planes = [[], []]
         for _ in range(g.full_visits):
             for plane, size in zip(planes, sizes):
