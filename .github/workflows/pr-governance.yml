@@ -39,13 +39,14 @@ jobs:
         run: |
           set -euo pipefail
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA" || git fetch --no-tags origin "$BASE_REF"
-          UNSLOP_JSON="$(python3 scripts/gate_contract.py --check-unslop-trigger --base "$BASE_SHA")"
+          git checkout "${BASE_SHA}" -- scripts/gate_contract.py
+          UNSLOP_JSON="$(python3 -I scripts/gate_contract.py --check-unslop-trigger --base "$BASE_SHA")"
           echo "$UNSLOP_JSON"
           if [[ "$IS_DRAFT" == "true" ]]; then exit 0; fi
-          if python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1])["triggered"] else 1)' "$UNSLOP_JSON"; then
+          if python3 -I -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1])["triggered"] else 1)' "$UNSLOP_JSON"; then
             JQ_TRUSTED='.[] | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR") | .body | @json'
             {
               gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq "$JQ_TRUSTED"
               gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews" --jq "$JQ_TRUSTED"
-            } | python3 scripts/gate_contract.py --verify-unslop-signoff --sha "$HEAD_SHA"
+            } | python3 -I scripts/gate_contract.py --verify-unslop-signoff --sha "$HEAD_SHA"
           fi

@@ -353,7 +353,7 @@ class GateContractTest(unittest.TestCase):
         checked = 0
         for wf in sorted((gc.ROOT / ".github" / "workflows").glob("*.yml")):
             for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
-                for m in re.finditer(r"\bpython3?\s+-c\s+", line):
+                for m in re.finditer(r"\bpython3?(?:\s+-[A-Za-z]+)*\s+-c\s+", line):
                     lex = shlex.shlex(line[m.end() :], posix=True)
                     lex.whitespace_split = True
                     check_py310(next(lex), f"{wf.name}:{lineno}")
@@ -566,6 +566,80 @@ class GateContractTest(unittest.TestCase):
                 if os.name != "nt":
                     pg.check_local_hygiene(Path("/tmp/seppia-bad-build"), root)
                 pg.check_local_hygiene(nvme_build, root)
+
+    def test_pr_governance_restores_trusted_base_gate_contract(self) -> None:
+        gov_text = (gc.ROOT / ".github" / "workflows" / "pr-governance.yml").read_text(encoding="utf-8")
+        run_block = gov_text.split("run: |", 1)[1]
+
+        fetch_pos = run_block.find('git cat-file -e "${BASE_SHA}^{commit}"')
+        restore_cmd = 'git checkout "${BASE_SHA}" -- scripts/gate_contract.py'
+        restore_pos = run_block.find(restore_cmd)
+        trigger_pos = run_block.find("scripts/gate_contract.py --check-unslop-trigger")
+        verify_pos = run_block.find("scripts/gate_contract.py --verify-unslop-signoff")
+
+        self.assertGreaterEqual(fetch_pos, 0)
+        self.assertGreater(restore_pos, fetch_pos)
+        self.assertGreater(trigger_pos, restore_pos)
+        self.assertGreater(verify_pos, trigger_pos)
+
+        py_invocations = re.findall(r"\bpython3?\s+\S+", run_block)
+        self.assertGreaterEqual(len(py_invocations), 3)
+        for inv in py_invocations:
+            self.assertRegex(inv, r"^python3?\s+-I$", f"pr-governance must run Python isolated (-I): {inv!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+            def git(*args: str) -> str:
+                p = subprocess.run(
+                    ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                    cwd=repo,
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return p.stdout.strip()
+
+            git("init")
+            (repo / "scripts").mkdir()
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / "scripts" / "gate_contract.py").write_text(
+                (SCRIPTS_DIR / "gate_contract.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            (repo / "scripts" / "gate_contract.py").write_text(
+                'import json; print(json.dumps({"triggered": False}))\n',
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "json.py").write_text(
+                'raise RuntimeError("untrusted shadow import")\n',
+                encoding="utf-8",
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n# edit\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "untrusted pr head")
+            head_sha = git("rev-parse", "HEAD")
+
+            git("checkout", base_sha, "--", "scripts/gate_contract.py")
+            proc = subprocess.run(
+                [sys.executable, "-I", "scripts/gate_contract.py", "--check-unslop-trigger", "--base", base_sha],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["triggered"])
+            self.assertEqual(payload["head_sha"], head_sha)
+            self.assertIn(".github/workflows/ci.yml", payload["reason"])
+            self.assertGreater(payload["total_lines"], 10)
 
 
 if __name__ == "__main__":
