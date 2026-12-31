@@ -2873,7 +2873,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         if (c.is_measuring()) {
             if (!use_sh9 && !fork_shared) run_shared(c, piggyback_gate);
             if (!use_exl3_v2 && !use_sh9 && !fused_s8tc && !fused_nvfp4) {
-                auto dec_sc = c.scope();
+                auto chunk_sc = c.scope();
                 moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x, .ws = mws});
             }
             if (chunk_s8tc_decode) {

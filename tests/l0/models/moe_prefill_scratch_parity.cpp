@@ -54,66 +54,80 @@ void test_three_family_prefill_matrix() {
     struct FamilyCase {
         models::ArchFamily id;
         std::array<spec::Kind, 3> drafters;
-        int drafter_count;
     };
     constexpr std::array<FamilyCase, 3> k_families = {{
-        {models::ArchFamily::qwen4, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}, 3},
-        {models::ArchFamily::qwen35, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}, 3},
-        {models::ArchFamily::nemochonk, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}, 3},
+        {models::ArchFamily::qwen4, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}},
+        {models::ArchFamily::qwen35, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}},
+        {models::ArchFamily::nemochonk, {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}},
     }};
 
-    for (const FamilyCase& fc : k_families) {
-        const test::synthetic::SyntheticFamily* sf = test::synthetic::find_family(fc.id);
-        SEPPIA_TEST_CHECK(sf != nullptr && sf->ready && sf->write_checkpoint != nullptr);
-        const models::Family* fam = models::find_family(fc.id);
-        SEPPIA_TEST_CHECK(fam != nullptr && fam->caps.has_runtime);
+    for (const FamilyCase& family_case : k_families) {
+        const test::synthetic::SyntheticFamily* synthetic =
+            test::synthetic::find_family(family_case.id);
+        SEPPIA_TEST_CHECK(synthetic != nullptr && synthetic->ready &&
+                          synthetic->write_checkpoint != nullptr);
+        const models::Family* family = models::find_family(family_case.id);
+        SEPPIA_TEST_CHECK(family != nullptr && family->caps.has_runtime);
 
-        test::TempDir tmp(std::string("seppia_740_pf_") + std::string(sf->name));
-        test::synthetic::BuildOptions bopts{};
-        bopts.with_native_drafter = true;
-        bopts.with_lora = false;
-        bopts.with_vision = false;
-        const test::synthetic::CheckpointPaths cp = sf->write_checkpoint(tmp.path(), bopts);
-        const models::DetectedModel det = models::detect_model(cp.model_path);
-        const int vocab = std::max(det.config.vocab_size, 256);
-        const kv::Format kv_fmt = pick_kv_format(fam->caps, facts);
+        test::TempDir temp_dir(std::string("seppia_740_pf_") + std::string(synthetic->name));
+        test::synthetic::BuildOptions build_options{};
+        build_options.with_native_drafter = true;
+        build_options.with_lora = false;
+        build_options.with_vision = false;
+        const test::synthetic::CheckpointPaths checkpoint =
+            synthetic->write_checkpoint(temp_dir.path(), build_options);
+        const models::DetectedModel detected = models::detect_model(checkpoint.model_path);
+        const int vocab_size = std::max(detected.config.vocab_size, 256);
+        const kv::Format kv_format = pick_kv_format(family->caps, facts);
 
-        const auto p_short = test::synthetic::make_prompt_tokens(cp, vocab, 16, 0x7401u);
-        const auto p_edge = test::synthetic::make_prompt_tokens(cp, vocab, 32, 0x7402u);
-        const auto p_long = test::synthetic::make_prompt_tokens(cp, vocab, 96, 0x7403u);
+        const auto prompt_short =
+            test::synthetic::make_prompt_tokens(checkpoint, vocab_size, 16, 0x7401u);
+        const auto prompt_edge =
+            test::synthetic::make_prompt_tokens(checkpoint, vocab_size, 32, 0x7402u);
+        const auto prompt_long =
+            test::synthetic::make_prompt_tokens(checkpoint, vocab_size, 96, 0x7403u);
 
-        for (int di = 0; di < fc.drafter_count; ++di) {
-            const spec::Kind dk = fc.drafters[static_cast<std::size_t>(di)];
-            if (dk != spec::Kind::none && !fam->caps.supports_drafter(dk)) continue;
-            if (dk == spec::Kind::mtp && !cp.drafter_path.has_value()) continue;
+        for (const spec::Kind drafter : family_case.drafters) {
+            if (drafter != spec::Kind::none) {
+                SEPPIA_TEST_CHECK(family->caps.supports_drafter(drafter));
+            }
 
-            for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid}) {
-                Options opt{};
-                opt.model_path = cp.model_path;
-                opt.use_cuda_graphs = false;
-                opt.kv_grow = false;
-                opt.preset = mem::Preset::auto_pick;
-                opt.spill_mode = sm;
-                opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 512};
-                opt.overrides.kv = kv_fmt;
-                opt.overrides.drafter = dk;
-                opt.overrides.vision_preference = gpu::VisionPreference::off;
-                if (dk == spec::Kind::mtp) opt.drafter.weights_path = cp.drafter_path;
+            for (const SpillMode spill_mode : {SpillMode::auto_pick, SpillMode::hybrid}) {
+                Options options{};
+                options.model_path = checkpoint.model_path;
+                options.use_cuda_graphs = false;
+                options.kv_grow = false;
+                options.preset = mem::Preset::auto_pick;
+                options.spill_mode = spill_mode;
+                options.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 512};
+                options.overrides.kv = kv_format;
+                options.overrides.drafter = drafter;
+                options.overrides.vision_preference = gpu::VisionPreference::off;
+                if (drafter == spec::Kind::mtp && checkpoint.drafter_path.has_value()) {
+                    options.drafter.weights_path = checkpoint.drafter_path;
+                }
 
-                auto eng = open_engine(opt);
-                const LiveStats st = eng->live_stats();
-                SEPPIA_TEST_CHECK(st.total_layers > 0);
-                SEPPIA_TEST_CHECK(st.resident_layers <= st.total_layers);
+                auto engine = open_engine(options);
+                const LiveStats stats = engine->live_stats();
+                SEPPIA_TEST_CHECK(stats.total_layers > 0);
+                SEPPIA_TEST_CHECK(stats.resident_layers <= stats.total_layers);
+                SEPPIA_TEST_EQ(stats.drafter, drafter);
 
-                const auto g_short = run_greedy(*eng, p_short, 2);
-                const auto g_edge = run_greedy(*eng, p_edge, 2);
-                const auto g_long = run_greedy(*eng, p_long, 2);
-                SEPPIA_TEST_EQ(g_short.size(), std::size_t{2});
-                SEPPIA_TEST_EQ(g_edge.size(), std::size_t{2});
-                SEPPIA_TEST_EQ(g_long.size(), std::size_t{2});
+                const auto gen_short = run_greedy(*engine, prompt_short, 2);
+                const auto gen_edge = run_greedy(*engine, prompt_edge, 2);
+                const auto gen_long = run_greedy(*engine, prompt_long, 2);
+                SEPPIA_TEST_EQ(gen_short.size(), std::size_t{2});
+                SEPPIA_TEST_EQ(gen_edge.size(), std::size_t{2});
+                SEPPIA_TEST_EQ(gen_long.size(), std::size_t{2});
+
+                const std::string_view drafter_name = spec::name_of(drafter);
+                const std::string_view spill_name = name_of(spill_mode);
+                std::printf("  [740-models] family=%.*s drafter=%.*s spill=%.*s PASS\n",
+                            static_cast<int>(synthetic->name.size()), synthetic->name.data(),
+                            static_cast<int>(drafter_name.size()), drafter_name.data(),
+                            static_cast<int>(spill_name.size()), spill_name.data());
             }
         }
-        std::printf("  [740-models] family=%s PASS\n", std::string(sf->name).c_str());
     }
 }
 
@@ -121,24 +135,26 @@ void test_inkling2_zero_phantom_blas_ws() {
     engine::register_builtin_models();
     const gpu::Facts facts = gpu::read(0);
 
-    const test::synthetic::SyntheticFamily* sf =
+    const test::synthetic::SyntheticFamily* synthetic =
         test::synthetic::find_family(models::ArchFamily::inkling2);
-    SEPPIA_TEST_CHECK(sf != nullptr && sf->ready && sf->write_checkpoint != nullptr);
-    const models::Family* fam = models::find_family(models::ArchFamily::inkling2);
-    SEPPIA_TEST_CHECK(fam != nullptr && fam->caps.has_runtime);
+    SEPPIA_TEST_CHECK(synthetic != nullptr && synthetic->ready &&
+                      synthetic->write_checkpoint != nullptr);
+    const models::Family* family = models::find_family(models::ArchFamily::inkling2);
+    SEPPIA_TEST_CHECK(family != nullptr && family->caps.has_runtime);
 
-    test::TempDir tmp("seppia_740_inkling2");
-    test::synthetic::BuildOptions bopts{};
-    bopts.with_native_drafter = false;
-    bopts.with_lora = false;
-    bopts.with_vision = false;
-    const test::synthetic::CheckpointPaths cp = sf->write_checkpoint(tmp.path(), bopts);
-    const models::DetectedModel det = models::detect_model(cp.model_path);
+    test::TempDir temp_dir("seppia_740_inkling2");
+    test::synthetic::BuildOptions build_options{};
+    build_options.with_native_drafter = false;
+    build_options.with_lora = false;
+    build_options.with_vision = false;
+    const test::synthetic::CheckpointPaths checkpoint =
+        synthetic->write_checkpoint(temp_dir.path(), build_options);
+    const models::DetectedModel detected = models::detect_model(checkpoint.model_path);
     const gpu::Paths paths =
-        mem::pick(facts, mem::Preset::auto_pick, {}, det.config).precision.paths;
+        mem::pick(facts, mem::Preset::auto_pick, {}, detected.config).precision.paths;
 
     const int tokens = 64;
-    const kernels::moe::Shape shape = nn::moe_shape(det.config);
+    const kernels::moe::Shape shape = nn::moe_shape(detected.config);
     const Bf16 dummy_router_w{};
     nn::MoE moe{};
     moe.experts.w13_format = weights::QuantFormat::bf16;
@@ -149,41 +165,42 @@ void test_inkling2_zero_phantom_blas_ws() {
     moe.shape = shape;
     moe.blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
 
-    nn::Ctx m_precomputed = nn::Ctx::measure();
-    auto pre_logits = m_precomputed.alloc<float>(tokens, shape.experts);
-    moe.prefill(m_precomputed, nn::MoePrefillArgs{
-                                   .x = {nullptr, tokens, shape.hidden},
-                                   .router_logits = pre_logits,
-                                   .out = {nullptr, tokens, shape.hidden},
-                               });
+    nn::Ctx measure_precomputed = nn::Ctx::measure();
+    auto pre_logits = measure_precomputed.alloc<float>(tokens, shape.experts);
+    moe.prefill(measure_precomputed, nn::MoePrefillArgs{
+                                         .x = {nullptr, tokens, shape.hidden},
+                                         .router_logits = pre_logits,
+                                         .out = {nullptr, tokens, shape.hidden},
+                                     });
 
-    nn::Ctx m_internal_router = nn::Ctx::measure();
-    moe.prefill(m_internal_router, nn::MoePrefillArgs{
-                                       .x = {nullptr, tokens, shape.hidden},
-                                       .out = {nullptr, tokens, shape.hidden},
-                                   });
+    nn::Ctx measure_internal_router = nn::Ctx::measure();
+    moe.prefill(measure_internal_router, nn::MoePrefillArgs{
+                                             .x = {nullptr, tokens, shape.hidden},
+                                             .out = {nullptr, tokens, shape.hidden},
+                                         });
 
-    SEPPIA_TEST_CHECK(m_precomputed.total_bytes() < kernels::blas::k_default_workspace_bytes);
-    SEPPIA_TEST_CHECK(m_internal_router.total_bytes() >=
-                      m_precomputed.total_bytes() + kernels::blas::k_default_workspace_bytes / 2u);
+    SEPPIA_TEST_CHECK(measure_precomputed.total_bytes() < kernels::blas::k_default_workspace_bytes);
+    SEPPIA_TEST_CHECK(measure_internal_router.total_bytes() >=
+                      measure_precomputed.total_bytes() +
+                          kernels::blas::k_default_workspace_bytes / 2u);
 
-    Options opt{};
-    opt.model_path = cp.model_path;
-    opt.use_cuda_graphs = false;
-    opt.kv_grow = false;
-    opt.preset = mem::Preset::auto_pick;
-    opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 512};
-    opt.overrides.kv = pick_kv_format(fam->caps, facts);
-    opt.overrides.drafter = spec::Kind::none;
-    opt.overrides.vision_preference = gpu::VisionPreference::off;
+    Options options{};
+    options.model_path = checkpoint.model_path;
+    options.use_cuda_graphs = false;
+    options.kv_grow = false;
+    options.preset = mem::Preset::auto_pick;
+    options.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 512};
+    options.overrides.kv = pick_kv_format(family->caps, facts);
+    options.overrides.drafter = spec::Kind::none;
+    options.overrides.vision_preference = gpu::VisionPreference::off;
 
-    auto eng = open_engine(opt);
-    const int vocab = std::max(det.config.vocab_size, 256);
-    const auto prompt = test::synthetic::make_prompt_tokens(cp, vocab, 64, 0x7404u);
-    const auto out = run_greedy(*eng, prompt, 2);
+    auto engine = open_engine(options);
+    const int vocab_size = std::max(detected.config.vocab_size, 256);
+    const auto prompt = test::synthetic::make_prompt_tokens(checkpoint, vocab_size, 64, 0x7404u);
+    const auto out = run_greedy(*engine, prompt, 2);
     SEPPIA_TEST_EQ(out.size(), std::size_t{2});
     std::printf("  [740-models] inkling2 zero-phantom blas_ws PASS (pre=%zu B vs internal=%zu B)\n",
-                m_precomputed.total_bytes(), m_internal_router.total_bytes());
+                measure_precomputed.total_bytes(), measure_internal_router.total_bytes());
 }
 
 }  // namespace
