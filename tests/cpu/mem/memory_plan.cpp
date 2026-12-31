@@ -8913,6 +8913,71 @@ void test_s2_real_probe_residency_priority_m5_and_choice_rank_soundness() {
     }
 }
 
+void test_can_beat_protected_work_no_pool_limits_min_prefill_vs_full_prefill() {
+    mem::ModelFootprint fp{};
+    fp.num_layers = 16;
+    fp.static_dense_bytes = 8000u * k_mib;
+    fp.lm_head_bytes = 512u * k_mib;
+    fp.decode_scratch_bytes = 256u * k_mib;
+    fp.min_prefill_chunk_tokens = 2048;
+    fp.max_prefill_chunk_tokens = 8192;
+    fp.prefill = mem::WorkingSet{256u * k_mib, 2048u * k_mib};
+    fp.default_kv_format = kv::Format::fp8;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 64u * k_kib, 0};
+    fp.drafter.max_neural_slots = 4;
+
+    const spec::Placement ws0{
+        .format = weights::QuantFormat::int8,
+        .compact_tier = 1,
+        .device_bytes = 2000u * k_mib,
+        .load_peak_bytes = 2000u * k_mib,
+        .neural_slot_bytes = 64u * k_mib,
+        .max_neural_slots = 4,
+    };
+    const spec::Placement ws1{
+        .format = weights::QuantFormat::int8,
+        .compact_tier = 0,
+        .device_bytes = 200u * k_mib,
+        .load_peak_bytes = 200u * k_mib,
+        .neural_slot_bytes = 64u * k_mib,
+        .max_neural_slots = 4,
+    };
+
+    const std::array dev16{make_dev(0, 16, 15, false, false, true)};
+    const mem::HostSnapshot host = make_host(64, 48);
+
+    mem::PlanRequest req{};
+    req.ctx = {mem::CtxMode::fixed, 8192};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.has_drafter = true;
+    req.use_cuda_graphs = false;
+    req.preferred_prefill_tokens = 8192;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.vram_reserve_bytes = 0;
+    req.vram_budget_bytes = 12200u * k_mib;
+    req.pool_limits = std::nullopt;
+
+    mem::ModelFootprint fp_ws0 = fp;
+    fp_ws0.drafter.choices = {ws0};
+    const mem::MemoryPlan plan_ws0 = mem::plan(dev16, host, fp_ws0, req);
+    SEPPIA_TEST_CHECK(plan_ws0.is_feasible);
+    SEPPIA_TEST_CHECK(plan_ws0.selected.capacity.is_fully_resident);
+    SEPPIA_TEST_CHECK(plan_ws0.drafter_placement.has_value());
+    SEPPIA_TEST_EQ(plan_ws0.drafter_placement->compact_tier, 1);
+    SEPPIA_TEST_EQ(plan_ws0.pool.prefill_chunk_tokens, fp.min_prefill_chunk_tokens);
+
+    mem::ModelFootprint fp_both = fp;
+    fp_both.drafter.choices = {ws0, ws1};
+    const mem::MemoryPlan plan_both = mem::plan(dev16, host, fp_both, req);
+    SEPPIA_TEST_CHECK(plan_both.is_feasible);
+    SEPPIA_TEST_CHECK(plan_both.selected.capacity.is_fully_resident);
+    SEPPIA_TEST_CHECK(plan_both.drafter_placement.has_value());
+    SEPPIA_TEST_EQ(plan_both.drafter_placement->compact_tier, 0);
+    SEPPIA_TEST_EQ(plan_both.pool.prefill_chunk_tokens, req.preferred_prefill_tokens);
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -8979,5 +9044,6 @@ int main() {
         test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity();
         test_issue740_residency_denominator_ssot();
         test_s2_real_probe_residency_priority_m5_and_choice_rank_soundness();
+        test_can_beat_protected_work_no_pool_limits_min_prefill_vs_full_prefill();
     });
 }

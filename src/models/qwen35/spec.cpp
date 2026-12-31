@@ -452,8 +452,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
     const int raw_wide_cap =
         kv::is_sealed(kv_.format)
             ? k_max_decode_m
-            : std::min({gdn_stash_max_rows_, batch_logits_rows_,
-                        kernels::head::pruned::k_max_batch_rows, k_max_step_rows});
+            : std::min({gdn_stash_max_rows_, batch_logits_rows_, k_max_step_rows});
     const int max_wide_rows =
         kv::is_sealed(kv_.format)
             ? k_max_decode_m

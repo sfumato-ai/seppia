@@ -585,6 +585,17 @@ struct Planner {
                           ple_pin_bytes, vision_host_pin_bytes, fixed_kv_pin_bytes});
     }
 
+    int max_prefill_chunk_tokens(PleIoPreference ple_io, int ctx_tokens) const noexcept {
+        int chunk = footprint.max_prefill_chunk_tokens > 0
+                        ? std::min(std::max(1, request.preferred_prefill_tokens),
+                                   footprint.max_prefill_chunk_tokens)
+                        : std::max(1, request.preferred_prefill_tokens);
+        if (footprint.staged_aux_prefill_chunk_tokens > 0 && ple_io != PleIoPreference::ram) {
+            chunk = std::min(chunk, footprint.staged_aux_prefill_chunk_tokens);
+        }
+        return std::min(ctx_tokens, chunk);
+    }
+
     bool evaluate_candidate(const PolicyVariant& policy, const ExpertPlacement& placement,
                             const Inventory& inventory, kv::Format format, std::size_t format_rank,
                             int ctx_tokens, int prefix_slots, EvalMode mode,
@@ -615,21 +626,12 @@ struct Planner {
             (force_min_prefill ||
              (placement.mode == SpillMode::hybrid && !placement.cache_layers.empty())) &&
             footprint.min_prefill_chunk_tokens > 0;
-        int effective_max_prefill_chunk =
-            footprint.max_prefill_chunk_tokens > 0
-                ? std::min(std::max(1, request.preferred_prefill_tokens),
-                           footprint.max_prefill_chunk_tokens)
-                : std::max(1, request.preferred_prefill_tokens);
-        if (footprint.staged_aux_prefill_chunk_tokens > 0 &&
-            policy.ple_io != PleIoPreference::ram) {
-            effective_max_prefill_chunk =
-                std::min(effective_max_prefill_chunk, footprint.staged_aux_prefill_chunk_tokens);
-        }
+        int effective_max_prefill_chunk = max_prefill_chunk_tokens(policy.ple_io, ctx_tokens);
         if (use_min_prefill) {
             effective_max_prefill_chunk =
                 std::min(effective_max_prefill_chunk, footprint.min_prefill_chunk_tokens);
         }
-        const int prefill_chunk = std::min(ctx_tokens, effective_max_prefill_chunk);
+        const int prefill_chunk = effective_max_prefill_chunk;
         const int floor_tokens = std::max(prefill_chunk, request.kv_pool_floor_tokens);
         const PoolGeometry base_geom = make_pool_geometry(PoolGeometryInput{
             .ctx_tokens = ctx_tokens,
@@ -1122,6 +1124,7 @@ struct Planner {
                    pool.neural_slots < target_neural || pool.suffix_slots < target_suffix;
         };
 
+        const Fit saved_refusal = refusal;
         std::optional<PoolConfig> chosen_pool = try_fit_pool();
         if (!chosen_pool && allow_dual_dispatch) {
             allow_dual_dispatch = false;
@@ -1153,6 +1156,7 @@ struct Planner {
                 placement.backing == ExpertBacking::none &&
                 footprint.min_prefill_chunk_tokens > 0 &&
                 prefill_chunk > footprint.min_prefill_chunk_tokens) {
+                refusal = saved_refusal;
                 return evaluate_candidate(policy, placement, inventory, format, format_rank,
                                           ctx_tokens, prefix_slots, mode, fixed_pool,
                                           chosen_pool_out, resident_pages, true);
@@ -1240,11 +1244,14 @@ struct Planner {
         }
 
         if (best.is_feasible) {
+            const int cand_max_chunk =
+                max_prefill_chunk_tokens(spec.variant.ple_io, *fitted_ctx);
             ChoiceUpperBound bound{};
             bound.max_ctx_tokens = *fitted_ctx;
             bound.min_profile_order = spec.profile_order;
             bound.can_beat_protected_work =
-                request.pool_limits.has_value() || !best.selected.capacity.is_fully_resident;
+                request.pool_limits.has_value() || !best.selected.capacity.is_fully_resident ||
+                best.pool.prefill_chunk_tokens < cand_max_chunk;
             bound.can_be_fully_resident =
                 spec.placement.backing == ExpertBacking::none ||
                 (spec.placement.is_elastic && spec.placement.mode == SpillMode::gpu &&

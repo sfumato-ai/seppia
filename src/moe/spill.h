@@ -9,6 +9,7 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -67,9 +68,10 @@ struct SpillConfig {
 struct SpillLayerInfo {
     int layer = 0;
     int experts = 0;
+    int floor_slots = 0;
     int live_slots = 0;
     int max_slots = 0;
-    int restore_target_slots = 0;
+    int restore_target_slots = -1;
 };
 static_assert(std::is_trivially_copyable_v<SpillLayerInfo>);
 
@@ -163,12 +165,14 @@ class Spill {
     int restore_target_slots(int i) const noexcept {
         return (i >= 0 && static_cast<std::size_t>(i) < layers_info_.size())
                    ? layers_info_[static_cast<std::size_t>(i)].restore_target_slots
-                   : 0;
+                   : -1;
     }
     bool is_degraded() const noexcept {
         for (const SpillLayerInfo& info : layers_info_) {
             const int target =
-                info.restore_target_slots > 0 ? info.restore_target_slots : info.max_slots;
+                info.restore_target_slots >= 0
+                    ? std::clamp(info.restore_target_slots, info.floor_slots, info.max_slots)
+                    : info.max_slots;
             if (info.live_slots < target) return true;
         }
         return false;

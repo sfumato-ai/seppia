@@ -267,7 +267,7 @@ struct Spill::Impl final : weights::PrefillWaveSource {
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
-        int restore_target_slots = 0;
+        int restore_target_slots = -1;
         std::size_t tab_offset = 0;
         std::size_t log_offset = 0;
         std::array<cuda::Heap, k_spill_planes> plane_heaps;
@@ -1248,6 +1248,7 @@ void Spill::sync_summary() noexcept {
         layers_info_[i] = SpillLayerInfo{
             .layer = impl.layers[i].desc.layer,
             .experts = impl.layers[i].desc.shape.experts,
+            .floor_slots = impl.layers[i].floor_slots,
             .live_slots = impl.layers[i].live_slots,
             .max_slots = impl.layers[i].max_slots,
             .restore_target_slots = impl.layers[i].restore_target_slots,
@@ -1958,8 +1959,11 @@ void Spill::recover(Stream compute_stream) {
         std::vector<int> target_counts;
         target_counts.reserve(impl.layers.size());
         for (const Impl::LayerRuntime& lr : impl.layers) {
-            target_counts.push_back(
-                std::clamp(lr.restore_target_slots, lr.floor_slots, lr.max_slots));
+            const int target =
+                lr.restore_target_slots >= 0
+                    ? std::clamp(lr.restore_target_slots, lr.floor_slots, lr.max_slots)
+                    : lr.max_slots;
+            target_counts.push_back(target);
         }
         restore_slots(target_counts, compute_stream, impl.reservoir);
         cuda::sync_setup(compute_stream);
@@ -2145,8 +2149,6 @@ void Spill::fill(Stream stream) {
                 lr.lru.seed_initial(counts[i]);
                 lr.live_slots = counts[i];
             }
-            lr.restore_target_slots =
-                std::clamp(counts[i], lr.floor_slots, lr.max_slots);
         }
         impl.upload_slot_tables_async(stream);
         cuda::sync_setup(stream);
