@@ -504,10 +504,11 @@ int main() {
     winner.ctx_tokens = static_cast<int>(a & static_cast<std::size_t>(0xFFFF));
     winner.profile_order = b & static_cast<std::size_t>(0xF);
     winner.protected_work[0] = static_cast<int>(c & static_cast<std::size_t>(0xFF));
+    winner.protected_work[3] = static_cast<int>(d & static_cast<std::size_t>(0xFF));
+    winner.uses_kv_resident = flag3;
     winner.is_fully_resident = flag1;
     winner.tier_order = d & static_cast<std::size_t>(0x7);
     winner.has_pinned_host_table = flag2;
-    winner.uses_kv_resident = flag3;
     winner.working_set_order = b & static_cast<std::size_t>(0x7);
     winner.resident_experts = e & static_cast<std::size_t>(0xFF);
     winner.min_cached_slots = static_cast<int>(a & static_cast<std::size_t>(0xFF));
@@ -521,11 +522,11 @@ int main() {
     ub.min_profile_order = c & static_cast<std::size_t>(0xF);
     ub.can_beat_protected_work = flag1;
     ub.loses_protected_work = false;
+    ub.must_use_kv_resident = !flag2 && flag3;
     ub.can_be_fully_resident = flag2;
     ub.min_tier_order = base_tier;
     ub.can_promote_direct_elastic_gpu = flag0;
     ub.can_have_pinned_host_table = flag3;
-    ub.must_use_kv_resident = !flag2 && flag3;
     ub.min_working_set_order = e & static_cast<std::size_t>(0x7);
     ub.max_resident_experts = total_ex;
     ub.max_min_cached_slots = static_cast<int>(d & static_cast<std::size_t>(0xFF));
@@ -540,10 +541,12 @@ int main() {
     cand.profile_order = ub.min_profile_order + (a & static_cast<std::size_t>(0x3));
     cand.protected_work[0] =
         ub.can_beat_protected_work ? winner.protected_work[0] + 1 : winner.protected_work[0];
+    cand.protected_work[3] =
+        ub.can_beat_protected_work ? winner.protected_work[3] + 1 : winner.protected_work[3];
+    cand.uses_kv_resident = ub.must_use_kv_resident || !flag0;
     cand.is_fully_resident = ub.can_be_fully_resident && (res_ex == total_ex);
     cand.tier_order = eff_tier;
     cand.has_pinned_host_table = ub.can_have_pinned_host_table && flag1;
-    cand.uses_kv_resident = ub.must_use_kv_resident || !flag0;
     cand.working_set_order = ub.min_working_set_order + (b & static_cast<std::size_t>(0x3));
     cand.resident_experts = res_ex;
     cand.min_cached_slots =
@@ -556,6 +559,30 @@ int main() {
     __CPROVER_assert(seppia::mem::compare_choice_rank(cand, winner) < 0 ||
                          seppia::mem::can_outrank(ub, winner),
                      "can_outrank is sound over all bounded candidates including >= 85% tier promotion");
+
+    seppia::mem::ChoiceRank kv_res_winner{};
+    kv_res_winner.ctx_tokens = 1048576;
+    kv_res_winner.profile_order = 0;
+    kv_res_winner.protected_work[0] = 4096;
+    kv_res_winner.protected_work[1] = 4;
+    kv_res_winner.protected_work[2] = 1;
+    kv_res_winner.protected_work[3] = 128;
+    kv_res_winner.uses_kv_resident = true;
+    kv_res_winner.is_fully_resident = true;
+    seppia::mem::ChoiceRank vmm_cand = kv_res_winner;
+    vmm_cand.uses_kv_resident = false;
+    vmm_cand.protected_work[3] = 64;
+    vmm_cand.is_fully_resident = false;
+    __CPROVER_assert(seppia::mem::compare_choice_rank(vmm_cand, kv_res_winner) > 0,
+                     "!uses_kv_resident outranks kv_resident above verify/neural/residency");
+    seppia::mem::ChoiceUpperBound vmm_ub{};
+    vmm_ub.max_ctx_tokens = 1048576;
+    vmm_ub.min_profile_order = 0;
+    vmm_ub.can_beat_protected_work = false;
+    vmm_ub.must_use_kv_resident = false;
+    vmm_ub.can_be_fully_resident = false;
+    __CPROVER_assert(seppia::mem::can_outrank(vmm_ub, kv_res_winner),
+                     "can_outrank never prunes non-kv_resident candidate against kv_resident winner");
 
     seppia::mem::ChoiceRank hybrid_winner{};
     hybrid_winner.ctx_tokens = 65536;

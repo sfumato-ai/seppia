@@ -1025,10 +1025,67 @@ struct Planner {
             return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
         };
 
+        auto is_protected_pool_squeezed = [&](const PoolConfig& pool) -> bool {
+            if (!request.pool_limits || fixed_pool != nullptr) return false;
+            if (pool.kv.reserved_pages <= pool.kv.initial_mapped_pages) return false;
+            const PoolLimits& lim = *request.pool_limits;
+            const int protected_slots_target =
+                std::min({lim.max_slots, lim.target_active_slots, active_target});
+            const bool protect_ckpt = lim.checkpoint_slots_explicit || protected_slots_target > 1;
+            const int protected_ckpt_target =
+                (fmt_has_checkpoints && protect_ckpt && lim.checkpoint_slots > 0 &&
+                 lim.target_checkpoint_slots > 0)
+                    ? 1
+                    : 0;
+            const int max_neural =
+                (lim.use_drafter_placement_neural_cap && plan.drafter_placement)
+                    ? plan.drafter_placement->max_neural_slots
+                    : lim.max_neural_slots;
+            const int max_suffix = std::min(lim.max_suffix_slots, lim.max_slots);
+            const int raw_verify_cap =
+                lim.auto_expand_slots
+                    ? std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows)
+                    : ((lim.use_multi_slot_spec && protected_slots_target > 1)
+                           ? lim.max_spec_verify_rows
+                           : std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows));
+            const int target_verify_rows =
+                (max_neural > 0 || max_suffix > 0) && raw_verify_cap > 1
+                    ? floor_verify_bucket_rows(raw_verify_cap)
+                    : 0;
+            const int slot_cap = target_verify_rows > 0 ? protected_slots_target : 1;
+            const int target_neural = std::min(max_neural, slot_cap);
+            const int target_suffix = std::min(max_suffix, slot_cap);
+            return pool.max_slots < protected_slots_target ||
+                   pool.checkpoint_slots < protected_ckpt_target ||
+                   pool.max_spec_verify_rows < target_verify_rows ||
+                   pool.neural_slots < target_neural || pool.suffix_slots < target_suffix;
+        };
+
         std::optional<PoolConfig> chosen_pool = try_fit_pool();
         if (!chosen_pool && allow_dual_dispatch) {
             allow_dual_dispatch = false;
             chosen_pool = try_fit_pool();
+        } else if (chosen_pool && allow_dual_dispatch && request.use_cuda_graphs &&
+                   is_protected_pool_squeezed(*chosen_pool)) {
+            if (score_pool(*chosen_pool, false)) {
+                const ChoiceRank dual_rank = choice_rank(choice);
+                allow_dual_dispatch = false;
+                if (std::optional<PoolConfig> single_pool = try_fit_pool();
+                    single_pool && score_pool(*single_pool, false)) {
+                    const ChoiceRank single_rank = choice_rank(choice);
+                    const bool beats_protected = std::lexicographical_compare(
+                        std::begin(dual_rank.protected_work), std::end(dual_rank.protected_work),
+                        std::begin(single_rank.protected_work),
+                        std::end(single_rank.protected_work));
+                    if (beats_protected) {
+                        chosen_pool = single_pool;
+                    } else {
+                        allow_dual_dispatch = true;
+                    }
+                } else {
+                    allow_dual_dispatch = true;
+                }
+            }
         }
         if (!chosen_pool) return false;
         const bool accepted = publish_winner ? score_pool(*chosen_pool, true) : true;
@@ -1784,6 +1841,24 @@ int reconcile_pages(const ReconcileInput& in) noexcept {
         in.resident_pages, in.kv_resident.max_selected_blocks_per_row,
         in.kv_resident.sparse_block_tokens, in.max_step_rows, in.prefill_chunk_tokens);
     return mem::reconcile_pages(req);
+}
+
+std::size_t kv_resident_grow_vram_bytes(const MemoryPlan& plan, std::size_t vmm_granularity_bytes,
+                                        const KvResidentCapability& kv_resident, int max_decode_m,
+                                        std::size_t host_page_bytes) noexcept {
+    const int floor_pages = std::max(1, plan.pool.kv.initial_mapped_pages);
+    if (!plan.uses_kv_resident() || plan.pool.kv.reserved_pages <= floor_pages) return 0;
+    const std::size_t eff_gran =
+        std::max(vmm_granularity_bytes, plan.kv_layout.vmm_grow_chunk_bytes);
+    const int step_rows = kv_resident_max_step_rows(plan.pool.max_spec_verify_rows, max_decode_m,
+                                                    plan.pool.max_slots);
+    const KvExtentInput kv_in = plan.kv_layout.extent_input(
+        floor_pages, eff_gran, true, host_page_bytes, plan.resident_pages,
+        kv_resident.max_selected_blocks_per_row, kv_resident.sparse_block_tokens, step_rows,
+        std::max(1, plan.pool.prefill_chunk_tokens));
+    const KvBytes phase = kv_phase_bytes(kv_in, static_cast<std::size_t>(plan.pool.kv.reserved_pages),
+                                         static_cast<std::size_t>(floor_pages));
+    return phase.valid ? phase.grow_vram_bytes : std::size_t{0};
 }
 
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,

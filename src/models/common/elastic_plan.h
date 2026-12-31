@@ -153,6 +153,7 @@ struct StartupElasticFillInput {
     bool trim_inactive_graphs = true;
     bool embed_on_host = false;
     bool kv_is_sealed = false;
+    std::size_t reserved_vram_grow_bytes = 0;
 };
 
 struct StartupElasticFillPlan {

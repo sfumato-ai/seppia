@@ -289,10 +289,10 @@ ChoiceRank choice_rank(const Choice& choice) noexcept {
     for (int i = 0; i < 7; ++i) {
         rank.protected_work[i] = pref.protected_work[static_cast<std::size_t>(i)];
     }
+    rank.uses_kv_resident = pref.uses_kv_resident;
     rank.is_fully_resident = cap.is_fully_resident;
     rank.tier_order = pref.tier_order;
     rank.has_pinned_host_table = pref.has_pinned_host_table;
-    rank.uses_kv_resident = pref.uses_kv_resident;
     rank.working_set_order = pref.working_set_order;
     rank.resident_experts = cap.resident_experts;
     rank.min_cached_slots = cap.min_cached_slots;

@@ -102,9 +102,10 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
             {.dual_dispatch = concurrent_dual,
              .embed_on_host = in.embed_on_host,
              .kv_is_sealed = in.kv_is_sealed});
-        const std::size_t direct_fill_headroom = mem::elastic_fill_headroom_bytes(
-            direct_planned_graph_bytes, in.spent_graph_bytes, true, true,
-            out.second_graph_est_bytes);
+        const std::size_t direct_fill_headroom = mem::sat_add(
+            mem::elastic_fill_headroom_bytes(direct_planned_graph_bytes, in.spent_graph_bytes,
+                                             true, true, out.second_graph_est_bytes),
+            in.reserved_vram_grow_bytes);
         const std::size_t direct_cap_headroom =
             mem::sat_add(direct_fill_headroom, mem::k_dual_cap_safety_bytes);
         const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
@@ -125,6 +126,20 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
                 std::min(direct_fill_avail, mem::sat_sub(*direct_cap_bytes, in.cur_owned_bytes));
         }
         out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
+    } else if (in.can_become_direct && in.reserved_vram_grow_bytes > 0) {
+        const std::size_t direct_fill_headroom = mem::sat_add(
+            mem::elastic_fill_headroom_bytes(0, in.spent_graph_bytes, false, true, 0),
+            in.reserved_vram_grow_bytes);
+        const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
+            in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
+            direct_fill_headroom);
+        std::size_t direct_fill_avail =
+            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
+        if (direct_ceilings.cap_bytes.has_value()) {
+            direct_fill_avail = std::min(
+                direct_fill_avail, mem::sat_sub(*direct_ceilings.cap_bytes, in.cur_owned_bytes));
+        }
+        out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
     } else {
         out.allow_direct = true;
     }
@@ -137,9 +152,10 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
          .kv_is_sealed = in.kv_is_sealed});
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
-    out.fill_headroom_bytes = mem::elastic_fill_headroom_bytes(
-        out.planned_graph_bytes, in.spent_graph_bytes, in.use_cuda_graphs, true,
-        second_graph_reserve);
+    out.fill_headroom_bytes = mem::sat_add(
+        mem::elastic_fill_headroom_bytes(out.planned_graph_bytes, in.spent_graph_bytes,
+                                         in.use_cuda_graphs, true, second_graph_reserve),
+        in.reserved_vram_grow_bytes);
     out.cap_headroom_bytes =
         out.expects_dual_dispatch
             ? mem::sat_add(out.fill_headroom_bytes, mem::k_dual_cap_safety_bytes)

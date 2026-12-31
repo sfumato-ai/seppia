@@ -606,6 +606,9 @@ class LiveEngine final : public Engine {
             bool keep_dual_graphs =
                 committed_plan_.pool.kv.reserved_pages >
                 committed_plan_.pool.kv.initial_mapped_pages;
+            const std::size_t kv_grow_reserve_bytes = mem::kv_resident_grow_vram_bytes(
+                committed_plan_, params.vmm_granularity_bytes, params.kv_resident,
+                params.max_decode_m, os::page_size_bytes());
             models::StartupElasticFillInput fill_input{
                 .use_cuda_graphs = params.use_graphs,
                 .can_become_direct = cache->can_become_direct(),
@@ -625,6 +628,7 @@ class LiveEngine final : public Engine {
                 .trim_inactive_graphs = !keep_dual_graphs,
                 .embed_on_host = runtime_->resolved_policy().is_embed_host,
                 .kv_is_sealed = kv::is_sealed(kv_format_),
+                .reserved_vram_grow_bytes = kv_grow_reserve_bytes,
             };
             models::StartupElasticFillPlan fill_plan =
                 models::plan_startup_elastic_fill(fill_input);
@@ -665,7 +669,7 @@ class LiveEngine final : public Engine {
                         const models::ElasticFillCeilings retry_ceilings =
                             models::compute_elastic_fill_ceilings(
                                 steady_primary_floor, params.budget_cap, retry_free, retry_owned,
-                                mem::k_min_safety_bytes);
+                                mem::sat_add(mem::k_min_safety_bytes, kv_grow_reserve_bytes));
                         fill_budget = std::make_unique<mem::CeilingScope>(
                             charges,
                             std::vector<mem::Ceiling>{

@@ -604,6 +604,10 @@ struct ReconcileInput {
 
 int reconcile_pages(const ReconcileInput& in) noexcept;
 
+std::size_t kv_resident_grow_vram_bytes(const MemoryPlan& plan, std::size_t vmm_granularity_bytes,
+                                        const KvResidentCapability& kv_resident, int max_decode_m,
+                                        std::size_t host_page_bytes) noexcept;
+
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);
 
