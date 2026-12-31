@@ -10,6 +10,7 @@ namespace seppia::cuda {
 namespace detail {
 bool l2_hints_enabled() noexcept;
 int cuda_toolkit_version() noexcept;
+bool supports_default_mempool(int device) noexcept;
 }  // namespace detail
 
 inline bool l2_hints_enabled() noexcept { return detail::l2_hints_enabled(); }

@@ -21,6 +21,22 @@
 #include <vector>
 
 namespace seppia::cuda {
+
+namespace detail {
+
+bool supports_default_mempool(int device) noexcept {
+    if (device < 0 || is_wddm_device(device)) return false;
+    int pools_supported = 0;
+    if (cudaDeviceGetAttribute(&pools_supported, cudaDevAttrMemoryPoolsSupported, device) !=
+        cudaSuccess) {
+        clear_nonfatal_error();
+        return false;
+    }
+    return pools_supported != 0;
+}
+
+}  // namespace detail
+
 namespace {
 
 using mem::Account;
@@ -77,14 +93,15 @@ std::size_t query_graph_pool_reserved_bytes(int device) noexcept {
 }
 
 std::size_t query_default_mempool_reserved_bytes(int device) noexcept {
+    if (!detail::supports_default_mempool(device)) return 0;
     cudaMemPool_t pool = nullptr;
     if (cudaDeviceGetDefaultMemPool(&pool, device) != cudaSuccess || pool == nullptr) {
-        (void)cudaGetLastError();
+        clear_nonfatal_error();
         return 0;
     }
     std::size_t bytes = 0;
     if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
+        clear_nonfatal_error();
         return 0;
     }
     return bytes;

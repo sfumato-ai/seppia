@@ -99,20 +99,14 @@ void record(Stream stream, cudaGraph_t target, Fn&& body) {
 
 void trim_pools_on_device(int device) {
     CUDA_CHECK(cudaDeviceGraphMemTrim(device));
-    int pools_supported = 0;
-    if (cudaDeviceGetAttribute(&pools_supported, cudaDevAttrMemoryPoolsSupported, device) ==
-            cudaSuccess &&
-        pools_supported != 0) {
-        cudaMemPool_t pool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool != nullptr) {
-            const cudaError_t status = cudaMemPoolTrimTo(pool, 0);
-            if (status == cudaErrorNotSupported) {
-                clear_nonfatal_error();
-            } else {
-                CUDA_CHECK(status);
-            }
-        } else {
+    if (!detail::supports_default_mempool(device)) return;
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool != nullptr) {
+        const cudaError_t status = cudaMemPoolTrimTo(pool, 0);
+        if (status == cudaErrorNotSupported) {
             clear_nonfatal_error();
+        } else {
+            CUDA_CHECK(status);
         }
     } else {
         clear_nonfatal_error();
