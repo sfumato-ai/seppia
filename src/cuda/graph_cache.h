@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/check.h"
 #include "core/checked.h"
 #include "core/perf.h"
 #include "core/scope.h"
@@ -10,10 +11,12 @@
 #include "seppia/types.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -49,6 +52,40 @@ namespace detail {
 int current_graph_device();
 const char* capture_unsupported_reason(const std::exception& error) noexcept;
 
+template <class Key>
+concept FormattableGraphKey = requires(const Key& key, char* buf, std::size_t cap) {
+    { format_graph_key(key, buf, cap) } noexcept -> std::convertible_to<std::size_t>;
+};
+
+template <class Key>
+concept PartitionedGraphKey = requires(const Key& key) {
+    { graph_key_partition(key) } noexcept -> std::convertible_to<std::uint8_t>;
+};
+
+template <class Key>
+constexpr std::uint8_t key_partition_index(const Key& key) noexcept {
+    if constexpr (PartitionedGraphKey<Key>) {
+        const std::uint8_t partition = graph_key_partition(key);
+        return partition < 64u ? partition : std::uint8_t{63};
+    } else {
+        return std::uint8_t{0};
+    }
+}
+
+template <class Key>
+void note_sealed_key_miss(const Key& key) {
+    if constexpr (FormattableGraphKey<Key>) {
+        char buf[256]{};
+        const std::size_t len = format_graph_key(key, buf, sizeof(buf));
+        if (len > 0u) {
+            perf::state().note("graph_live_capture_blocked", buf);
+            return;
+        }
+    }
+    perf::state().note("graph_live_capture_blocked",
+                       "post-seal live graph capture rejected; falling back to eager");
+}
+
 }  // namespace detail
 
 template <class Key, class Payload = std::monostate>
@@ -80,10 +117,26 @@ struct GraphCache {
     GraphCache& operator=(const GraphCache&) = delete;
 
     std::size_t max_entries() const noexcept { return max_entries_; }
+    void set_max_entries(std::size_t max_entries) {
+        const std::size_t cap = std::max<std::size_t>(1, max_entries);
+        SEPPIA_CHECK(cap >= entries.size(),
+                     "cuda::GraphCache::set_max_entries: capacity smaller than live entries");
+        max_entries_ = cap;
+        entries.reserve(max_entries_);
+    }
     std::size_t size() const noexcept { return entries.size(); }
     bool is_preparing() const noexcept { return preparing; }
-    void seal() noexcept { sealed_ = true; }
-    bool is_sealed() const noexcept { return sealed_; }
+    void seal() noexcept { sealed_partitions_ = ~std::uint64_t{0}; }
+    void unseal_partition(std::uint8_t partition) noexcept {
+        if (partition < 64u) sealed_partitions_ &= ~(std::uint64_t{1} << partition);
+    }
+    bool is_sealed() const noexcept { return sealed_partitions_ != 0u; }
+    bool is_partition_sealed(std::uint8_t partition) const noexcept {
+        return partition < 64u && (sealed_partitions_ & (std::uint64_t{1} << partition)) != 0u;
+    }
+    bool is_sealed(const Key& key) const noexcept {
+        return is_partition_sealed(detail::key_partition_index(key));
+    }
 
     template <class Fn>
     void prepare(std::size_t floor_bytes, Fn&& dispatch) {
@@ -100,6 +153,11 @@ struct GraphCache {
 
     bool contains(const Key& key) const {
         return std::ranges::any_of(entries, [&](const Entry& entry) { return entry.key == key; });
+    }
+
+    template <class Pred>
+    bool any_of(Pred&& pred) const {
+        return std::ranges::any_of(entries, std::forward<Pred>(pred));
     }
 
     template <class Pred>
@@ -128,7 +186,7 @@ struct GraphCache {
         release_graphs_and_trim(stream, close_all);
         entries.clear();
         clock_ = 0;
-        sealed_ = false;
+        sealed_partitions_ = 0;
     }
 
     Entry* find(const Key& key) {
@@ -171,7 +229,7 @@ struct GraphCache {
 
     std::size_t max_entries_ = k_default_graph_cache_entries;
     std::size_t clock_ = 0;
-    bool sealed_ = false;
+    std::uint64_t sealed_partitions_ = 0;
 };
 
 enum class GraphUse { replay, prepare };
@@ -189,9 +247,8 @@ GraphOutcome prepare_graph(GraphCache<Key, Payload>& cache, const Key& key, Stre
             if (out_entry) *out_entry = hit;
             return {GraphReplay::hit, nullptr};
         }
-    } else if (cache.is_sealed() && !cache.preparing) {
-        perf::state().note("graph_live_capture_blocked",
-                           "post-seal live graph capture rejected; falling back to eager");
+    } else if (cache.is_sealed(key) && !cache.preparing) {
+        detail::note_sealed_key_miss(key);
         return {GraphReplay::fallback, "graph_cache_sealed"};
     }
 
@@ -276,7 +333,9 @@ GraphOutcome replay_or_emit(GraphCache<Key, Payload>& cache, const Key& key, Str
     const GraphOutcome replay = capture_or_replay(cache, key, stream, emit_body);
     const char* const reason = replay.error ? replay.error : fallback_reason;
     if (replay.status == GraphReplay::fallback) {
-        perf::state().note(fallback_note_tag, reason);
+        const bool already_noted_sealed =
+            replay.error != nullptr && std::string_view(replay.error) == "graph_cache_sealed";
+        if (!already_noted_sealed) perf::state().note(fallback_note_tag, reason);
         emit_body();
     }
     record_graph_outcome(metric, replay, reason);

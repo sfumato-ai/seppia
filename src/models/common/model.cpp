@@ -16,6 +16,8 @@
 namespace seppia::models {
 
 void MoeTier::refresh_stats() noexcept {
+    has_remapped_experts_.store(cache != nullptr && cache->has_planes() && !direct_experts,
+                                std::memory_order_release);
     if (cache == nullptr && spill == nullptr) return;
     moe::CacheSummary summary{};
     SpillStats spill_st{};
@@ -28,14 +30,30 @@ void MoeTier::refresh_stats() noexcept {
     set_cached_stats(summary, spill_st);
 }
 
-void MoeTier::bind_expert_dispatch(bool direct, bool trim_inactive) {
+void MoeTier::bind_expert_dispatch(bool direct, bool trim_inactive, bool will_rewarm) {
     direct_experts = direct;
-    if (trim_inactive && graphs != nullptr) {
-        graphs->trim_where(
-            [direct](const cuda::GraphCacheEntry<nn::StepKey>& entry) {
-                return entry.key.direct_experts != direct;
-            },
-            stream);
+    if (graphs != nullptr) {
+        if (trim_inactive) {
+            graphs->trim_where(
+                [direct](const cuda::GraphCacheEntry<nn::StepKey>& entry) {
+                    return entry.key.direct_experts != direct;
+                },
+                stream);
+        }
+        if (!will_rewarm) {
+            const std::uint8_t partition = direct ? std::uint8_t{1} : std::uint8_t{0};
+            const bool has_mode_graphs = graphs->any_of(
+                [direct](const cuda::GraphCacheEntry<nn::StepKey>& entry) {
+                    return entry.key.direct_experts == direct;
+                });
+            if (graphs->is_partition_sealed(partition) && !has_mode_graphs) {
+                graphs->unseal_partition(partition);
+                perf::state().note(
+                    "graph_cache_unsealed_dispatch_flip",
+                    direct ? "unsealed direct expert graph partition after eviction"
+                           : "unsealed remapped expert graph partition after eviction");
+            }
+        }
     }
     refresh_stats();
 }

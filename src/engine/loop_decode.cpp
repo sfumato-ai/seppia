@@ -594,7 +594,7 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
     }
     const int n = static_cast<int>(active_indices.size());
     const int max_nodes = spec::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
-                                                 batch_spec_.has_offloaded_experts);
+                                                 live_has_offloaded_experts());
     if (max_nodes < 4 || n * max_nodes > eff_verify_cap) return 0;
     int min_slot_cap = max_nodes - 1;
     for (int i = 0; i < n; ++i) {
@@ -909,7 +909,7 @@ void Loop::Impl::launch_next_batch_draft(std::span<const std::size_t> surviving_
     }
     const int surviving_decode_count = static_cast<int>(surviving_active_indices.size());
     const int eff_verify_cap = spec::effective_verify_row_cap(
-        surviving_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
+        surviving_decode_count, max_verify_rows, live_has_offloaded_experts());
     if (eff_verify_cap <= surviving_decode_count) return;
 
     std::array<bool, nn::k_max_active_slots> suffix_strong_cover{};
@@ -1039,8 +1039,10 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         return plan;
     }
 
-    if (!batch_draft_policy_.is_configured()) {
-        batch_draft_policy_.configure(batch_spec_.has_offloaded_experts);
+    const bool has_offloaded = live_has_offloaded_experts();
+    if (!batch_draft_policy_.is_configured() ||
+        batch_draft_policy_.has_offloaded_experts() != has_offloaded) {
+        batch_draft_policy_.configure(has_offloaded);
     }
 
     const int active_decode_count = static_cast<int>(plan.decode_indices.size());
@@ -1052,7 +1054,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     plan.max_verify_rows = mem::floor_verify_bucket_rows(
         std::min(batch_spec_.max_spec_verify_rows, nn::k_max_spec_verify_rows));
     const int eff_verify_cap = spec::effective_verify_row_cap(
-        active_decode_count, plan.max_verify_rows, batch_spec_.has_offloaded_experts);
+        active_decode_count, plan.max_verify_rows, has_offloaded);
     plan.max_neural_slots = std::min(batch_spec_.max_neural_spec_slots, slot_caps.max_neural_slots);
     plan.max_suffix_slots = std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
     const bool allow_spec = cfg_.use_multi_slot_spec && drafter_ != nullptr &&
@@ -1472,14 +1474,12 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         const auto cand_span = std::span<const spec::SlotDraftCandidate>(
             candidates.data(), static_cast<std::size_t>(active_decode_count));
         window_plan =
-            allow_spec ? spec::plan_batch_window(cand_span, plan.max_verify_rows,
-                                                 batch_spec_.has_offloaded_experts, 0.15f,
-                                                 batch_spec_.max_slots, &batch_draft_policy_)
+            allow_spec ? spec::plan_batch_window(cand_span, plan.max_verify_rows, has_offloaded,
+                                                 0.15f, batch_spec_.max_slots, &batch_draft_policy_)
                        : spec::BatchWindowPlan{.total_rows = active_decode_count};
         if (allow_spec && !window_plan.use_spec && any_warming_candidate) {
-            window_plan = spec::plan_batch_window(cand_span, plan.max_verify_rows,
-                                                  batch_spec_.has_offloaded_experts, 0.15f,
-                                                  batch_spec_.max_slots, nullptr);
+            window_plan = spec::plan_batch_window(cand_span, plan.max_verify_rows, has_offloaded,
+                                                  0.15f, batch_spec_.max_slots, nullptr);
         }
         if (window_plan.use_spec) {
             plan.draft_tokens_flat.reserve(static_cast<std::size_t>(
@@ -1896,7 +1896,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
             std::chrono::duration_cast<std::chrono::nanoseconds>(t_now.time_since_epoch()).count();
         publish_live_decode(now_ns, total_committed_tokens, step_round_ms / 1000.0);
     }
-    if (batch_spec_.has_offloaded_experts) {
+    if (live_has_offloaded_experts()) {
         const float miss_ema = runtime_.spill_stats().miss_frac_ema;
         batch_draft_policy_.observe_spill_miss_rate(miss_ema);
         spec_gate_.observe_spill_miss_rate(miss_ema);

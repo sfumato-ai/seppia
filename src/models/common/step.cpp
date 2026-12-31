@@ -34,7 +34,9 @@ void record_step_graph_outcome(const StepGraphTelemetry& telemetry, const cuda::
     if (used_graph) {
         const bool is_fallback = (replay.status == cuda::GraphReplay::fallback);
         const char* const fb_reason = replay.error ? replay.error : telemetry.fallback_reason;
-        if (is_fallback) {
+        const bool already_noted_sealed =
+            replay.error != nullptr && std::string_view(replay.error) == "graph_cache_sealed";
+        if (is_fallback && !already_noted_sealed) {
             perf::state().note(telemetry.fallback_note_tag, fb_reason);
         }
         cuda::record_graph_outcome(metric, replay, fb_reason);

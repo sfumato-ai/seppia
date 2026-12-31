@@ -358,11 +358,16 @@ struct MoeTier {
         cached_spill_ = spill_st;
     }
 
+    bool has_remapped_experts() const noexcept {
+        return has_remapped_experts_.load(std::memory_order_acquire);
+    }
+
     void refresh_stats() noexcept;
-    void bind_expert_dispatch(bool direct, bool trim_inactive = false);
+    void bind_expert_dispatch(bool direct, bool trim_inactive = false, bool will_rewarm = false);
 
   private:
     mutable std::mutex stats_mu_;
+    std::atomic<bool> has_remapped_experts_{false};
     moe::CacheSummary cached_summary_{};
     SpillStats cached_spill_{};
 };

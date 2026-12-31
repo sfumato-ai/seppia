@@ -73,6 +73,17 @@ struct Cache {
     bool partial = false;
 
     bool has_planes() const noexcept { return !planes.empty(); }
+    bool has_reclaimable_elastic_planes() const noexcept {
+        if (spill != nullptr || planes.empty() || layers.empty()) return false;
+        for (const Plane& plane : planes) {
+            if (plane.heap.is_fallback()) continue;
+            if (plane.layer_index < layers.size() &&
+                layers[plane.layer_index].max_slots > layers[plane.layer_index].floor_slots) {
+                return true;
+            }
+        }
+        return false;
+    }
     bool can_become_direct() const noexcept;
     std::size_t bytes_to_full_direct() const;
     bool is_degraded() const noexcept {

@@ -167,6 +167,11 @@ struct StartupElasticFillPlan {
     ElasticFillCeilings fill_ceilings{};
 };
 
+constexpr bool should_retain_dual_dispatch_graphs(bool has_elastic_kv,
+                                                  bool has_reclaimable_moe) noexcept {
+    return has_elastic_kv || has_reclaimable_moe;
+}
+
 ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t budget_cap_bytes,
                                                   std::size_t cur_free_bytes,

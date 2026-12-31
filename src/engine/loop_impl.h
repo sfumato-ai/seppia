@@ -453,6 +453,11 @@ struct Loop::Impl {
     void stop_bg_park() noexcept;
     void bg_park_main() noexcept;
     std::chrono::steady_clock::time_point now() const;
+    bool live_has_offloaded_experts() const noexcept {
+        if (batch_spec_.has_offloaded_experts) return true;
+        const models::MoeTier* moe = runtime_.moe();
+        return moe != nullptr && moe->has_remapped_experts();
+    }
 
     models::Model& runtime_;
     spec::Drafter* drafter_ = nullptr;

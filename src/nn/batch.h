@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -64,6 +65,28 @@ struct StepKey {
     bool operator==(const StepKey&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<StepKey>);
+
+constexpr std::uint8_t graph_key_partition(const StepKey& key) noexcept {
+    return key.direct_experts ? std::uint8_t{1} : std::uint8_t{0};
+}
+
+inline std::size_t format_graph_key(const StepKey& key, char* buf, std::size_t cap) noexcept {
+    if (buf == nullptr || cap == 0u) return 0u;
+    const int n = std::snprintf(
+        buf, cap,
+        "rows=%u slots=%u head=%u kind=%u kv=%u flags=0x%02x gen=%u dev=%d direct=%u fam=0x%llx",
+        static_cast<unsigned>(key.bucket_rows), static_cast<unsigned>(key.bucket_slots),
+        static_cast<unsigned>(key.head_kind), static_cast<unsigned>(key.step_kind),
+        static_cast<unsigned>(key.kv_format), static_cast<unsigned>(key.flags),
+        static_cast<unsigned>(key.kv_generation), static_cast<int>(key.device_index),
+        key.direct_experts ? 1u : 0u, static_cast<unsigned long long>(key.family_bits));
+    if (n <= 0) {
+        buf[0] = '\0';
+        return 0u;
+    }
+    const auto written = static_cast<std::size_t>(n);
+    return written < cap ? written : (cap - 1u);
+}
 
 enum class BranchMode : uint8_t {
     any_page = 0,

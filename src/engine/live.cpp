@@ -606,9 +606,14 @@ class LiveEngine final : public Engine {
                     if (slots == committed_plan_.pool.max_slots) break;
                 }
             }
-            bool keep_dual_graphs =
+            const bool has_elastic_kv =
                 committed_plan_.pool.kv.reserved_pages >
                 committed_plan_.pool.kv.initial_mapped_pages;
+            const bool has_reclaimable_moe =
+                cache->has_reclaimable_elastic_planes() ||
+                (cache->can_become_direct() && cache->bytes_to_full_direct() > 0);
+            bool keep_dual_graphs =
+                models::should_retain_dual_dispatch_graphs(has_elastic_kv, has_reclaimable_moe);
             const std::size_t kv_grow_reserve_bytes = mem::kv_resident_grow_vram_bytes(
                 committed_plan_, params.vmm_granularity_bytes, params.kv_resident,
                 params.max_decode_m, os::page_size_bytes());
@@ -651,7 +656,8 @@ class LiveEngine final : public Engine {
                     if (trim_inactive) keep_dual_graphs = false;
                     if (auto* moe = runtime_->moe()) {
                         moe->bind_expert_dispatch(direct,
-                                                  trim_inactive || (direct && !keep_dual_graphs));
+                                                  trim_inactive || (direct && !keep_dual_graphs),
+                                                  direct || trim_inactive);
                     }
                     if (direct || trim_inactive) {
                         prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
