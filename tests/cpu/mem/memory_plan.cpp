@@ -8514,7 +8514,7 @@ void test_issue740_residency_denominator_ssot() {
         w.kv_u32("nemochonk.attention.head_count_kv", 1);
         w.kv_u32("nemochonk.attention.key_length", 256);
         w.kv_u32("nemochonk.feed_forward_length", 1024);
-        w.kv_u32("nemochonk.expert_feed_forward_length", 256);
+        w.kv_u32("nemochonk.expert_feed_forward_length", 512);
         w.kv_u32("nemochonk.expert_shared_feed_forward_length", 256);
         w.kv_u32("nemochonk.expert_count", static_cast<uint32_t>(experts));
         w.kv_u32("nemochonk.expert_used_count", 4);
@@ -8525,7 +8525,7 @@ void test_issue740_residency_denominator_ssot() {
         w.kv_u32("nemochonk.moe_latent_size", 256);
         w.kv_u32("nemochonk.hyper_connection.count", 3);
 
-        const uint64_t exp_bytes = 256ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
+        const uint64_t exp_bytes = 512ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
         auto add_t = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
             w.str(name);
             w.pod<uint32_t>(static_cast<uint32_t>(dims.size()));
@@ -8541,9 +8541,9 @@ void test_issue740_residency_denominator_ssot() {
                 continue;
             }
             add_t("blk." + std::to_string(b) + ".ffn_up_exps.weight",
-                  {256, 256, static_cast<uint64_t>(experts)});
+                  {256, 512, static_cast<uint64_t>(experts)});
             add_t("blk." + std::to_string(b) + ".ffn_down_exps.weight",
-                  {256, 256, static_cast<uint64_t>(experts)});
+                  {512, 256, static_cast<uint64_t>(experts)});
         }
         w.pad_to(32);
         std::vector<std::byte> zeros(static_cast<std::size_t>(exp_bytes), std::byte{0});
@@ -8552,7 +8552,7 @@ void test_issue740_residency_denominator_ssot() {
 
         mem::DeviceSnapshot tight_dev = make_dev(0, 2, 2);
         tight_dev.total_vram_bytes = 2 * k_gib;
-        tight_dev.cuda_free_bytes = 1200 * k_mib;
+        tight_dev.cuda_free_bytes = 1400 * k_mib;
         const engine::PlanHardware hw_tight{{tight_dev}, make_host(32, 24)};
         assert_entrypoints_match(nc_gguf, hw_tight, {}, moe_layers, true, -1);
 
@@ -8573,7 +8573,7 @@ void test_issue740_residency_denominator_ssot() {
         w.kv_u32("qwen4exp.attention.head_count", 8);
         w.kv_u32("qwen4exp.attention.head_count_kv", 2);
         w.kv_u32("qwen4exp.attention.key_length", 64);
-        w.kv_u32("qwen4exp.expert_feed_forward_length", 256);
+        w.kv_u32("qwen4exp.expert_feed_forward_length", 512);
         w.kv_u32("qwen4exp.expert_shared_feed_forward_length", 256);
         w.kv_u32("qwen4exp.expert_count", static_cast<uint32_t>(experts));
         w.kv_u32("qwen4exp.expert_used_count", 4);
@@ -8597,7 +8597,7 @@ void test_issue740_residency_denominator_ssot() {
         w.kv_u32_array("qwen4exp.ple.layers", ple_l);
         w.kv_u32("qwen4exp.embedding_length_per_layer_input", 64);
 
-        const uint64_t exp_bytes = 256ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
+        const uint64_t exp_bytes = 512ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
         auto add_t = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
             w.str(name);
             w.pod<uint32_t>(static_cast<uint32_t>(dims.size()));
@@ -8610,9 +8610,9 @@ void test_issue740_residency_denominator_ssot() {
         add_t("blk.0.attn_q.weight", {512, 512});
         for (int b = 0; b < layers; ++b) {
             add_t("blk." + std::to_string(b) + ".ffn_gate_exps.weight",
-                  {256, 256, static_cast<uint64_t>(experts)});
+                  {256, 512, static_cast<uint64_t>(experts)});
             add_t("blk." + std::to_string(b) + ".ffn_down_exps.weight",
-                  {256, 256, static_cast<uint64_t>(experts)});
+                  {512, 256, static_cast<uint64_t>(experts)});
         }
         w.pad_to(32);
         std::vector<std::byte> zeros(static_cast<std::size_t>(exp_bytes), std::byte{0});
@@ -8621,7 +8621,7 @@ void test_issue740_residency_denominator_ssot() {
 
         mem::DeviceSnapshot tight_dev = make_dev(0, 2, 2);
         tight_dev.total_vram_bytes = 2 * k_gib;
-        tight_dev.cuda_free_bytes = 1200 * k_mib;
+        tight_dev.cuda_free_bytes = 1400 * k_mib;
         const engine::PlanHardware hw_tight{{tight_dev}, make_host(32, 24)};
         assert_entrypoints_match(q4_gguf, hw_tight, {}, layers, true, -1);
 
