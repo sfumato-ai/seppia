@@ -11,7 +11,7 @@ Thank you for contributing to **Seppia**! Both **human contributors and AI codin
 
 ## Pre-PR Loop (On Your Branch)
 
-**[AGENTS.md](AGENTS.md#development-verification--release-workflow-ssot)** is the single source of truth for PR scope caps (`1 PR = 1 cohesive goal`, `<= 6` atomic subtasks, `<= 800` non-test `src/` LOC excl. new model scaffolds, no stacked mega-branches), Tier-1 fast inner loops, Tier-2 PR merge gates, cloud/`truetok` triggers, and Tier-3 release gates.
+**[AGENTS.md](AGENTS.md#development-verification--release-workflow-ssot)** is the single source of truth for PR scoping (`1 PR = 1 cohesive logical feature/bugfix/subsystem`, focused and reviewable, no stacked mega-branches, no arbitrary LOC-cap splits), Tier-1 fast inner loops, Tier-2 PR merge gates, cloud/`truetok` triggers, and Tier-3 release gates.
 
 ### Step 0 — Spec & 4 House Auditors (Before Coding)
 For any new capability, architectural change, shared-contract edit, or new LLM family, lock the spec BEFORE coding by running the 4 House Auditors in parallel: **[Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)**, **[Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)**, **[Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)**, and **[Test Rigor](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** until all 4 return `PASS` (`>= 9.0`).
