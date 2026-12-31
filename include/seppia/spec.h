@@ -405,6 +405,7 @@ static_assert(std::is_trivially_copyable_v<Footprint>);
 struct Stats {
     int generated_tokens = 0;
     int rounds = 0;
+    int plain_rounds = 0;
     int draft_tokens = 0;
     int accepted_tokens = 0;
     FinishReason finish = FinishReason::stop;

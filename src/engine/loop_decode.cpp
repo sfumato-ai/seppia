@@ -288,6 +288,7 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
         on_tokens_chunk);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
+    active_req.req->stats.spec_plain_rounds += spec_stats.plain_rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
     active_req.req->stats.spec_accepted_tokens += spec_stats.accepted_tokens;
     active_req.req->stats.generated_tokens = static_cast<int>(active_req.req->committed_gen.size());
@@ -1811,6 +1812,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
                                     static_cast<float>(std::min(proposed, accepted_drafts + 1));
             slot_gate.observe_spec_round(proposed, accepted_drafts, step_round_ms);
         } else if (drafter_ != nullptr && !emit.grammar_rejected && committed_tokens > 0) {
+            ++ar.req->stats.spec_plain_rounds;
             slot_gate.observe_plain_round(committed_tokens, step_round_ms);
         }
         total_committed_tokens += committed_tokens;

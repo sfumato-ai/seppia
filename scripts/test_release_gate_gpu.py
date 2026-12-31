@@ -567,6 +567,17 @@ while True:
             self.assertIn("decode_tok_s", str(gate.evaluate_case_floors("paired", bad)))
         ar = dict(stats, last_request=dict(stats["last_request"], spec_rounds=0))
         self.assertNotIn("verify_rounds_s", gate._decode_measurements(ar, dict(turn, accept_rate=0)))
+        with_plain = dict(stats, last_request=dict(stats["last_request"], spec_plain_rounds=2))
+        plain_metrics = gate._decode_measurements(with_plain, turn, "int8")
+        self.assertEqual(plain_metrics["spec_plain_rounds"], 2)
+        self.assertEqual(plain_metrics["verify_rounds_s"], 17 / 0.3752)
+        self.assertEqual(gate.evaluate_case_floors("paired", plain_metrics), [])
+        for bad_plain in (-1, True, "2"):
+            with self.assertRaises(ValueError):
+                gate._decode_measurements(
+                    dict(stats, last_request=dict(stats["last_request"], spec_plain_rounds=bad_plain)),
+                    turn,
+                )
         rec = gate.parse_perf_lines("[seppia:perf] generated=1 decode=0.100s")["records"][0]
         self.assertEqual(rec["decode_tok_s"], 0)
         self.assertEqual(gate.parse_engine_telemetry("backing=file_mmap")["expert_backing"], "file_mmap")

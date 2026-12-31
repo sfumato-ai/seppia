@@ -1743,6 +1743,7 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         SEPPIA_TEST_EQ(vm.m1_calls, 8);
         SEPPIA_TEST_EQ(vm.verify_calls, 10);
         SEPPIA_TEST_EQ(st.rounds, 10);
+        SEPPIA_TEST_EQ(st.plain_rounds, 8);
         SEPPIA_TEST_EQ(st.accepted_tokens, 10);
         SEPPIA_TEST_EQ(drafter.advance_calls, 8);
         SEPPIA_TEST_EQ(drafter.propose_calls, 2);

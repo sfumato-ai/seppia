@@ -1624,7 +1624,7 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
             errors.append(f"{cid}: expected finite positive {key}")
     for key in ("generated_tokens", "fitted_ctx_tokens", "requested_slots", "vram_budget_gb",
                 "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds",
-                "server_batch_max", *POOL_FIELDS):
+                "spec_plain_rounds", "server_batch_max", *POOL_FIELDS):
         if key in row and (type(row[key]) is not int or not 0 <= row[key] <= sys.maxsize):
             errors.append(f"{cid}: invalid integer {key}")
     for key in ("accept_rate", "c2_accept_rate", "post_c4_c2_accept_rate", "reused_pct",
@@ -1638,10 +1638,12 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
     if not errors and "spec_rounds" in row:
         duration = row.get("decode_s")
         rounds = row["spec_rounds"]
+        plain_rounds = row.get("spec_plain_rounds", 0)
+        total_rounds = rounds + plain_rounds
         generated = row.get("generated_tokens", 0)
         if not duration or generated < 2 or row.get("decode_tok_s") != round((generated - 1) / duration, 2):
             errors.append(f"{cid}: decode_tok_s inconsistent with generated_tokens and decode_s")
-        if not duration or (rounds and row.get("verify_rounds_s") != rounds / duration):
+        if not duration or (rounds and row.get("verify_rounds_s") != total_rounds / duration):
             errors.append(f"{cid}: verify_rounds_s inconsistent with spec_rounds / decode_s")
         if rounds == 0 and ("verify_rounds_s" in row or row.get("accept_rate", 0) > 0):
             errors.append(f"{cid}: positive speculation metrics with zero spec_rounds")
@@ -3389,6 +3391,7 @@ def _decode_measurements(
     last = stats["last_request"]
     generated = last["generated_tokens"]
     rounds = last["spec_rounds"]
+    plain_rounds = last.get("spec_plain_rounds", 0)
     duration = _finite_num(last["decode_s"])
     if type(generated) is not int or generated <= 1 or generated != turn["generated"]:
         raise ValueError(f"invalid or stale last_request.generated_tokens={generated!r}")
@@ -3396,6 +3399,8 @@ def _decode_measurements(
         raise ValueError(f"invalid or stale last_request.decode_s={duration!r}")
     if type(rounds) is not int or not 0 <= rounds <= sys.maxsize or (rounds == 0 and turn["accept_rate"] > 0):
         raise ValueError(f"invalid last_request.spec_rounds={rounds!r}")
+    if type(plain_rounds) is not int or not 0 <= plain_rounds <= sys.maxsize:
+        raise ValueError(f"invalid last_request.spec_plain_rounds={plain_rounds!r}")
     result = {
         "kv_format": fmt,
         "fitted_ctx_tokens": kv["max_tokens"],
@@ -3405,8 +3410,10 @@ def _decode_measurements(
         "decode_s": duration,
         "decode_tok_s": round((generated - 1) / duration, 2),
     }
+    if "spec_plain_rounds" in last:
+        result["spec_plain_rounds"] = plain_rounds
     if rounds:
-        result["verify_rounds_s"] = rounds / duration
+        result["verify_rounds_s"] = (rounds + plain_rounds) / duration
     return result
 
 

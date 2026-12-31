@@ -672,6 +672,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             pos = round_pos + 1;
             update_slot0_positions(cfg, pos);
             ++stats.generated_tokens;
+            ++stats.plain_rounds;
 
             const std::array<int32_t, 1> verified{single_tok};
             const bool hit_stop = is_stop_token(single_tok, stop_ids);
@@ -909,7 +910,11 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         pos = round_pos + keep_rows;
         update_slot0_positions(cfg, pos);
         stats.generated_tokens += kept;
-        if (round_draft_tokens > 0) ++stats.rounds;
+        if (round_draft_tokens > 0) {
+            ++stats.rounds;
+        } else {
+            ++stats.plain_rounds;
+        }
         stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += std::min(accepted, std::max(0, committed_rows - 1));
         high_accept_streak =

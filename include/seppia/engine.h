@@ -83,6 +83,7 @@ struct GenerateStats {
     double ttft_s = 0.0;
     double queue_wait_s = 0.0;
     int spec_rounds = 0;
+    int spec_plain_rounds = 0;
     int spec_draft_tokens = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
