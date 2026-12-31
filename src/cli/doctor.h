@@ -82,6 +82,17 @@ struct ModelReport {
     std::string ple_env;
 };
 
+struct CorpusReport {
+    std::filesystem::path path;
+    bool exists = false;
+    uint64_t tokens = 0;
+    uint64_t entries = 0;
+    std::string error;
+
+    bool present() const noexcept { return !path.empty(); }
+    bool ok() const noexcept { return present() && error.empty(); }
+};
+
 struct HistoryReport {
     std::filesystem::path opencode_dir;
     history::OpencodeSchema opencode_schema = history::OpencodeSchema::none;
@@ -93,24 +104,14 @@ struct HistoryReport {
     bool has_claude = false;
     std::string claude_error;
 
-    std::filesystem::path suffix_corpus_env;
-    uint64_t suffix_corpus_tokens = 0;
-    uint64_t suffix_corpus_entries = 0;
-    std::string suffix_corpus_error;
-
-    std::filesystem::path default_suffix_corpus;
-    uint64_t default_suffix_corpus_tokens = 0;
-    uint64_t default_suffix_corpus_entries = 0;
-    std::string default_suffix_corpus_error;
+    CorpusReport suffix_corpus_env;
+    CorpusReport default_suffix_corpus;
 
     bool opencode_ok() const noexcept { return opencode_error.empty(); }
     bool claude_ok() const noexcept { return claude_error.empty(); }
-    bool suffix_corpus_env_ok() const noexcept {
-        return !suffix_corpus_env.empty() && suffix_corpus_error.empty();
-    }
     bool is_healthy() const noexcept {
-        return opencode_error.empty() && claude_error.empty() && suffix_corpus_error.empty() &&
-               default_suffix_corpus_error.empty();
+        return opencode_error.empty() && claude_error.empty() &&
+               suffix_corpus_env.error.empty() && default_suffix_corpus.error.empty();
     }
 };
 
@@ -238,6 +239,18 @@ inline nlohmann::ordered_json caches_report_json(const std::vector<CacheEntry>& 
     return out;
 }
 
+inline nlohmann::ordered_json corpus_report_json(const CorpusReport& c, bool include_exists) {
+    nlohmann::ordered_json out = {
+        {"path", os::path_utf8(c.path)},
+        {"ok", c.ok()},
+    };
+    if (include_exists) out["exists"] = c.exists;
+    out["tokens"] = c.tokens;
+    out["entries"] = c.entries;
+    if (!c.error.empty()) out["error"] = c.error;
+    return out;
+}
+
 inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
     nlohmann::ordered_json oc = {
         {"dir", os::path_utf8(h.opencode_dir)},
@@ -260,26 +273,11 @@ inline nlohmann::ordered_json history_report_json(const HistoryReport& h) {
         {"opencode", std::move(oc)},
         {"claude", std::move(cl)},
     };
-    if (!h.suffix_corpus_env.empty()) {
-        nlohmann::ordered_json ce = {
-            {"path", os::path_utf8(h.suffix_corpus_env)},
-            {"ok", h.suffix_corpus_env_ok()},
-            {"exists", h.suffix_corpus_env_ok()},
-            {"tokens", h.suffix_corpus_tokens},
-            {"entries", h.suffix_corpus_entries},
-        };
-        if (!h.suffix_corpus_error.empty()) ce["error"] = h.suffix_corpus_error;
-        out["suffix_corpus_env"] = std::move(ce);
+    if (h.suffix_corpus_env.present()) {
+        out["suffix_corpus_env"] = corpus_report_json(h.suffix_corpus_env, true);
     }
-    if (!h.default_suffix_corpus.empty()) {
-        nlohmann::ordered_json dc = {
-            {"path", os::path_utf8(h.default_suffix_corpus)},
-            {"ok", h.default_suffix_corpus_error.empty()},
-            {"tokens", h.default_suffix_corpus_tokens},
-            {"entries", h.default_suffix_corpus_entries},
-        };
-        if (!h.default_suffix_corpus_error.empty()) dc["error"] = h.default_suffix_corpus_error;
-        out["default_suffix_corpus"] = std::move(dc);
+    if (h.default_suffix_corpus.present()) {
+        out["default_suffix_corpus"] = corpus_report_json(h.default_suffix_corpus, false);
     }
     return out;
 }
@@ -376,8 +374,18 @@ inline std::string format_cache_value(const CacheEntry& c, std::string_view sep)
     return out;
 }
 
+inline void append_corpus_text(std::string& out, std::string_view sep, std::string_view label,
+                               const CorpusReport& c) {
+    if (!c.present()) return;
+    out += sep;
+    out += label;
+    out += os::path_utf8(c.path);
+    out += c.error.empty() ? (" (ok, " + std::to_string(c.tokens) + " tok)")
+                           : (" (error: " + c.error + ")");
+}
+
 inline std::string format_history_value(const HistoryReport& h, std::string_view sep) {
-    std::string oc;
+    std::string oc = "none";
     if (!h.opencode_error.empty()) {
         oc = "error (" + h.opencode_error + ")";
     } else if (h.opencode_schema != history::OpencodeSchema::none) {
@@ -386,29 +394,13 @@ inline std::string format_history_value(const HistoryReport& h, std::string_view
             oc += "+storage";
         }
         oc += ")";
-    } else {
-        oc = "none";
     }
     const std::string cl = !h.claude_error.empty()
                                ? ("error (" + h.claude_error + ")")
                                : (h.has_claude ? std::string("ok") : std::string("none"));
     std::string out = "opencode=" + oc + std::string(sep) + "claude=" + cl;
-    if (!h.suffix_corpus_env.empty()) {
-        out += sep;
-        out += "corpus_env=";
-        out += os::path_utf8(h.suffix_corpus_env);
-        out += h.suffix_corpus_error.empty()
-                   ? (" (ok, " + std::to_string(h.suffix_corpus_tokens) + " tok)")
-                   : (" (error: " + h.suffix_corpus_error + ")");
-    }
-    if (!h.default_suffix_corpus.empty()) {
-        out += sep;
-        out += "corpus=";
-        out += os::path_utf8(h.default_suffix_corpus);
-        out += h.default_suffix_corpus_error.empty()
-                   ? (" (ok, " + std::to_string(h.default_suffix_corpus_tokens) + " tok)")
-                   : (" (error: " + h.default_suffix_corpus_error + ")");
-    }
+    append_corpus_text(out, sep, "corpus_env=", h.suffix_corpus_env);
+    append_corpus_text(out, sep, "corpus=", h.default_suffix_corpus);
     return out;
 }
 

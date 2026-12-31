@@ -97,6 +97,49 @@ std::string check_split_gguf_shards(const fs::path& resolved, const weights::ggu
     return {};
 }
 
+bool check_optional_dir(const fs::path& dir, std::string& error_out) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    const fs::file_status st = fs::status(dir, ec);
+    if (ec) {
+        if (ec != std::errc::no_such_file_or_directory) {
+            error_out = os::path_utf8(dir) + ": " + ec.message();
+        }
+        return false;
+    }
+    if (!fs::exists(st)) return false;
+    if (!fs::is_directory(st)) {
+        error_out = os::path_utf8(dir) + ": not a directory";
+        return false;
+    }
+    return true;
+}
+
+CorpusReport probe_corpus_report(const fs::path& path, bool require_present) {
+    CorpusReport c{};
+    if (path.empty()) return c;
+    std::error_code ec;
+    const fs::file_status st = fs::status(path, ec);
+    if (!require_present) {
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            c.path = path;
+            c.error = os::path_utf8(path) + ": " + ec.message();
+            return c;
+        }
+        if (ec || !fs::exists(st)) return c;
+    }
+    c.path = path;
+    c.exists = !ec && fs::exists(st);
+    try {
+        const spec::SuffixCorpusInfo info = spec::probe_suffix_corpus(path);
+        c.tokens = info.num_tokens;
+        c.entries = info.num_entries;
+    } catch (const std::exception& e) {
+        c.error = e.what();
+    }
+    return c;
+}
+
 }  // namespace
 
 ModelReport probe_model(const fs::path& path) {
@@ -216,7 +259,7 @@ HistoryReport probe_history(const fs::path& opencode_dir, const fs::path& claude
                             const fs::path& default_suffix_corpus) {
     HistoryReport h{};
     h.opencode_dir = opencode_dir;
-    if (!opencode_dir.empty()) {
+    if (check_optional_dir(opencode_dir, h.opencode_error)) {
         const fs::path db = opencode_dir / "opencode.db";
         const fs::path storage = opencode_dir / "storage" / "part";
         std::error_code db_ec;
@@ -232,64 +275,29 @@ HistoryReport probe_history(const fs::path& opencode_dir, const fs::path& claude
             } catch (const std::exception& e) {
                 h.opencode_error = e.what();
             }
+        } else if (st_ec && st_ec != std::errc::no_such_file_or_directory) {
+            h.opencode_error = os::path_utf8(storage) + ": " + st_ec.message();
         } else if (h.has_opencode_storage) {
             h.opencode_schema = history::OpencodeSchema::storage;
         }
     }
 
     h.claude_dir = claude_dir;
-    if (!claude_dir.empty()) {
-        std::error_code ec;
-        const fs::file_status st = fs::status(claude_dir, ec);
-        if (ec) {
-            if (ec != std::errc::no_such_file_or_directory) {
-                h.claude_error = os::path_utf8(claude_dir) + ": " + ec.message();
-            }
-        } else if (fs::is_directory(st)) {
-            std::error_code dir_ec;
-            fs::directory_iterator it(claude_dir, dir_ec);
-            (void)it;
-            if (dir_ec) {
-                h.claude_error = os::path_utf8(claude_dir) + ": " + dir_ec.message();
-            } else {
-                h.has_claude = true;
-            }
+    if (check_optional_dir(claude_dir, h.claude_error)) {
+        std::error_code dir_ec;
+        fs::directory_iterator it(claude_dir, dir_ec);
+        (void)it;
+        if (dir_ec) {
+            h.claude_error = os::path_utf8(claude_dir) + ": " + dir_ec.message();
         } else {
-            h.claude_error = os::path_utf8(claude_dir) + ": not a directory";
+            h.has_claude = true;
         }
     }
 
-    if (!suffix_corpus_env.empty()) {
-        h.suffix_corpus_env = suffix_corpus_env;
-        try {
-            const spec::SuffixCorpusInfo info = spec::probe_suffix_corpus(suffix_corpus_env);
-            h.suffix_corpus_tokens = info.num_tokens;
-            h.suffix_corpus_entries = info.num_entries;
-        } catch (const std::exception& e) {
-            h.suffix_corpus_error = e.what();
-        }
+    h.suffix_corpus_env = probe_corpus_report(suffix_corpus_env, true);
+    if (default_suffix_corpus != suffix_corpus_env) {
+        h.default_suffix_corpus = probe_corpus_report(default_suffix_corpus, false);
     }
-
-    if (!default_suffix_corpus.empty() && default_suffix_corpus != suffix_corpus_env) {
-        std::error_code ec;
-        const bool exists = fs::exists(default_suffix_corpus, ec);
-        if (ec) {
-            h.default_suffix_corpus = default_suffix_corpus;
-            h.default_suffix_corpus_error =
-                os::path_utf8(default_suffix_corpus) + ": " + ec.message();
-        } else if (exists) {
-            h.default_suffix_corpus = default_suffix_corpus;
-            try {
-                const spec::SuffixCorpusInfo info =
-                    spec::probe_suffix_corpus(default_suffix_corpus);
-                h.default_suffix_corpus_tokens = info.num_tokens;
-                h.default_suffix_corpus_entries = info.num_entries;
-            } catch (const std::exception& e) {
-                h.default_suffix_corpus_error = e.what();
-            }
-        }
-    }
-
     return h;
 }
 

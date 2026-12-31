@@ -241,11 +241,8 @@ std::optional<Snippet> parse_opencode_part_json(const Json& j, const Filter& fil
     std::string type = string_field(j, "type");
     if (type.empty() && !fallback_type.empty()) type = std::string(fallback_type);
     Snippet s;
-    if (type == "text") {
-        if (bool_field(j, "synthetic", false)) return std::nullopt;
-        s.text = string_field(j, "text");
-        if (s.text.empty()) s.text = string_field(j, "content");
-    } else if (type == "reasoning" && filter.thinking) {
+    if (type == "text" || (type == "reasoning" && filter.thinking)) {
+        if (type == "text" && bool_field(j, "synthetic", false)) return std::nullopt;
         s.text = string_field(j, "text");
         if (s.text.empty()) s.text = string_field(j, "content");
     } else if (type == "tool" && filter.tools) {
@@ -255,8 +252,9 @@ std::optional<Snippet> parse_opencode_part_json(const Json& j, const Filter& fil
         const Json* input = nullptr;
         if (const auto state = j.find("state"); state != j.end() && state->is_object()) {
             if (const auto in = state->find("input"); in != state->end()) input = &*in;
-        } else if (const auto in = j.find("input"); in != j.end()) {
-            input = &*in;
+        }
+        if (input == nullptr) {
+            if (const auto in = j.find("input"); in != j.end()) input = &*in;
         }
         s.text = tool_text(s.tool, input);
     }
@@ -375,7 +373,6 @@ struct Handle {
     Handle() noexcept = default;
     explicit Handle(int (*fn)(void*)) noexcept : release(fn) {}
     ~Handle() noexcept { reset(); }
-
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     Handle(Handle&& other) noexcept
@@ -388,13 +385,35 @@ struct Handle {
         }
         return *this;
     }
-
     void reset() noexcept {
-        if (ptr != nullptr && release != nullptr) {
-            (void)release(std::exchange(ptr, nullptr));
-        }
+        if (ptr != nullptr && release != nullptr) (void)release(std::exchange(ptr, nullptr));
     }
 };
+
+Handle prepare_stmt(const Sqlite* api, void* conn, const std::string& db_utf8, const char* sql,
+                    const char* what) {
+    Handle stmt(api->finalize);
+    const int rc = api->prepare(conn, sql, -1, &stmt.ptr, nullptr);
+    if (rc != k_sqlite_ok || stmt.ptr == nullptr) {
+        throw std::runtime_error(db_utf8 + ": " + what + ": " + sqlite_error(api, conn, rc));
+    }
+    return stmt;
+}
+
+void bind_cutoff(const Sqlite* api, void* conn, void* stmt, int64_t cutoff_ms,
+                 const std::string& db_utf8, const char* what) {
+    const int rc = api->bind(stmt, 1, cutoff_ms);
+    if (rc != k_sqlite_ok) {
+        throw std::runtime_error(db_utf8 + ": " + what + ": " + sqlite_error(api, conn, rc));
+    }
+}
+
+void check_done(const Sqlite* api, void* conn, int rc, const std::string& db_utf8,
+                const char* what) {
+    if (rc != k_sqlite_done) {
+        throw std::runtime_error(db_utf8 + ": " + what + ": " + sqlite_error(api, conn, rc));
+    }
+}
 
 struct PreparedOpencodeDb {
     const Sqlite* api = nullptr;
@@ -407,25 +426,19 @@ struct PreparedOpencodeDb {
 PreparedOpencodeDb prepare_opencode_db(const fs::path& db) {
     const std::string db_utf8 = os::path_utf8(db);
     const Sqlite* api = sqlite();
-    if (!api) {
-        throw std::runtime_error(db_utf8 + ": libsqlite3 not available");
-    }
+    if (!api) throw std::runtime_error(db_utf8 + ": libsqlite3 not available");
     std::error_code ec;
     const fs::file_status st = fs::status(db, ec);
-    if (ec) {
-        throw std::runtime_error(db_utf8 + ": " + ec.message());
-    }
-    if (!fs::is_regular_file(st)) {
-        throw std::runtime_error(db_utf8 + ": not a regular file");
-    }
+    if (ec) throw std::runtime_error(db_utf8 + ": " + ec.message());
+    if (!fs::is_regular_file(st)) throw std::runtime_error(db_utf8 + ": not a regular file");
 
     PreparedOpencodeDb prepared{};
     prepared.api = api;
     prepared.conn = Handle(api->close);
     const int open_rc = api->open(db_utf8.c_str(), &prepared.conn.ptr, k_sqlite_readonly, nullptr);
     if (open_rc != k_sqlite_ok || prepared.conn.ptr == nullptr) {
-        const std::string detail = sqlite_error(api, prepared.conn.ptr, open_rc);
-        throw std::runtime_error(db_utf8 + ": failed to open SQLite database: " + detail);
+        throw std::runtime_error(db_utf8 + ": failed to open SQLite database: " +
+                                 sqlite_error(api, prepared.conn.ptr, open_rc));
     }
     if (api->busy_timeout != nullptr) {
         (void)api->busy_timeout(prepared.conn.ptr, k_sqlite_busy_timeout_ms);
@@ -436,15 +449,10 @@ PreparedOpencodeDb prepare_opencode_db(const fs::path& db) {
     bool has_session_part = false;
     bool has_session_message = false;
     {
-        Handle master_stmt(api->finalize);
-        constexpr const char* k_master_query =
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')";
-        const int prep_rc =
-            api->prepare(prepared.conn.ptr, k_master_query, -1, &master_stmt.ptr, nullptr);
-        if (prep_rc != k_sqlite_ok || master_stmt.ptr == nullptr) {
-            throw std::runtime_error(db_utf8 + ": failed inspecting schema: " +
-                                     sqlite_error(api, prepared.conn.ptr, prep_rc));
-        }
+        Handle master_stmt =
+            prepare_stmt(api, prepared.conn.ptr, db_utf8,
+                         "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
+                         "failed inspecting schema");
         int step_rc = k_sqlite_ok;
         while ((step_rc = api->step(master_stmt.ptr)) == k_sqlite_row) {
             const std::string name = api->column_text(master_stmt.ptr, 0);
@@ -453,56 +461,38 @@ PreparedOpencodeDb prepare_opencode_db(const fs::path& db) {
             else if (name == "session_part") has_session_part = true;
             else if (name == "session_message") has_session_message = true;
         }
-        if (step_rc != k_sqlite_done) {
-            throw std::runtime_error(db_utf8 + ": failed reading sqlite_master: " +
-                                     sqlite_error(api, prepared.conn.ptr, step_rc));
-        }
+        check_done(api, prepared.conn.ptr, step_rc, db_utf8, "failed reading sqlite_master");
     }
 
     if (has_session_part && has_session_message) {
         prepared.schema = OpencodeSchema::db_v2;
-        prepared.parts_stmt = Handle(api->finalize);
-        constexpr const char* k_v2_parts_query =
+        prepared.parts_stmt = prepare_stmt(
+            api, prepared.conn.ptr, db_utf8,
             "SELECT p.type, p.data, m.time_created "
             "FROM session_part p "
             "JOIN session_message m ON m.id = p.message_id "
             "WHERE m.type = 'assistant' AND m.time_created >= ?1 "
-            "ORDER BY m.time_created DESC, p.session_id ASC, p.message_id ASC, p.ordinal ASC";
-        const int parts_rc =
-            api->prepare(prepared.conn.ptr, k_v2_parts_query, -1, &prepared.parts_stmt.ptr, nullptr);
-        if (parts_rc != k_sqlite_ok || prepared.parts_stmt.ptr == nullptr) {
-            throw std::runtime_error(db_utf8 + ": invalid OpenCode v2 session_part schema: " +
-                                     sqlite_error(api, prepared.conn.ptr, parts_rc));
-        }
-        prepared.inline_stmt = Handle(api->finalize);
-        constexpr const char* k_v2_inline_query =
+            "ORDER BY m.time_created DESC, p.session_id ASC, p.message_id ASC, p.ordinal ASC",
+            "invalid OpenCode v2 session_part schema");
+        prepared.inline_stmt = prepare_stmt(
+            api, prepared.conn.ptr, db_utf8,
             "SELECT m.data, m.time_created "
             "FROM session_message m "
             "WHERE m.type = 'assistant' AND m.time_created >= ?1 "
             "AND NOT EXISTS (SELECT 1 FROM session_part sp WHERE sp.message_id = m.id) "
-            "ORDER BY m.time_created DESC, m.id ASC";
-        const int inline_rc = api->prepare(prepared.conn.ptr, k_v2_inline_query, -1,
-                                           &prepared.inline_stmt.ptr, nullptr);
-        if (inline_rc != k_sqlite_ok || prepared.inline_stmt.ptr == nullptr) {
-            throw std::runtime_error(db_utf8 + ": invalid OpenCode v2 session_message schema: " +
-                                     sqlite_error(api, prepared.conn.ptr, inline_rc));
-        }
+            "ORDER BY m.time_created DESC, m.id ASC",
+            "invalid OpenCode v2 session_message schema");
         return prepared;
     }
 
     if (has_part && has_message) {
         prepared.schema = OpencodeSchema::db_v1;
-        prepared.parts_stmt = Handle(api->finalize);
-        constexpr const char* k_v1_query =
+        prepared.parts_stmt = prepare_stmt(
+            api, prepared.conn.ptr, db_utf8,
             "SELECT m.data, p.data, m.time_created "
             "FROM part p JOIN message m ON m.id = p.message_id "
-            "WHERE m.time_created >= ?1 ORDER BY m.time_created DESC, p.id ASC";
-        const int parts_rc =
-            api->prepare(prepared.conn.ptr, k_v1_query, -1, &prepared.parts_stmt.ptr, nullptr);
-        if (parts_rc != k_sqlite_ok || prepared.parts_stmt.ptr == nullptr) {
-            throw std::runtime_error(db_utf8 + ": invalid OpenCode v1 schema: " +
-                                     sqlite_error(api, prepared.conn.ptr, parts_rc));
-        }
+            "WHERE m.time_created >= ?1 ORDER BY m.time_created DESC, p.id ASC",
+            "invalid OpenCode v1 schema");
         return prepared;
     }
 
@@ -511,16 +501,15 @@ PreparedOpencodeDb prepare_opencode_db(const fs::path& db) {
         ": unrecognized OpenCode database schema (expected part+message or session_part+session_message)");
 }
 
-std::vector<fs::path> children(const fs::path& dir, bool dirs, bool allow_missing) {
+std::vector<fs::path> children(const fs::path& dir, bool dirs) {
     std::vector<fs::path> out;
     std::error_code ec;
     fs::directory_iterator it(dir, ec);
     if (ec) {
-        if (allow_missing && ec == std::errc::no_such_file_or_directory) return out;
+        if (ec == std::errc::no_such_file_or_directory) return out;
         throw std::runtime_error(os::path_utf8(dir) + ": " + ec.message());
     }
     for (fs::directory_iterator end; it != end; it.increment(ec)) {
-        if (ec) throw std::runtime_error(os::path_utf8(dir) + ": " + ec.message());
         std::error_code entry_ec;
         const bool match = dirs ? it->is_directory(entry_ec) : it->is_regular_file(entry_ec);
         if (entry_ec) {
@@ -546,15 +535,14 @@ bool is_stale(const fs::path& file, const Filter& filter) {
         if (filter.cutoff_ms > 0 && now < std::numeric_limits<int64_t>::min() + filter.cutoff_ms) {
             return true;
         }
-        const int64_t diff = now - filter.cutoff_ms;
-        return age_ms > diff + k_ms_per_day;
+        return age_ms > (now - filter.cutoff_ms) + k_ms_per_day;
     }
     if (filter.cutoff_ms < 0 && now > std::numeric_limits<int64_t>::max() + filter.cutoff_ms) {
         return false;
     }
     const int64_t diff = now - filter.cutoff_ms;
-    if (diff >= std::numeric_limits<int64_t>::max() - k_ms_per_day) return false;
-    return age_ms > diff + k_ms_per_day;
+    return diff < std::numeric_limits<int64_t>::max() - k_ms_per_day &&
+           age_ms > diff + k_ms_per_day;
 }
 
 }  // namespace
@@ -750,16 +738,13 @@ std::vector<Snippet> read_opencode_db(const fs::path& db, const Filter& filter) 
     const Sqlite* api = prepared.api;
     const std::string db_utf8 = os::path_utf8(db);
     std::vector<Snippet> out;
+    int rc = k_sqlite_ok;
 
     if (prepared.schema == OpencodeSchema::db_v1) {
-        const int bind_rc = api->bind(prepared.parts_stmt.ptr, 1, filter.cutoff_ms);
-        if (bind_rc != k_sqlite_ok) {
-            throw std::runtime_error(db_utf8 + ": failed binding cutoff: " +
-                                     sqlite_error(api, prepared.conn.ptr, bind_rc));
-        }
+        bind_cutoff(api, prepared.conn.ptr, prepared.parts_stmt.ptr, filter.cutoff_ms, db_utf8,
+                    "failed binding cutoff");
         std::string last_msg;
         bool assistant = false;
-        int rc = k_sqlite_ok;
         while ((rc = api->step(prepared.parts_stmt.ptr)) == k_sqlite_row) {
             std::string msg = api->column_text(prepared.parts_stmt.ptr, 0);
             if (msg != last_msg) {
@@ -773,20 +758,13 @@ std::vector<Snippet> read_opencode_db(const fs::path& db, const Filter& filter) 
                 out.push_back(std::move(*s));
             }
         }
-        if (rc != k_sqlite_done) {
-            throw std::runtime_error(db_utf8 + ": failed reading OpenCode v1 history: " +
-                                     sqlite_error(api, prepared.conn.ptr, rc));
-        }
+        check_done(api, prepared.conn.ptr, rc, db_utf8, "failed reading OpenCode v1 history");
         newest_first(out);
         return out;
     }
 
-    const int bind_parts_rc = api->bind(prepared.parts_stmt.ptr, 1, filter.cutoff_ms);
-    if (bind_parts_rc != k_sqlite_ok) {
-        throw std::runtime_error(db_utf8 + ": failed binding v2 parts cutoff: " +
-                                 sqlite_error(api, prepared.conn.ptr, bind_parts_rc));
-    }
-    int rc = k_sqlite_ok;
+    bind_cutoff(api, prepared.conn.ptr, prepared.parts_stmt.ptr, filter.cutoff_ms, db_utf8,
+                "failed binding v2 parts cutoff");
     while ((rc = api->step(prepared.parts_stmt.ptr)) == k_sqlite_row) {
         const std::string fallback_type = api->column_text(prepared.parts_stmt.ptr, 0);
         const std::string part_json = api->column_text(prepared.parts_stmt.ptr, 1);
@@ -796,25 +774,15 @@ std::vector<Snippet> read_opencode_db(const fs::path& db, const Filter& filter) 
             out.push_back(std::move(*s));
         }
     }
-    if (rc != k_sqlite_done) {
-        throw std::runtime_error(db_utf8 + ": failed reading OpenCode v2 parts: " +
-                                 sqlite_error(api, prepared.conn.ptr, rc));
-    }
+    check_done(api, prepared.conn.ptr, rc, db_utf8, "failed reading OpenCode v2 parts");
 
-    const int bind_inline_rc = api->bind(prepared.inline_stmt.ptr, 1, filter.cutoff_ms);
-    if (bind_inline_rc != k_sqlite_ok) {
-        throw std::runtime_error(db_utf8 + ": failed binding v2 inline cutoff: " +
-                                 sqlite_error(api, prepared.conn.ptr, bind_inline_rc));
-    }
+    bind_cutoff(api, prepared.conn.ptr, prepared.inline_stmt.ptr, filter.cutoff_ms, db_utf8,
+                "failed binding v2 inline cutoff");
     while ((rc = api->step(prepared.inline_stmt.ptr)) == k_sqlite_row) {
         const Json msg = parse_json_object(api->column_text(prepared.inline_stmt.ptr, 0));
-        const int64_t time_ms = api->int64(prepared.inline_stmt.ptr, 1);
-        parse_opencode_message_content(msg, time_ms, filter, out);
+        parse_opencode_message_content(msg, api->int64(prepared.inline_stmt.ptr, 1), filter, out);
     }
-    if (rc != k_sqlite_done) {
-        throw std::runtime_error(db_utf8 + ": failed reading OpenCode v2 messages: " +
-                                 sqlite_error(api, prepared.conn.ptr, rc));
-    }
+    check_done(api, prepared.conn.ptr, rc, db_utf8, "failed reading OpenCode v2 messages");
 
     newest_first(out);
     return out;
@@ -822,8 +790,8 @@ std::vector<Snippet> read_opencode_db(const fs::path& db, const Filter& filter) 
 
 std::vector<Snippet> read_opencode_storage(const fs::path& storage, const Filter& filter) {
     std::vector<Snippet> out;
-    for (const fs::path& session : children(storage / "message", true, true)) {
-        for (const fs::path& file : children(session, false, true)) {
+    for (const fs::path& session : children(storage / "message", true)) {
+        for (const fs::path& file : children(session, false)) {
             if (file.extension() != ".json") continue;
             Json msg;
             try {
@@ -839,8 +807,7 @@ std::vector<Snippet> read_opencode_storage(const fs::path& storage, const Filter
             if (created < filter.cutoff_ms) continue;
             std::string id = string_field(msg, "id");
             if (id.empty()) id = os::path_utf8(file.stem());
-            for (const fs::path& part :
-                 children(storage / "part" / os::path_from_utf8(id), false, true)) {
+            for (const fs::path& part : children(storage / "part" / os::path_from_utf8(id), false)) {
                 if (part.extension() != ".json") continue;
                 try {
                     if (std::optional<Snippet> s =
@@ -861,19 +828,15 @@ std::vector<Snippet> read_opencode(const fs::path& root, const Filter& filter) {
     const fs::path db = root / "opencode.db";
     std::error_code ec;
     const bool db_exists = fs::exists(db, ec);
-    if (ec) {
-        throw std::runtime_error(os::path_utf8(db) + ": " + ec.message());
-    }
-    if (db_exists) {
-        return read_opencode_db(db, filter);
-    }
+    if (ec) throw std::runtime_error(os::path_utf8(db) + ": " + ec.message());
+    if (db_exists) return read_opencode_db(db, filter);
     return read_opencode_storage(root / "storage", filter);
 }
 
 std::vector<Snippet> read_claude(const fs::path& projects, const Filter& filter) {
     std::vector<Snippet> out;
-    for (const fs::path& project : children(projects, true, true)) {
-        for (const fs::path& file : children(project, false, true)) {
+    for (const fs::path& project : children(projects, true)) {
+        for (const fs::path& file : children(project, false)) {
             if (file.extension() != ".jsonl" || is_stale(file, filter)) continue;
             std::ifstream in(file, std::ios::binary);
             if (!in) {

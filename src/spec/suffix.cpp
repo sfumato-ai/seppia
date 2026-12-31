@@ -190,7 +190,7 @@ SuffixCorpusHeader validate_corpus_header(const std::filesystem::path& path,
         hdr.sa_offset < sizeof(SuffixCorpusHeader) ||
         (hdr.tokens_offset % sizeof(int32_t)) != 0 || (hdr.sa_offset % sizeof(uint32_t)) != 0 ||
         hdr.max_depth < 3 || hdr.max_depth > static_cast<uint32_t>(k_suffix_max_match) ||
-        hdr.num_tokens > (std::size_t{1} << 31)) {
+        hdr.num_tokens > (uint64_t{1} << 31)) {
         throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus header");
     }
     const uint64_t tok_bytes = hdr.num_tokens * sizeof(int32_t);

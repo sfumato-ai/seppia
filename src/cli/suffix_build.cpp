@@ -64,7 +64,7 @@ void collect_files(const fs::path& root, std::vector<fs::path>& out) {
             if (!entry_ec && skip_dir_name(it->path())) it.disable_recursion_pending();
             continue;
         }
-        if (entry_ec || !it->is_regular_file(entry_ec) || entry_ec) continue;
+        if (entry_ec || !it->is_regular_file(entry_ec)) continue;
         const std::uintmax_t sz = it->file_size(entry_ec);
         if (!entry_ec && sz > 0 && sz <= k_max_source_file_bytes) out.push_back(it->path());
     }
@@ -126,7 +126,7 @@ class Corpus {
 
 struct Tagged {
     history::Snippet snippet;
-    Tally* tally;
+    std::size_t tally_idx = 0;
 };
 
 void print_tally(std::ostream& out, const Tally& t, bool stats) {
@@ -146,11 +146,11 @@ void print_tally(std::ostream& out, const Tally& t, bool stats) {
 }
 
 std::string format_corpus_mib(std::uintmax_t bytes) {
-    char buf[64];
+    char buf[32];
     const int n =
         std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(bytes) / (1024.0 * 1024.0));
-    if (n <= 0) return "0.00";
-    return std::string(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1));
+    return n > 0 ? std::string(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1))
+                 : std::string("0.00");
 }
 
 }  // namespace
@@ -206,6 +206,7 @@ int run_suffix_build(const SuffixBuildFlags& flags, std::ostream& out, std::ostr
             }
             std::sort(files.begin(), files.end());
             for (const fs::path& file : files) {
+                if (corpus.is_full()) break;
                 const std::string text = os::read_text(file);
                 if (text.find('\0') != std::string::npos) continue;
                 corpus.add(text, {}, tally);
@@ -215,32 +216,28 @@ int run_suffix_build(const SuffixBuildFlags& flags, std::ostream& out, std::ostr
         std::vector<Tagged> history_snippets;
         const auto gather = [&](const char* name, SourceMode mode, const fs::path& root, auto read) {
             if (mode == SourceMode::off) return;
-            Tally& tally = tallies.emplace_back(Tally{.name = name});
-            if (root.empty()) {
+            auto missing_source = [&](std::string detail) {
                 if (mode == SourceMode::explicit_pick) {
-                    throw std::runtime_error(std::string(name) +
-                                             " history path unavailable (HOME is not set)");
+                    throw std::runtime_error(std::string(name) + " history " + detail);
                 }
-                out << "suffix-build: " << std::left << std::setw(8) << name << std::right
-                    << " not found (HOME is not set)\n";
+                out << "suffix-build: " << std::left << std::setw(8) << name << std::right << " "
+                    << detail << "\n";
+            };
+            if (root.empty()) {
+                missing_source("not found (HOME is not set)");
                 return;
             }
             std::error_code ec;
             const bool exists = fs::exists(root, ec);
-            if (ec) {
-                throw std::runtime_error(os::path_utf8(root) + ": " + ec.message());
-            }
+            if (ec) throw std::runtime_error(os::path_utf8(root) + ": " + ec.message());
             if (!exists) {
-                if (mode == SourceMode::explicit_pick) {
-                    throw std::runtime_error(std::string(name) + " history not found at " +
-                                             os::path_utf8(root));
-                }
-                out << "suffix-build: " << std::left << std::setw(8) << name << std::right
-                    << " not found at " << os::path_utf8(root) << "\n";
+                missing_source("not found at " + os::path_utf8(root));
                 return;
             }
+            const std::size_t tally_idx = tallies.size();
+            tallies.emplace_back(Tally{.name = name});
             for (history::Snippet& s : read(root, filter)) {
-                history_snippets.push_back({std::move(s), &tally});
+                history_snippets.push_back({std::move(s), tally_idx});
             }
         };
         gather("opencode", opencode_mode, history::opencode_root(), history::read_opencode);
@@ -251,7 +248,7 @@ int run_suffix_build(const SuffixBuildFlags& flags, std::ostream& out, std::ostr
                          });
         for (const Tagged& t : history_snippets) {
             if (corpus.is_full()) break;
-            corpus.add(t.snippet.text, t.snippet.tool, *t.tally);
+            corpus.add(t.snippet.text, t.snippet.tool, tallies[t.tally_idx]);
         }
 
         if (corpus.tokens().empty()) {

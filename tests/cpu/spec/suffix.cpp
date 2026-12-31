@@ -585,6 +585,11 @@ void test_history_opencode_part() {
     SEPPIA_TEST_EQ(tool->tool, std::string("bash"));
     SEPPIA_TEST_EQ(tool->text, std::string(R"(bash {"command":"ctest"})"));
     SEPPIA_TEST_CHECK(tool->text.find("SECRET_OUTPUT_BYTES") == std::string::npos);
+    const std::optional<history::Snippet> tool_top_input = history::parse_opencode_part(
+        R"({"type":"tool","name":"bash","state":{"status":"completed"},"input":{"command":"pwd"}})",
+        filter);
+    SEPPIA_TEST_CHECK(tool_top_input.has_value());
+    SEPPIA_TEST_EQ(tool_top_input->text, std::string(R"(bash {"command":"pwd"})"));
     SEPPIA_TEST_CHECK(!history::parse_opencode_part(R"({"type":"reasoning","text":"think"})", filter));
     SEPPIA_TEST_CHECK(!history::parse_opencode_part(R"({"type":"step-start"})", filter));
     history::Filter thinking;
@@ -1163,6 +1168,26 @@ void test_run_suffix_build_policy_and_roundtrip() {
         for (unsigned char c : secret_prefix) secret_q.push_back(static_cast<int32_t>(c));
         const seppia::spec::SuffixMatch sm = idx.lookup(secret_q);
         SEPPIA_TEST_EQ(sm.count, 0);
+
+        const auto empty_home = tmp.child("empty_home");
+        std::filesystem::create_directories(empty_home);
+        seppia::test::ScopedEnv set_home("HOME", seppia::os::path_utf8(empty_home).c_str());
+#ifdef _WIN32
+        seppia::test::ScopedEnv set_userprofile("USERPROFILE",
+                                                seppia::os::path_utf8(empty_home).c_str());
+#endif
+        const auto auto_out = tmp.child("built_auto.bin");
+        seppia::cli::SuffixBuildFlags fa;
+        fa.model = seppia::os::path_utf8(model_dir);
+        fa.out_path = seppia::os::path_utf8(auto_out);
+        fa.sources = {"auto"};
+        fa.since = "30d";
+        fa.max_tokens = "1M";
+        std::ostringstream auto_log;
+        std::ostringstream auto_err;
+        SEPPIA_TEST_EQ(seppia::cli::run_suffix_build(fa, auto_log, auto_err), 0);
+        SEPPIA_TEST_CHECK(auto_log.str().find("claude   not found at") != std::string::npos);
+        SEPPIA_TEST_CHECK(auto_log.str().find("claude   0 snippets") == std::string::npos);
     }
 }
 
@@ -1206,7 +1231,8 @@ void test_doctor_probe_history_and_concurrent_tsan() {
         SEPPIA_TEST_CHECK(good.is_healthy());
         SEPPIA_TEST_EQ(good.opencode_schema, history::OpencodeSchema::db_v2);
         SEPPIA_TEST_CHECK(good.has_claude);
-        SEPPIA_TEST_CHECK(good.suffix_corpus_env_ok());
+        SEPPIA_TEST_CHECK(good.suffix_corpus_env.ok());
+        SEPPIA_TEST_CHECK(good.suffix_corpus_env.exists);
         const auto j = seppia::cli::doctor::detail::history_report_json(good);
         SEPPIA_TEST_EQ(j["opencode"]["ok"], true);
         SEPPIA_TEST_EQ(j["opencode"]["schema"], "db_v2");
@@ -1219,8 +1245,9 @@ void test_doctor_probe_history_and_concurrent_tsan() {
         SEPPIA_TEST_CHECK(!bad.is_healthy());
         SEPPIA_TEST_CHECK(!bad.opencode_ok());
         SEPPIA_TEST_CHECK(!bad.opencode_error.empty());
-        SEPPIA_TEST_CHECK(!bad.suffix_corpus_env_ok());
-        SEPPIA_TEST_CHECK(!bad.suffix_corpus_error.empty());
+        SEPPIA_TEST_CHECK(!bad.suffix_corpus_env.ok());
+        SEPPIA_TEST_CHECK(bad.suffix_corpus_env.exists);
+        SEPPIA_TEST_CHECK(!bad.suffix_corpus_env.error.empty());
 
         seppia::cli::doctor::Report rep{};
         rep.build = seppia::cli::doctor::BuildInfo::from(13040, true);
@@ -1234,6 +1261,17 @@ void test_doctor_probe_history_and_concurrent_tsan() {
         SEPPIA_TEST_EQ(j["opencode"]["ok"], false);
         SEPPIA_TEST_CHECK(j["opencode"].contains("error"));
         SEPPIA_TEST_EQ(j["suffix_corpus_env"]["ok"], false);
+        SEPPIA_TEST_EQ(j["suffix_corpus_env"]["exists"], true);
+    }
+
+    {
+        const auto oc_file = tmp.child("oc_regular_file");
+        seppia::test::write_text_file(oc_file, "not a directory");
+        const seppia::cli::doctor::HistoryReport bad_dir =
+            seppia::cli::doctor::probe_history(oc_file, claude_ok);
+        SEPPIA_TEST_CHECK(!bad_dir.is_healthy());
+        SEPPIA_TEST_CHECK(!bad_dir.opencode_ok());
+        SEPPIA_TEST_CHECK(bad_dir.opencode_error.find("not a directory") != std::string::npos);
     }
 
     {
@@ -1268,7 +1306,7 @@ void test_doctor_probe_history_and_concurrent_tsan() {
                         } else {
                             const auto h =
                                 seppia::cli::doctor::probe_history(oc_bad, claude_ok, empty_corpus);
-                            if (h.is_healthy() || h.opencode_ok() || h.suffix_corpus_env_ok()) {
+                            if (h.is_healthy() || h.opencode_ok() || h.suffix_corpus_env.ok()) {
                                 errs.fetch_add(1, std::memory_order_relaxed);
                             }
                         }
