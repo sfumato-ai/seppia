@@ -13,6 +13,7 @@
 #include "lora/lora.h"
 #include "models/common/loader.h"
 #include "weights/bundle.h"
+#include "weights/layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
 
@@ -375,21 +376,15 @@ void Model::load_weights() {
                                  "muse_glimmer");
     }
 
-    resolved_policy_ = cfg_.policy;
-    const int n = arch_.num_layers;
-    resolved_policy_.wproj.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
-    resolved_policy_.wo.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
-    resolved_policy_.w13_expert.clear();
-    resolved_policy_.w2_expert.clear();
-    for (int l = 0; l < n; ++l) {
-        const BlockWeights& b = blocks_[static_cast<std::size_t>(l)];
-        resolved_policy_.wproj[static_cast<std::size_t>(l)] =
-            b.qkvg.data != nullptr ? b.qkvg.format : b.w_q.format;
-        resolved_policy_.wo[static_cast<std::size_t>(l)] = b.o_proj.format;
-    }
-    resolved_policy_.head = lm_head_.format;
-    resolved_policy_.embed = embed_.format;
-    resolved_policy_.is_embed_host = embed_on_host_ || embed_uva_mapped_;
+    resolved_policy_ = weights::resolve_loaded_policy(
+        cfg_.policy, static_cast<std::size_t>(arch_.num_layers), embed_.format, lm_head_.format,
+        embed_on_host_ || embed_uva_mapped_, [&](std::size_t l) {
+            const BlockWeights& b = blocks_[l];
+            return weights::ResolvedLayerFormats{
+                .wproj = b.qkvg.data != nullptr ? b.qkvg.format : b.w_q.format,
+                .wo = b.o_proj.format,
+            };
+        });
 
     model_hash_ =
         models::compute_model_hash(bundle, resolved_policy_, cfg_.loras, cfg_.extra_weights);

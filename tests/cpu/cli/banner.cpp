@@ -6,6 +6,7 @@
 #include "cli/sfumato_ui.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
+#include "gpu_profiles.h"
 #include "spec/gate.h"
 #include "seppia/spec.h"
 #include "seppia/gpu.h"
@@ -17,6 +18,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstddef>
 #include <sstream>
 #include <string>
@@ -786,30 +788,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 }
 
 void test_dense_vs_moe_banner_precision_matrix() {
-    auto make_facts = [](int major, int minor, bool sm120a) {
-        gpu::Facts f{};
-        f.cc_major = major;
-        f.cc_minor = minor;
-        f.sms = major >= 12 ? 170 : (minor >= 9 ? 128 : 82);
-        f.vram_bytes = major >= 12 ? (32 * k_gib) : (24 * k_gib);
-        f.l2_bytes = 64ULL << 20;
-        f.persisting_l2_max_bytes = 32ULL << 20;
-        f.access_policy_max_window_bytes = 128ULL << 20;
-        f.cuda_runtime_version = 13040;
-        f.cuda_driver_version = 13040;
-        f.has_fp8 = (major * 10 + minor) >= 89;
-        f.has_pdl = major >= 9;
-        f.has_l2_evict_first = true;
-        f.has_coop_launch = true;
-        f.has_block_scaled_mma = sm120a;
-        return f;
-    };
-
-    const std::array<gpu::Facts, 3> gpus = {
-        make_facts(8, 6, false),
-        make_facts(8, 9, false),
-        make_facts(12, 0, true),
-    };
+    const auto gpus = test::make_gpu_profiles();
 
     ModelConfig muse_glimmer{};
     muse_glimmer.num_layers = 52;
@@ -842,7 +821,8 @@ void test_dense_vs_moe_banner_precision_matrix() {
         {"MuseGlimmer-EXL3", muse_glimmer, "", weights::QuantFormat::exl3},
     }};
 
-    for (const gpu::Facts& facts : gpus) {
+    for (const test::GpuProfile& gp : gpus) {
+        const gpu::Facts& facts = gp.facts;
         for (const DenseCase& dc : dense_cases) {
             const weights::LayerOverrides ov =
                 std::string_view(dc.override_spec).empty()
@@ -854,8 +834,8 @@ void test_dense_vs_moe_banner_precision_matrix() {
             SEPPIA_TEST_CHECK(pol.w2_expert.empty());
 
             mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, dc.cfg);
+            SEPPIA_TEST_CHECK(!prof.precision.is_moe);
             prof.precision.dense = pol.wproj[0];
-            prof.precision.is_moe = false;
 
             LiveStats st{};
             st.model_id = dc.id;
@@ -915,7 +895,8 @@ void test_dense_vs_moe_banner_precision_matrix() {
          weights::QuantFormat::nvfp4, weights::QuantFormat::nvfp4, "expert=nvfp4"},
     }};
 
-    for (const gpu::Facts& facts : gpus) {
+    for (const test::GpuProfile& gp : gpus) {
+        const gpu::Facts& facts = gp.facts;
         for (const MoeCase& mc : moe_cases) {
             mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, mc.cfg);
             SEPPIA_TEST_CHECK(prof.precision.is_moe);
@@ -934,11 +915,13 @@ void test_dense_vs_moe_banner_precision_matrix() {
             st.precision_name = mem::describe(prof.precision);
             st.dense_summary = "L0-39:int8,head:q6_k";
 
+            const bool fits_sm120a =
+                facts.has_block_scaled_mma && cli::strip_kv_token(st.precision_name).size() <= 36;
             for (const bool tty : {true, false}) {
                 const std::string rendered =
                     strip_ansi(cli::format_banner(st, "http://127.0.0.1:8080", tty));
                 SEPPIA_TEST_CHECK(rendered.find(mc.expect_expert) != std::string::npos);
-                if (facts.has_block_scaled_mma && st.precision_name.size() <= 36) {
+                if (fits_sm120a) {
                     SEPPIA_TEST_CHECK(rendered.find("[sm120a]") != std::string::npos);
                 }
             }

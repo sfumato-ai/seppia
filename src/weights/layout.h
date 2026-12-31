@@ -285,20 +285,18 @@ inline Policy resolve_loaded_policy(const Policy& base, std::size_t num_layers,
         layers[i] = layer_formats(i);
         if (!first_dense && layers[i].wproj) first_dense = layers[i].wproj;
         if (!first_dense && layers[i].wo) first_dense = layers[i].wo;
-        if (!first_w13 && layers[i].w13) {
-            first_w13 = layers[i].w13;
-            first_w2 = layers[i].w2;
-        }
+        if (!first_w13 && layers[i].w13) first_w13 = layers[i].w13;
+        if (!first_w2 && layers[i].w2) first_w2 = layers[i].w2;
     }
     const QuantFormat dense_def = first_dense.value_or(QuantFormat::bf16);
     for (std::size_t i = 0; i < num_layers; ++i) {
         p.wproj[i] = layers[i].wproj.value_or(dense_def);
         p.wo[i] = layers[i].wo.value_or(dense_def);
     }
-    if (first_w13.has_value()) {
+    if (first_w13 || first_w2) {
         p.w13_expert.resize(num_layers);
         p.w2_expert.resize(num_layers);
-        const QuantFormat w13_def = *first_w13;
+        const QuantFormat w13_def = first_w13.value_or(*first_w2);
         const QuantFormat w2_def = first_w2.value_or(w13_def);
         for (std::size_t i = 0; i < num_layers; ++i) {
             p.w13_expert[i] = layers[i].w13.value_or(w13_def);

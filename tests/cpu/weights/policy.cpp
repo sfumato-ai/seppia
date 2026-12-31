@@ -946,13 +946,31 @@ int main() {
         SEPPIA_TEST_CHECK(!resolved.is_embed_host);
         SEPPIA_TEST_CHECK(resolved.dense_fp8_repack);
 
+        weights::Policy stale_base = base;
+        stale_base.w13_expert.assign(2, weights::QuantFormat::nvfp4);
+        stale_base.w2_expert.assign(2, weights::QuantFormat::nvfp4);
         const auto dense_only = weights::resolve_loaded_policy(
-            base, 2, weights::QuantFormat::bf16, weights::QuantFormat::bf16, true,
+            stale_base, 2, weights::QuantFormat::bf16, weights::QuantFormat::bf16, true,
             [](std::size_t) { return weights::ResolvedLayerFormats{}; });
         SEPPIA_TEST_CHECK(dense_only.wproj[0] == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(dense_only.w13_expert.empty());
         SEPPIA_TEST_CHECK(dense_only.w2_expert.empty());
         SEPPIA_TEST_CHECK(dense_only.is_embed_host);
+
+        const auto split_expert = weights::resolve_loaded_policy(
+            base, 2, weights::QuantFormat::bf16, weights::QuantFormat::bf16, false,
+            [](std::size_t i) {
+                weights::ResolvedLayerFormats f{};
+                if (i == 0) f.w13 = weights::QuantFormat::q4_k;
+                if (i == 1) f.w2 = weights::QuantFormat::q6_k;
+                return f;
+            });
+        SEPPIA_TEST_EQ(split_expert.w13_expert.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(split_expert.w2_expert.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(split_expert.w13_expert[0] == weights::QuantFormat::q4_k);
+        SEPPIA_TEST_CHECK(split_expert.w13_expert[1] == weights::QuantFormat::q4_k);
+        SEPPIA_TEST_CHECK(split_expert.w2_expert[0] == weights::QuantFormat::q6_k);
+        SEPPIA_TEST_CHECK(split_expert.w2_expert[1] == weights::QuantFormat::q6_k);
     }
 
     {
