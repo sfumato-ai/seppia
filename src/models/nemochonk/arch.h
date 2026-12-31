@@ -516,14 +516,17 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     const int sparse_mult = in.has_sparse_attn ? 2 : 1;
     const int tap_mult = in.record_taps ? 2 : 1;
     const int solo_1 = (1 + (in.fast_head ? 1 : 0)) * sparse_mult * tap_mult;
-    const int verify_heads = 1 + (in.fast_head ? (1 + (!in.embed_on_host ? 1 : 0)) : 0);
+    const int base_verify_heads = 1 + (in.fast_head ? 1 : 0);
     const int extra_verify_solo =
-        in.has_drafter ? (k_max_decode_m - 1) * verify_heads * sparse_mult * tap_mult : 0;
+        in.has_drafter ? (k_max_decode_m - 1) * base_verify_heads * sparse_mult * tap_mult : 0;
+    const int extra_verify_solo_gpu_embed =
+        (in.has_drafter && in.fast_head) ? (k_max_decode_m - 1) * sparse_mult * tap_mult : 0;
     return mem::WarmGraphProfile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
         .extra_solo_graphs = solo_1,
         .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
         .doubles_sparse_batches = in.has_sparse_attn,
     };
 }

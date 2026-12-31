@@ -215,6 +215,7 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.record_taps) flags |= mem::k_warm_record_taps;
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_verify_solo = 0;
+    int extra_verify_solo_gpu_embed = 0;
     if (in.has_drafter) {
         const int per_verify = in.record_taps ? (in.fast_head ? 5 : 2) : (in.fast_head ? 3 : 1);
         int unbucketed_linear_widths = 0;
@@ -229,24 +230,24 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
             if (!in_verify_buckets) ++unbucketed_linear_widths;
         }
         extra_verify_solo += unbucketed_linear_widths * per_verify;
-        if (in.can_solo_graph) {
-            const int heads = in.fast_head ? 3 : 1;
-            int wide_solo = 0;
-            for (std::uint8_t br : k_step_row_buckets) {
-                const int rows = static_cast<int>(br);
-                if (rows > k_max_decode_m) {
-                    wide_solo += (rows <= mem::k_max_pruned_batch_rows) ? heads : 1;
-                }
+        const int heads = in.fast_head ? 3 : 1;
+        int wide_solo = 0;
+        for (std::uint8_t br : k_step_row_buckets) {
+            const int rows = static_cast<int>(br);
+            if (rows > k_max_decode_m) {
+                wide_solo += (rows <= mem::k_max_pruned_batch_rows) ? heads : 1;
             }
-            const int tree_solo = in.use_trees ? (2 * (in.fast_head ? 5 : 1)) : 0;
-            const int linear_solo = (k_max_decode_m - 1) * heads;
-            extra_verify_solo += tree_solo + linear_solo + wide_solo;
         }
+        const int tree_solo = in.use_trees ? (2 * (in.fast_head ? 5 : 1)) : 0;
+        const int linear_solo = (k_max_decode_m - 1) * heads;
+        extra_verify_solo_gpu_embed += tree_solo + linear_solo + wide_solo;
     }
     mem::WarmGraphProfile profile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
         .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .solo_requires_unsealed_kv = true,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);
     return profile;

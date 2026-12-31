@@ -528,12 +528,10 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const bool has_sparse_dsa =
         cfg.indexer_budget > 0 &&
         (in.profile.ctx.tokens <= 0 || in.profile.ctx.tokens > cfg.indexer_budget);
-    const bool embed_on_host = in.weight_policy && in.weight_policy->is_embed_host;
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
         .record_taps = has_taps,
         .has_sparse_attn = has_sparse_dsa,
-        .embed_on_host = embed_on_host,
     });
     return fp;
 }

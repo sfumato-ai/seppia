@@ -12,10 +12,6 @@
 namespace seppia::mem {
 namespace {
 
-constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{16} << 20;
-constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_prepare_drafter_batch8_graph_bytes = std::size_t{12} << 20;
-
 int snap_step_rows(int rows, const WarmGraphProfile& profile) noexcept {
     if (profile.step_row_bucket_count == 0) return rows;
     for (std::uint8_t i = 0; i < profile.step_row_bucket_count; ++i) {
@@ -182,7 +178,7 @@ std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
 }
 
 std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
-                              bool has_drafter) {
+                              bool has_drafter, bool embed_on_host, bool kv_is_sealed) {
     const WarmGraphProfile eff =
         profile.empty() ? default_warm_graph_profile(has_drafter) : profile;
     const int max_slots = std::max(1, pool.max_slots);
@@ -229,27 +225,36 @@ std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig&
     if (verify_cap > 1) {
         total = checked::add(
             total, static_cast<std::size_t>(std::max(0, eff.extra_verify_solo_graphs)));
+        if (!embed_on_host && (!eff.solo_requires_unsealed_kv || !kv_is_sealed)) {
+            total = checked::add(
+                total,
+                static_cast<std::size_t>(std::max(0, eff.extra_verify_solo_gpu_embed_graphs)));
+        }
     }
     return total;
 }
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                 const PoolConfig& pool, const WarmGraphProfile& profile,
-                                bool dual_dispatch_graphs) {
+                                bool dual_dispatch_graphs, bool embed_on_host, bool kv_is_sealed) {
     if (num_layers <= 0 || !use_cuda_graphs) return 0;
     const std::size_t layers = static_cast<std::size_t>(
         profile.graph_layers > 0 ? profile.graph_layers : num_layers);
-    const std::size_t total_graphs = count_warm_graphs(profile, pool, has_drafter);
+    const std::size_t total_graphs =
+        count_warm_graphs(profile, pool, has_drafter, embed_on_host, kv_is_sealed);
     const std::size_t dispatch_sets = dual_dispatch_graphs ? std::size_t{2} : std::size_t{1};
-    const std::size_t graph_bytes = checked::mul(
-        checked::mul(checked::mul(layers, total_graphs), dispatch_sets),
-        k_prepare_graph_per_layer_per_graph_bytes);
-    const std::size_t drafter_bytes =
-        has_drafter
-            ? checked::add(k_prepare_drafter_graph_bytes,
-                           pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes
-                                                  : std::size_t{0})
-            : std::size_t{0};
+    const std::size_t graph_bytes =
+        checked::mul(checked::mul(checked::mul(layers, total_graphs), dispatch_sets),
+                     k_prepare_graph_per_layer_per_graph_bytes);
+    std::size_t drafter_bytes = 0;
+    if (has_drafter) {
+        drafter_bytes = k_prepare_drafter_graph_bytes;
+        for (int bucket : {2, 3, 4, 8}) {
+            if (pool.neural_slots >= bucket) {
+                drafter_bytes = checked::add(drafter_bytes, k_prepare_drafter_slot_graph_bytes);
+            }
+        }
+    }
     return checked::add(k_prepare_graph_context_baseline_bytes,
                         checked::add(graph_bytes, drafter_bytes));
 }
@@ -259,7 +264,8 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
                                             const WarmGraphProfile& profile,
                                             std::size_t measured_first_set_bytes,
                                             int extra_resident_verify_pairs,
-                                            bool trim_inactive) {
+                                            bool trim_inactive, bool embed_on_host,
+                                            bool kv_is_sealed) {
     if (num_layers <= 0 || !use_cuda_graphs) return 0;
     const std::size_t layers = static_cast<std::size_t>(
         profile.graph_layers > 0 ? profile.graph_layers : num_layers);
@@ -283,10 +289,10 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
             sat_add(measured_first_set_bytes, measured_first_set_bytes / 8u);
         return sat_add(measured_with_margin, incremental_bytes);
     }
-    const std::size_t single =
-        prepare_graph_bytes(num_layers, true, has_drafter, pool, profile, false);
-    const std::size_t dual =
-        prepare_graph_bytes(num_layers, true, has_drafter, pool, profile, true);
+    const std::size_t single = prepare_graph_bytes(num_layers, true, has_drafter, pool, profile,
+                                                   false, embed_on_host, kv_is_sealed);
+    const std::size_t dual = prepare_graph_bytes(num_layers, true, has_drafter, pool, profile, true,
+                                                 embed_on_host, kv_is_sealed);
     const std::size_t planned_second = sat_sub(dual, single);
     return sat_add(planned_second, incremental_bytes);
 }

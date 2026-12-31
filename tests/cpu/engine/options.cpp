@@ -2850,7 +2850,13 @@ void test_embedded_drafter_discovery() {
         const auto disabled = plan_model_memory(off, detected, hw);
         SEPPIA_TEST_CHECK(automatic.plan.is_feasible && disabled.plan.is_feasible);
         SEPPIA_TEST_EQ(automatic.has_drafter(), embedded);
-        SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, embedded ? 256u * count : 0u);
+        if (!embedded) {
+            SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 0u);
+        } else if (!detected.config.has_mtp) {
+            SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 256u * count);
+        } else {
+            SEPPIA_TEST_CHECK(automatic.footprint.drafter.storage.minimum_bytes > 256u * count);
+        }
         SEPPIA_TEST_EQ(disabled.footprint.drafter.storage.minimum_bytes, 0u);
         for (const bool with_suffix : {false, true}) {
             auto requested = opts;

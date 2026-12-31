@@ -474,6 +474,13 @@ inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int
     return out;
 }
 
+constexpr std::size_t decode_scratch_row_bytes(const ModelConfig& cfg) noexcept {
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t logits_row =
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    return logits_row + hidden * 176u * sizeof(uint16_t);
+}
+
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,

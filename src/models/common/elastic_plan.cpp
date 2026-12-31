@@ -91,13 +91,13 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
             ? mem::estimate_second_graph_set_bytes(
                   in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
                   measured_first_graph_bytes, in.extra_resident_verify_pairs,
-                  in.trim_inactive_graphs)
+                  in.trim_inactive_graphs, in.embed_on_host, in.kv_is_sealed)
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
     if (in.use_cuda_graphs && in.can_become_direct) {
         const std::size_t direct_planned_graph_bytes = mem::prepare_graph_bytes(
             in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
-            concurrent_dual);
+            concurrent_dual, in.embed_on_host, in.kv_is_sealed);
         const std::size_t direct_fill_headroom = mem::elastic_fill_headroom_bytes(
             direct_planned_graph_bytes, in.spent_graph_bytes, true, true,
             out.second_graph_est_bytes);
@@ -128,7 +128,7 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
         in.use_cuda_graphs && in.can_become_direct && out.allow_direct;
     out.planned_graph_bytes = mem::prepare_graph_bytes(
         in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.warm_graphs,
-        out.expects_dual_dispatch && concurrent_dual);
+        out.expects_dual_dispatch && concurrent_dual, in.embed_on_host, in.kv_is_sealed);
     const std::size_t second_graph_reserve =
         out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
     out.fill_headroom_bytes = mem::elastic_fill_headroom_bytes(

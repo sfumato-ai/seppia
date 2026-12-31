@@ -14,6 +14,8 @@
 #include "nn/pruned_head.h"
 #include "models/common/registry.h"
 #include "models/common/reclaim.h"
+#include "models/muse_glimmer/arch.h"
+#include "models/nemochonk/arch.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
 #include "plan_fixtures.h"
@@ -3640,7 +3642,8 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         std::size_t{40} * mem::k_prepare_graph_per_layer_per_graph_bytes;
     const mem::PoolConfig solo_pool{.max_slots = 1};
     const std::size_t k_base_graph_bytes =
-        16 * k_mib + mem::count_warm_graphs({}, solo_pool, false) * k_per_graph_bytes;
+        mem::k_prepare_graph_context_baseline_bytes +
+        mem::count_warm_graphs({}, solo_pool, false) * k_per_graph_bytes;
 
     const mem::MemoryPlan no_graph_1 = plan_for(1, false, false);
     const mem::MemoryPlan graph_1 = plan_for(1, true, false);
@@ -3649,7 +3652,8 @@ void test_prepare_graph_per_slot_bucket_scaling() {
 
     const mem::MemoryPlan graph_1_draft = plan_for(1, true, true);
     const std::size_t k_base_draft_bytes =
-        16 * k_mib + 32 * k_mib + mem::count_warm_graphs({}, solo_pool, true) * k_per_graph_bytes;
+        mem::k_prepare_graph_context_baseline_bytes + mem::k_prepare_drafter_graph_bytes +
+        mem::count_warm_graphs({}, solo_pool, true) * k_per_graph_bytes;
     SEPPIA_TEST_EQ(graph_1_draft.cards[0].scratch_and_graph_bytes,
                    no_graph_1.cards[0].scratch_and_graph_bytes + k_base_draft_bytes);
 
@@ -4851,7 +4855,8 @@ void test_warm_graph_measure_equals_execute_ssot() {
     mem::PoolConfig p14_v0{.max_slots = 14, .max_spec_verify_rows = 0};
     const std::size_t g24 = mem::prepare_graph_bytes(24, true, false, p14_v0, looped_24);
     const std::size_t g48 = mem::prepare_graph_bytes(24, true, false, p14_v0, looped_48);
-    SEPPIA_TEST_EQ(g48 - 16 * k_mib, 2u * (g24 - 16 * k_mib));
+    SEPPIA_TEST_EQ(g48 - mem::k_prepare_graph_context_baseline_bytes,
+                   2u * (g24 - mem::k_prepare_graph_context_baseline_bytes));
 
     const auto count_verify = [](int slots, int rows, mem::WarmFlags flags) {
         std::vector<mem::WarmBatch> out;
@@ -6730,10 +6735,10 @@ void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
     const std::size_t a5_draft_graph_bytes =
         mem::prepare_graph_bytes(24, true, true, a5_draft_pool, ink_fp_draft.warm_graphs, false);
     SEPPIA_TEST_CHECK(a5_base_graph_bytes >= 110 * k_mib);
-    SEPPIA_TEST_EQ(
-        a5_base_graph_bytes,
-        16 * k_mib + std::size_t{48} * mem::count_warm_graphs(ink_fp_base.warm_graphs, a5_pool, false) *
-                         mem::k_prepare_graph_per_layer_per_graph_bytes);
+    SEPPIA_TEST_EQ(a5_base_graph_bytes,
+                   mem::k_prepare_graph_context_baseline_bytes +
+                       std::size_t{48} * mem::count_warm_graphs(ink_fp_base.warm_graphs, a5_pool, false) *
+                           mem::k_prepare_graph_per_layer_per_graph_bytes);
     SEPPIA_TEST_CHECK(a5_draft_graph_bytes > a5_base_graph_bytes);
 }
 
@@ -6943,6 +6948,81 @@ void test_dynamic_vision_pin_dual_dispatch_and_tight_12g_ple_regimes() {
     }
 }
 
+void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
+    const mem::PoolConfig verify_pool{
+        .max_slots = 4,
+        .kv = {.ctx_tokens = 8192, .reserved_pages = 512, .initial_mapped_pages = 512},
+        .max_spec_verify_rows = 48,
+        .neural_slots = 4,
+    };
+
+    const mem::WarmGraphProfile q35_prof = models::qwen35::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = false,
+        .use_trees = false,
+    });
+    SEPPIA_TEST_CHECK(q35_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(q35_prof.solo_requires_unsealed_kv);
+
+    const std::size_t q35_gpu_unsealed =
+        mem::count_warm_graphs(q35_prof, verify_pool, true, false, false);
+    const std::size_t q35_host_unsealed =
+        mem::count_warm_graphs(q35_prof, verify_pool, true, true, false);
+    const std::size_t q35_gpu_sealed =
+        mem::count_warm_graphs(q35_prof, verify_pool, true, false, true);
+    SEPPIA_TEST_EQ(q35_gpu_unsealed,
+                   q35_host_unsealed +
+                       static_cast<std::size_t>(q35_prof.extra_verify_solo_gpu_embed_graphs));
+    SEPPIA_TEST_EQ(q35_gpu_sealed, q35_host_unsealed);
+
+    const std::size_t q35_gpu_bytes =
+        mem::prepare_graph_bytes(40, true, true, verify_pool, q35_prof, false, false, false);
+    const std::size_t q35_host_bytes =
+        mem::prepare_graph_bytes(40, true, true, verify_pool, q35_prof, false, true, false);
+    SEPPIA_TEST_CHECK(q35_gpu_bytes > q35_host_bytes);
+
+    const mem::WarmGraphProfile mg_prof = models::muse_glimmer::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+    });
+    SEPPIA_TEST_CHECK(mg_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(!mg_prof.solo_requires_unsealed_kv);
+    SEPPIA_TEST_CHECK(mem::count_warm_graphs(mg_prof, verify_pool, true, false, true) >
+                      mem::count_warm_graphs(mg_prof, verify_pool, true, true, true));
+
+    const mem::WarmGraphProfile nc_prof = models::nemochonk::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .has_sparse_attn = true,
+    });
+    SEPPIA_TEST_CHECK(nc_prof.extra_verify_solo_gpu_embed_graphs > 0);
+    SEPPIA_TEST_CHECK(mem::count_warm_graphs(nc_prof, verify_pool, true, false, false) >
+                      mem::count_warm_graphs(nc_prof, verify_pool, true, true, false));
+
+    const models::Family* q35_fam = models::find_family(models::ArchFamily::qwen35);
+    SEPPIA_TEST_CHECK(q35_fam != nullptr);
+    models::FootprintProbeInput q35_in{};
+    q35_in.config = q35_fam->default_config();
+    q35_in.config.has_mtp = true;
+    q35_in.facts.vram_bytes = 24 * k_gib;
+    q35_in.facts.has_fp8 = true;
+    q35_in.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
+    q35_in.has_drafter = false;
+    const mem::ModelFootprint q35_no_draft = q35_fam->probe_footprint(q35_in);
+    q35_in.has_drafter = true;
+    const mem::ModelFootprint q35_with_draft = q35_fam->probe_footprint(q35_in);
+    const mem::WarmGraphProfile q35_tree_prof = models::qwen35::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+    });
+    SEPPIA_TEST_EQ(q35_with_draft.warm_graphs.extra_verify_solo_gpu_embed_graphs,
+                   q35_tree_prof.extra_verify_solo_gpu_embed_graphs);
+    SEPPIA_TEST_CHECK(q35_with_draft.warm_graphs.solo_requires_unsealed_kv);
+    SEPPIA_TEST_EQ(q35_no_draft.warm_graphs.extra_verify_solo_gpu_embed_graphs, 0);
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -7002,5 +7082,6 @@ int main() {
         test_systemic_class_law3_four_tier_utilization_floors();
         test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity();
         test_dynamic_vision_pin_dual_dispatch_and_tight_12g_ple_regimes();
+        test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp();
     });
 }

@@ -151,6 +151,8 @@ struct StartupElasticFillInput {
     std::size_t cur_owned_bytes = 0;
     std::optional<std::size_t> budget_cap_bytes{};
     bool trim_inactive_graphs = true;
+    bool embed_on_host = false;
+    bool kv_is_sealed = false;
 };
 
 struct StartupElasticFillPlan {

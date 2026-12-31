@@ -518,9 +518,7 @@ class LiveEngine final : public Engine {
         static std::atomic<uint64_t> next_generation{1};
         const auto generation = next_generation.fetch_add(1, std::memory_order_relaxed);
         auto* cache = runtime_->expert_cache();
-        std::size_t bound_used_bytes = 0;
-        std::size_t protected_used_bytes = 0;
-        const auto observe = [&](std::string_view stage, std::size_t* used_out = nullptr) {
+        const auto observe = [&](std::string_view stage) {
             cuda::sync_setup(runtime_->stream());
             validate_bound_pool(*runtime_, drafter_.get(), committed_plan_.pool);
             auto& charges = cuda::memory_ledger();
@@ -529,10 +527,6 @@ class LiveEngine final : public Engine {
             const auto device = charges.probe({mem::ResourceKind::device, device_index_});
             if (!device || !device->is_resolved) {
                 throw std::runtime_error("missing device budget");
-            }
-            if (used_out != nullptr) {
-                *used_out = std::max(device->account.owned_bytes,
-                                     device->account.observed_used_bytes);
             }
             if (cache) cache->report(committed_plan_.expert_layers);
             const auto rt_arenas = runtime_->working_arenas();
@@ -543,10 +537,12 @@ class LiveEngine final : public Engine {
                                          device->account));
             return arenas;
         };
-        observe("bound", &bound_used_bytes);
-        prepare_worker(committed_plan_.pool, params.vram_floor, params.use_graphs);
+        observe("bound");
+        std::size_t runtime_graphs_spent_bytes = 0;
+        prepare_worker(committed_plan_.pool, params.vram_floor, params.use_graphs,
+                       &runtime_graphs_spent_bytes);
         cuda::trim_device_mem_pools(runtime_->stream());
-        const auto base = observe("protected", &protected_used_bytes);
+        const auto base = observe("protected");
         const std::optional<std::size_t> cap =
             params.budget_cap > 0 ? std::optional<std::size_t>{params.budget_cap} : std::nullopt;
         std::size_t steady_primary_floor = params.vram_floor;
@@ -585,7 +581,7 @@ class LiveEngine final : public Engine {
             const std::size_t graph_pool_bytes = cuda::graph_pool_reserved_bytes(device_index_);
             const std::size_t spent_graph_bytes = std::max(
                 graph_pool_bytes,
-                mem::sat_sub(protected_used_bytes, bound_used_bytes));
+                runtime_graphs_spent_bytes);
             int extra_resident_verify_pairs = 0;
             if (params.use_graphs && drafter_ != nullptr && committed_plan_.pool.max_slots > 1) {
                 const int max_verify_rows =
@@ -627,6 +623,8 @@ class LiveEngine final : public Engine {
                 .cur_owned_bytes = cur_owned,
                 .budget_cap_bytes = cap,
                 .trim_inactive_graphs = !keep_dual_graphs,
+                .embed_on_host = runtime_->resolved_policy().is_embed_host,
+                .kv_is_sealed = kv::is_sealed(kv_format_),
             };
             models::StartupElasticFillPlan fill_plan =
                 models::plan_startup_elastic_fill(fill_input);
@@ -1413,7 +1411,7 @@ class LiveEngine final : public Engine {
     }
 
     void prepare_worker(const mem::PoolConfig& pool, std::size_t vram_floor,
-                        bool use_graphs) {
+                        bool use_graphs, std::size_t* runtime_graphs_bytes_out = nullptr) {
         kernels::blas::prewarm(device_index_, runtime_->stream());
         const nn::BatchSpec bspec = runtime_->batch_spec();
         {
@@ -1475,6 +1473,18 @@ class LiveEngine final : public Engine {
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
+            std::size_t pre_runtime_graphs_used = 0;
+            const auto sample_used = [&]() -> std::size_t {
+                cuda::sync_setup(runtime_->stream());
+                cuda::trim_device_mem_pools(runtime_->stream());
+                auto& charges = cuda::memory_ledger();
+                charges.refresh(cuda::observe_memory);
+                const auto dev = charges.probe({mem::ResourceKind::device, device_index_});
+                return dev ? std::max(dev->account.owned_bytes,
+                                      dev->account.observed_used_bytes)
+                           : std::size_t{0};
+            };
+            if (runtime_graphs_bytes_out != nullptr) pre_runtime_graphs_used = sample_used();
             const spec::WarmVerifyCaps verify_caps = spec::plan_warm_verify_caps(
                 pool.max_slots, max_verify_rows, bspec.has_offloaded_experts);
             auto build_verify_buckets = [](int cap) {
@@ -1500,6 +1510,9 @@ class LiveEngine final : public Engine {
                 runtime_->warm_graphs(batch_slot_buckets, batch_verify_buckets, vram_floor);
             } else {
                 runtime_->warm_graphs(warm_slot_buckets, solo_verify_buckets, vram_floor);
+            }
+            if (runtime_graphs_bytes_out != nullptr) {
+                *runtime_graphs_bytes_out = mem::sat_sub(sample_used(), pre_runtime_graphs_used);
             }
         }
     }

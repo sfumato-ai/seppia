@@ -479,15 +479,17 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.record_taps) flags |= mem::k_warm_record_taps;
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_verify_solo = 0;
+    int extra_verify_solo_gpu_embed = 0;
     if (in.has_drafter) {
         extra_verify_solo = k_max_decode_m * (in.fast_head ? 2 : 1);
-        if (in.fast_head && !in.embed_on_host) extra_verify_solo += k_max_decode_m - 1;
+        if (in.fast_head) extra_verify_solo_gpu_embed = k_max_decode_m - 1;
         if (in.fast_head && in.record_taps && in.use_trees) extra_verify_solo += 3;
     }
     return mem::WarmGraphProfile{
         .flags = flags,
         .max_decode_m = 0,
         .extra_verify_solo_graphs = extra_verify_solo,
+        .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
     };
 }
 

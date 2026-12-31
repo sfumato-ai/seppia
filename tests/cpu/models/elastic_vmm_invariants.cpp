@@ -3651,7 +3651,8 @@ void test_issue597_and_592_elastic_headroom_and_ownership_shrink() {
         pool.neural_slots = 2;
         const std::size_t planned_graph = mem::prepare_graph_bytes(40, true, true, pool);
         const std::size_t expected_planned =
-            16 * k_mib + 32 * k_mib +
+            mem::k_prepare_graph_context_baseline_bytes + mem::k_prepare_drafter_graph_bytes +
+            mem::k_prepare_drafter_slot_graph_bytes +
             std::size_t{40} * mem::count_warm_graphs({}, pool, true) *
                 mem::k_prepare_graph_per_layer_per_graph_bytes;
         SEPPIA_TEST_EQ(planned_graph, expected_planned);

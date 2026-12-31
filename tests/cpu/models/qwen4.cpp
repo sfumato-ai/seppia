@@ -1881,10 +1881,13 @@ void test_issue663c_gdn_stash_ssot_no_cliff_or_double_count() {
     const std::size_t row_seal4 = q4::gdn_stash_row_bytes(cfg, kv::Format::seal4, true);
     SEPPIA_TEST_CHECK(row_fp8 > 0);
     SEPPIA_TEST_CHECK(row_seal4 > row_fp8);
+    const std::size_t scratch_row = q4::decode_scratch_row_bytes(cfg);
     SEPPIA_TEST_EQ(q4::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, true, 0),
-                   row_fp8 + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
+                   row_fp8 + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float) +
+                       scratch_row);
     SEPPIA_TEST_EQ(q4::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, true, 5),
                    row_fp8 + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float) +
+                       scratch_row +
                        std::size_t{5} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t));
 
     std::size_t prev_decode_scratch = 0;

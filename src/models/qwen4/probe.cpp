@@ -413,11 +413,12 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
     const std::size_t stash_row = gdn_stash_row_bytes(cfg, kv_fmt, has_ple);
     const std::size_t logits_row =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    const std::size_t step_scratch_row = decode_scratch_row_bytes(cfg);
     const std::size_t taps_row =
         num_taps > 0 ? static_cast<std::size_t>(num_taps) * static_cast<std::size_t>(hidden) *
                            sizeof(uint16_t)
                      : std::size_t{0};
-    return stash_row + logits_row + taps_row;
+    return stash_row + logits_row + step_scratch_row + taps_row;
 }
 
 const Family& family() noexcept {

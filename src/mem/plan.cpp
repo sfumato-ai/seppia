@@ -868,7 +868,8 @@ struct Planner {
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.warm_graphs, dual_dispatch_graphs);
+                footprint.warm_graphs, dual_dispatch_graphs, policy.is_embed_host,
+                kv::is_sealed(format));
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())

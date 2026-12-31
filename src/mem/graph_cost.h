@@ -17,6 +17,9 @@ inline constexpr int k_batch_suffix_burst_tokens = 12;
 inline constexpr int k_max_pruned_batch_rows = 32;
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
 inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{144} << 10;
+inline constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_t{192} << 20;
+inline constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{32} << 20;
+inline constexpr std::size_t k_prepare_drafter_slot_graph_bytes = std::size_t{12} << 20;
 
 enum class WarmHead : std::uint8_t { greedy, dense, topk, masked };
 
@@ -76,9 +79,7 @@ struct WarmGraphProfileInput {
     bool record_taps = false;
     bool use_trees = false;
     bool has_sparse_attn = false;
-    bool embed_on_host = false;
     bool staged_ple = false;
-    bool can_solo_graph = true;
     int graph_layers = 0;
     int max_compress_ratio = 1;
 };
@@ -91,14 +92,17 @@ struct WarmGraphProfile {
     int graph_layers = 0;
     int extra_solo_graphs = 0;
     int extra_verify_solo_graphs = 0;
+    int extra_verify_solo_gpu_embed_graphs = 0;
     std::array<std::uint8_t, 24> step_row_buckets{};
     std::uint8_t step_row_bucket_count = 0;
     bool doubles_sparse_batches = false;
+    bool solo_requires_unsealed_kv = false;
 
     constexpr bool empty() const noexcept {
         return flags == k_warm_none && max_decode_m == 0 && max_verify_rows_cap == -1 &&
                graph_layers == 0 && extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
-               step_row_bucket_count == 0 && !doubles_sparse_batches;
+               extra_verify_solo_gpu_embed_graphs == 0 && step_row_bucket_count == 0 &&
+               !doubles_sparse_batches && !solo_requires_unsealed_kv;
     }
 
     constexpr bool operator==(const WarmGraphProfile&) const noexcept = default;
@@ -137,18 +141,22 @@ std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
                                    const WarmGraphProfile& profile) noexcept;
 
 std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
-                              bool has_drafter);
+                              bool has_drafter, bool embed_on_host = false,
+                              bool kv_is_sealed = false);
 
 std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                 const PoolConfig& pool, const WarmGraphProfile& profile = {},
-                                bool dual_dispatch_graphs = false);
+                                bool dual_dispatch_graphs = false, bool embed_on_host = false,
+                                bool kv_is_sealed = false);
 
 std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
                                             const PoolConfig& pool,
                                             const WarmGraphProfile& profile,
                                             std::size_t measured_first_set_bytes,
                                             int extra_resident_verify_pairs = 0,
-                                            bool trim_inactive = false);
+                                            bool trim_inactive = false,
+                                            bool embed_on_host = false,
+                                            bool kv_is_sealed = false);
 
 std::size_t elastic_fill_headroom_bytes(
     std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
