@@ -662,11 +662,14 @@ void check_resident(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& de
     SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
-    const std::size_t prefill_bytes =
+    const std::size_t base_prefill_bytes =
         (fp.min_prefill_chunk_tokens > 0 &&
          plan.pool.prefill_chunk_tokens <= fp.min_prefill_chunk_tokens)
             ? fp.prefill.minimum_bytes
             : fp.prefill.preferred_bytes;
+    const std::size_t prefill_bytes =
+        base_prefill_bytes +
+        static_cast<std::size_t>(pages) * plan.kv_layout.prefill_scratch_bytes_per_page;
     const std::size_t scratch_bytes =
         fp.aliases_prefill_decode_scratch
             ? std::max(fp.decode_scratch_bytes, prefill_bytes)
@@ -729,8 +732,11 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
             SEPPIA_TEST_EQ(planned.pool.kv.ctx_tokens, bytes < exact ? 2048 : 2049);
             SEPPIA_TEST_EQ(planned.cards.front().kv_reserved_bytes,
                            alloc.kv_reserved_bytes - (bytes < exact ? kv_cost.bytes : 0u));
+            const std::size_t scratch_delta =
+                alloc.scratch_and_graph_bytes - planned.cards.front().scratch_and_graph_bytes;
+            const std::size_t step_bytes = kv_cost.bytes + scratch_delta;
             SEPPIA_TEST_EQ(planned.cards.front().estimated_free_vram_bytes,
-                           bytes < exact ? kv_cost.bytes - 1u : bytes - exact);
+                           bytes < exact ? step_bytes - 1u : bytes - exact);
             ++counts.auto_fit;
         }
         if (!plan.is_embed_host) continue;

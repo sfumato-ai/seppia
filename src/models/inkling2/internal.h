@@ -52,11 +52,6 @@
 
 namespace seppia::models::inkling2 {
 
-inline std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
-    return arch.is_prod() ? seppia::kernels::blas::k_default_workspace_bytes
-                          : (std::size_t{2} << 20);
-}
-
 struct Layer;
 struct ResidualBlocks;
 struct BlockTables;
@@ -435,7 +430,7 @@ struct State {
 };
 
 struct ScratchArena {
-    static constexpr std::size_t k_align_bytes = 256;
+    static constexpr std::size_t k_align_bytes = k_scratch_align_bytes;
 
     ArchParams arch = ArchParams::production();
     cuda::Arena arena;
@@ -499,7 +494,6 @@ struct ScratchArena {
     const BlockTables& tables(int m) const;
 };
 
-std::size_t count_block_ptrs_per_set(const ArchParams& arch = ArchParams::production()) noexcept;
 void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_pool_base,
                        const ResidualBlocks& rb, BlockTables& out,
                        const ArchParams& arch = ArchParams::production());

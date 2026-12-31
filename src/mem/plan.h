@@ -116,6 +116,7 @@ struct KvFormatFootprint {
     std::size_t bytes_per_checkpoint = 0;
     std::size_t bytes_per_verify_row = 0;
     std::size_t vmm_grow_chunk_bytes = 0;
+    std::size_t prefill_scratch_bytes_per_page = 0;
 
     constexpr KvFormatFootprint() = default;
     constexpr KvFormatFootprint(int tokens, std::size_t stride, std::size_t fixed = 0) noexcept

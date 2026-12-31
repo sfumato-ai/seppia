@@ -58,54 +58,7 @@ DecodeOut layout_decode_out(Bump& b, int m, bool has_history, const ArchParams& 
     return out;
 }
 
-std::size_t measure_decode_out(int m, bool has_history, const ArchParams& arch) {
-    Bump b = Bump::measure();
-    (void)layout_decode_out(b, m, has_history, arch);
-    return b.used_bytes(ScratchArena::k_align_bytes);
-}
-
-std::size_t undo_bytes(const ArchParams& arch) noexcept {
-    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
-    const std::size_t conv_row_floats =
-        2u * static_cast<std::size_t>(arch.kv_dim()) + 2u * static_cast<std::size_t>(arch.hidden);
-    return math::align_up(static_cast<std::size_t>(arch.visits) * conv_row_floats * sizeof(float),
-                          k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(arch.sliding_visits) *
-                                  static_cast<std::size_t>(arch.kv_dim()) * sizeof(uint16_t),
-                              k_align_bytes) +
-           math::align_up(static_cast<std::size_t>(arch.sliding_visits) * sizeof(int64_t),
-                          k_align_bytes);
-}
-
-std::size_t backup_bytes(const ArchParams& arch) noexcept {
-    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
-    return 2 * math::align_up(static_cast<std::size_t>(arch.visits) * 3u *
-                                  static_cast<std::size_t>(arch.kv_dim()) * sizeof(float),
-                              k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(arch.visits) * 3u *
-                                  static_cast<std::size_t>(arch.hidden) * sizeof(float),
-                              k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(arch.sliding_visits) * 8u *
-                                  static_cast<std::size_t>(arch.kv_dim()) * sizeof(uint16_t),
-                              k_align_bytes) +
-           math::align_up(static_cast<std::size_t>(arch.sliding_visits) * 8u * sizeof(int64_t),
-                          k_align_bytes);
-}
-
 }  // namespace
-
-std::size_t count_block_ptrs_per_set(const ArchParams& arch) noexcept {
-    const int blk = std::max(1, arch.block_layers);
-    std::size_t total = 0;
-    for (int v = 0; v < arch.visits; ++v) {
-        const int l = arch.visit_plan[static_cast<std::size_t>(v)].layer;
-        const int nb = l < 1 ? 0 : l <= blk ? 1 : l <= 2 * blk ? 2 : l <= 3 * blk ? 3 : 4;
-        total += static_cast<std::size_t>(nb);
-        total += static_cast<std::size_t>(nb + (l % blk == 0 ? 1 : 0));
-    }
-    total += static_cast<std::size_t>(arch.loop_passes) + 4u;
-    return total;
-}
 
 void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_pool_base,
                        const ResidualBlocks& rb, BlockTables& out, const ArchParams& arch) {
@@ -634,6 +587,12 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align_bytes};
 
     const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
+    const std::size_t placed_fixed = placed.total_bytes - std::max(pf_bytes, dec_bytes);
+    SEPPIA_CHECK(placed_fixed <=
+                     measure_scratch_fixed_bytes(arch, enable_spec, sc->counters_total_bytes),
+                 "inkling2: ScratchArena fixed slots exceeded measure_scratch_fixed_bytes SSOT");
+    SEPPIA_CHECK(decode_scratch_bytes <= estimate_decode_scratch_bytes(arch, max_m),
+                 "inkling2: ScratchArena decode scratch exceeded estimate_decode_scratch_bytes SSOT");
     sc->arena.resize(placed, stream);
     CUDA_CHECK(cudaMemsetAsync(sc->arena.data(), 0, sc->arena.capacity_bytes(), stream));
 

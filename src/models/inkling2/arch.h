@@ -2,6 +2,9 @@
 
 #include "core/math.h"
 #include "kernels/attn/attn.h"
+#include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
+#include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "mem/graph_cost.h"
 #include "nn/batch.h"
@@ -556,6 +559,146 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg, Fn&& emit) {
         emit_tree(false);
         if (cfg.record_taps) emit_tree(true);
     }
+}
+
+inline constexpr std::size_t k_scratch_align_bytes = 256;
+inline constexpr std::size_t k_scratch_counters_reserve_bytes = std::size_t{64} << 10;
+
+inline std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
+    return arch.is_prod() ? seppia::kernels::blas::k_default_workspace_bytes
+                          : (std::size_t{2} << 20);
+}
+
+inline std::size_t undo_bytes(const ArchParams& arch) noexcept {
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    const std::size_t conv_row_floats =
+        2u * static_cast<std::size_t>(arch.kv_dim()) + 2u * static_cast<std::size_t>(arch.hidden);
+    return math::align_up(static_cast<std::size_t>(arch.visits) * conv_row_floats * sizeof(float),
+                          k_align) +
+           2u * math::align_up(static_cast<std::size_t>(arch.sliding_visits) *
+                                   static_cast<std::size_t>(arch.kv_dim()) * sizeof(uint16_t),
+                               k_align) +
+           math::align_up(static_cast<std::size_t>(arch.sliding_visits) * sizeof(int64_t), k_align);
+}
+
+inline std::size_t backup_bytes(const ArchParams& arch) noexcept {
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    return 2u * math::align_up(static_cast<std::size_t>(arch.visits) * 3u *
+                                   static_cast<std::size_t>(arch.kv_dim()) * sizeof(float),
+                               k_align) +
+           2u * math::align_up(static_cast<std::size_t>(arch.visits) * 3u *
+                                   static_cast<std::size_t>(arch.hidden) * sizeof(float),
+                               k_align) +
+           2u * math::align_up(static_cast<std::size_t>(arch.sliding_visits) * 8u *
+                                   static_cast<std::size_t>(arch.kv_dim()) * sizeof(uint16_t),
+                               k_align) +
+           math::align_up(static_cast<std::size_t>(arch.sliding_visits) * 8u * sizeof(int64_t),
+                          k_align);
+}
+
+inline std::size_t count_block_ptrs_per_set(
+    const ArchParams& arch = ArchParams::production()) noexcept {
+    const int blk = std::max(1, arch.block_layers);
+    std::size_t total = 0;
+    for (int v = 0; v < arch.visits; ++v) {
+        const int l = arch.visit_plan[static_cast<std::size_t>(v)].layer;
+        const int nb = l < 1 ? 0 : l <= blk ? 1 : l <= 2 * blk ? 2 : l <= 3 * blk ? 3 : 4;
+        total += static_cast<std::size_t>(nb);
+        total += static_cast<std::size_t>(nb + (l % blk == 0 ? 1 : 0));
+    }
+    total += static_cast<std::size_t>(arch.loop_passes) + 4u;
+    return total;
+}
+
+inline std::size_t measure_decode_out(int m, bool has_history, const ArchParams& arch) noexcept {
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    const std::size_t mh = static_cast<std::size_t>(m) * static_cast<std::size_t>(arch.hidden);
+    std::size_t bytes =
+        math::align_up(mh * sizeof(uint16_t), k_align) +
+        math::align_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(arch.logits_stride) *
+                           sizeof(float),
+                       k_align) +
+        math::align_up(static_cast<std::size_t>(m) * k_num_taps *
+                           static_cast<std::size_t>(arch.hidden) * sizeof(uint16_t),
+                       k_align);
+    if (has_history) {
+        bytes += 2u * math::align_up(static_cast<std::size_t>(arch.visits) * mh * sizeof(float),
+                                     k_align) +
+                 2u * math::align_up(static_cast<std::size_t>(arch.visits) *
+                                         static_cast<std::size_t>(m) *
+                                         static_cast<std::size_t>(arch.kv_dim()) * sizeof(float),
+                                     k_align);
+    }
+    return math::align_up(bytes, k_align);
+}
+
+inline std::size_t measure_scratch_fixed_bytes(const ArchParams& arch, bool enable_spec,
+                                               std::size_t counters_total_bytes) noexcept {
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    const int max_m = enable_spec ? k_decode_widths.back() : 1;
+    const std::size_t active_sets = 1u + (enable_spec ? k_decode_widths.size() : 1u);
+    const std::size_t ptr_pool_bytes = math::align_up(
+        active_sets * count_block_ptrs_per_set(arch) * sizeof(const float*), k_align);
+    const int max_topk = std::max(seppia::kernels::head::pruned::k_max_top_k,
+                                  seppia::kernels::dense::k_gemv_topk_max_k);
+    const std::size_t ctrl_bytes =
+        math::align_up(sizeof(int64_t), k_align) + math::align_up(8u * sizeof(int64_t), k_align) +
+        math::align_up(8u * sizeof(int32_t), k_align) +
+        math::align_up(static_cast<std::size_t>(max_topk) * sizeof(int32_t), k_align) +
+        math::align_up(static_cast<std::size_t>(max_topk) * sizeof(float), k_align) +
+        math::align_up(sizeof(int32_t), k_align) +
+        math::align_up(sizeof(seppia::kernels::head::Acceptance), k_align) +
+        2u * undo_bytes(arch) + (enable_spec ? backup_bytes(arch) : 0u);
+    const std::size_t ckpt_logits_bytes =
+        math::align_up(static_cast<std::size_t>(arch.logits_stride) * sizeof(float), k_align);
+    const std::size_t bm_stride = seppia::kernels::head::bitmask_stride_words(arch.vocab_unpadded);
+    const std::size_t bitmask_bytes =
+        math::align_up(static_cast<std::size_t>(max_m) * bm_stride * sizeof(uint32_t), k_align);
+    std::size_t total = math::align_up(counters_total_bytes, k_align) +
+                        math::align_up(ctrl_bytes, k_align) + ptr_pool_bytes + ckpt_logits_bytes +
+                        bitmask_bytes;
+    for (std::size_t s = 0; s < k_decode_widths.size(); ++s) {
+        if (s == 0 || enable_spec) {
+            total += measure_decode_out(k_decode_widths[s], s > 0, arch);
+        }
+    }
+    return total;
+}
+
+inline std::size_t estimate_decode_scratch_bytes(const ArchParams& arch, int max_m) noexcept {
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    const std::size_t m = static_cast<std::size_t>(std::max(1, max_m));
+    const std::size_t h = static_cast<std::size_t>(std::max(1, arch.hidden));
+    const std::size_t q_dim = static_cast<std::size_t>(std::max(1, arch.q_dim()));
+    const std::size_t kv_h = static_cast<std::size_t>(std::max(1, arch.kv_heads));
+    const std::size_t q_h = static_cast<std::size_t>(std::max(1, arch.q_heads));
+    const std::size_t gqa = std::max<std::size_t>(1u, q_h / kv_h);
+    const std::size_t hd = static_cast<std::size_t>(std::max(1, arch.head_dim));
+    const std::size_t resid_and_act = math::align_up(
+        (16u + 2u * static_cast<std::size_t>(std::max(1, arch.loop_passes))) * m * h *
+                sizeof(float) +
+            m * static_cast<std::size_t>(std::max(1, arch.proj_rows(true))) * sizeof(float) +
+            m * q_dim * 4u * sizeof(float),
+        k_align);
+    const std::size_t attn_ws = math::align_up(
+        kv_h * static_cast<std::size_t>(seppia::kernels::attn::k_max_splits) * gqa * m *
+                (hd + 4u) * sizeof(float) +
+            kv_h * 2u * m * hd * sizeof(uint16_t),
+        k_align);
+    const std::size_t moe_ws = math::align_up(
+        m * static_cast<std::size_t>(std::max(1, arch.top_k)) *
+                static_cast<std::size_t>(std::max(1, arch.inter)) * 8u * sizeof(float) +
+            m * static_cast<std::size_t>(std::max(1, arch.experts)) * 8u * sizeof(float) +
+            (std::size_t{16} << 20),
+        k_align);
+    const std::size_t head_ws = math::align_up(
+        blas_ws_bytes(arch) +
+            m * static_cast<std::size_t>(std::max(1, arch.logits_stride)) * 2u * sizeof(float) +
+            seppia::kernels::head::workspace_bytes(std::max(1, max_m)).scratch_bytes +
+            (std::size_t{16} << 20),
+        k_align);
+    return math::align_up(resid_and_act + std::max(attn_ws + moe_ws + blas_ws_bytes(arch), head_ws),
+                          k_align);
 }
 
 inline constexpr mem::WarmFlags k_base_warm_flags =

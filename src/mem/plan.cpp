@@ -937,11 +937,15 @@ struct Planner {
             const int active_chunk = pool_candidate.prefill_chunk_tokens > 0
                                          ? pool_candidate.prefill_chunk_tokens
                                          : prefill_chunk;
-            const std::size_t prefill_working_bytes =
+            const std::size_t base_prefill_bytes =
                 (footprint.min_prefill_chunk_tokens > 0 &&
                  active_chunk <= footprint.min_prefill_chunk_tokens)
                     ? footprint.prefill.minimum_bytes
                     : footprint.prefill.preferred_bytes;
+            const std::size_t prefill_working_bytes = add(
+                base_prefill_bytes,
+                mul(pool_candidate.kv.reserved_pages,
+                    plan.kv_layout.prefill_scratch_bytes_per_page));
             const std::size_t base_scratch_bytes =
                 footprint.aliases_prefill_decode_scratch
                     ? std::max(prefill_working_bytes, footprint.decode_scratch_bytes)
