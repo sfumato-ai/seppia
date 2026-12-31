@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/types.h"
+#include "weights/io/wire_type.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -261,13 +262,7 @@ struct ParsedKey {
 bool parse_layer_key(std::string_view key, int layers, int& layer, std::string_view& part) noexcept;
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
 std::string_view strip_prefixes(std::string_view sv) noexcept;
-inline std::string_view strip_weight_suffix(std::string_view sv) noexcept {
-    constexpr std::string_view k_sfx = ".weight";
-    if (sv.ends_with(k_sfx) && sv.size() > k_sfx.size()) {
-        return sv.substr(0, sv.size() - k_sfx.size());
-    }
-    return sv;
-}
+using weights::strip_weight_suffix;
 float resolve_scale(const weights::safetensors::File& map, const std::filesystem::path& path,
                     std::string_view stem, std::string_view adapter_name, int rank,
                     float strength);

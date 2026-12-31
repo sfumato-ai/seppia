@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace seppia::math {
 
@@ -147,6 +149,45 @@ inline uint64_t checksum64(const void* data, std::size_t bytes,
     Checksum64 cs(seed);
     cs.update(data, bytes);
     return cs.finish();
+}
+
+inline bool is_all_zero(std::span<const std::byte> bytes) noexcept {
+    return std::all_of(bytes.begin(), bytes.end(),
+                       [](std::byte b) noexcept { return b == std::byte{0}; });
+}
+
+template <class T>
+T load_le(const std::byte* src) noexcept {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8);
+    uint64_t bits = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        bits |= static_cast<uint64_t>(std::to_integer<uint8_t>(src[i])) << (i * 8u);
+    }
+    if constexpr (std::is_integral_v<T>) {
+        return static_cast<T>(bits);
+    } else if constexpr (sizeof(T) == 4) {
+        return std::bit_cast<T>(static_cast<uint32_t>(bits));
+    } else {
+        static_assert(sizeof(T) == 8);
+        return std::bit_cast<T>(bits);
+    }
+}
+
+template <class T>
+void store_le(std::byte* dst, T v) noexcept {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8);
+    uint64_t bits = 0;
+    if constexpr (std::is_integral_v<T>) {
+        bits = static_cast<uint64_t>(v);
+    } else if constexpr (sizeof(T) == 4) {
+        bits = static_cast<uint64_t>(std::bit_cast<uint32_t>(v));
+    } else {
+        static_assert(sizeof(T) == 8);
+        bits = std::bit_cast<uint64_t>(v);
+    }
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        dst[i] = static_cast<std::byte>((bits >> (i * 8u)) & 0xFFu);
+    }
 }
 
 }  // namespace seppia::math

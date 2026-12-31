@@ -1,9 +1,9 @@
 #include "serve/trace.h"
 
+#include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <span>
@@ -28,15 +28,11 @@ bool parse_hex_bytes(std::string_view sv, std::span<uint8_t> out) noexcept {
     return true;
 }
 
-bool all_zero(std::span<const uint8_t> bytes) noexcept {
-    return std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0; });
-}
-
 void fill_nonzero_random(std::span<uint8_t> out) {
     const std::span<std::byte> raw(reinterpret_cast<std::byte*>(out.data()), out.size());
     do {
         os::random_bytes(raw);
-    } while (all_zero(out));
+    } while (math::is_all_zero(raw));
 }
 
 std::string to_hex(std::span<const uint8_t> bytes) {
@@ -65,7 +61,8 @@ Trace parse_traceparent(std::string_view header) {
             parse_hex_bytes(trimmed.substr(3, 32), trace.trace_id) &&
             parse_hex_bytes(trimmed.substr(36, 16), trace.parent_span_id) &&
             parse_hex_bytes(trimmed.substr(53, 2), std::span<uint8_t>(&flags, 1)) &&
-            !all_zero(trace.trace_id) && !all_zero(trace.parent_span_id)) {
+            !math::is_all_zero(std::as_bytes(std::span(trace.trace_id))) &&
+            !math::is_all_zero(std::as_bytes(std::span(trace.parent_span_id)))) {
             trace.trace_flags = flags;
             trace.from_header = true;
             ok = true;

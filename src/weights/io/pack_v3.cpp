@@ -28,68 +28,6 @@ constexpr std::size_t k_part_entry_bytes = 40;
 constexpr std::size_t k_section_name_bytes = 64;
 constexpr std::size_t k_verify_chunk_bytes = std::size_t{4} << 20;
 
-constexpr std::array<uint32_t, 64> k_sha256_k = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
-    0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
-    0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
-    0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
-    0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
-    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
-    0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
-    0xc67178f2u,
-};
-
-constexpr uint32_t rotr32(uint32_t x, unsigned n) noexcept { return (x >> n) | (x << (32u - n)); }
-
-uint32_t read_be32(const uint8_t* p) noexcept {
-    return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
-           (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
-}
-
-void write_be32(uint8_t* p, uint32_t v) noexcept {
-    p[0] = static_cast<uint8_t>(v >> 24u);
-    p[1] = static_cast<uint8_t>(v >> 16u);
-    p[2] = static_cast<uint8_t>(v >> 8u);
-    p[3] = static_cast<uint8_t>(v);
-}
-
-void write_be64(uint8_t* p, uint64_t v) noexcept {
-    write_be32(p, static_cast<uint32_t>(v >> 32u));
-    write_be32(p + 4, static_cast<uint32_t>(v));
-}
-
-uint32_t read_le32(const std::byte* p) noexcept {
-    const auto* b = reinterpret_cast<const uint8_t*>(p);
-    return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8u) |
-           (static_cast<uint32_t>(b[2]) << 16u) | (static_cast<uint32_t>(b[3]) << 24u);
-}
-
-uint64_t read_le64(const std::byte* p) noexcept {
-    return static_cast<uint64_t>(read_le32(p)) | (static_cast<uint64_t>(read_le32(p + 4)) << 32u);
-}
-
-void write_le64(uint8_t* p, uint64_t v) noexcept {
-    for (int i = 0; i < 8; ++i) {
-        p[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
-    }
-}
-
-bool all_zero(const std::byte* p, std::size_t n) noexcept {
-    for (std::size_t i = 0; i < n; ++i) {
-        if (p[i] != std::byte{0}) return false;
-    }
-    return true;
-}
-
-bool is_all_zero_digest(const Sha256Digest& d) noexcept {
-    for (const uint8_t b : d) {
-        if (b != 0) return false;
-    }
-    return true;
-}
-
 struct ParsedHeader {
     Magic magic = Magic::seppia_mf;
     uint32_t version = 0;
@@ -119,12 +57,12 @@ ParsedHeader parse_header(const std::byte* base, const std::filesystem::path& pa
         fail_pack(path, "invalid pack magic");
     }
 
-    h.version = read_le32(base + 8);
-    h.n_sections = read_le32(base + 12);
-    h.file_bytes = read_le64(base + 16);
+    h.version = math::load_le<uint32_t>(base + 8);
+    h.n_sections = math::load_le<uint32_t>(base + 12);
+    h.file_bytes = math::load_le<uint64_t>(base + 16);
     h.part = static_cast<uint8_t>(base[24]);
     h.extra_parts = static_cast<uint8_t>(base[25]);
-    if (!all_zero(base + 26, 6)) {
+    if (!math::is_all_zero({base + 26, 6})) {
         fail_pack(path, "non-zero reserved bytes in file header");
     }
     std::memcpy(h.pack_id.data(), base + 32, 32);
@@ -165,14 +103,14 @@ Section parse_section_entry(const std::byte* raw, const std::filesystem::path& p
         }
     }
 
-    if (!all_zero(raw + 113, 15)) {
+    if (!math::is_all_zero({raw + 113, 15})) {
         fail_pack(path, "non-zero reserved bytes in section entry '" + name + "'");
     }
 
     Section sec{};
     sec.name = std::move(name);
-    sec.offset = read_le64(raw + 64);
-    sec.bytes = read_le64(raw + 72);
+    sec.offset = math::load_le<uint64_t>(raw + 64);
+    sec.bytes = math::load_le<uint64_t>(raw + 72);
     std::memcpy(sec.sha256.data(), raw + 80, 32);
     sec.part = static_cast<uint8_t>(raw[112]);
 
@@ -189,7 +127,7 @@ Section parse_section_entry(const std::byte* raw, const std::filesystem::path& p
 
 ParsedPartEntry parse_part_entry(const std::byte* raw) noexcept {
     ParsedPartEntry pe{};
-    pe.bytes = read_le64(raw);
+    pe.bytes = math::load_le<uint64_t>(raw);
     std::memcpy(pe.pack_id.data(), raw + 8, 32);
     return pe;
 }
@@ -201,9 +139,9 @@ Sha256Digest compute_canonical_pack_id(const std::vector<Section>& sections) noe
         const uint8_t nul = 0;
         h.update(&nul, 1);
         h.update(&sec.part, 1);
-        uint8_t le[16];
-        write_le64(le, sec.offset);
-        write_le64(le + 8, sec.bytes);
+        std::byte le[16];
+        math::store_le<uint64_t>(le, sec.offset);
+        math::store_le<uint64_t>(le + 8, sec.bytes);
         h.update(le, sizeof(le));
         h.update(sec.sha256.data(), sec.sha256.size());
     }
@@ -224,118 +162,6 @@ std::filesystem::path sibling_part_path(const std::filesystem::path& part1_path,
 }
 
 }  // namespace
-
-Sha256::Sha256() noexcept
-    : state_{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-             0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u} {}
-
-void Sha256::compress_block(const uint8_t block[64]) noexcept {
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-        w[i] = read_be32(block + static_cast<std::size_t>(i) * 4);
-    }
-    for (int i = 16; i < 64; ++i) {
-        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-
-    uint32_t a = state_[0];
-    uint32_t b = state_[1];
-    uint32_t c = state_[2];
-    uint32_t d = state_[3];
-    uint32_t e = state_[4];
-    uint32_t f = state_[5];
-    uint32_t g = state_[6];
-    uint32_t h = state_[7];
-
-    for (int i = 0; i < 64; ++i) {
-        const uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        const uint32_t ch = (e & f) ^ ((~e) & g);
-        const uint32_t temp1 = h + s1 + ch + k_sha256_k[static_cast<std::size_t>(i)] + w[i];
-        const uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t temp2 = s0 + maj;
-
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-    }
-
-    state_[0] += a;
-    state_[1] += b;
-    state_[2] += c;
-    state_[3] += d;
-    state_[4] += e;
-    state_[5] += f;
-    state_[6] += g;
-    state_[7] += h;
-}
-
-void Sha256::update(const void* data, std::size_t bytes) noexcept {
-    if (data == nullptr || bytes == 0) return;
-    const auto* src = static_cast<const uint8_t*>(data);
-    total_bytes_ += static_cast<uint64_t>(bytes);
-
-    if (buf_len_ > 0) {
-        const std::size_t take = std::min(bytes, 64 - buf_len_);
-        std::memcpy(buf_.data() + buf_len_, src, take);
-        buf_len_ += take;
-        src += take;
-        bytes -= take;
-        if (buf_len_ == 64) {
-            compress_block(buf_.data());
-            buf_len_ = 0;
-        }
-    }
-    while (bytes >= 64) {
-        compress_block(src);
-        src += 64;
-        bytes -= 64;
-    }
-    if (bytes > 0) {
-        std::memcpy(buf_.data(), src, bytes);
-        buf_len_ = bytes;
-    }
-}
-
-Sha256Digest Sha256::finalize() const noexcept {
-    Sha256 copy = *this;
-    const uint64_t bit_len = copy.total_bytes_ * 8ULL;
-
-    const uint8_t pad_one = 0x80u;
-    copy.update(&pad_one, 1);
-
-    const std::size_t zero_bytes = (copy.buf_len_ <= 56) ? (56 - copy.buf_len_) : (120 - copy.buf_len_);
-    std::array<uint8_t, 64> zeros{};
-    std::size_t rem = zero_bytes;
-    while (rem > 0) {
-        const std::size_t chunk = std::min(rem, zeros.size());
-        copy.update(zeros.data(), chunk);
-        rem -= chunk;
-    }
-
-    uint8_t len_be[8];
-    write_be64(len_be, bit_len);
-    copy.update(len_be, sizeof(len_be));
-
-    Sha256Digest out{};
-    for (std::size_t i = 0; i < 8; ++i) {
-        write_be32(out.data() + i * 4, copy.state_[i]);
-    }
-    return out;
-}
-
-Sha256Digest Sha256::hash(const void* data, std::size_t bytes) noexcept {
-    Sha256 h;
-    h.update(data, bytes);
-    return h.finalize();
-}
 
 bool is_pack_file(const std::filesystem::path& path) noexcept {
     try {
@@ -409,12 +235,13 @@ File::File(const std::filesystem::path& part1_path) {
     }
 
     const Sha256Digest canonical_id = compute_canonical_pack_id(sections_);
+    const bool zero_pack_id = math::is_all_zero(std::as_bytes(std::span(h.pack_id)));
     if (h.extra_parts == 0) {
-        if (!is_all_zero_digest(h.pack_id) && h.pack_id != canonical_id) {
+        if (!zero_pack_id && h.pack_id != canonical_id) {
             fail_pack(part1_path, "invalid single-file pack_id");
         }
     } else {
-        if (is_all_zero_digest(h.pack_id) || h.pack_id != canonical_id) {
+        if (zero_pack_id || h.pack_id != canonical_id) {
             fail_pack(part1_path, "multi-part pack_id mismatch");
         }
     }

@@ -15,22 +15,6 @@
 namespace seppia::models {
 namespace {
 
-template <class Plane>
-std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size_t stride) {
-    if (stride == 0) return plane.mapped_bytes;
-    const std::size_t bytes = std::max(checked::mul(count, stride), plane.used_bytes);
-    const std::size_t target =
-        checked::round_up(bytes, plane.is_fallback ? 1 : plane.granularity_bytes);
-    if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
-    if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
-    std::size_t retained = plane.mapped_bytes;
-    for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend(); ++it) {
-        if (*it > retained - target) break;
-        retained -= *it;
-    }
-    return retained;
-}
-
 std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
     int target_pages, std::span<const KvPlaneSpec> kv_planes,
     std::span<const moe::PlaneSpec> moe_planes) {
@@ -176,7 +160,8 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
 
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
     if (pages < 0) throw std::invalid_argument("VMM: negative page count");
-    return mapped_target_bytes(plane, static_cast<std::size_t>(pages), plane.page_stride_bytes);
+    return cuda::mapped_target_bytes(plane, static_cast<std::size_t>(pages),
+                                     plane.page_stride_bytes);
 }
 
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,

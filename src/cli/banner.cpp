@@ -72,14 +72,6 @@ std::string parking_label(const tier::Stats& parking) {
     return "parking off";
 }
 
-std::string pad_label(std::string_view label) {
-    std::string out(label);
-    if (out.size() < static_cast<std::size_t>(k_label_width)) {
-        out.append(static_cast<std::size_t>(k_label_width) - out.size(), ' ');
-    }
-    return out;
-}
-
 }  // namespace
 
 bool banner_uses_colour(bool is_tty) noexcept {
@@ -174,7 +166,7 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
 
     for (std::size_t i = 0; i < fields.size(); ++i) {
         out += bayer_row(static_cast<int>(i + 1), is_tty);
-        const std::string lbl = pad_label(fields[i].first);
+        const std::string lbl = pad_label(fields[i].first, static_cast<std::size_t>(k_label_width));
         if (is_tty) {
             out += palette::smoke500;
             out += lbl;

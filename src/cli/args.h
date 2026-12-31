@@ -5,6 +5,7 @@
 #include "text/grammar.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -399,6 +400,7 @@ struct CommandSchema {
     ArgParser parser;
 };
 
+bool one_of(std::string_view value, std::initializer_list<std::string_view> choices);
 bool is_toggle_token(std::string_view value);
 bool parse_toggle_bool(std::string_view key, std::string_view value);
 std::size_t parse_model_cache_bytes(std::string_view spec);

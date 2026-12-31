@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/checked.h"
+
+#include <algorithm>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -37,6 +40,22 @@ struct VmmTarget {
         return out;
     }
 };
+
+template <class Plane>
+std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size_t stride) {
+    if (stride == 0) return plane.mapped_bytes;
+    const std::size_t bytes = std::max(checked::mul(count, stride), plane.used_bytes);
+    const std::size_t target =
+        checked::round_up(bytes, plane.is_fallback ? std::size_t{1} : plane.granularity_bytes);
+    if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
+    if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
+    std::size_t retained = plane.mapped_bytes;
+    for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend(); ++it) {
+        if (*it > retained - target) break;
+        retained -= *it;
+    }
+    return retained;
+}
 
 template <class Chunk, class Take>
 std::size_t take_compatible(std::span<Chunk> pool, int device, std::size_t remaining,

@@ -164,31 +164,11 @@ inline ScaledDenseLayout fp8_layout(QuantFormat src, QuantFormat target,
 }
 
 constexpr std::optional<QuantFormat> storage_to_quant_format(Storage s) noexcept {
-    switch (s) {
-        case Storage::bf16: return QuantFormat::bf16;
-        case Storage::q4_0: return QuantFormat::q4_0;
-        case Storage::q4_1: return QuantFormat::q4_1;
-        case Storage::q5_0: return QuantFormat::q5_0;
-        case Storage::q5_1: return QuantFormat::q5_1;
-        case Storage::q8_0: return QuantFormat::q8_0;
-        case Storage::q2_0: return QuantFormat::q2_0;
-        case Storage::q2_k: return QuantFormat::q2_k;
-        case Storage::q3_k: return QuantFormat::q3_k;
-        case Storage::q4_k: return QuantFormat::q4_k;
-        case Storage::q5_k: return QuantFormat::q5_k;
-        case Storage::q6_k: return QuantFormat::q6_k;
-        case Storage::iq1_s: return QuantFormat::iq1_s;
-        case Storage::iq1_m: return QuantFormat::iq1_m;
-        case Storage::iq2_xxs: return QuantFormat::iq2_xxs;
-        case Storage::iq2_xs: return QuantFormat::iq2_xs;
-        case Storage::iq2_s: return QuantFormat::iq2_s;
-        case Storage::iq3_xxs: return QuantFormat::iq3_xxs;
-        case Storage::iq3_s: return QuantFormat::iq3_s;
-        case Storage::iq4_xs: return QuantFormat::iq4_xs;
-        case Storage::iq4_nl: return QuantFormat::iq4_nl;
-        case Storage::mxfp4: return QuantFormat::mxfp4;
-        default: return std::nullopt;
+    if (s == Storage::f32 || s == Storage::f16 || s == Storage::fp8_e4m3 ||
+        s == Storage::fp8_e5m2) {
+        return std::nullopt;
     }
+    return detail::wire_quant_format(s);
 }
 
 constexpr std::optional<QuantFormat> host_embedding_format(Storage s) noexcept {

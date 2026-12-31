@@ -85,72 +85,56 @@ struct FileHeader {
     uint64_t payload_checksum = 0;
 };
 
-template <class T>
-void write_le(std::byte* dst, T v) noexcept {
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        dst[i] = static_cast<std::byte>((v >> (i * 8)) & 0xFFu);
-    }
-}
-
-template <class T>
-T read_le(const std::byte* src) noexcept {
-    T v = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        v |= static_cast<T>(std::to_integer<uint8_t>(src[i])) << (i * 8);
-    }
-    return v;
-}
-
 std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcept {
     std::array<std::byte, k_header_bytes> buf{};
     std::memcpy(buf.data(), k_magic.data(), 4);
-    write_le<uint32_t>(buf.data() + 4, k_version);
-    write_le<uint64_t>(buf.data() + 8, h.fingerprint.model_hash);
-    write_le<uint64_t>(buf.data() + 16, h.fingerprint.policy_hash);
-    write_le<uint64_t>(buf.data() + 24, h.fingerprint.edit_hash);
-    write_le<uint64_t>(buf.data() + 32, h.fingerprint.drafter_hash);
-    write_le<uint32_t>(buf.data() + 40, static_cast<uint32_t>(h.fingerprint.kv_format));
-    write_le<uint32_t>(buf.data() + 44, h.fingerprint.layout_version);
-    write_le<uint32_t>(buf.data() + 48, h.fingerprint.kv_page_tokens);
-    write_le<uint32_t>(buf.data() + 52, static_cast<uint32_t>(h.fingerprint.recurrent_state_dtype));
-    write_le<uint64_t>(buf.data() + 56, h.token_count);
-    write_le<uint64_t>(buf.data() + 64, h.drafter_context_count);
-    write_le<uint64_t>(buf.data() + 72, h.runtime_metadata_count);
-    write_le<uint64_t>(buf.data() + 80, h.image_digest_count);
-    write_le<uint64_t>(buf.data() + 88, h.payload_bytes);
-    write_le<uint64_t>(buf.data() + 96, h.last_used_tick);
-    write_le<uint64_t>(buf.data() + 104, h.tenant_ns);
-    write_le<uint64_t>(buf.data() + 112, h.meta_checksum);
-    write_le<uint64_t>(buf.data() + 120, h.payload_checksum);
+    math::store_le<uint32_t>(buf.data() + 4, k_version);
+    math::store_le<uint64_t>(buf.data() + 8, h.fingerprint.model_hash);
+    math::store_le<uint64_t>(buf.data() + 16, h.fingerprint.policy_hash);
+    math::store_le<uint64_t>(buf.data() + 24, h.fingerprint.edit_hash);
+    math::store_le<uint64_t>(buf.data() + 32, h.fingerprint.drafter_hash);
+    math::store_le<uint32_t>(buf.data() + 40, static_cast<uint32_t>(h.fingerprint.kv_format));
+    math::store_le<uint32_t>(buf.data() + 44, h.fingerprint.layout_version);
+    math::store_le<uint32_t>(buf.data() + 48, h.fingerprint.kv_page_tokens);
+    math::store_le<uint32_t>(buf.data() + 52, static_cast<uint32_t>(h.fingerprint.recurrent_state_dtype));
+    math::store_le<uint64_t>(buf.data() + 56, h.token_count);
+    math::store_le<uint64_t>(buf.data() + 64, h.drafter_context_count);
+    math::store_le<uint64_t>(buf.data() + 72, h.runtime_metadata_count);
+    math::store_le<uint64_t>(buf.data() + 80, h.image_digest_count);
+    math::store_le<uint64_t>(buf.data() + 88, h.payload_bytes);
+    math::store_le<uint64_t>(buf.data() + 96, h.last_used_tick);
+    math::store_le<uint64_t>(buf.data() + 104, h.tenant_ns);
+    math::store_le<uint64_t>(buf.data() + 112, h.meta_checksum);
+    math::store_le<uint64_t>(buf.data() + 120, h.payload_checksum);
     return buf;
 }
 
 std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_bytes> buf) noexcept {
     if (std::memcmp(buf.data(), k_magic.data(), 4) != 0) return std::nullopt;
-    if (read_le<uint32_t>(buf.data() + 4) != k_version) return std::nullopt;
+    if (math::load_le<uint32_t>(buf.data() + 4) != k_version) return std::nullopt;
 
     FileHeader h{};
-    h.fingerprint.model_hash = read_le<uint64_t>(buf.data() + 8);
-    h.fingerprint.policy_hash = read_le<uint64_t>(buf.data() + 16);
-    h.fingerprint.edit_hash = read_le<uint64_t>(buf.data() + 24);
-    h.fingerprint.drafter_hash = read_le<uint64_t>(buf.data() + 32);
-    const uint32_t raw_kv_format = read_le<uint32_t>(buf.data() + 40);
+    h.fingerprint.model_hash = math::load_le<uint64_t>(buf.data() + 8);
+    h.fingerprint.policy_hash = math::load_le<uint64_t>(buf.data() + 16);
+    h.fingerprint.edit_hash = math::load_le<uint64_t>(buf.data() + 24);
+    h.fingerprint.drafter_hash = math::load_le<uint64_t>(buf.data() + 32);
+    const uint32_t raw_kv_format = math::load_le<uint32_t>(buf.data() + 40);
     if (raw_kv_format >= kv::k_format_count) return std::nullopt;
     h.fingerprint.kv_format = static_cast<kv::Format>(raw_kv_format);
-    h.fingerprint.layout_version = read_le<uint32_t>(buf.data() + 44);
-    h.fingerprint.kv_page_tokens = read_le<uint32_t>(buf.data() + 48);
-    const uint32_t raw_rec_dtype = read_le<uint32_t>(buf.data() + 52);
+    h.fingerprint.layout_version = math::load_le<uint32_t>(buf.data() + 44);
+    h.fingerprint.kv_page_tokens = math::load_le<uint32_t>(buf.data() + 48);
+    const uint32_t raw_rec_dtype = math::load_le<uint32_t>(buf.data() + 52);
     if (raw_rec_dtype >= k_recurrent_state_dtype_names.size()) return std::nullopt;
     h.fingerprint.recurrent_state_dtype = static_cast<RecurrentStateDtype>(raw_rec_dtype);
-    h.token_count = read_le<uint64_t>(buf.data() + 56);
-    h.drafter_context_count = read_le<uint64_t>(buf.data() + 64);
-    h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 72);
-    h.image_digest_count = read_le<uint64_t>(buf.data() + 80);
-    h.payload_bytes = read_le<uint64_t>(buf.data() + 88);
-    h.last_used_tick = read_le<uint64_t>(buf.data() + 96);
-    h.tenant_ns = read_le<uint64_t>(buf.data() + 104);
-    h.meta_checksum = read_le<uint64_t>(buf.data() + 112);
-    h.payload_checksum = read_le<uint64_t>(buf.data() + 120);
+    h.token_count = math::load_le<uint64_t>(buf.data() + 56);
+    h.drafter_context_count = math::load_le<uint64_t>(buf.data() + 64);
+    h.runtime_metadata_count = math::load_le<uint64_t>(buf.data() + 72);
+    h.image_digest_count = math::load_le<uint64_t>(buf.data() + 80);
+    h.payload_bytes = math::load_le<uint64_t>(buf.data() + 88);
+    h.last_used_tick = math::load_le<uint64_t>(buf.data() + 96);
+    h.tenant_ns = math::load_le<uint64_t>(buf.data() + 104);
+    h.meta_checksum = math::load_le<uint64_t>(buf.data() + 112);
+    h.payload_checksum = math::load_le<uint64_t>(buf.data() + 120);
     return h;
 }
 
@@ -188,20 +172,20 @@ uint64_t hash_entry_key(std::span<const int32_t> tokens, uint64_t tenant_ns,
 
 std::array<std::byte, k_image_digest_bytes> encode_image_digest(const ImageDigest& img) noexcept {
     std::array<std::byte, k_image_digest_bytes> buf{};
-    write_le<uint32_t>(buf.data() + 0, static_cast<uint32_t>(img.start_token));
-    write_le<uint32_t>(buf.data() + 4, static_cast<uint32_t>(img.token_count));
+    math::store_le<uint32_t>(buf.data() + 0, static_cast<uint32_t>(img.start_token));
+    math::store_le<uint32_t>(buf.data() + 4, static_cast<uint32_t>(img.token_count));
     for (std::size_t i = 0; i < 4; ++i) {
-        write_le<uint64_t>(buf.data() + 8 + i * 8, img.sha256[i]);
+        math::store_le<uint64_t>(buf.data() + 8 + i * 8, img.sha256[i]);
     }
     return buf;
 }
 
 ImageDigest decode_image_digest(std::span<const std::byte, k_image_digest_bytes> buf) noexcept {
     ImageDigest img{};
-    img.start_token = static_cast<int32_t>(read_le<uint32_t>(buf.data() + 0));
-    img.token_count = static_cast<int32_t>(read_le<uint32_t>(buf.data() + 4));
+    img.start_token = static_cast<int32_t>(math::load_le<uint32_t>(buf.data() + 0));
+    img.token_count = static_cast<int32_t>(math::load_le<uint32_t>(buf.data() + 4));
     for (std::size_t i = 0; i < 4; ++i) {
-        img.sha256[i] = read_le<uint64_t>(buf.data() + 8 + i * 8);
+        img.sha256[i] = math::load_le<uint64_t>(buf.data() + 8 + i * 8);
     }
     return img;
 }
@@ -250,7 +234,7 @@ std::vector<std::byte> serialize_meta_prefix(const FileHeader& header, const Ent
         std::memcpy(out.data() + offset, raw_img.data(), raw_img.size());
         offset += raw_img.size();
     }
-    write_le<uint64_t>(
+    math::store_le<uint64_t>(
         out.data() + 112,
         hash_meta_checksum(out.data(), {out.data() + k_header_bytes, out.size() - k_header_bytes}));
     return out;

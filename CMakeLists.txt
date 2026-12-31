@@ -249,6 +249,7 @@ seppia_static_library(seppia_core
   src/core/os/tls.cpp
   src/core/parse.cpp
   src/core/perf.cpp
+  src/core/sha256.cpp
   src/core/url.cpp
 )
 seppia_link(seppia_core PUBLIC Threads::Threads)

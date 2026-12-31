@@ -137,12 +137,6 @@ inline std::string fmt_gb_u64(std::uint64_t bytes) {
     return std::string(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1));
 }
 
-inline std::string pad_label(std::string_view label, std::size_t width) {
-    std::string out(label);
-    if (out.size() < width) out.append(width - out.size(), ' ');
-    return out;
-}
-
 inline nlohmann::ordered_json gpu_report_json(const Report& r) {
     const std::string drv = gpu::format_cuda_version(r.driver_version);
     const std::string rt = gpu::format_cuda_version(r.runtime_version);
@@ -373,7 +367,7 @@ inline std::string format_text(const Report& r, bool is_colour) {
         is_colour ? ("  " + std::string(pal::sfumato_mark) + "  ") : std::string("  .:=#  ");
     auto row = [&](int idx, std::string_view label, const std::string& value) {
         const std::string_view g = (idx < 4) ? std::string_view(mark) : std::string_view("        ");
-        const std::string padded = detail::pad_label(label, 10);
+        const std::string padded = cli::pad_label(label, 10);
         if (is_colour) {
             return std::string(g) + std::string(pal::smoke500) + padded + std::string(pal::reset) +
                    "  " + std::string(pal::bone100) + value + std::string(pal::reset) + "\n";

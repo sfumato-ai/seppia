@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/sha256.h"
 #include "core/string_map.h"
 
 #include <array>
@@ -21,7 +22,8 @@ inline constexpr uint32_t k_version_v2 = 2;
 inline constexpr uint8_t k_max_parts = 99;
 inline constexpr uint32_t k_max_sections = 511;
 
-using Sha256Digest = std::array<uint8_t, 32>;
+using Sha256Digest = math::Sha256Digest;
+using Sha256 = math::Sha256;
 
 enum class Magic : uint8_t { seppia_mf = 0, basalt_mf = 1 };
 
@@ -33,22 +35,6 @@ struct Section {
     uint8_t part = 0;
     const os::MappedFile* mapped = nullptr;
     const std::byte* data = nullptr;
-};
-
-class Sha256 {
-  public:
-    Sha256() noexcept;
-    void update(const void* data, std::size_t bytes) noexcept;
-    Sha256Digest finalize() const noexcept;
-    static Sha256Digest hash(const void* data, std::size_t bytes) noexcept;
-
-  private:
-    void compress_block(const uint8_t block[64]) noexcept;
-
-    std::array<uint32_t, 8> state_{};
-    std::array<uint8_t, 64> buf_{};
-    uint64_t total_bytes_ = 0;
-    std::size_t buf_len_ = 0;
 };
 
 bool is_pack_file(const std::filesystem::path& path) noexcept;

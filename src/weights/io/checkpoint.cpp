@@ -419,16 +419,6 @@ std::filesystem::path expand_tilde_path(std::string_view raw) {
     return os::path_from_utf8(raw);
 }
 
-std::string trim_ascii(std::string_view s) {
-    std::size_t b = 0;
-    std::size_t e = s.size();
-    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
-        --e;
-    }
-    return std::string(s.substr(b, e - b));
-}
-
 bool is_disabled_env(std::string_view v) {
     if (v.size() != 3 && v.size() != 4) return false;
     const std::string low = parse::ascii_lower(v);
@@ -459,7 +449,7 @@ std::vector<std::filesystem::path> seppia_model_roots() {
         }
         out.push_back(std::move(p));
     };
-    const std::string env_models = trim_ascii(os::env_var("SEPPIA_MODELS"));
+    const std::string env_models(parse::trim_ascii(os::env_var("SEPPIA_MODELS")));
     if (!env_models.empty()) {
         if (!is_disabled_env(env_models)) push_unique(expand_tilde_path(env_models));
         return out;
@@ -473,15 +463,15 @@ std::vector<std::filesystem::path> seppia_model_roots() {
 
 std::filesystem::path hf_hub_cache_root() {
     namespace fs = std::filesystem;
-    const std::string hub_env = trim_ascii(os::env_var("HF_HUB_CACHE"));
+    const std::string hub_env(parse::trim_ascii(os::env_var("HF_HUB_CACHE")));
     if (!hub_env.empty()) {
         return is_disabled_env(hub_env) ? fs::path{} : expand_tilde_path(hub_env);
     }
-    const std::string hf_home = trim_ascii(os::env_var("HF_HOME"));
+    const std::string hf_home(parse::trim_ascii(os::env_var("HF_HOME")));
     if (!hf_home.empty()) {
         return is_disabled_env(hf_home) ? fs::path{} : (expand_tilde_path(hf_home) / "hub");
     }
-    const std::string xdg = trim_ascii(os::env_var("XDG_CACHE_HOME"));
+    const std::string xdg(parse::trim_ascii(os::env_var("XDG_CACHE_HOME")));
     if (!xdg.empty()) return expand_tilde_path(xdg) / "huggingface" / "hub";
     if (const fs::path home = os::home_dir(); !home.empty()) {
         return home / ".cache" / "huggingface" / "hub";
@@ -531,7 +521,7 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
         ec.clear();
         const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
         if (fs::is_regular_file(ref_file, ec) && !ec) {
-            const std::string sha = trim_ascii(os::read_text(ref_file));
+            const std::string sha(parse::trim_ascii(os::read_text(ref_file)));
             if (!is_safe_path_component(sha)) return {};
             const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
             ec.clear();

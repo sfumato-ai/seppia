@@ -12,9 +12,7 @@
 namespace seppia::engine {
 namespace {
 
-void require_logic(bool cond, const char* msg) {
-    if (!cond) throw std::logic_error(msg);
-}
+using detail::require_logic;
 
 }  // namespace
 

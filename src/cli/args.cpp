@@ -86,11 +86,6 @@ bool is_option_token(std::string_view token) noexcept {
     return !std::isdigit(next) && next != '.';
 }
 
-bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
-    const std::string lower = parse::ascii_lower(value);
-    return std::find(names.begin(), names.end(), lower) != names.end();
-}
-
 bool is_tri_toggle_token(std::string_view value) {
     return one_of(value, {"auto", "on", "off", "1", "0", "true", "false"});
 }
@@ -595,6 +590,11 @@ std::string ArgParser::help(bool all) const {
                " --help-all' to list them.\n";
     }
     return out;
+}
+
+bool one_of(std::string_view value, std::initializer_list<std::string_view> choices) {
+    const std::string lower = parse::ascii_lower(value);
+    return std::find(choices.begin(), choices.end(), lower) != choices.end();
 }
 
 bool is_toggle_token(std::string_view value) {

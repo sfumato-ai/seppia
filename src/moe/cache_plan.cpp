@@ -1,5 +1,6 @@
 #include "moe/cache_plan.h"
 
+#include "core/math.h"
 #include "core/os.h"
 #include "seppia/mem.h"
 
@@ -34,22 +35,16 @@ uint32_t crc32_ieee(std::span<const std::byte> data) noexcept {
 
 template <class T>
 void append_le(std::vector<std::byte>& out, T v) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(T));
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        out.push_back(static_cast<std::byte>((bits >> (i * 8u)) & 0xFFu));
-    }
+    const std::size_t off = out.size();
+    out.resize(off + sizeof(T));
+    math::store_le<T>(out.data() + off, v);
 }
 
 template <class T>
-bool read_le(std::span<const std::byte> buf, std::size_t& off, T& out) noexcept {
+bool take_le(std::span<const std::byte> buf, std::size_t& off, T& out) noexcept {
     if (buf.size() - off < sizeof(T)) return false;
-    uint64_t bits = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        bits |= static_cast<uint64_t>(std::to_integer<uint8_t>(buf[off + i])) << (i * 8u);
-    }
+    out = math::load_le<T>(buf.data() + off);
     off += sizeof(T);
-    std::memcpy(&out, &bits, sizeof(T));
     return true;
 }
 
@@ -74,21 +69,10 @@ std::size_t plane_target_bytes(const PlaneSpec& plane, int slots) {
     if (slots < 0 || plane.fetch_scratch_slots < 0 || plane.max_slots < 0) {
         throw std::invalid_argument("VMM: negative slot count");
     }
-    if (plane.stride_bytes == 0) return plane.mapped_bytes;
     const int capped = plane.max_slots > 0 ? std::min(slots, plane.max_slots) : slots;
     const auto count =
         static_cast<std::size_t>(capped) + static_cast<std::size_t>(plane.fetch_scratch_slots);
-    const std::size_t bytes = std::max(checked::mul(count, plane.stride_bytes), plane.used_bytes);
-    const std::size_t target =
-        checked::round_up(bytes, plane.is_fallback ? 1 : plane.granularity_bytes);
-    if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
-    if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
-    std::size_t retained = plane.mapped_bytes;
-    for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend(); ++it) {
-        if (*it > retained - target) break;
-        retained -= *it;
-    }
-    return retained;
+    return cuda::mapped_target_bytes(plane, count, plane.stride_bytes);
 }
 
 std::size_t bytes_to_full_direct(std::span<const PlaneSpec> planes) {
@@ -525,7 +509,7 @@ ExpertUsageProfile load_usage_profile(const std::filesystem::path& path,
     const std::span<const std::byte> body(raw.data(), raw.size() - k_crc_bytes);
     std::size_t crc_off = raw.size() - k_crc_bytes;
     uint32_t stored_crc = 0;
-    if (!read_le<uint32_t>(raw, crc_off, stored_crc) || stored_crc != crc32_ieee(body)) {
+    if (!take_le<uint32_t>(raw, crc_off, stored_crc) || stored_crc != crc32_ieee(body)) {
         throw std::runtime_error("load_usage_profile: CRC32 mismatch");
     }
 
@@ -534,8 +518,8 @@ ExpertUsageProfile load_usage_profile(const std::filesystem::path& path,
     uint64_t model_hash = 0;
     uint32_t num_layers = 0;
     uint64_t total_tokens = 0;
-    if (!read_le<uint32_t>(body, off, version) || !read_le<uint64_t>(body, off, model_hash) ||
-        !read_le<uint32_t>(body, off, num_layers) || !read_le<uint64_t>(body, off, total_tokens)) {
+    if (!take_le<uint32_t>(body, off, version) || !take_le<uint64_t>(body, off, model_hash) ||
+        !take_le<uint32_t>(body, off, num_layers) || !take_le<uint64_t>(body, off, total_tokens)) {
         throw std::runtime_error("load_usage_profile: corrupt header");
     }
     if (version != k_profile_version) {
@@ -558,7 +542,7 @@ ExpertUsageProfile load_usage_profile(const std::filesystem::path& path,
     prof.scores.resize(num_layers);
     for (uint32_t l = 0; l < num_layers; ++l) {
         uint32_t num_experts = 0;
-        if (!read_le<uint32_t>(body, off, num_experts)) {
+        if (!take_le<uint32_t>(body, off, num_experts)) {
             throw std::runtime_error("load_usage_profile: truncated layer header");
         }
         if (num_experts == 0 || num_experts > k_max_profile_experts) {
@@ -575,7 +559,7 @@ ExpertUsageProfile load_usage_profile(const std::filesystem::path& path,
         prof.scores[l].resize(num_experts);
         for (uint32_t e = 0; e < num_experts; ++e) {
             float val = 0.0f;
-            if (!read_le<float>(body, off, val) || !std::isfinite(val) || val < 0.0f) {
+            if (!take_le<float>(body, off, val) || !std::isfinite(val) || val < 0.0f) {
                 throw std::runtime_error("load_usage_profile: invalid score value");
             }
             prof.scores[l][e] = val;

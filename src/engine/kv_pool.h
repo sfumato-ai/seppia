@@ -15,6 +15,7 @@
 #include <optional>
 #include <queue>
 #include <span>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -460,5 +461,17 @@ class KvPool {
     std::vector<CheckpointSlot> checkpoints_;
     TierIndex tier_index_;
 };
+
+namespace detail {
+
+inline void require_logic(bool cond, const char* msg) {
+    if (!cond) throw std::logic_error(msg);
+}
+
+inline void require_arg(bool cond, const char* msg) {
+    if (!cond) throw std::invalid_argument(msg);
+}
+
+}  // namespace detail
 
 }  // namespace seppia::engine

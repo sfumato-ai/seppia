@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/sha256.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
@@ -47,6 +48,34 @@ void test_math() {
     SEPPIA_TEST_EQ(math::fnv1a64("seppia"),
                    math::fnv1a64("seppia", 6));
     SEPPIA_TEST_CHECK(math::fnv1a64("seppia") != math::fnv1a64("sepia"));
+
+    const std::array<std::byte, 4> zeros{};
+    SEPPIA_TEST_CHECK(math::is_all_zero(zeros));
+    std::array<std::byte, 8> le_buf{};
+    math::store_le<uint32_t>(le_buf.data(), 0x12345678u);
+    SEPPIA_TEST_CHECK(!math::is_all_zero(le_buf));
+    SEPPIA_TEST_EQ(std::to_integer<uint8_t>(le_buf[0]), uint8_t{0x78u});
+    SEPPIA_TEST_EQ(std::to_integer<uint8_t>(le_buf[3]), uint8_t{0x12u});
+    SEPPIA_TEST_EQ(math::load_le<uint32_t>(le_buf.data()), uint32_t{0x12345678u});
+    math::store_le<uint64_t>(le_buf.data(), 0x0123456789ABCDEFULL);
+    SEPPIA_TEST_EQ(math::load_le<uint64_t>(le_buf.data()), uint64_t{0x0123456789ABCDEFULL});
+    math::store_le<float>(le_buf.data(), -3.25f);
+    SEPPIA_TEST_EQ(math::load_le<float>(le_buf.data()), -3.25f);
+
+    math::Sha256 hasher;
+    hasher.update("abc", 3);
+    const auto d_bytes = hasher.finalize();
+    const auto d_words = hasher.finalize_u64x4();
+    SEPPIA_TEST_EQ(d_bytes, math::Sha256::hash("abc", 3));
+    SEPPIA_TEST_EQ(d_words[0], uint64_t{0xba7816bf8f01cfeaULL});
+    SEPPIA_TEST_EQ(d_words[1], uint64_t{0x414140de5dae2223ULL});
+    SEPPIA_TEST_EQ(d_words[2], uint64_t{0xb00361a396177a9cULL});
+    SEPPIA_TEST_EQ(d_words[3], uint64_t{0xb410ff61f20015adULL});
+    math::Sha256 le_hasher;
+    le_hasher.update_u32_le(0x04030201u);
+    le_hasher.update_u64_le(0x0c0b0a0908070605ULL);
+    const std::array<uint8_t, 12> seq = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    SEPPIA_TEST_EQ(le_hasher.finalize(), math::Sha256::hash(seq.data(), seq.size()));
 }
 
 void test_convert() {

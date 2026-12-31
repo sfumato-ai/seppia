@@ -43,4 +43,10 @@ std::string gib_number(double bytes);
 std::string format_gb(std::size_t bytes);
 std::string strip_kv_token(std::string_view precision);
 
+inline std::string pad_label(std::string_view label, std::size_t width) {
+    std::string out(label);
+    if (out.size() < width) out.append(width - out.size(), ' ');
+    return out;
+}
+
 }

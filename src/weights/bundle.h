@@ -262,13 +262,6 @@ inline std::optional<Nvfp4DenseNames> probe_nvfp4_dense(const checkpoint::Bundle
     return probe_ct_nvfp4(bundle, module_prefix);
 }
 
-inline std::string_view strip_weight_suffix(std::string_view name) noexcept {
-    constexpr std::string_view k_suffix = ".weight";
-    return (name.size() > k_suffix.size() && name.ends_with(k_suffix))
-               ? name.substr(0, name.size() - k_suffix.size())
-               : name;
-}
-
 inline bool has_weight_stem(const checkpoint::Bundle& bundle, std::string_view name_or_stem) {
     if (name_or_stem.empty()) return false;
     if (bundle.contains(name_or_stem)) return true;

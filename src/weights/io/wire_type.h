@@ -107,9 +107,11 @@ constexpr bool is_e8m0_scale_storage(Storage s) noexcept {
     return s == Storage::fp8_e8m0 || s == Storage::u8;
 }
 
-constexpr bool can_repack_dense_to_fp8(Storage st) noexcept {
-    return st == Storage::bf16 || st == Storage::f16 || st == Storage::f32 ||
-           st == Storage::q8_0;
+constexpr std::string_view strip_weight_suffix(std::string_view name) noexcept {
+    constexpr std::string_view k_suffix = ".weight";
+    return (name.size() > k_suffix.size() && name.ends_with(k_suffix))
+               ? name.substr(0, name.size() - k_suffix.size())
+               : name;
 }
 
 constexpr std::string_view name_of(Storage s) noexcept { return lookup_name(k_storage_names, s); }

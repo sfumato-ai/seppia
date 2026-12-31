@@ -20,14 +20,6 @@
 namespace seppia::cli {
 namespace {
 
-bool one_of(std::string_view value, std::initializer_list<std::string_view> choices) {
-    const std::string lower = parse::ascii_lower(value);
-    for (std::string_view c : choices) {
-        if (lower == c) return true;
-    }
-    return false;
-}
-
 bool is_signed_int_token(std::string_view value) {
     if (value.empty()) return false;
     std::size_t i = 0;
