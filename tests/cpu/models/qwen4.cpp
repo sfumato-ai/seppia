@@ -2406,6 +2406,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::solo_mega_graph));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::wide_linear_verify));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::sealed_kv_wide));
+        SEPPIA_TEST_EQ(greedy_mode.prepared_wide_rows, -1);
     }
 
     for (int pos : {2041, 2048, 3920, 3923, 3924, 32768}) {
@@ -2425,6 +2426,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::tree_greedy));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::solo_mega_graph));
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::wide_linear_verify));
+        SEPPIA_TEST_EQ(greedy_mode.prepared_wide_rows, -1);
 
         const spec::VerifyMode sampled_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
@@ -2440,6 +2442,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(spec::has_cap(sampled_mode.caps, spec::VerifyCaps::tree_topk));
         SEPPIA_TEST_CHECK(spec::has_cap(sampled_mode.caps, spec::VerifyCaps::wide_sampled));
         SEPPIA_TEST_CHECK(!spec::has_cap(sampled_mode.caps, spec::VerifyCaps::sealed_kv_wide));
+        SEPPIA_TEST_EQ(sampled_mode.prepared_wide_rows, mem::k_max_pruned_batch_rows);
 
         const spec::VerifyMode no_tree_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = false,

@@ -41,7 +41,8 @@ void MoeTier::bind_expert_dispatch(bool direct, bool trim_inactive, bool will_re
                 stream);
         }
         if (!will_rewarm) {
-            const std::uint8_t partition = direct ? std::uint8_t{1} : std::uint8_t{0};
+            const std::uint8_t partition =
+                nn::graph_key_partition(nn::StepKey{.direct_experts = direct});
             const bool has_mode_graphs = graphs->any_of(
                 [direct](const cuda::GraphCacheEntry<nn::StepKey>& entry) {
                     return entry.key.direct_experts == direct;

@@ -582,7 +582,7 @@ constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) 
             if (rem <= k_max_decode_m) allow_branch = false;
         }
     }
-    const int wide_rows = (!in.fast_greedy && in.fast_topk) ? mem::k_max_pruned_batch_rows : 0;
+    const int wide_rows = (!in.fast_greedy && in.fast_topk) ? mem::k_max_pruned_batch_rows : -1;
     return spec::VerifyMode{.caps = caps,
                             .allow_branching_tree = allow_branch,
                             .prepared_wide_rows = wide_rows};

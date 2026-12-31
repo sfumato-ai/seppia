@@ -10,6 +10,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "mem/admission.h"
 #include "models/common/model.h"
+#include "moe/cache.h"
 #include "nn/batch.h"
 #include "nn/dispatch.h"
 
@@ -128,52 +129,134 @@ void test_moe_tier_dispatch_flip_unseal_and_exhausted_unwind(const GpuContext& c
     cuda::GraphCache<nn::StepKey> cache{16};
 
     const nn::StepKey k_dir{.bucket_rows = 1, .bucket_slots = 1, .direct_experts = true};
+    const nn::StepKey k_ind{.bucket_rows = 2, .bucket_slots = 1, .direct_experts = false};
     const auto cap = cuda::prepare_graph(cache, k_dir, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0xAA, buf.bytes(), ctx.stream.get()));
     });
     SEPPIA_TEST_EQ(cap.status, cuda::GraphReplay::captured);
     cache.seal();
 
+    auto note_count = [](std::string_view tag_want) -> std::uint64_t {
+        for (const auto& [tag, count] : perf::state().snapshot_notes()) {
+            if (tag == tag_want) return count;
+        }
+        return 0u;
+    };
+
     models::MoeTier tier{};
     tier.graphs = &cache;
     tier.stream = ctx.stream.get();
     tier.direct_experts = true;
+
+    tier.bind_expert_dispatch(false, false, true);
+    SEPPIA_TEST_CHECK(!tier.direct_experts);
+    SEPPIA_TEST_CHECK(!tier.has_remapped_experts());
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(0));
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(1));
+    SEPPIA_TEST_EQ(note_count("graph_cache_unsealed_dispatch_flip"), std::uint64_t{0});
+
+    moe::Cache moe_cache{};
+    tier.cache = &moe_cache;
+    tier.refresh_stats();
+    SEPPIA_TEST_CHECK(!tier.has_remapped_experts());
+
+    moe_cache.planes.emplace_back();
+    tier.bind_expert_dispatch(true, false, false);
+    SEPPIA_TEST_CHECK(tier.direct_experts);
+    SEPPIA_TEST_CHECK(!tier.has_remapped_experts());
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(0));
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(1));
+    SEPPIA_TEST_EQ(note_count("graph_cache_unsealed_dispatch_flip"), std::uint64_t{0});
 
     tier.bind_expert_dispatch(false, false, false);
     SEPPIA_TEST_CHECK(!tier.direct_experts);
     SEPPIA_TEST_CHECK(tier.has_remapped_experts());
     SEPPIA_TEST_CHECK(!cache.is_partition_sealed(0));
     SEPPIA_TEST_CHECK(cache.is_partition_sealed(1));
+    SEPPIA_TEST_EQ(note_count("graph_cache_unsealed_dispatch_flip"), std::uint64_t{1});
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().find("remapped") != std::string::npos);
 
-    const auto notes = perf::state().snapshot_notes();
-    bool saw_unseal_note = false;
-    for (const auto& [tag, count] : notes) {
-        if (tag == "graph_cache_unsealed_dispatch_flip" && count >= 1u) {
-            saw_unseal_note = true;
-            break;
-        }
+    {
+        cuda::DeviceBuffer transient(std::size_t{1} << 20);
+        const auto live_pressure = cuda::capture_or_replay(cache, k_ind, ctx.stream.get(), [&]() {
+            CUDA_CHECK(cudaMemsetAsync(transient.data(), 0x01, 256, ctx.stream.get()));
+            throw mem::Exhausted(mem::Resource{mem::ResourceKind::device},
+                                 "simulated_live_vram_exhausted");
+        });
+        SEPPIA_TEST_EQ(live_pressure.status, cuda::GraphReplay::fallback);
+        SEPPIA_TEST_CHECK(live_pressure.error != nullptr &&
+                          std::string_view(live_pressure.error) == "vram_pressure");
+        SEPPIA_TEST_CHECK(!cache.contains(k_ind));
     }
-    SEPPIA_TEST_CHECK(saw_unseal_note);
-    const std::string warnings = perf::state().format_warnings();
-    SEPPIA_TEST_CHECK(warnings.find("indirect") != std::string::npos);
+
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusActive;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream.get(), &status));
+    SEPPIA_TEST_EQ(status, cudaStreamCaptureStatusNone);
 
     bool caught_exhausted = false;
     try {
         cuda::DeviceBuffer transient(std::size_t{1} << 20);
-        const nn::StepKey k_ind{.bucket_rows = 2, .bucket_slots = 1, .direct_experts = false};
-        (void)cuda::capture_or_replay(cache, k_ind, ctx.stream.get(), [&]() {
-            CUDA_CHECK(cudaMemsetAsync(transient.data(), 0x01, 256, ctx.stream.get()));
-            throw mem::Exhausted(mem::Resource{mem::ResourceKind::device},
-                                 "simulated_mid_rewarm_vram_exhausted");
+        cache.prepare(0, [&]() {
+            (void)cuda::capture_or_replay(cache, k_ind, ctx.stream.get(), [&]() {
+                CUDA_CHECK(cudaMemsetAsync(transient.data(), 0x01, 256, ctx.stream.get()));
+                throw mem::Exhausted(mem::Resource{mem::ResourceKind::device},
+                                     "simulated_mid_rewarm_vram_exhausted");
+            });
         });
     } catch (const mem::Exhausted&) {
         caught_exhausted = true;
     }
     SEPPIA_TEST_CHECK(caught_exhausted);
+    SEPPIA_TEST_CHECK(!cache.is_preparing());
+    SEPPIA_TEST_CHECK(!cache.contains(k_ind));
 
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusActive;
+    status = cudaStreamCaptureStatusActive;
     CUDA_CHECK(cudaStreamIsCapturing(ctx.stream.get(), &status));
     SEPPIA_TEST_EQ(status, cudaStreamCaptureStatusNone);
+
+    const auto cap_ind = cuda::capture_or_replay(cache, k_ind, ctx.stream.get(), [&] {
+        CUDA_CHECK(cudaMemsetAsync(buf.data(), 0xBB, buf.bytes(), ctx.stream.get()));
+    });
+    SEPPIA_TEST_EQ(cap_ind.status, cuda::GraphReplay::captured);
+    cache.seal();
+
+    tier.bind_expert_dispatch(true, false, false);
+    SEPPIA_TEST_CHECK(tier.direct_experts);
+    SEPPIA_TEST_CHECK(!tier.has_remapped_experts());
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(0));
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(1));
+    SEPPIA_TEST_EQ(note_count("graph_cache_unsealed_dispatch_flip"), std::uint64_t{1});
+
+    tier.bind_expert_dispatch(false, true, false);
+    SEPPIA_TEST_CHECK(!tier.direct_experts);
+    SEPPIA_TEST_CHECK(tier.has_remapped_experts());
+    SEPPIA_TEST_CHECK(!cache.contains(k_dir));
+    SEPPIA_TEST_CHECK(cache.contains(k_ind));
+    cache.seal();
+
+    perf::state().reset();
+    tier.bind_expert_dispatch(true, false, false);
+    SEPPIA_TEST_CHECK(tier.direct_experts);
+    SEPPIA_TEST_CHECK(!tier.has_remapped_experts());
+    SEPPIA_TEST_CHECK(cache.is_partition_sealed(0));
+    SEPPIA_TEST_CHECK(!cache.is_partition_sealed(1));
+    SEPPIA_TEST_EQ(note_count("graph_cache_unsealed_dispatch_flip"), std::uint64_t{1});
+    SEPPIA_TEST_CHECK(perf::state().format_warnings().find("direct") != std::string::npos);
+
+    const auto cap_dir_again = cuda::capture_or_replay(cache, k_dir, ctx.stream.get(), [&] {
+        CUDA_CHECK(cudaMemsetAsync(buf.data(), 0xCC, buf.bytes(), ctx.stream.get()));
+    });
+    SEPPIA_TEST_EQ(cap_dir_again.status, cuda::GraphReplay::captured);
+
+    nn::StepKey k_ind_miss = k_ind;
+    k_ind_miss.bucket_rows = 4;
+    const auto blocked_ind = cuda::capture_or_replay(cache, k_ind_miss, ctx.stream.get(), [&] {
+        CUDA_CHECK(cudaMemsetAsync(buf.data(), 0xDD, buf.bytes(), ctx.stream.get()));
+    });
+    SEPPIA_TEST_EQ(blocked_ind.status, cuda::GraphReplay::fallback);
+    SEPPIA_TEST_CHECK(blocked_ind.error != nullptr &&
+                      std::string_view(blocked_ind.error) == "graph_cache_sealed");
+
     cache.clear(ctx.stream.get());
     ctx.sync();
 }
@@ -222,6 +305,8 @@ void test_tree_topk_stride_slice_matches_oracle(const GpuContext& ctx) {
     cuda::DeviceBuffer d_out_oracle(sizeof(OutPack));
 
     const Stream s = ctx.stream.get();
+    d_out_sliced.zero_async(s);
+    d_out_oracle.zero_async(s);
     d_ts.copy_from_host_async(&h_ts, sizeof(h_ts), s);
     d_ids_full.copy_from_host_async(h_ids_full.data(), d_ids_full.bytes(), s);
     d_vals_full.copy_from_host_async(h_vals_full.data(), d_vals_full.bytes(), s);
