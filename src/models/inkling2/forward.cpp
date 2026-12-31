@@ -713,6 +713,9 @@ void Model::decode_visit_attn(
     if (is_tap) ++tap;
 
     if (paged_slot != nullptr && layer.full) {
+        SEPPIA_CHECK(m == 1, "decode_visit_attn: paged path expects m == 1");
+        auto dp_scope = c.scope();
+        auto paged_ws = c.alloc_ws(attn::decode_paged_scratch_bytes_for(1, 1, cfg_.facts.sms, 0));
         if (!c.is_measuring()) {
             attn::DecodePaged dp{};
             dp.proj = proj_out;
@@ -731,6 +734,8 @@ void Model::decode_visit_attn(
             dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
             dp.read_only_verify = false;
             dp.out = attn_out.data;
+            dp.scratch = paged_ws.data;
+            dp.scratch_bytes = paged_ws.bytes;
             bind_full_decode_paged(dp, *state_, k_full_index[vu], false);
             attn::decode_paged(dp, cfg_.facts, p_cfg, c.stream);
         }
@@ -1341,41 +1346,48 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
             if (!arch_.is_prod()) {
                 emit_nonprod_paged_attn(c, v, B, R, layer, proj_f32.data, slots_dev, is_spec,
                                         attn_out.data);
-            } else if (!c.is_measuring()) {
-                attn::DecodePaged dp{};
-                dp.proj = proj_f32.data;
-                dp.slots_dev = slots_dev;
-                dp.bucket_slots = B;
-                dp.max_rows = R;
-                dp.q_scale = layer.q_scale;
-                dp.r_scale = layer.r_scale;
-                dp.rel_proj = layer.rel_proj;
-                dp.k_conv = layer.full ? layer.k_static : layer.k_conv;
-                dp.v_conv = layer.full ? layer.v_static : layer.v_conv;
-                dp.conv_k_state_base = state_->conv_k_at(v, 0);
-                dp.conv_v_state_base = state_->conv_v_at(v, 0);
-                dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-                dp.conv_k_stash = is_spec ? state_->conv_k_stash_at(v) : nullptr;
-                dp.conv_v_stash = is_spec ? state_->conv_v_stash_at(v) : nullptr;
-                dp.block_tables = state_->slots.dev_block_tables;
-                dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
-                dp.read_only_verify = is_spec;
-                dp.out = attn_out.data;
-                if (layer.full) {
-                    bind_full_decode_paged(dp, *state_, k_full_index[vu], is_spec);
-                } else {
-                    const int ri = k_ring_index[vu];
-                    dp.k_cache = state_->k_ring_at(ri, 0);
-                    dp.v_cache = state_->v_ring_at(ri, 0);
-                    dp.ring_slot_stride_bytes =
-                        state_->ring_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
-                    dp.kpos_base = state_->ring_pos_at(ri, 0);
-                    dp.kv_stash = is_spec ? state_->sliding_kv_stash_at(ri) : nullptr;
-                    dp.format = kv::Format::bf16;
-                    dp.window = k_window;
-                    dp.log_scaling = false;
+            } else {
+                auto dp_scope = c.scope();
+                auto paged_ws = c.alloc_ws(
+                    layer.full ? attn::decode_paged_scratch_bytes_for(B, R, cfg_.facts.sms, 0) : 0);
+                if (!c.is_measuring()) {
+                    attn::DecodePaged dp{};
+                    dp.proj = proj_f32.data;
+                    dp.slots_dev = slots_dev;
+                    dp.bucket_slots = B;
+                    dp.max_rows = R;
+                    dp.q_scale = layer.q_scale;
+                    dp.r_scale = layer.r_scale;
+                    dp.rel_proj = layer.rel_proj;
+                    dp.k_conv = layer.full ? layer.k_static : layer.k_conv;
+                    dp.v_conv = layer.full ? layer.v_static : layer.v_conv;
+                    dp.conv_k_state_base = state_->conv_k_at(v, 0);
+                    dp.conv_v_state_base = state_->conv_v_at(v, 0);
+                    dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
+                    dp.conv_k_stash = is_spec ? state_->conv_k_stash_at(v) : nullptr;
+                    dp.conv_v_stash = is_spec ? state_->conv_v_stash_at(v) : nullptr;
+                    dp.block_tables = state_->slots.dev_block_tables;
+                    dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
+                    dp.read_only_verify = is_spec;
+                    dp.out = attn_out.data;
+                    dp.scratch = paged_ws.data;
+                    dp.scratch_bytes = paged_ws.bytes;
+                    if (layer.full) {
+                        bind_full_decode_paged(dp, *state_, k_full_index[vu], is_spec);
+                    } else {
+                        const int ri = k_ring_index[vu];
+                        dp.k_cache = state_->k_ring_at(ri, 0);
+                        dp.v_cache = state_->v_ring_at(ri, 0);
+                        dp.ring_slot_stride_bytes =
+                            state_->ring_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+                        dp.kpos_base = state_->ring_pos_at(ri, 0);
+                        dp.kv_stash = is_spec ? state_->sliding_kv_stash_at(ri) : nullptr;
+                        dp.format = kv::Format::bf16;
+                        dp.window = k_window;
+                        dp.log_scaling = false;
+                    }
+                    attn::decode_paged(dp, cfg_.facts, no_pdl_paths, c.stream);
                 }
-                attn::decode_paged(dp, cfg_.facts, no_pdl_paths, c.stream);
             }
 
             uint16_t* const attn_stash_ptr =

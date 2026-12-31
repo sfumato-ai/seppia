@@ -406,41 +406,111 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
     return true;
 }
 
+Model::Model(MeasureOnlyTag, const gpu::Facts& facts, const gpu::Paths& paths, int max_slots,
+             int max_rows) {
+    cfg_.facts = facts;
+    cfg_.profile.precision.paths = paths;
+    cfg_.model = ModelConfig::inkling2_mini();
+    cfg_.max_ctx_tokens = 4096;
+    cfg_.cap_ctx_tokens = 4096;
+    arch_ = ArchParams::production();
+
+    weights_ = std::make_unique<Weights>();
+    weights_->arch = arch_;
+    weights_->layers.resize(static_cast<std::size_t>(arch_.layers));
+    auto make_dense_meta = [](int rows, int cols) noexcept {
+        weights::Dense w{};
+        w.rows = rows;
+        w.cols = cols;
+        w.format = weights::QuantFormat::bf16;
+        w.layout = weights::DenseLayout::row_major;
+        return w;
+    };
+    for (int l = 0; l < arch_.layers; ++l) {
+        Layer& lw = weights_->layers[static_cast<std::size_t>(l)];
+        lw.idx = l;
+        lw.full = arch_.is_full_layer(l);
+        lw.loop = is_loop_layer(l);
+        lw.wproj = make_dense_meta(arch_.proj_rows(lw.full), arch_.hidden);
+        lw.wo = make_dense_meta(arch_.hidden, arch_.q_dim());
+        lw.qkv_gate_down = make_dense_meta(arch_.gate_rank, arch_.hidden);
+        lw.qkv_gate_forget = make_dense_meta(arch_.hidden, arch_.gate_rank);
+        lw.qkv_gate_gain = make_dense_meta(arch_.hidden, arch_.gate_rank);
+        lw.mlp1_gate_down = make_dense_meta(arch_.gate_rank, arch_.hidden);
+        lw.mlp1_gate_forget = make_dense_meta(arch_.hidden, arch_.gate_rank);
+        lw.mlp1_gate_gain = make_dense_meta(arch_.hidden, arch_.gate_rank);
+        lw.experts.w13_format = weights::QuantFormat::bf16;
+        lw.experts.w2_format = weights::QuantFormat::bf16;
+        lw.experts.gate_up = weights::GateUpLayout::interleaved;
+        lw.experts.w13_layout = weights::ExpertLayout::row_major;
+        lw.experts.w2_layout = weights::ExpertLayout::row_major;
+    }
+    weights_->unembed = make_dense_meta(arch_.vocab_padded, arch_.hidden);
+
+    state_ = std::make_unique<State>();
+    state_->arch = arch_;
+    state_->init_layout();
+    state_->kv.format = kv::Format::bf16;
+    state_->slots.max_slots = max_slots;
+    state_->fitted_spec_verify_rows = max_rows;
+}
+
+std::size_t Model::measure_batch_step_bytes(std::uint8_t step_kind, nn::HeadSamplePath head_path,
+                                            int top_k, bool is_spec, int bucket_slots, int rows) {
+    nn::Ctx m = nn::Ctx::measure();
+    nn::BatchRequest dummy{};
+    dummy.bucket_slots = bucket_slots;
+    dummy.verify_bucket_rows = is_spec ? rows : 0;
+    dummy.active_slots = bucket_slots;
+    dummy.total_rows = rows;
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        k_step_flag_record_taps | (is_spec ? k_step_flag_is_spec : 0u));
+    const nn::StepKey key =
+        make_step_key(step_kind, head_path, bucket_slots, rows, flags, top_k,
+                      (step_kind == k_step_batch_solo) ? 0 : -1);
+    forward_step(m, key, &dummy);
+    return m.total_bytes();
+}
+
 std::size_t Model::measure_batch_scratch_bytes(int max_rows) {
     if (max_rows <= 0) return 4096;
-    auto measure_one = [&](std::uint8_t step_kind, nn::HeadSamplePath head_path, int top_k, bool is_spec,
-                           int rows) {
-        nn::Ctx m = nn::Ctx::measure();
-        nn::BatchRequest dummy{};
-        dummy.bucket_slots =
-            (step_kind == k_step_batch_solo) ? 1 : std::min(rows, state_->slots.max_slots);
-        dummy.verify_bucket_rows = is_spec ? rows : 0;
-        dummy.active_slots = dummy.bucket_slots;
-        dummy.total_rows = rows;
-        const std::uint8_t flags = static_cast<std::uint8_t>(
-            k_step_flag_record_taps | (is_spec ? k_step_flag_is_spec : 0u));
-        const nn::StepKey key =
-            make_step_key(step_kind, head_path, dummy.bucket_slots, rows, flags, top_k,
-                          (step_kind == k_step_batch_solo) ? 0 : -1);
-        forward_step(m, key, &dummy);
-        return m.total_bytes();
-    };
     std::size_t peak = 4096;
     const int max_top_k = seppia::kernels::head::pruned::k_max_top_k;
-    for (const auto& [hp, tk] : std::array<std::pair<nn::HeadSamplePath, int>, 4>{
-             {{nn::HeadSamplePath::dense_logits, 0},
-              {nn::HeadSamplePath::pruned_argmax, 1},
-              {nn::HeadSamplePath::pruned_topk, max_top_k},
-              {nn::HeadSamplePath::s8tc_q6k_topk, max_top_k}}}) {
+    const int max_slots = state_->slots.max_slots;
+    const int max_nonspec = std::min(max_rows, max_slots);
+    const auto pairs = seppia::kernels::attn::plan_decode_paged_measure_pairs(
+        max_slots, max_rows, cfg_.facts.sms, dense::k_max_decode_m);
+    const std::array<std::pair<nn::HeadSamplePath, int>, 4> head_paths = {{
+        {nn::HeadSamplePath::dense_logits, 0},
+        {nn::HeadSamplePath::pruned_argmax, 1},
+        {nn::HeadSamplePath::pruned_topk, max_top_k},
+        {nn::HeadSamplePath::s8tc_q6k_topk, max_top_k},
+    }};
+    for (const auto& [hp, tk] : head_paths) {
         if (hp == nn::HeadSamplePath::s8tc_q6k_topk &&
-            !dense::supports_s8tc_q6k_topk(weights_->unembed, max_rows, max_top_k)) {
+            !dense::supports_s8tc_q6k_topk(weights_->unembed, 1, max_top_k)) {
             continue;
         }
-        peak = std::max(peak, measure_one(k_step_batch_solo, hp, tk, false, 1));
-        peak = std::max(peak, measure_one(k_step_batch_multi, hp, tk, false,
-                                          std::min(max_rows, state_->slots.max_slots)));
-        if (max_rows > state_->slots.max_slots) {
-            peak = std::max(peak, measure_one(k_step_batch_multi, hp, tk, true, max_rows));
+        peak = std::max(peak, measure_batch_step_bytes(k_step_batch_solo, hp, tk, false, 1, 1));
+    }
+    for (const auto& pair : pairs) {
+        const bool is_full_head_probe =
+            (!pair.is_spec && pair.rows == max_nonspec) || (pair.is_spec && pair.rows == max_rows);
+        if (is_full_head_probe) {
+            for (const auto& [hp, tk] : head_paths) {
+                if (hp == nn::HeadSamplePath::s8tc_q6k_topk &&
+                    !dense::supports_s8tc_q6k_topk(weights_->unembed, pair.rows, max_top_k)) {
+                    continue;
+                }
+                peak = std::max(
+                    peak, measure_batch_step_bytes(k_step_batch_multi, hp, tk, pair.is_spec,
+                                                   pair.bucket_slots, pair.rows));
+            }
+        } else {
+            peak = std::max(peak,
+                            measure_batch_step_bytes(k_step_batch_multi,
+                                                     nn::HeadSamplePath::dense_logits, 0,
+                                                     pair.is_spec, pair.bucket_slots, pair.rows));
         }
     }
     return peak;

@@ -739,6 +739,13 @@ class Model final : public models::Model {
     nn::BatchSpec build_batch_spec() const noexcept;
     void reset_all_state();
 
+    struct MeasureOnlyTag {};
+    Model(MeasureOnlyTag, const gpu::Facts& facts, const gpu::Paths& paths, int max_slots,
+          int max_rows);  // dead-wiring-ok: test-hook
+    std::size_t measure_batch_scratch_bytes(int max_rows);
+    std::size_t measure_batch_step_bytes(std::uint8_t step_kind, nn::HeadSamplePath head_path,
+                                         int top_k, bool is_spec, int bucket_slots,
+                                         int rows);  // dead-wiring-ok: test-hook
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }  // dead-wiring-ok: test-hook
 
   private:
@@ -807,7 +814,6 @@ class Model final : public models::Model {
     void prepare_single_stream_graphs();
     void invalidate_kv_graphs();
     void allocate_batch_state();
-    std::size_t measure_batch_scratch_bytes(int max_rows);
 
     void decode_visit_attn(nn::Ctx& c, int v, int l, int p, int m, const Layer& layer,
                            const ResidualBlocks& rb, const DecodeOut* out, const BlockTables* bt,
