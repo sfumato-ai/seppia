@@ -580,6 +580,7 @@ seppia_static_library(seppia_cli
   src/cli/sampling_defaults.cpp
   src/cli/serve_args.cpp
   src/cli/sfumato_ui.cpp
+  src/cli/suffix_build.cpp
   src/cli/warm.cpp
 )
 seppia_link(seppia_cli PUBLIC
@@ -1090,7 +1091,6 @@ if(SEPPIA_ENABLE_CUDA)
       src/cli/plan.cpp
       src/cli/ppl.cpp
       src/cli/serve.cpp
-      src/cli/suffix_build.cpp
       src/cli/validate.cpp
       src/cli/warmup.cpp
     )

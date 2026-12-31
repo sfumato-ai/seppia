@@ -740,8 +740,8 @@ void test_doctor_report_and_format() {
         .files = {{"slot_a.kv", std::uint64_t{1} << 30}, {"slot_b.kv", std::uint64_t{1} << 30}},
     });
     r.history.opencode_dir = std::filesystem::path("/tmp/opencode");
+    r.history.opencode_schema = cli::history::OpencodeSchema::db_v2;
     r.history.has_opencode_db = true;
-    r.history.sqlite_ok = true;
     r.history.claude_dir = std::filesystem::path("/tmp/claude");
     r.history.has_claude = false;
     SEPPIA_TEST_CHECK(r.is_healthy());
@@ -800,6 +800,8 @@ void test_doctor_report_and_format() {
                       reparsed["caches"]["kv_disk"]["dir"] == "/tmp/seppia\"cache\\kv" &&
                       reparsed["caches"]["kv_disk"]["writable"] == true &&
                       reparsed["caches"]["kv_disk"]["free_bytes"] == (std::uint64_t{100} << 30) &&
+                      reparsed["history"]["opencode"]["ok"] == true &&
+                      reparsed["history"]["opencode"]["schema"] == "db_v2" &&
                       reparsed["history"]["opencode"]["db"] == true &&
                       reparsed["history"]["claude"]["exists"] == false);
 
@@ -810,7 +812,7 @@ void test_doctor_report_and_format() {
              "CUDA 13.4 | l2_hints=on | driver 13.4",
              "48.0 GB / 64.0 GB free RAM",
              "writable | 2 files (2.0 GB) | 100.0 GB free [slot_a.kv, slot_b.kv]",
-             "opencode=ok (db) | claude=none",
+             "opencode=ok (db_v2) | claude=none",
          }) {
         SEPPIA_TEST_CHECK(plain.find(s) != std::string::npos);
     }

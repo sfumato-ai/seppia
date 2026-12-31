@@ -1,3 +1,5 @@
+#include "cli/args.h"
+#include "cli/doctor.h"
 #include "cli/history.h"
 #include "core/os.h"
 #include "spec/dflash2/config.h"
@@ -5,7 +7,10 @@
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
 
+#include <nlohmann/json.hpp>
+
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstdint>
@@ -15,12 +20,19 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -183,52 +195,83 @@ void test_tier2_mmap_and_validation() {
             f.write(reinterpret_cast<const char*>(bytes.data()),
                     static_cast<std::streamsize>(bytes.size()));
         };
+        auto expect_both_reject = [&](const std::filesystem::path& p) {
+            SEPPIA_TEST_THROWS(idx.load_corpus(p), std::runtime_error);
+            SEPPIA_TEST_THROWS((void)seppia::spec::probe_suffix_corpus(p), std::runtime_error);
+        };
+
+        const seppia::spec::SuffixCorpusInfo valid_info =
+            seppia::spec::probe_suffix_corpus(bin_path);
+        SEPPIA_TEST_EQ(valid_info.num_tokens, static_cast<uint64_t>(corpus.size()));
+        SEPPIA_TEST_CHECK(valid_info.num_entries > 0);
+        SEPPIA_TEST_EQ(valid_info.file_bytes,
+                       static_cast<uint64_t>(std::filesystem::file_size(bin_path)));
+
         write_bytes({1, 2, 3});
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         seppia::spec::SuffixCorpusHeader bad_hdr{};
-        bad_hdr.magic[0] = 'X';
         std::vector<uint8_t> raw(sizeof(bad_hdr));
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
+
+        bad_hdr = seppia::spec::SuffixCorpusHeader{};
+        bad_hdr.num_tokens = 4;
+        bad_hdr.num_entries = 0;
+        std::vector<uint8_t> zero_entries(sizeof(bad_hdr) + 16, 0);
+        std::memcpy(zero_entries.data(), &bad_hdr, sizeof(bad_hdr));
+        write_bytes(zero_entries);
+        expect_both_reject(bad_path);
+
+        bad_hdr = seppia::spec::SuffixCorpusHeader{};
+        bad_hdr.magic[0] = 'X';
+        std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
+        write_bytes(raw);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
         bad_hdr.endian_tag = 0x04030201u;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
         bad_hdr.version = 99;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
         bad_hdr.num_tokens = 100;
         bad_hdr.num_entries = 50;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
+        bad_hdr.num_tokens = 4;
+        bad_hdr.num_entries = 2;
         bad_hdr.sa_offset = 0;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
+        bad_hdr.num_tokens = 4;
+        bad_hdr.num_entries = 2;
         bad_hdr.max_depth = 2;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         bad_hdr = seppia::spec::SuffixCorpusHeader{};
+        bad_hdr.num_tokens = 4;
+        bad_hdr.num_entries = 2;
         bad_hdr.max_depth = static_cast<uint32_t>(seppia::spec::k_suffix_max_match) + 1;
         std::memcpy(raw.data(), &bad_hdr, sizeof(bad_hdr));
         write_bytes(raw);
-        SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+        expect_both_reject(bad_path);
 
         {
             std::vector<uint8_t> overlap(sizeof(seppia::spec::SuffixCorpusHeader) + 16, 0);
@@ -239,7 +282,20 @@ void test_tier2_mmap_and_validation() {
             oh.sa_offset = sizeof(seppia::spec::SuffixCorpusHeader) + 4;
             std::memcpy(overlap.data(), &oh, sizeof(oh));
             write_bytes(overlap);
-            SEPPIA_TEST_THROWS(idx.load_corpus(bad_path), std::runtime_error);
+            expect_both_reject(bad_path);
+        }
+
+        {
+            const std::vector<int32_t> empty_toks;
+            SEPPIA_TEST_THROWS(
+                seppia::spec::SuffixIndex::write_corpus_file(tmp.child("empty.bin"), empty_toks),
+                std::runtime_error);
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(tmp.child("empty.bin")));
+            const std::vector<int32_t> sep_only = {-1, -1, -1};
+            SEPPIA_TEST_THROWS(
+                seppia::spec::SuffixIndex::write_corpus_file(tmp.child("sep.bin"), sep_only),
+                std::runtime_error);
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(tmp.child("sep.bin")));
         }
 
         {
@@ -566,48 +622,665 @@ void test_history_opencode_storage() {
     SEPPIA_TEST_EQ(got[0].time_ms, int64_t{2000});
 }
 
+struct TestSqliteApi {
+    using OpenFn = int (*)(const char*, void**, int, const char*);
+    using ExecFn = int (*)(void*, const char*, void*, void*, char**);
+    using CloseFn = int (*)(void*);
+
+    OpenFn open = nullptr;
+    ExecFn exec = nullptr;
+    CloseFn close = nullptr;
+
+    static TestSqliteApi load() {
+        void* lib =
+            seppia::os::open_library({"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib",
+                                      "/usr/lib/libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"});
+        SEPPIA_TEST_CHECK(lib != nullptr);
+        TestSqliteApi api;
+        api.open = reinterpret_cast<OpenFn>(seppia::os::library_symbol(lib, "sqlite3_open_v2"));
+        api.exec = reinterpret_cast<ExecFn>(seppia::os::library_symbol(lib, "sqlite3_exec"));
+        api.close = reinterpret_cast<CloseFn>(seppia::os::library_symbol(lib, "sqlite3_close_v2"));
+        if (!api.close) {
+            api.close = reinterpret_cast<CloseFn>(seppia::os::library_symbol(lib, "sqlite3_close"));
+        }
+        SEPPIA_TEST_CHECK(api.open && api.exec && api.close);
+        return api;
+    }
+
+    void run_sql(const std::filesystem::path& db_path, const char* sql) const {
+        void* db = nullptr;
+        SEPPIA_TEST_EQ(open(seppia::os::path_utf8(db_path).c_str(), &db, 6, nullptr), 0);
+        const int rc = exec(db, sql, nullptr, nullptr, nullptr);
+        close(db);
+        SEPPIA_TEST_EQ(rc, 0);
+    }
+};
+
+std::string make_minimal_byte_tokenizer_json() {
+    auto byte_sym = [](int b) {
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            if (b < 0x80) return std::string(1, static_cast<char>(b));
+            std::string s;
+            s.push_back(static_cast<char>(0xC0 | (b >> 6)));
+            s.push_back(static_cast<char>(0x80 | (b & 0x3F)));
+            return s;
+        }
+        int cp = 256;
+        for (int i = 0; i < b; ++i) {
+            const bool printable =
+                (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255);
+            if (!printable) ++cp;
+        }
+        std::string s;
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        return s;
+    };
+    constexpr std::string_view k_split_pattern =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    nlohmann::json vocab = nlohmann::json::object();
+    for (int b = 0; b < 256; ++b) vocab[byte_sym(b)] = b;
+    return nlohmann::json{
+        {"model",
+         {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           nlohmann::json::array(
+               {{{"type", "Split"},
+                 {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                 {"behavior", "Isolated"},
+                 {"invert", false}},
+                {{"type", "ByteLevel"},
+                 {"add_prefix_space", false},
+                 {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"added_tokens", nlohmann::json::array()},
+    }
+        .dump();
+}
+
+void write_valid_storage(const std::filesystem::path& root, int64_t created_ms,
+                         const std::string& text) {
+    const auto storage = root / "storage";
+    seppia::test::write_text_file(
+        storage / "message" / "ses_1" / "msg_a.json",
+        R"({"id":"msg_a","sessionID":"ses_1","role":"assistant","time":{"created":)" +
+            std::to_string(created_ms) + R"(}})");
+    seppia::test::write_text_file(
+        storage / "part" / "msg_a" / "prt_1.json",
+        nlohmann::json{{"type", "text"}, {"text", text}}.dump());
+}
+
 void test_history_opencode_db() {
-    void* lib = seppia::os::open_library({"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib",
-                                          "/usr/lib/libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"});
-    SEPPIA_TEST_CHECK(lib != nullptr);
-    SEPPIA_TEST_CHECK(history::sqlite_available());
-    using open_fn = int (*)(const char*, void**, int, const char*);
-    using exec_fn = int (*)(void*, const char*, void*, void*, char**);
-    using close_fn = int (*)(void*);
-    const auto open = reinterpret_cast<open_fn>(seppia::os::library_symbol(lib, "sqlite3_open_v2"));
-    const auto exec = reinterpret_cast<exec_fn>(seppia::os::library_symbol(lib, "sqlite3_exec"));
-    const auto close = reinterpret_cast<close_fn>(seppia::os::library_symbol(lib, "sqlite3_close"));
-    SEPPIA_TEST_CHECK(open && exec && close);
+    const TestSqliteApi sql = TestSqliteApi::load();
 
-    seppia::test::TempDir tmp("seppia_history_db");
-    void* db = nullptr;
-    SEPPIA_TEST_EQ(open(tmp.child("opencode.db").string().c_str(), &db, 6, nullptr), 0);
-    const char* sql =
-        "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);"
-        "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
-        "INSERT INTO message VALUES('m1','s','1000','{\"role\":\"user\"}');"
-        "INSERT INTO message VALUES('m2','s','2000','{\"role\":\"assistant\"}');"
-        "INSERT INTO message VALUES('m3','s','3000','{\"role\":\"assistant\"}');"
-        "INSERT INTO message VALUES('m0','s','10','{\"role\":\"assistant\"}');"
-        "INSERT INTO part VALUES('p1','m1','s',1000,'{\"type\":\"text\",\"text\":\"user words\"}');"
-        "INSERT INTO part VALUES('p2','m2','s',2000,'{\"type\":\"text\",\"text\":\"older answer\"}');"
-        "INSERT INTO part VALUES('p3','m3','s',3000,'{\"type\":\"text\",\"text\":\"newest answer\"}');"
-        "INSERT INTO part VALUES('p4','m3','s',3001,'{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"input\":{\"x\":1},\"output\":\"big\"}}');"
-        "INSERT INTO part VALUES('p5','m0','s',10,'{\"type\":\"text\",\"text\":\"ancient\"}');";
-    SEPPIA_TEST_EQ(exec(db, sql, nullptr, nullptr, nullptr), 0);
-    close(db);
+    {
+        seppia::test::TempDir tmp("seppia_history_db_v1");
+        sql.run_sql(
+            tmp.child("opencode.db"),
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);"
+            "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+            "INSERT INTO message VALUES('m1','s',1000,'{\"role\":\"user\"}');"
+            "INSERT INTO message VALUES('m2','s',2000,'{\"role\":\"assistant\"}');"
+            "INSERT INTO message VALUES('m3','s',3000,'{\"role\":\"assistant\"}');"
+            "INSERT INTO message VALUES('m0','s',10,'{\"role\":\"assistant\"}');"
+            "INSERT INTO part VALUES('p1','m1','s',1000,'{\"type\":\"text\",\"text\":\"user words\"}');"
+            "INSERT INTO part VALUES('p2','m2','s',2000,'{\"type\":\"text\",\"text\":\"older answer\"}');"
+            "INSERT INTO part VALUES('p3','m3','s',3000,'{\"type\":\"text\",\"text\":\"newest answer\"}');"
+            "INSERT INTO part VALUES('p4','m3','s',3001,'{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"input\":{\"x\":1},\"output\":\"big\"}}');"
+            "INSERT INTO part VALUES('p5','m0','s',10,'{\"type\":\"text\",\"text\":\"ancient\"}');");
 
+        SEPPIA_TEST_EQ(history::probe_opencode_db(tmp.child("opencode.db")),
+                       history::OpencodeSchema::db_v1);
+        history::Filter filter;
+        filter.cutoff_ms = 100;
+        const std::vector<history::Snippet> got =
+            history::read_opencode_db(tmp.child("opencode.db"), filter);
+        SEPPIA_TEST_EQ(got.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(got[0].text, std::string("newest answer"));
+        SEPPIA_TEST_EQ(got[1].text, std::string(R"(edit {"x":1})"));
+        SEPPIA_TEST_EQ(got[2].text, std::string("older answer"));
+        SEPPIA_TEST_EQ(got[2].time_ms, int64_t{2000});
+        SEPPIA_TEST_EQ(history::read_opencode(tmp.path(), filter).size(), std::size_t{3});
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_history_db_v2");
+        sql.run_sql(
+            tmp.child("opencode.db"),
+            "CREATE TABLE session_message("
+            "  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,"
+            "  seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,"
+            "  data TEXT NOT NULL);"
+            "CREATE TABLE session_part("
+            "  message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,"
+            "  type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,"
+            "  time_updated INTEGER NOT NULL, data TEXT NOT NULL,"
+            "  PRIMARY KEY(message_id, ordinal));"
+            "INSERT INTO session_message VALUES('m_usr','s1','user',1,4000,4000,'{\"text\":\"ignored user\"}');"
+            "INSERT INTO session_message VALUES('m_old','s1','assistant',2,50,50,'{\"content\":[{\"type\":\"text\",\"text\":\"too old\"}]}');"
+            "INSERT INTO session_message VALUES('m_parts','s1','assistant',3,3000,3000,'{\"content\":[{\"type\":\"text\",\"text\":\"SHOULD NOT DUPLICATE\"}]}');"
+            "INSERT INTO session_message VALUES('m_inline','s1','assistant',4,2000,2000,"
+            "  '{\"content\":[{\"type\":\"text\",\"text\":\"migrated inline text\"},"
+            "                 {\"type\":\"tool\",\"name\":\"grep\",\"state\":{\"input\":{\"pattern\":\"v2\"}}}]}');"
+            "INSERT INTO session_part VALUES('m_parts','s1',1,'tool','c1',3000,3000,"
+            "  '{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"ctest\"},\"content\":[{\"type\":\"text\",\"text\":\"LEAK\"}]}}');"
+            "INSERT INTO session_part VALUES('m_parts','s1',0,'text',NULL,3000,3000,"
+            "  '{\"type\":\"text\",\"text\":\"first by ordinal\"}');"
+            "INSERT INTO session_part VALUES('m_parts','s1',2,'reasoning',NULL,3000,3000,"
+            "  '{\"type\":\"reasoning\",\"text\":\"v2 deep thought\"}');");
+
+        SEPPIA_TEST_EQ(history::probe_opencode_db(tmp.child("opencode.db")),
+                       history::OpencodeSchema::db_v2);
+
+        history::Filter filter;
+        filter.cutoff_ms = 100;
+        const std::vector<history::Snippet> got = history::read_opencode(tmp.path(), filter);
+        SEPPIA_TEST_EQ(got.size(), std::size_t{4});
+        SEPPIA_TEST_EQ(got[0].text, std::string("first by ordinal"));
+        SEPPIA_TEST_EQ(got[1].tool, std::string("bash"));
+        SEPPIA_TEST_EQ(got[1].text, std::string(R"(bash {"command":"ctest"})"));
+        SEPPIA_TEST_CHECK(got[1].text.find("LEAK") == std::string::npos);
+        SEPPIA_TEST_EQ(got[2].text, std::string("migrated inline text"));
+        SEPPIA_TEST_EQ(got[3].tool, std::string("grep"));
+        SEPPIA_TEST_EQ(got[3].text, std::string(R"(grep {"pattern":"v2"})"));
+        for (const history::Snippet& s : got) {
+            SEPPIA_TEST_CHECK(s.text.find("SHOULD NOT DUPLICATE") == std::string::npos);
+        }
+
+        filter.thinking = true;
+        const std::vector<history::Snippet> with_think = history::read_opencode(tmp.path(), filter);
+        SEPPIA_TEST_EQ(with_think.size(), std::size_t{5});
+        SEPPIA_TEST_EQ(with_think[2].text, std::string("v2 deep thought"));
+    }
+}
+
+void test_history_opencode_zero_silent_fallback() {
+    const TestSqliteApi sql = TestSqliteApi::load();
     history::Filter filter;
     filter.cutoff_ms = 100;
-    const std::optional<std::vector<history::Snippet>> got =
-        history::read_opencode_db(tmp.child("opencode.db"), filter);
-    SEPPIA_TEST_CHECK(got.has_value());
-    SEPPIA_TEST_EQ(got->size(), std::size_t{3});
-    SEPPIA_TEST_EQ((*got)[0].text, std::string("newest answer"));
-    SEPPIA_TEST_EQ((*got)[1].text, std::string(R"(edit {"x":1})"));
-    SEPPIA_TEST_EQ((*got)[2].text, std::string("older answer"));
-    SEPPIA_TEST_EQ((*got)[2].time_ms, int64_t{2000});
-    SEPPIA_TEST_EQ(history::read_opencode(tmp.path(), filter).size(), std::size_t{3});
+
+    auto verify_throws_with_valid_storage = [&](const char* tag, auto make_bad_db) {
+        seppia::test::TempDir tmp(tag);
+        write_valid_storage(tmp.path(), 5000, "fallback storage text");
+        make_bad_db(tmp.child("opencode.db"));
+        SEPPIA_TEST_THROWS((void)history::probe_opencode_db(tmp.child("opencode.db")),
+                           std::runtime_error);
+        SEPPIA_TEST_THROWS((void)history::read_opencode(tmp.path(), filter), std::runtime_error);
+    };
+
+    verify_throws_with_valid_storage("seppia_oc_notadb", [](const std::filesystem::path& db) {
+        seppia::test::write_text_file(db, "definitely not a sqlite database header");
+    });
+
+    verify_throws_with_valid_storage("seppia_oc_zero", [](const std::filesystem::path& db) {
+        std::ofstream f(db, std::ios::binary | std::ios::trunc);
+        SEPPIA_TEST_CHECK(f.good());
+    });
+
+    verify_throws_with_valid_storage("seppia_oc_trunc", [&](const std::filesystem::path& db) {
+        sql.run_sql(db, "CREATE TABLE session_message(id TEXT);");
+        std::ifstream in(db, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+        SEPPIA_TEST_CHECK(bytes.size() > 64);
+        bytes.resize(64);
+        std::ofstream out(db, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    });
+
+    verify_throws_with_valid_storage("seppia_oc_half", [&](const std::filesystem::path& db) {
+        sql.run_sql(db,
+                    "CREATE TABLE session_message(id TEXT PRIMARY KEY, type TEXT, time_created INTEGER, data TEXT);");
+    });
+
+    verify_throws_with_valid_storage("seppia_oc_v3", [&](const std::filesystem::path& db) {
+        sql.run_sql(db, "CREATE TABLE session_v3(id TEXT PRIMARY KEY, payload TEXT);");
+    });
+
+    verify_throws_with_valid_storage("seppia_oc_badcol", [&](const std::filesystem::path& db) {
+        sql.run_sql(
+            db,
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, type TEXT, time_created INTEGER, data TEXT);"
+            "CREATE TABLE session_part(message_id TEXT, data TEXT);");
+    });
+}
+
+void test_history_opencode_multipage_corrupt_and_wal_lock() {
+    const TestSqliteApi sql = TestSqliteApi::load();
+    history::Filter filter;
+    filter.cutoff_ms = 0;
+
+    {
+        seppia::test::TempDir tmp("seppia_oc_lastpage_corrupt");
+        const auto db = tmp.child("opencode.db");
+        std::string setup =
+            "PRAGMA page_size = 4096;"
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+            "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));"
+            "BEGIN;";
+        const std::string payload(1500, 'A');
+        for (int i = 0; i < 40; ++i) {
+            setup += "INSERT INTO session_message VALUES('m" + std::to_string(i) +
+                     "','s1','assistant'," + std::to_string(i) + "," +
+                     std::to_string(1000 + i) + "," + std::to_string(1000 + i) + ",'{}');";
+            setup += "INSERT INTO session_part VALUES('m" + std::to_string(i) + "','s1',0,'text',NULL," +
+                     std::to_string(1000 + i) + "," + std::to_string(1000 + i) +
+                     ",'{\"type\":\"text\",\"text\":\"" + payload + "\"}');";
+        }
+        setup += "COMMIT;";
+        sql.run_sql(db, setup.c_str());
+
+        SEPPIA_TEST_EQ(history::read_opencode(tmp.path(), filter).size(), std::size_t{40});
+
+        std::fstream io(db, std::ios::in | std::ios::out | std::ios::binary);
+        SEPPIA_TEST_CHECK(io.good());
+        io.seekg(0, std::ios::end);
+        const std::streamoff sz = io.tellg();
+        SEPPIA_TEST_CHECK(sz >= 4096 * 8);
+        std::vector<char> trash(4096, static_cast<char>(0xFF));
+        io.seekp(sz - 4096, std::ios::beg);
+        io.write(trash.data(), static_cast<std::streamsize>(trash.size()));
+        io.close();
+
+        SEPPIA_TEST_THROWS((void)history::read_opencode(tmp.path(), filter), std::runtime_error);
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_oc_wal_and_busy");
+        const auto db = tmp.child("opencode.db");
+        void* writer = nullptr;
+        SEPPIA_TEST_EQ(sql.open(seppia::os::path_utf8(db).c_str(), &writer, 6, nullptr), 0);
+        const int rc_init = sql.exec(
+            writer,
+            "PRAGMA journal_mode=WAL;"
+            "PRAGMA wal_autocheckpoint=0;"
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+            "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));"
+            "INSERT INTO session_message VALUES('m1','s1','assistant',1,5000,5000,'{}');"
+            "INSERT INTO session_part VALUES('m1','s1',0,'text',NULL,5000,5000,'{\"type\":\"text\",\"text\":\"live wal snippet\"}');",
+            nullptr, nullptr, nullptr);
+        SEPPIA_TEST_EQ(rc_init, 0);
+
+        const std::vector<history::Snippet> wal_got = history::read_opencode(tmp.path(), filter);
+        SEPPIA_TEST_EQ(wal_got.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(wal_got[0].text, std::string("live wal snippet"));
+        sql.close(writer);
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_oc_exclusive_busy");
+        const auto db = tmp.child("opencode.db");
+        void* writer = nullptr;
+        SEPPIA_TEST_EQ(sql.open(seppia::os::path_utf8(db).c_str(), &writer, 6, nullptr), 0);
+        const int rc_init = sql.exec(
+            writer,
+            "PRAGMA journal_mode=DELETE;"
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+            "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));"
+            "INSERT INTO session_message VALUES('m1','s1','assistant',1,5000,5000,'{}');"
+            "INSERT INTO session_part VALUES('m1','s1',0,'text',NULL,5000,5000,'{\"type\":\"text\",\"text\":\"locked row\"}');",
+            nullptr, nullptr, nullptr);
+        SEPPIA_TEST_EQ(rc_init, 0);
+
+        SEPPIA_TEST_EQ(sql.exec(writer, "BEGIN EXCLUSIVE;", nullptr, nullptr, nullptr), 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        SEPPIA_TEST_THROWS((void)history::read_opencode(tmp.path(), filter), std::runtime_error);
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        SEPPIA_TEST_CHECK(elapsed_ms < 1500);
+
+        (void)sql.exec(writer, "ROLLBACK;", nullptr, nullptr, nullptr);
+        sql.close(writer);
+    }
+}
+
+void test_history_json_utf8_fs_and_overflow_torture() {
+    const history::Filter filter;
+
+    SEPPIA_TEST_CHECK(
+        !history::parse_opencode_part(R"({"type":"text","synthetic":"yes","text":"x"})", filter) ||
+        history::parse_opencode_part(R"({"type":"text","synthetic":"yes","text":"x"})", filter)
+                ->text == "x");
+    SEPPIA_TEST_CHECK(
+        !history::parse_opencode_part(R"({"type":"text","synthetic":123,"text":""})", filter));
+    SEPPIA_TEST_CHECK(
+        !history::parse_opencode_part(R"({"type":"tool","name":42,"tool":99,"state":[]})", filter));
+    SEPPIA_TEST_CHECK(!history::parse_opencode_part(R"({"type":123,"text":["a"]})", filter));
+
+    {
+        std::string deep;
+        deep.reserve(512);
+        for (int i = 0; i < 128; ++i) deep += "{\"a\":";
+        deep += "1";
+        for (int i = 0; i < 128; ++i) deep += "}";
+        SEPPIA_TEST_CHECK(!history::parse_opencode_part(deep, filter));
+        SEPPIA_TEST_CHECK(history::parse_claude_line(deep, filter).empty());
+    }
+    {
+        std::string huge = R"({"type":"text","text":")";
+        huge.append((std::size_t{8} << 20) + 64, 'x');
+        huge += R"("})";
+        SEPPIA_TEST_CHECK(!history::parse_opencode_part(huge, filter));
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_utf8_hist");
+        const auto utf8_root = tmp.path() / seppia::os::path_from_utf8("履歴_café_λ");
+        const auto storage = utf8_root / "storage";
+        seppia::test::write_text_file(
+            storage / "message" / "ses_1" / "msg_bad_created.json",
+            R"({"id":"msg_bad_created","role":"assistant","time":{"created":"not_a_number"}})");
+        seppia::test::write_text_file(
+            storage / "part" / "msg_bad_created" / "prt_1.json",
+            R"({"type":"text","synthetic":"not_bool","text":"survived type mismatch"})");
+
+        history::Filter f0;
+        f0.cutoff_ms = 0;
+        const std::vector<history::Snippet> got = history::read_opencode(utf8_root, f0);
+        SEPPIA_TEST_EQ(got.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(got[0].text, std::string("survived type mismatch"));
+        SEPPIA_TEST_EQ(got[0].time_ms, int64_t{0});
+
+        const auto claude_not_dir = tmp.child("claude_regular_file");
+        seppia::test::write_text_file(claude_not_dir, "not a directory");
+        SEPPIA_TEST_THROWS((void)history::read_claude(claude_not_dir, f0), std::runtime_error);
+
+#ifndef _WIN32
+        if (::geteuid() != 0) {
+            const auto unreadable = tmp.child("claude_no_perm");
+            std::filesystem::create_directories(unreadable);
+            ::chmod(unreadable.c_str(), 0);
+            bool threw = false;
+            try {
+                (void)history::read_claude(unreadable, f0);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            ::chmod(unreadable.c_str(), 0700);
+            SEPPIA_TEST_CHECK(threw);
+        }
+#endif
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_stale_ub");
+        const auto projects = tmp.child("projects");
+        const auto jsonl = projects / "proj_1" / "conv.jsonl";
+        seppia::test::write_text_file(
+            jsonl,
+            R"({"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"text","text":"recent line"}]}})"
+            "\n");
+        for (const int64_t cutoff :
+             {int64_t{-1}, int64_t{-86'400'000'000LL}, std::numeric_limits<int64_t>::min(),
+              std::numeric_limits<int64_t>::max()}) {
+            history::Filter extreme;
+            extreme.cutoff_ms = cutoff;
+            const std::vector<history::Snippet> got = history::read_claude(projects, extreme);
+            if (cutoff == std::numeric_limits<int64_t>::max()) {
+                SEPPIA_TEST_CHECK(got.empty());
+            } else {
+                SEPPIA_TEST_EQ(got.size(), std::size_t{1});
+            }
+        }
+        SEPPIA_TEST_EQ(history::clamp_cutoff_ms(1000, std::numeric_limits<int64_t>::max()),
+                       int64_t{0});
+        SEPPIA_TEST_EQ(history::clamp_cutoff_ms(1000, 500), int64_t{500});
+        SEPPIA_TEST_EQ(history::clamp_cutoff_ms(1000, 1000), int64_t{0});
+        SEPPIA_TEST_EQ(history::clamp_cutoff_ms(-10, std::numeric_limits<int64_t>::max()),
+                       std::numeric_limits<int64_t>::min());
+    }
+}
+
+void test_run_suffix_build_policy_and_roundtrip() {
+    seppia::test::TempDir tmp("seppia_suffix_build_e2e");
+    const auto model_dir = tmp.child("model");
+    seppia::test::write_text_file(model_dir / "tokenizer.json", make_minimal_byte_tokenizer_json());
+
+    const auto existing_out = tmp.child("suffix.bin");
+    const std::vector<int32_t> seed_corpus = {10, 11, 12, 13, 14, 15, 16, 17, -1};
+    seppia::spec::SuffixIndex::write_corpus_file(existing_out, seed_corpus);
+    const std::vector<std::byte> orig_bytes = seppia::os::read_file(existing_out);
+
+    auto count_tmp_files = [&]() {
+        int n = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
+            const std::string name = seppia::os::path_utf8(entry.path().filename());
+            if (name.find(".tmp") != std::string::npos) ++n;
+        }
+        return n;
+    };
+
+    auto assert_no_clobber = [&](const seppia::cli::SuffixBuildFlags& flags,
+                                 std::string_view expected_err_substr) {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = seppia::cli::run_suffix_build(flags, out, err);
+        SEPPIA_TEST_EQ(rc, 1);
+        SEPPIA_TEST_CHECK(err.str().find(expected_err_substr) != std::string::npos);
+        SEPPIA_TEST_EQ(seppia::os::read_file(existing_out), orig_bytes);
+        SEPPIA_TEST_EQ(count_tmp_files(), 0);
+    };
+
+    {
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(existing_out);
+        f.inputs = {seppia::os::path_utf8(tmp.child("does_not_exist.txt"))};
+        assert_no_clobber(f, "--input path not found");
+    }
+    {
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(existing_out);
+        f.inputs = {seppia::os::path_utf8(model_dir / "tokenizer.json")};
+        f.max_tokens = "0";
+        assert_no_clobber(f, "--max-tokens");
+    }
+    {
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(existing_out);
+        f.sources = {"bogus"};
+        assert_no_clobber(f, "unknown source");
+    }
+    {
+        const auto short_file = tmp.child("short.txt");
+        seppia::test::write_text_file(short_file, "hi");
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(existing_out);
+        f.inputs = {seppia::os::path_utf8(short_file)};
+        assert_no_clobber(f, "no tokens collected");
+    }
+    {
+        const auto xdg = tmp.child("xdg_broken");
+        seppia::test::write_text_file(xdg / "opencode" / "opencode.db", "not a sqlite file");
+        seppia::test::ScopedEnv set_xdg("XDG_DATA_HOME", seppia::os::path_utf8(xdg).c_str());
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(existing_out);
+        f.sources = {"opencode"};
+        assert_no_clobber(f, "opencode.db");
+    }
+
+    {
+        const TestSqliteApi sql = TestSqliteApi::load();
+        const auto xdg = tmp.child("xdg_v2");
+        std::filesystem::create_directories(xdg / "opencode");
+        const int64_t now = history::now_ms();
+        const std::string secret = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        const std::string db_sql =
+            "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+            "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));"
+            "INSERT INTO session_message VALUES('m1','s1','assistant',1," +
+            std::to_string(now) + "," + std::to_string(now) + ",'{}');"
+            "INSERT INTO session_part VALUES('m1','s1',0,'text',NULL," +
+            std::to_string(now) + "," + std::to_string(now) +
+            ",'{\"type\":\"text\",\"text\":\"void suffix_roundtrip_fn() { return 42; } token " +
+            secret + " end\"}');";
+        sql.run_sql(xdg / "opencode" / "opencode.db", db_sql.c_str());
+
+        const auto built_out = tmp.child("built_v2.bin");
+        seppia::test::ScopedEnv set_xdg("XDG_DATA_HOME", seppia::os::path_utf8(xdg).c_str());
+        seppia::cli::SuffixBuildFlags f;
+        f.model = seppia::os::path_utf8(model_dir);
+        f.out_path = seppia::os::path_utf8(built_out);
+        f.sources = {"opencode"};
+        f.since = "30d";
+        f.max_tokens = "1M";
+        f.stats = true;
+
+        std::ostringstream out;
+        std::ostringstream err;
+        SEPPIA_TEST_EQ(seppia::cli::run_suffix_build(f, out, err), 0);
+        SEPPIA_TEST_CHECK(err.str().empty());
+        SEPPIA_TEST_CHECK(out.str().find("redactions 1") != std::string::npos);
+
+        const seppia::spec::SuffixCorpusInfo info = seppia::spec::probe_suffix_corpus(built_out);
+        SEPPIA_TEST_CHECK(info.num_tokens > 20);
+        SEPPIA_TEST_CHECK(info.num_entries > 10);
+
+        seppia::spec::SuffixIndex idx;
+        idx.load_corpus(built_out);
+        const std::string query_str = "void suffix_roundtrip_fn() { ";
+        std::vector<int32_t> query;
+        for (unsigned char c : query_str) query.push_back(static_cast<int32_t>(c));
+        const seppia::spec::SuffixMatch m = idx.lookup(query);
+        SEPPIA_TEST_CHECK(m.from_corpus);
+        SEPPIA_TEST_CHECK(m.count >= 6);
+        std::string continuation;
+        for (int i = 0; i < m.count; ++i) continuation.push_back(static_cast<char>(m.tokens[i]));
+        SEPPIA_TEST_CHECK(continuation.starts_with("return"));
+
+        const std::string secret_prefix = "token sk-proj-AbCdEf";
+        std::vector<int32_t> secret_q;
+        for (unsigned char c : secret_prefix) secret_q.push_back(static_cast<int32_t>(c));
+        const seppia::spec::SuffixMatch sm = idx.lookup(secret_q);
+        SEPPIA_TEST_EQ(sm.count, 0);
+    }
+}
+
+void test_doctor_probe_history_and_concurrent_tsan() {
+    const TestSqliteApi sql = TestSqliteApi::load();
+    seppia::test::TempDir tmp("seppia_doctor_hist");
+
+    const auto oc_v2 = tmp.child("oc_v2");
+    std::filesystem::create_directories(oc_v2);
+    sql.run_sql(
+        oc_v2 / "opencode.db",
+        "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);"
+        "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));"
+        "INSERT INTO session_message VALUES('m1','s1','assistant',1,5000,5000,'{}');"
+        "INSERT INTO session_part VALUES('m1','s1',0,'text',NULL,5000,5000,'{\"type\":\"text\",\"text\":\"concurrent read text\"}');");
+
+    const auto oc_bad = tmp.child("oc_bad");
+    std::filesystem::create_directories(oc_bad);
+    seppia::test::write_text_file(oc_bad / "opencode.db", "corrupt sqlite bytes");
+    write_valid_storage(oc_bad, 5000, "ignored");
+
+    const auto claude_ok = tmp.child("claude_ok");
+    seppia::test::write_text_file(
+        claude_ok / "p1" / "chat.jsonl",
+        R"({"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"text","text":"claude concurrent line"}]}})"
+        "\n");
+
+    const auto valid_corpus = tmp.child("valid.bin");
+    seppia::spec::SuffixIndex::write_corpus_file(valid_corpus,
+                                                 std::vector<int32_t>{1, 2, 3, 4, 5, 6, -1});
+    const auto empty_corpus = tmp.child("empty_hdr.bin");
+    {
+        seppia::spec::SuffixCorpusHeader hdr{};
+        std::ofstream f(empty_corpus, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    }
+
+    {
+        const seppia::cli::doctor::HistoryReport good =
+            seppia::cli::doctor::probe_history(oc_v2, claude_ok, valid_corpus);
+        SEPPIA_TEST_CHECK(good.is_healthy());
+        SEPPIA_TEST_EQ(good.opencode_schema, history::OpencodeSchema::db_v2);
+        SEPPIA_TEST_CHECK(good.has_claude);
+        SEPPIA_TEST_CHECK(good.suffix_corpus_env_ok());
+        const auto j = seppia::cli::doctor::detail::history_report_json(good);
+        SEPPIA_TEST_EQ(j["opencode"]["ok"], true);
+        SEPPIA_TEST_EQ(j["opencode"]["schema"], "db_v2");
+        SEPPIA_TEST_CHECK(!j["opencode"].contains("error"));
+    }
+
+    {
+        const seppia::cli::doctor::HistoryReport bad =
+            seppia::cli::doctor::probe_history(oc_bad, claude_ok, empty_corpus);
+        SEPPIA_TEST_CHECK(!bad.is_healthy());
+        SEPPIA_TEST_CHECK(!bad.opencode_ok());
+        SEPPIA_TEST_CHECK(!bad.opencode_error.empty());
+        SEPPIA_TEST_CHECK(!bad.suffix_corpus_env_ok());
+        SEPPIA_TEST_CHECK(!bad.suffix_corpus_error.empty());
+
+        seppia::cli::doctor::Report rep{};
+        rep.build = seppia::cli::doctor::BuildInfo::from(13040, true);
+        rep.cuda_ok = true;
+        rep.history = bad;
+        SEPPIA_TEST_CHECK(rep.is_healthy());
+
+        const std::string text = seppia::cli::doctor::detail::format_history_value(bad, " | ");
+        SEPPIA_TEST_CHECK(text.find("opencode=error (") != std::string::npos);
+        const auto j = seppia::cli::doctor::detail::history_report_json(bad);
+        SEPPIA_TEST_EQ(j["opencode"]["ok"], false);
+        SEPPIA_TEST_CHECK(j["opencode"].contains("error"));
+        SEPPIA_TEST_EQ(j["suffix_corpus_env"]["ok"], false);
+    }
+
+    {
+        constexpr int k_threads = 8;
+        constexpr int k_iters = 32;
+        std::barrier gate(k_threads);
+        std::atomic<int> errs{0};
+        std::vector<std::thread> threads;
+        threads.reserve(k_threads);
+        history::Filter f0;
+        f0.cutoff_ms = 0;
+
+        for (int t = 0; t < k_threads; ++t) {
+            threads.emplace_back([&, t] {
+                try {
+                    gate.arrive_and_wait();
+                    for (int iter = 0; iter < k_iters; ++iter) {
+                        const int mode = (t + iter) % 4;
+                        if (mode == 0) {
+                            const auto s = history::read_opencode(oc_v2, f0);
+                            if (s.size() != 1) errs.fetch_add(1, std::memory_order_relaxed);
+                        } else if (mode == 1) {
+                            const auto s = history::read_claude(claude_ok, f0);
+                            if (s.size() != 1) errs.fetch_add(1, std::memory_order_relaxed);
+                        } else if (mode == 2) {
+                            const auto h =
+                                seppia::cli::doctor::probe_history(oc_v2, claude_ok, valid_corpus);
+                            if (!h.is_healthy() ||
+                                h.opencode_schema != history::OpencodeSchema::db_v2) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } else {
+                            const auto h =
+                                seppia::cli::doctor::probe_history(oc_bad, claude_ok, empty_corpus);
+                            if (h.is_healthy() || h.opencode_ok() || h.suffix_corpus_env_ok()) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (std::thread& th : threads) th.join();
+        SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+    }
 }
 
 void test_wide_lookup_tier1_and_tier2() {
@@ -1310,5 +1983,10 @@ int main() {
         test_history_opencode_part();
         test_history_opencode_storage();
         test_history_opencode_db();
+        test_history_opencode_zero_silent_fallback();
+        test_history_opencode_multipage_corrupt_and_wal_lock();
+        test_history_json_utf8_fs_and_overflow_torture();
+        test_run_suffix_build_policy_and_roundtrip();
+        test_doctor_probe_history_and_concurrent_tsan();
     });
 }

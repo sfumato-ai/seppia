@@ -191,6 +191,14 @@ struct SuffixCorpusHeader {
 
 static_assert(sizeof(SuffixCorpusHeader) == 64);
 
+struct SuffixCorpusInfo {
+    uint64_t num_tokens = 0;
+    uint64_t num_entries = 0;
+    uint64_t file_bytes = 0;
+};
+
+SuffixCorpusInfo probe_suffix_corpus(const std::filesystem::path& path);
+
 class SuffixIndex {
   public:
     explicit SuffixIndex(int cap_tokens = k_suffix_hist_cap,

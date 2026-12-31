@@ -163,6 +163,71 @@ int rev_match_len(const int32_t* toks, uint32_t pos, const CtxView& ctx,
     return ml;
 }
 
+SuffixCorpusHeader validate_corpus_header(const std::filesystem::path& path,
+                                          const std::byte* header_bytes,
+                                          std::size_t header_bytes_len,
+                                          uint64_t file_size_bytes) {
+    if (file_size_bytes < sizeof(SuffixCorpusHeader) ||
+        header_bytes_len < sizeof(SuffixCorpusHeader) || header_bytes == nullptr) {
+        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus too small");
+    }
+    SuffixCorpusHeader hdr{};
+    std::memcpy(&hdr, header_bytes, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "SEPSUF01", 8) != 0) {
+        throw std::runtime_error(os::path_utf8(path) + ": invalid suffix corpus magic");
+    }
+    if (hdr.endian_tag != k_suffix_endian_tag) {
+        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus endianness mismatch");
+    }
+    if (hdr.version != k_suffix_corpus_version) {
+        throw std::runtime_error(os::path_utf8(path) + ": unsupported suffix corpus version " +
+                                 std::to_string(hdr.version));
+    }
+    if (hdr.num_tokens == 0 || hdr.num_entries == 0) {
+        throw std::runtime_error(os::path_utf8(path) + ": empty suffix corpus");
+    }
+    if (hdr.num_entries > hdr.num_tokens || hdr.tokens_offset < sizeof(SuffixCorpusHeader) ||
+        hdr.sa_offset < sizeof(SuffixCorpusHeader) ||
+        (hdr.tokens_offset % sizeof(int32_t)) != 0 || (hdr.sa_offset % sizeof(uint32_t)) != 0 ||
+        hdr.max_depth < 3 || hdr.max_depth > static_cast<uint32_t>(k_suffix_max_match) ||
+        hdr.num_tokens > (std::size_t{1} << 31)) {
+        throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus header");
+    }
+    const uint64_t tok_bytes = hdr.num_tokens * sizeof(int32_t);
+    const uint64_t sa_bytes = hdr.num_entries * sizeof(uint32_t);
+    if (hdr.tokens_offset > file_size_bytes || tok_bytes > file_size_bytes - hdr.tokens_offset ||
+        hdr.sa_offset > file_size_bytes || sa_bytes > file_size_bytes - hdr.sa_offset) {
+        throw std::runtime_error(os::path_utf8(path) + ": truncated suffix corpus payload");
+    }
+    const uint64_t tokens_end = hdr.tokens_offset + tok_bytes;
+    const uint64_t sa_end = hdr.sa_offset + sa_bytes;
+    if (!(tokens_end <= hdr.sa_offset || sa_end <= hdr.tokens_offset)) {
+        throw std::runtime_error(os::path_utf8(path) + ": overlapping suffix corpus payload");
+    }
+    return hdr;
+}
+
+}  // namespace
+
+SuffixCorpusInfo probe_suffix_corpus(const std::filesystem::path& path) {
+    os::UniqueFd fd(os::open_readonly(path));
+    const std::optional<os::FileVersion> ver = os::file_version(fd.get());
+    if (!ver) {
+        throw std::runtime_error(os::path_utf8(path) + ": cannot stat regular file");
+    }
+    std::array<std::byte, sizeof(SuffixCorpusHeader)> raw{};
+    const std::size_t read_bytes =
+        ver->size_bytes >= sizeof(SuffixCorpusHeader) ? sizeof(SuffixCorpusHeader) : 0u;
+    if (read_bytes > 0) {
+        os::pread_all(fd.get(), 0, read_bytes, raw.data());
+    }
+    const SuffixCorpusHeader hdr =
+        validate_corpus_header(path, raw.data(), read_bytes, ver->size_bytes);
+    return SuffixCorpusInfo{
+        .num_tokens = hdr.num_tokens,
+        .num_entries = hdr.num_entries,
+        .file_bytes = ver->size_bytes,
+    };
 }
 
 SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
@@ -186,39 +251,7 @@ SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
 
 void SuffixIndex::load_corpus(const std::filesystem::path& path, int vocab_size) {
     os::MappedFile mf(path);
-    if (mf.size() < sizeof(SuffixCorpusHeader)) {
-        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus too small");
-    }
-    SuffixCorpusHeader hdr{};
-    std::memcpy(&hdr, mf.data(), sizeof(hdr));
-    if (std::memcmp(hdr.magic, "SEPSUF01", 8) != 0) {
-        throw std::runtime_error(os::path_utf8(path) + ": invalid suffix corpus magic");
-    }
-    if (hdr.endian_tag != k_suffix_endian_tag) {
-        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus endianness mismatch");
-    }
-    if (hdr.version != k_suffix_corpus_version) {
-        throw std::runtime_error(os::path_utf8(path) + ": unsupported suffix corpus version " +
-                                 std::to_string(hdr.version));
-    }
-    if (hdr.num_entries > hdr.num_tokens || hdr.tokens_offset < sizeof(SuffixCorpusHeader) ||
-        hdr.sa_offset < sizeof(SuffixCorpusHeader) ||
-        (hdr.tokens_offset % sizeof(int32_t)) != 0 || (hdr.sa_offset % sizeof(uint32_t)) != 0 ||
-        hdr.max_depth < 3 || hdr.max_depth > static_cast<uint32_t>(k_suffix_max_match) ||
-        hdr.num_tokens > (std::size_t{1} << 31)) {
-        throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus header");
-    }
-    const uint64_t tok_bytes = hdr.num_tokens * sizeof(int32_t);
-    const uint64_t sa_bytes = hdr.num_entries * sizeof(uint32_t);
-    if (hdr.tokens_offset > mf.size() || tok_bytes > mf.size() - hdr.tokens_offset ||
-        hdr.sa_offset > mf.size() || sa_bytes > mf.size() - hdr.sa_offset) {
-        throw std::runtime_error(os::path_utf8(path) + ": truncated suffix corpus payload");
-    }
-    const uint64_t tokens_end = hdr.tokens_offset + tok_bytes;
-    const uint64_t sa_end = hdr.sa_offset + sa_bytes;
-    if (!(tokens_end <= hdr.sa_offset || sa_end <= hdr.tokens_offset)) {
-        throw std::runtime_error(os::path_utf8(path) + ": overlapping suffix corpus payload");
-    }
+    const SuffixCorpusHeader hdr = validate_corpus_header(path, mf.data(), mf.size(), mf.size());
     const auto* toks = reinterpret_cast<const int32_t*>(mf.data() + hdr.tokens_offset);
     const auto* sa = reinterpret_cast<const uint32_t*>(mf.data() + hdr.sa_offset);
     for (uint64_t i = 0; i < hdr.num_entries; ++i) {
@@ -663,6 +696,8 @@ SuffixMatch SuffixIndex::lookup_with_extra(std::span<const int32_t> extra_tokens
 
 void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
                                     std::span<const int32_t> tokens) {
+    SEPPIA_CHECK(!tokens.empty(),
+                 "spec::SuffixIndex::write_corpus_file: cannot write empty suffix corpus");
     SEPPIA_CHECK(tokens.size() <= (std::size_t{1} << 31),
                  "spec::SuffixIndex::write_corpus_file: corpus exceeds 2^31 tokens");
     std::vector<uint32_t> sa;
@@ -672,6 +707,8 @@ void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
             sa.push_back(static_cast<uint32_t>(i));
         }
     }
+    SEPPIA_CHECK(!sa.empty(),
+                 "spec::SuffixIndex::write_corpus_file: corpus contains no indexable suffix entries");
     std::sort(sa.begin(), sa.end(), [&](uint32_t a, uint32_t b) noexcept {
         return compare_rev_pos(tokens.data(), a, b, k_suffix_max_match) < 0;
     });
@@ -685,26 +722,22 @@ void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
     if (out_path.has_parent_path()) {
         std::filesystem::create_directories(out_path.parent_path());
     }
-    const std::filesystem::path tmp = os::unique_temp_path(out_path);
+    os::TempFile tmp(os::unique_temp_path(out_path));
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error(os::path_utf8(tmp) + ": failed to open for writing");
+        std::ofstream f(tmp.path(), std::ios::binary | std::ios::trunc);
+        if (!f) throw std::runtime_error(os::path_utf8(tmp.path()) + ": failed to open for writing");
         f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        if (!tokens.empty()) {
-            f.write(reinterpret_cast<const char*>(tokens.data()),
-                    static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
-        }
-        if (!sa.empty()) {
-            f.write(reinterpret_cast<const char*>(sa.data()),
-                    static_cast<std::streamsize>(sa.size() * sizeof(uint32_t)));
-        }
+        f.write(reinterpret_cast<const char*>(tokens.data()),
+                static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
+        f.write(reinterpret_cast<const char*>(sa.data()),
+                static_cast<std::streamsize>(sa.size() * sizeof(uint32_t)));
+        f.flush();
         if (!f.good()) {
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
             throw std::runtime_error(os::path_utf8(out_path) + ": write failed");
         }
     }
-    os::atomic_replace(tmp, out_path);
+    os::atomic_replace(tmp.path(), out_path);
+    tmp.dismiss();
 }
 
 SuffixSlotPool::SuffixSlotPool(int32_t placeholder_id, int solo_cap_tokens,

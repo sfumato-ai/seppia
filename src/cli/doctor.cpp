@@ -124,23 +124,7 @@ void probe_gpu_into(doctor::Report& r, int device) {
     }
 }
 
-doctor::HistoryReport probe_history() {
-    doctor::HistoryReport h{};
-    std::error_code ec;
-    h.opencode_dir = history::opencode_root();
-    h.has_opencode_db = fs::is_regular_file(h.opencode_dir / "opencode.db", ec);
-    h.has_opencode_storage = fs::is_directory(h.opencode_dir / "storage" / "part", ec);
-    h.sqlite_ok = history::sqlite_available();
-    h.claude_dir = history::claude_root();
-    h.has_claude = fs::is_directory(h.claude_dir, ec);
-    if (const std::string corpus = os::env_var("SEPPIA_SUFFIX_CORPUS"); !corpus.empty()) {
-        h.suffix_corpus_env = os::path_from_utf8(corpus);
-        h.has_suffix_corpus_env = fs::is_regular_file(h.suffix_corpus_env, ec);
-    }
-    return h;
-}
-
-}
+}  // namespace
 
 namespace doctor {
 
@@ -163,10 +147,15 @@ Report collect(int device, const fs::path& model_path) {
     r.caches.push_back(scan_cache("kv_disk", "kv disk", kv_dir, ".kv"));
     r.caches.push_back(scan_cache("qcache", "qcache", weights::qcache::default_dir(), ".qcache"));
     const fs::path home = os::home_dir();
-    r.caches.push_back(
-        scan_cache("suffix", "suffix", home.empty() ? fs::path{} : (home / ".cache" / "seppia"),
-                   ".bin"));
-    r.history = probe_history();
+    const fs::path suffix_cache_dir = home.empty() ? fs::path{} : (home / ".cache" / "seppia");
+    r.caches.push_back(scan_cache("suffix", "suffix", suffix_cache_dir, ".bin"));
+    const std::string corpus_env = os::env_var("SEPPIA_SUFFIX_CORPUS");
+    const fs::path corpus_env_path =
+        corpus_env.empty() ? fs::path{} : os::path_from_utf8(corpus_env);
+    const fs::path default_corpus_path =
+        suffix_cache_dir.empty() ? fs::path{} : (suffix_cache_dir / "suffix.bin");
+    r.history = probe_history(history::opencode_root(), history::claude_root(), corpus_env_path,
+                              default_corpus_path);
     return r;
 }
 

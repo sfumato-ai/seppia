@@ -1,9 +1,11 @@
 #include "cli/doctor.h"
 
+#include "cli/history.h"
 #include "weights/io/checkpoint.h"
 #include "core/os.h"
 #include "core/json.h"
 #include "spec/dflash2/config.h"
+#include "spec/suffix.h"
 #include "models/common/registry.h"
 
 #include <nlohmann/json.hpp>
@@ -207,6 +209,88 @@ ModelReport probe_model(const fs::path& path) {
     m.mmproj_path = find_sidecar(find_mmproj_sidecar);
     m.ple_env = os::env_var("SEPPIA_PLE_PATH");
     return m;
+}
+
+HistoryReport probe_history(const fs::path& opencode_dir, const fs::path& claude_dir,
+                            const fs::path& suffix_corpus_env,
+                            const fs::path& default_suffix_corpus) {
+    HistoryReport h{};
+    h.opencode_dir = opencode_dir;
+    if (!opencode_dir.empty()) {
+        const fs::path db = opencode_dir / "opencode.db";
+        const fs::path storage = opencode_dir / "storage" / "part";
+        std::error_code db_ec;
+        const bool db_exists = fs::exists(db, db_ec);
+        std::error_code st_ec;
+        h.has_opencode_storage = fs::is_directory(storage, st_ec);
+        if (db_ec) {
+            h.opencode_error = os::path_utf8(db) + ": " + db_ec.message();
+        } else if (db_exists) {
+            h.has_opencode_db = true;
+            try {
+                h.opencode_schema = history::probe_opencode_db(db);
+            } catch (const std::exception& e) {
+                h.opencode_error = e.what();
+            }
+        } else if (h.has_opencode_storage) {
+            h.opencode_schema = history::OpencodeSchema::storage;
+        }
+    }
+
+    h.claude_dir = claude_dir;
+    if (!claude_dir.empty()) {
+        std::error_code ec;
+        const fs::file_status st = fs::status(claude_dir, ec);
+        if (ec) {
+            if (ec != std::errc::no_such_file_or_directory) {
+                h.claude_error = os::path_utf8(claude_dir) + ": " + ec.message();
+            }
+        } else if (fs::is_directory(st)) {
+            std::error_code dir_ec;
+            fs::directory_iterator it(claude_dir, dir_ec);
+            (void)it;
+            if (dir_ec) {
+                h.claude_error = os::path_utf8(claude_dir) + ": " + dir_ec.message();
+            } else {
+                h.has_claude = true;
+            }
+        } else {
+            h.claude_error = os::path_utf8(claude_dir) + ": not a directory";
+        }
+    }
+
+    if (!suffix_corpus_env.empty()) {
+        h.suffix_corpus_env = suffix_corpus_env;
+        try {
+            const spec::SuffixCorpusInfo info = spec::probe_suffix_corpus(suffix_corpus_env);
+            h.suffix_corpus_tokens = info.num_tokens;
+            h.suffix_corpus_entries = info.num_entries;
+        } catch (const std::exception& e) {
+            h.suffix_corpus_error = e.what();
+        }
+    }
+
+    if (!default_suffix_corpus.empty() && default_suffix_corpus != suffix_corpus_env) {
+        std::error_code ec;
+        const bool exists = fs::exists(default_suffix_corpus, ec);
+        if (ec) {
+            h.default_suffix_corpus = default_suffix_corpus;
+            h.default_suffix_corpus_error =
+                os::path_utf8(default_suffix_corpus) + ": " + ec.message();
+        } else if (exists) {
+            h.default_suffix_corpus = default_suffix_corpus;
+            try {
+                const spec::SuffixCorpusInfo info =
+                    spec::probe_suffix_corpus(default_suffix_corpus);
+                h.default_suffix_corpus_tokens = info.num_tokens;
+                h.default_suffix_corpus_entries = info.num_entries;
+            } catch (const std::exception& e) {
+                h.default_suffix_corpus_error = e.what();
+            }
+        }
+    }
+
+    return h;
 }
 
 }  // namespace seppia::cli::doctor

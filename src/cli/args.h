@@ -439,6 +439,8 @@ void check_flags(const PplFlags& flags, const Options& opt, bool gpu_plan);
 
 void add_flags(ArgParser& ap, SuffixBuildFlags& flags);
 void check_flags(const SuffixBuildFlags& flags);
+int run_suffix_build(const SuffixBuildFlags& flags, std::ostream& out = std::cout,
+                     std::ostream& err = std::cerr);
 
 void add_flags(ArgParser& ap, PlanFlags& f);
 
