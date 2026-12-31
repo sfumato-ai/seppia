@@ -689,7 +689,8 @@ void* Heap::fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes) {
     return reinterpret_cast<void*>(aligned_addr);
 }
 
-void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op) {
+void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op,
+                       bool sync_wddm) {
     if (bytes == 0) {
         throw std::invalid_argument(std::string("cuda::Heap::") + op + ": bytes must be nonzero");
     }
@@ -714,13 +715,13 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, 
     const std::size_t offset = aligned - base_;
     if (bytes > reserved_bytes_ || offset > reserved_bytes_ - bytes) throw std::bad_alloc();
     const std::size_t end = offset + bytes;
-    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_, false);
+    if (commit && end > mapped_bytes_) grow(end, end - mapped_bytes_, false, sync_wddm);
     used_bytes_ = end;
     return reinterpret_cast<void*>(base_ + offset);
 }
 
-void* Heap::alloc(std::size_t bytes, std::size_t align_bytes) {
-    return bump_alloc(bytes, align_bytes, true, "alloc");
+void* Heap::alloc(std::size_t bytes, std::size_t align_bytes, bool sync_wddm) {
+    return bump_alloc(bytes, align_bytes, true, "alloc", sync_wddm);
 }
 
 void* Heap::reserve_slice(std::size_t bytes, std::size_t align_bytes) {

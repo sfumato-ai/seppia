@@ -777,7 +777,11 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
             hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
             hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);
     }
-    SEPPIA_CHECK(!block_is_f32, "kernels::norm::hc_post_combine: unexpected f32 block without shared");
+    if (block_is_f32) {
+        return dispatch_hc_post_combine<false, true>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);
+    }
     return dispatch_hc_post_combine<false, false>(
         hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
         hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);

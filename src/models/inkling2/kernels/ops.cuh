@@ -409,6 +409,10 @@ mix_kernel(seppia::kernels::dense::Mix a, int hidden) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (row >= a.m) return;
+    if (tid < 8) {
+        scores[tid] = 0.0f;
+        rinv[tid] = 0.0f;
+    }
 
     const std::size_t row_off = static_cast<std::size_t>(row) * hidden;
     const int ns = a.nblocks + 1;

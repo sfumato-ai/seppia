@@ -143,6 +143,10 @@ void Model::allocate_batch_state() {
         const std::size_t o_solo_ptrs = weights::bump_offset(b, ptr_set_bytes, k_align);
 
         state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
+        if (state_->slot_meta_arena.capacity_bytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->slot_meta_arena.data(), 0,
+                                       state_->slot_meta_arena.capacity_bytes(), stream_.get()));
+        }
         dev_block_tables = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
         state_->dev_batch_in = reinterpret_cast<BatchStepIn*>(state_->slot_meta_arena.at(o_in));
         state_->dev_batch_out = reinterpret_cast<BatchStepOut*>(state_->slot_meta_arena.at(o_out));
@@ -156,10 +160,6 @@ void Model::allocate_batch_state() {
             reinterpret_cast<const float**>(state_->slot_meta_arena.at(o_ptrs));
         state_->batch_solo_block_ptr_pool_dev =
             reinterpret_cast<const float**>(state_->slot_meta_arena.at(o_solo_ptrs));
-        CUDA_CHECK(cudaMemsetAsync(dev_block_tables, 0,
-                                   static_cast<std::size_t>(slots) *
-                                       static_cast<std::size_t>(pages_per_slot) * sizeof(int32_t),
-                                   stream_.get()));
     }
 
     {

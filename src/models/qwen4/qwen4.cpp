@@ -400,6 +400,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
             t_off[fi] = weights::bump_offset(b, tail_layer_b, k_align_bytes);
         }
         state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
+        if (state_->qsa_tail_arena.capacity_bytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->qsa_tail_arena.data(), 0,
+                                       state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
+        }
         for (std::size_t fi = 0; fi < n_full_u; ++fi) {
             state_->qsa_k_tail[fi] =
                 reinterpret_cast<float*>(state_->qsa_tail_arena.at(t_off[fi]));
@@ -470,6 +474,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
         const std::size_t rec_base_off =
             rec_total_b > 0 ? weights::bump_offset(b, rec_total_b, k_align_bytes) : 0;
         state_->gdn_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
+        if (state_->gdn_arena.capacity_bytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
+                                       state_->gdn_arena.capacity_bytes(), stream_.get()));
+        }
         for (int bank = 0; bank < 2; ++bank) {
             state_->gdn_conv[static_cast<std::size_t>(bank)].resize(
                 static_cast<std::size_t>(state_->num_gdn));
@@ -511,6 +519,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
                                   static_cast<std::size_t>(state_->ple_conv_slot_stride) *
                                   sizeof(float);
         state_->ple_state_arena.resize(math::align_up(ple_b, k_align_bytes), stream_.get());
+        if (state_->ple_state_arena.capacity_bytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->ple_state_arena.data(), 0,
+                                       state_->ple_state_arena.capacity_bytes(), stream_.get()));
+        }
         state_->ple_conv = reinterpret_cast<float*>(state_->ple_state_arena.data());
     }
 

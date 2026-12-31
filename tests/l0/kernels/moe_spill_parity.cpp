@@ -894,7 +894,7 @@ void test_zero_padding_measure_runtime_parity(GpuContext& ctx) {
     LockGen gen(0x740740740ULL);
     const Stream stream = ctx.stream.get();
     constexpr int k_hidden = 256;
-    constexpr int k_inter = 128;
+    constexpr int k_inter = 256;
     constexpr int k_experts = 64;
     constexpr int k_top_k = 2;
     constexpr int k_vram_slots = 8;

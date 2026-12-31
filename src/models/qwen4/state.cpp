@@ -411,6 +411,10 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
         const std::size_t o_taps = taps_b > 0 ? weights::bump_offset(b, taps_b, k_align) : 0;
 
         state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
+        if (state_->slot_meta_arena.capacity_bytes() > 0) {
+            CUDA_CHECK(cudaMemsetAsync(state_->slot_meta_arena.data(), 0,
+                                       state_->slot_meta_arena.capacity_bytes(), stream_.get()));
+        }
         dev_bt = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
         state_->dev_slot_ple_prev =
             reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_ple_prev));
@@ -424,10 +428,6 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
         state_->dev_batch_logits = reinterpret_cast<float*>(state_->slot_meta_arena.at(o_logits));
         state_->dev_batch_taps =
             taps_b > 0 ? reinterpret_cast<uint16_t*>(state_->slot_meta_arena.at(o_taps)) : nullptr;
-        CUDA_CHECK(cudaMemsetAsync(dev_bt, 0,
-                                   static_cast<std::size_t>(slots) *
-                                       static_cast<std::size_t>(pages_per_slot) * sizeof(int32_t),
-                                   stream_.get()));
     }
 
     {

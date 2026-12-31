@@ -582,6 +582,9 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
             }
             const Float2* dgu = has_lora_up ? delta_gu.data : nullptr;
             if (multi_wave_stage) {
+                if (!c.is_measuring() && !act.empty()) {
+                    CUDA_CHECK(cudaMemsetAsync(act.data, 0, act.bytes(), c.stream));
+                }
                 auto run_pair = [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
                     run_prefill_stage(c, ex, ex.w13_format, ex.gate_up, true, x_u16, tokens,
                                       self.shape.hidden, tokens, rw, nullptr, act_u16, pol,

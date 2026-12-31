@@ -116,7 +116,7 @@ class Heap {
     void attach_tail_chunks(std::vector<VmmChunk>& chunks, bool sync_wddm = true);
     void attach_tail_chunks(std::vector<VmmChunk>&& chunks, bool sync_wddm = true);
 
-    void* alloc(std::size_t bytes, std::size_t align_bytes = 256);
+    void* alloc(std::size_t bytes, std::size_t align_bytes = 256, bool sync_wddm = true);
     void* reserve_slice(std::size_t bytes, std::size_t align_bytes = 256);
 
     void* base() const noexcept { return reinterpret_cast<void*>(base_); }
@@ -146,7 +146,8 @@ class Heap {
     void enter_fallback();
     void ensure_reserved(std::size_t min_bytes);
     void* fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes);
-    void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
+    void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op,
+                     bool sync_wddm = true);
     void unmap_from(std::size_t keep_chunks, bool sync_device = true);
 
     std::uintptr_t base_ = 0;
