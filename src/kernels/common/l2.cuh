@@ -278,6 +278,11 @@ __device__ __forceinline__ uint2 ld_kv_u2(const void* ptr, uint64_t pol) {
                      : "=r"(r.x), "=r"(r.y)
                      : "l"(ptr), "l"(pol)
                      : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr)
+                     : "memory");
     } else {
         asm volatile("ld.global.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                      : "=r"(r.x), "=r"(r.y)
@@ -299,6 +304,11 @@ __device__ __forceinline__ uint32_t ld_kv_u32(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v)
                      : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u32 %0, [%1];"
+                     : "=r"(v)
+                     : "l"(ptr)
                      : "memory");
     } else {
         asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];"

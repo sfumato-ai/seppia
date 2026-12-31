@@ -23,9 +23,6 @@
 
 namespace seppia::kernels::attn::detail {
 
-inline constexpr int k_hq = 24;
-inline constexpr int k_hkv = 8;
-inline constexpr int k_d = 128;
 inline constexpr int k_conv_c = k_hkv * k_d;
 inline constexpr int k_off_gate = 3072;
 inline constexpr int k_off_rel = 6144;
@@ -37,7 +34,6 @@ inline constexpr int k_off_vdyn = 8632;
 inline constexpr int k_cs = 16;
 inline constexpr int k_nt = 256;
 inline constexpr int k_nw = k_nt / 32;
-inline constexpr int k_pstr = k_d + 4;
 
 inline constexpr float k_clip_qk = 22.627416997969522f;
 inline constexpr float k_clip_rel = 8.0f;

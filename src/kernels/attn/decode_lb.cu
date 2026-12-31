@@ -723,7 +723,7 @@ void compact_kv(const CompactKv& args, Stream stream) {
     }
     detail::dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
-        detail::compact_lb_kernel<Codec><<<1, detail::k_hkv * 32, 0, stream>>>(
+        detail::compact_lb_kernel<Codec><<<1, k_hkv * 32, 0, stream>>>(
             static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), args.pos0,
             args.pos, args.path_len, path_pack);
         CUDA_CHECK(cudaGetLastError());
