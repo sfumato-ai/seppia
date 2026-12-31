@@ -8,8 +8,11 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -110,6 +113,71 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
     vram.check_clean("inkling2_wide_verify_oom");
 }
 
+void test_measure_batch_scratch_dominates_all_buckets() {
+    namespace attn = seppia::kernels::attn;
+    const int max_top_k = seppia::kernels::head::pruned::k_max_top_k;
+    const std::array<std::pair<nn::HeadSamplePath, int>, 3> head_paths = {{
+        {nn::HeadSamplePath::dense_logits, 0},
+        {nn::HeadSamplePath::pruned_argmax, 1},
+        {nn::HeadSamplePath::pruned_topk, max_top_k},
+    }};
+
+    for (int sms : {82, 128, 170, 188}) {
+        gpu::Facts facts{};
+        facts.cc_major = (sms >= 170) ? 12 : 8;
+        facts.cc_minor = (sms == 82) ? 6 : (sms == 128 ? 9 : 0);
+        facts.sms = sms;
+        facts.has_l2_evict_first = true;
+        facts.has_pdl = (facts.cc_major >= 9);
+        gpu::Paths paths{};
+        paths.l2_evict_first = true;
+        paths.pdl = facts.has_pdl;
+
+        for (const auto& [max_slots, max_rows] : std::array<std::pair<int, int>, 4>{
+                 {{1, 1}, {4, 16}, {8, 48}, {16, 64}}}) {
+            Model model(Model::MeasureOnlyTag{}, facts, paths, max_slots, max_rows);
+            const std::size_t arena_bytes = model.measure_batch_scratch_bytes(max_rows);
+            SEPPIA_TEST_CHECK(arena_bytes >
+                              attn::decode_paged_scratch_bytes_for(1, 1, sms, 0));
+
+            for (const auto& [hp, tk] : head_paths) {
+                const std::size_t solo_need =
+                    model.measure_batch_step_bytes(k_step_batch_solo, hp, tk, false, 1, 1);
+                SEPPIA_TEST_CHECK(solo_need <= arena_bytes);
+            }
+
+            const int max_nonspec = std::min(max_slots, max_rows);
+            for (int b = 1; b <= max_nonspec; ++b) {
+                for (const auto& [hp, tk] : head_paths) {
+                    const std::size_t need =
+                        model.measure_batch_step_bytes(k_step_batch_multi, hp, tk, false, b, b);
+                    SEPPIA_TEST_CHECK(need <= arena_bytes);
+                }
+            }
+
+            for (int r = 1; r <= max_rows; ++r) {
+                const std::size_t need_b1 = model.measure_batch_step_bytes(
+                    k_step_batch_multi, nn::HeadSamplePath::dense_logits, 0, true, 1, r);
+                SEPPIA_TEST_CHECK(need_b1 <= arena_bytes);
+                const int b_hi = std::min(max_slots, r);
+                if (b_hi > 1) {
+                    const std::size_t need_bhi = model.measure_batch_step_bytes(
+                        k_step_batch_multi, nn::HeadSamplePath::dense_logits, 0, true, b_hi, r);
+                    SEPPIA_TEST_CHECK(need_bhi <= arena_bytes);
+                }
+            }
+
+            if (sms == 128 && max_slots == 8 && max_rows == 48) {
+                for (const auto& [hp, tk] : head_paths) {
+                    const std::size_t need_40 =
+                        model.measure_batch_step_bytes(k_step_batch_multi, hp, tk, true, 1, 40);
+                    SEPPIA_TEST_CHECK(need_40 <= arena_bytes);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -121,5 +189,6 @@ int main() {
     return seppia::test::run("inkling2_wide_verify_oom", [] {
         GpuContext ctx;
         test_wide_verify_oom_atomic_and_unpoisoned(ctx);
+        test_measure_batch_scratch_dominates_all_buckets();
     });
 }

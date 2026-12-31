@@ -212,6 +212,195 @@ void test_attn_dispatch_matrix() {
     }
 }
 
+void test_decode_paged_splitk_planner_and_dispatch() {
+    namespace attn = kernels::attn;
+    using K = attn::DecodePagedKernel;
+
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 128, attn::k_window), 1);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 128, -1), 1);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(0, 1, 128, 0), 1);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(-1, 1, 128, 0), 1);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 0, 128, 0), 1);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, -4, 128, 0), 1);
+    {
+        attn::Shape bad{};
+        bad.kv_heads = 0;
+        SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 128, 0, bad), 1);
+        SEPPIA_TEST_EQ(attn::decode_paged_scratch_bytes(1, 8, bad), std::size_t{0});
+    }
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 82, 0), 21);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 128, 0), 32);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 170, 0), 43);
+    SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 1, 188, 0), 47);
+
+    for (int sms : {82, 128, 170, 188}) {
+        for (int r = 1; r <= 128; ++r) {
+            SEPPIA_TEST_EQ(attn::decode_paged_scratch_bytes(r, 1), std::size_t{0});
+            SEPPIA_TEST_EQ(attn::decode_paged_scratch_bytes(r, 0), std::size_t{0});
+            const int b_max = std::min(r, 64);
+            int prev_b = attn::k_decode_paged_max_splits + 1;
+            for (int b = 1; b <= b_max; ++b) {
+                const int sp = attn::plan_decode_paged_splits(b, r, sms, 0);
+                SEPPIA_TEST_CHECK(sp >= 1 && sp <= attn::k_decode_paged_max_splits);
+                SEPPIA_TEST_CHECK(sp <= prev_b);
+                prev_b = sp;
+                if (b <= r - 1) {
+                    const int sp_prev_r = attn::plan_decode_paged_splits(b, r - 1, sms, 0);
+                    SEPPIA_TEST_CHECK(sp <= sp_prev_r);
+                }
+                const auto spec = attn::decode_paged_scratch_spec(r, sp);
+                SEPPIA_TEST_CHECK(spec.total_bytes <= attn::k_decode_paged_max_scratch_bytes);
+                SEPPIA_TEST_EQ(spec.total_bytes, attn::decode_paged_scratch_bytes(r, sp));
+                SEPPIA_TEST_EQ(spec.total_bytes, attn::decode_paged_scratch_bytes_for(b, r, sms, 0));
+                if (sp > 1) {
+                    SEPPIA_TEST_EQ(spec.partials_offset_bytes, std::size_t{0});
+                    SEPPIA_TEST_CHECK((spec.kv_cur_offset_bytes % 256u) == 0u);
+                    SEPPIA_TEST_CHECK(spec.total_bytes > spec.kv_cur_offset_bytes);
+                }
+            }
+        }
+    }
+
+    for (int splits : {1, 2, 4, 8, 16, 32, 64}) {
+        for (int pos0 : {-16, -1, 0}) {
+            const auto plan = attn::plan_decode_paged_active_splits(pos0, splits);
+            SEPPIA_TEST_EQ(plan.eff_splits, 1);
+            SEPPIA_TEST_EQ(plan.page_chunk, 0);
+        }
+        for (int pos0 = 1; pos0 <= 1024; ++pos0) {
+            const auto plan = attn::plan_decode_paged_active_splits(pos0, splits);
+            const int n_pages = (pos0 + 15) / 16;
+            SEPPIA_TEST_CHECK(plan.eff_splits >= 1 && plan.eff_splits <= splits);
+            SEPPIA_TEST_CHECK(plan.page_chunk >= 1);
+            SEPPIA_TEST_CHECK((plan.eff_splits - 1) * plan.page_chunk < n_pages);
+            SEPPIA_TEST_CHECK(n_pages <= plan.eff_splits * plan.page_chunk);
+        }
+    }
+
+    for (int sms : {82, 128, 170, 188}) {
+        for (int max_slots : {1, 4, 8, 16, 64}) {
+            for (int max_rows : {1, 8, 16, 32, 48, 64, 96, 128}) {
+                const auto pairs =
+                    attn::plan_decode_paged_measure_pairs(max_slots, max_rows, sms);
+                SEPPIA_TEST_CHECK(!pairs.empty());
+                for (int r = 1; r <= max_rows; ++r) {
+                    const int b_lim = std::min(max_slots, r);
+                    for (int b = 1; b <= b_lim; ++b) {
+                        const std::size_t need =
+                            attn::decode_paged_scratch_bytes_for(b, r, sms, 0);
+                        bool dominated = false;
+                        for (const auto& pair : pairs) {
+                            if (pair.rows >= r &&
+                                attn::decode_paged_scratch_bytes_for(pair.bucket_slots, pair.rows,
+                                                                     sms, 0) >= need) {
+                                dominated = true;
+                                break;
+                            }
+                        }
+                        SEPPIA_TEST_CHECK(dominated);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        const auto pairs_48 = attn::plan_decode_paged_measure_pairs(8, 48, 128);
+        SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 40, 128, 0), 32);
+        SEPPIA_TEST_EQ(attn::plan_decode_paged_splits(1, 48, 128, 0), 27);
+        const std::size_t ws_40 = attn::decode_paged_scratch_bytes_for(1, 40, 128, 0);
+        bool has_r40 = false;
+        bool dominates_r40 = false;
+        for (const auto& pair : pairs_48) {
+            if (pair.bucket_slots == 1 && pair.rows == 40 && pair.is_spec) has_r40 = true;
+            if (pair.rows >= 40 &&
+                attn::decode_paged_scratch_bytes_for(pair.bucket_slots, pair.rows, 128, 0) >=
+                    ws_40) {
+                dominates_r40 = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(has_r40);
+        SEPPIA_TEST_CHECK(dominates_r40);
+    }
+
+    std::array<int, 14> kernel_hits{};
+    const auto all7 = make_all7_gpu_profiles();
+    for (const GpuProfile& gp : all7) {
+        for (const auto& [fmt_name, fmt] : kv::k_format_names) {
+            (void)fmt_name;
+            for (int window : {-1, 0, attn::k_window}) {
+                for (bool has_scratch : {false, true}) {
+                    for (bool fact_l2 : {false, true}) {
+                        for (bool path_l2 : {false, true}) {
+                            for (bool fact_pdl : {false, true}) {
+                                for (bool path_pdl : {false, true}) {
+                                    gpu::Facts facts = gp.facts;
+                                    facts.has_l2_evict_first = fact_l2;
+                                    facts.has_pdl = fact_pdl;
+                                    gpu::Paths paths = gp.paths;
+                                    paths.l2_evict_first = path_l2;
+                                    paths.pdl = path_pdl;
+
+                                    const auto p = attn::pick_decode_paged_path(
+                                        fmt, 1, 1, window, has_scratch, facts, paths);
+                                    SEPPIA_TEST_EQ(
+                                        attn::supports_decode_paged(fmt, 1, 1, window, has_scratch,
+                                                                    facts, paths),
+                                        p.kernel != K::none);
+                                    ++kernel_hits[static_cast<std::size_t>(p.kernel)];
+
+                                    if (window < 0 || (window > 0 && fmt != kv::Format::bf16)) {
+                                        SEPPIA_TEST_EQ(p.kernel, K::none);
+                                        SEPPIA_TEST_EQ(p.splits, 1);
+                                        SEPPIA_TEST_CHECK(!p.l2_evict_first);
+                                        SEPPIA_TEST_CHECK(!p.use_pdl);
+                                    } else if (window > 0) {
+                                        SEPPIA_TEST_EQ(p.kernel, K::sliding_bf16);
+                                        SEPPIA_TEST_EQ(p.splits, 1);
+                                        SEPPIA_TEST_CHECK(!p.l2_evict_first);
+                                        SEPPIA_TEST_EQ(p.use_pdl, fact_pdl && path_pdl);
+                                    } else {
+                                        SEPPIA_TEST_CHECK(p.kernel != K::none);
+                                        SEPPIA_TEST_CHECK(p.kernel != K::sliding_bf16);
+                                        const int want_splits =
+                                            has_scratch ? attn::plan_decode_paged_splits(
+                                                              1, 1, facts.sms, 0)
+                                                        : 1;
+                                        SEPPIA_TEST_EQ(p.splits, want_splits);
+                                        SEPPIA_TEST_EQ(p.l2_evict_first, fact_l2 && path_l2);
+                                        SEPPIA_TEST_EQ(p.use_pdl, fact_pdl && path_pdl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        gpu::Facts sm75{};
+        sm75.cc_major = 7;
+        sm75.cc_minor = 5;
+        sm75.sms = 68;
+        SEPPIA_TEST_EQ(
+            attn::pick_decode_paged_path(kv::Format::bf16, 1, 1, 0, true, sm75, gpu::Paths{})
+                .kernel,
+            K::none);
+        attn::Shape bad_shape{};
+        bad_shape.kv_heads = 4;
+        SEPPIA_TEST_EQ(attn::pick_decode_paged_path(kv::Format::bf16, 1, 1, 0, true,
+                                                    all7[3].facts, all7[3].paths, bad_shape)
+                           .kernel,
+                       K::none);
+    }
+
+    for (std::size_t i = 0; i < kernel_hits.size(); ++i) {
+        SEPPIA_TEST_CHECK(kernel_hits[i] > 0);
+    }
+}
+
 constexpr std::size_t k_sm80 = 0;
 constexpr std::size_t k_sm86 = 1;
 constexpr std::size_t k_sm89 = 2;
@@ -2258,6 +2447,7 @@ int main() {
     return seppia::test::run("dispatch_matrix", [] {
         test_sm120a_image_guard();
         test_attn_dispatch_matrix();
+        test_decode_paged_splitk_planner_and_dispatch();
         test_linear_dispatch_matrix();
         test_s8tc_large_m_uses_cublaslt_not_small_gemm();
         test_nvfp4_decode_step_chunking();
