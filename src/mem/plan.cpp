@@ -948,6 +948,7 @@ struct Planner {
                 is_growing ? std::min(pool_candidate.kv.initial_mapped_pages, base_geom.floor_pages)
                            : pool_candidate.kv.reserved_pages;
             plan.has_spilled_experts = !inventory.capacity.is_fully_resident;
+            plan.allow_dual_dispatch = dual_dispatch_graphs;
             plan.expert_layers = inventory.layers;
             plan.selected = choice;
             plan.observed = observed;

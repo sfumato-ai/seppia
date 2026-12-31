@@ -525,6 +525,7 @@ struct MemoryPlan {
     bool spill_mode_explicit = false;
     bool gpu_floor_fits_reserved_kv = false;
     bool has_spilled_experts = false;
+    bool allow_dual_dispatch = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
     std::optional<SpecPlanSummary> spec_plan;

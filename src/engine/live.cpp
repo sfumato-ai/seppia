@@ -628,15 +628,6 @@ class LiveEngine final : public Engine {
             };
             models::StartupElasticFillPlan fill_plan =
                 models::plan_startup_elastic_fill(fill_input);
-            if (keep_dual_graphs && cache->can_become_direct() && !fill_plan.allow_direct) {
-                fill_input.trim_inactive_graphs = true;
-                const models::StartupElasticFillPlan trim_plan =
-                    models::plan_startup_elastic_fill(fill_input);
-                if (trim_plan.allow_direct) {
-                    fill_plan = trim_plan;
-                    keep_dual_graphs = false;
-                }
-            }
             cache->runtime_headroom_bytes = mem::k_min_safety_bytes;
             if (fill_plan.should_fill) {
                 const bool was_offloaded_before_fill =

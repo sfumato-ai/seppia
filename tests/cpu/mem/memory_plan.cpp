@@ -7021,6 +7021,55 @@ void test_candidate_warm_graph_pricing_dual_dispatch_and_qwen35_mtp() {
                    q35_tree_prof.extra_verify_solo_gpu_embed_graphs);
     SEPPIA_TEST_CHECK(q35_with_draft.warm_graphs.solo_requires_unsealed_kv);
     SEPPIA_TEST_EQ(q35_no_draft.warm_graphs.extra_verify_solo_gpu_embed_graphs, 0);
+
+    mem::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1760 * k_kib, 2400 * k_mib, 480 * k_mib);
+    fp.embed_bytes = 512 * k_mib;
+    fp.supports_embed_host = true;
+    fp.supports_cpu_miss_compute = true;
+    fp.supports_tier_parking = true;
+    fp.num_layers = 40;
+    fp.decode_scratch_bytes = 256 * k_mib;
+    fp.warm_graphs = models::qwen4::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = true,
+    });
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+
+    mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+    dev24.vmm_granularity_bytes = 2 * k_mib;
+    const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+    mem::HostSnapshot host = make_host(128, 96, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    mem::PlanRequest req{};
+    req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.use_cuda_graphs = true;
+    req.has_drafter = true;
+    req.is_embed_host = true;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.spill_mode = SpillMode::gpu;
+    req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+        .max_slots = 4,
+        .recommended_max_slots = 4,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 48,
+        .max_neural_slots = 4,
+        .auto_expand_slots = true,
+    });
+    const mem::MemoryPlan elastic_plan = mem::plan(devs24, host, fp, req);
+    SEPPIA_TEST_CHECK(elastic_plan.is_feasible);
+    if (!elastic_plan.has_spilled_experts &&
+        elastic_plan.pool.kv.reserved_pages > elastic_plan.pool.kv.initial_mapped_pages) {
+        SEPPIA_TEST_CHECK(elastic_plan.allow_dual_dispatch);
+    }
 }
 
 int main() {

@@ -4433,6 +4433,41 @@ void test_spill_vmm_startup_cap_grows_above_planner_vram_slots() {
     }
 }
 
+void test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom() {
+    mem::PoolConfig pool{};
+    pool.max_slots = 2;
+    pool.max_spec_verify_rows = 48;
+    pool.neural_slots = 2;
+    pool.kv.initial_mapped_pages = 512;
+    pool.kv.reserved_pages = 65536;
+
+    models::StartupElasticFillInput in{};
+    in.use_cuda_graphs = true;
+    in.can_become_direct = true;
+    in.num_layers = 40;
+    in.has_drafter = true;
+    in.pool = pool;
+    in.warm_graphs = mem::default_warm_graph_profile(true);
+    in.graph_pool_bytes = 600 * k_mib;
+    in.spent_graph_bytes = 600 * k_mib;
+    in.bytes_to_full_direct = 900 * k_mib;
+    in.steady_primary_floor_bytes = 512 * k_mib;
+    in.cur_free_bytes = 1700 * k_mib;
+    in.cur_owned_bytes = 22 * k_gib;
+    in.trim_inactive_graphs = false;
+
+    const models::StartupElasticFillPlan dual_plan = models::plan_startup_elastic_fill(in);
+    SEPPIA_TEST_CHECK(!dual_plan.allow_direct);
+    SEPPIA_TEST_CHECK(!dual_plan.expects_dual_dispatch);
+    SEPPIA_TEST_CHECK(dual_plan.should_fill);
+
+    in.cur_free_bytes = 2500 * k_mib;
+    const models::StartupElasticFillPlan roomy_plan = models::plan_startup_elastic_fill(in);
+    SEPPIA_TEST_CHECK(roomy_plan.allow_direct);
+    SEPPIA_TEST_CHECK(roomy_plan.expects_dual_dispatch);
+    SEPPIA_TEST_CHECK(roomy_plan.second_graph_est_bytes >= 600 * k_mib);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4462,6 +4497,7 @@ int main(int argc, char** argv) {
             test_kv_only_shrink_commit_failure_returns_fail_oom_unapplied();
             test_systemic_class_law3_startup_fill_and_direct_dispatch_floors();
             test_spill_vmm_startup_cap_grows_above_planner_vram_slots();
+            test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();
