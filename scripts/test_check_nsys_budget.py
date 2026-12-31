@@ -253,11 +253,15 @@ def test_baseline_save_and_regression_diff() -> None:
         rc_save = cnb.main(["--sqlite", str(base_db), "--layers", "4", "--save-baseline", str(base_json), "--strict"])
         assert rc_save == 0 and base_json.is_file()
 
-        # Small +1% bump passes 3.0% threshold
-        ok_db = _build_clean_trace(Path(td) / "ok.sqlite", rounds=4, layers=4, moe_up_us=505)
-        assert cnb.main(["--sqlite", str(ok_db), "--layers", "4", "--baseline", str(base_json), "--max-regress-pct", "3.0"]) == 0
+        # Small +0.4% bump passes default 1.0% threshold
+        ok_db = _build_clean_trace(Path(td) / "ok.sqlite", rounds=4, layers=4, moe_up_us=502)
+        assert cnb.main(["--sqlite", str(ok_db), "--layers", "4", "--baseline", str(base_json)]) == 0
 
-        # +10% moe_up bump fails 3.0% threshold even without --strict
+        # +2.0% moe_up bump fails default 1.0% threshold (even without --max-regress-pct or --strict)
+        bump_2pct_db = _build_clean_trace(Path(td) / "bump2.sqlite", rounds=4, layers=4, moe_up_us=510)
+        assert cnb.main(["--sqlite", str(bump_2pct_db), "--layers", "4", "--baseline", str(base_json)]) == 1
+
+        # +10% moe_up bump fails default 1.0% threshold and populates baseline_diff regressions
         slow_db = _build_clean_trace(Path(td) / "slow.sqlite", rounds=4, layers=4, moe_up_us=550)
         out_json = Path(td) / "diff.json"
         rc_slow = cnb.main(
@@ -268,14 +272,13 @@ def test_baseline_save_and_regression_diff() -> None:
                 "4",
                 "--baseline",
                 str(base_json),
-                "--max-regress-pct",
-                "3.0",
                 "--json",
                 str(out_json),
             ]
         )
         assert rc_slow == 1
         data = json.loads(out_json.read_text(encoding="utf-8"))
+        assert data["baseline_diff"]["max_regress_pct"] == 1.0
         reg_names = {r["name"] for r in data["baseline_diff"]["regressions"]}
         assert "moe_up" in reg_names and "TOTAL_GPU" in reg_names, f"expected moe_up+TOTAL_GPU regressions, got {reg_names}"
 

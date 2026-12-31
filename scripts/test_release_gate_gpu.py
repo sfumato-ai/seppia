@@ -442,7 +442,7 @@ while True:
         table = gate.format_baseline_comparison_table({cid: slower}, baseline)
         self.assertEqual(table.count("FAIL"), 2)
         for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens"):
-            limit = row[key] if key == "fitted_ctx_tokens" else row[key] * 0.97
+            limit = row[key] if key == "fitted_ctx_tokens" else row[key] * 0.99
             below = limit - 1 if isinstance(limit, int) else math.nextafter(limit, 0)
             for value in (below, limit, limit + 1):
                 with self.subTest(key=key, value=value):
@@ -614,14 +614,14 @@ while True:
         c["A1_kv_8bit_reuse"]["reused_pct"] = 94.1
         self.assertTrue(gate.evaluate_case_floors("A1_kv_8bit_reuse", c["A1_kv_8bit_reuse"]))
 
-        # 2. prefill_tok_s < 0.97x baseline
+        # 2. prefill_tok_s < 0.99x baseline
         c = clone()
-        c["A1_kv_8bit_reuse"]["prefill_tok_s"] = 14200.0 * 0.96
+        c["A1_kv_8bit_reuse"]["prefill_tok_s"] = 14200.0 * 0.985
         self.assertTrue(any("prefill_tok_s" in f for f in gate.compare_against_baseline(c, SAMPLE_BASELINE)))
 
-        # 3. decode_tok_s < 0.97x baseline
+        # 3. decode_tok_s < 0.99x baseline
         c = clone()
-        c["A1_kv_8bit_reuse"]["decode_tok_s"] = 168.5 * 0.96
+        c["A1_kv_8bit_reuse"]["decode_tok_s"] = 168.5 * 0.985
         self.assertTrue(any("decode_tok_s" in f for f in gate.compare_against_baseline(c, SAMPLE_BASELINE)))
 
         # 4. accept_rate regression > 0.15
@@ -2521,6 +2521,7 @@ while True:
     def test_v1_vision_serve_matrix_floors(self) -> None:
         v1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "V1_vision_serve_matrix")
         self.assertIn("release", v1_spec["tiers"])
+        self.assertIn("V1_vision_serve_matrix", gate.PERFORMANCE_CASES)
         ok_metrics = {
             "decode_graph": "ON",
             "vision_repeat_exact": True,
@@ -2532,6 +2533,34 @@ while True:
         errs = "\n".join(gate.evaluate_case_floors("V1_vision_serve_matrix", bad_metrics))
         self.assertIn("determinism", errs)
         self.assertIn("KV reuse", errs)
+
+        v1_base_row = {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": "int8",
+            "prefill_tok_s": 5000.0,
+            "decode_tok_s": 120.0,
+            "decode_graph": "ON(replays=16)",
+            "vision_repeat_exact": True,
+            "vision_reuse_ok": True,
+            "perf_warns": [],
+        }
+        v1_base = dict(SAMPLE_BASELINE, cases={"V1_vision_serve_matrix": v1_base_row})
+        v1_hwm = {
+            "tag": "v0.8.9",
+            "cases": {"V1_vision_serve_matrix": {"prefill_tok_s": 5000.0, "decode_tok_s": 120.0}},
+            "hwm_tags": {"V1_vision_serve_matrix": {"prefill_tok_s": "v0.8.9", "decode_tok_s": "v0.8.9"}},
+        }
+        within_1pct = dict(v1_base_row, prefill_tok_s=5000.0 * 0.995, decode_tok_s=120.0 * 0.995)
+        self.assertEqual(
+            gate.compare_against_baselines({"V1_vision_serve_matrix": within_1pct}, v1_base, v1_hwm),
+            [],
+        )
+        for metric in ("prefill_tok_s", "decode_tok_s"):
+            reg = dict(v1_base_row, **{metric: v1_base_row[metric] * 0.985})
+            fails_prev = gate.compare_against_baseline({"V1_vision_serve_matrix": reg}, v1_base)
+            self.assertTrue(any(metric in f for f in fails_prev), f"PREV {metric}: {fails_prev}")
+            fails_hwm = gate.compare_against_baselines({"V1_vision_serve_matrix": reg}, None, v1_hwm)
+            self.assertTrue(any(metric in f and "HWM" in f for f in fails_hwm), f"HWM {metric}: {fails_hwm}")
 
     def test_v084_validate_json_fail_closed_pruned_head_and_host_kv_parity(self) -> None:
         self.assertEqual(
@@ -3095,11 +3124,11 @@ while True:
         self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A6_deepseek_golden", bad_other_off)))
 
     def test_v086_hwm_ratchet_cumulative_drift_and_single_step_tightening(self) -> None:
-        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_prefill_ratio"], 0.97)
-        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_decode_ratio"], 0.97)
-        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_verify_ratio"], 0.97)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_prefill_ratio"], 0.99)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_decode_ratio"], 0.99)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_verify_ratio"], 0.99)
         self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_ctx_ratio"], 1.0)
-        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_hwm_ratio"], 0.95)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_hwm_ratio"], 0.99)
 
         cid = "A1_kv_8bit_reuse"
         base_row = dict(
@@ -3114,8 +3143,8 @@ while True:
             bdir = Path(td)
             for tag, stem, dec, ver in (
                 ("v0.8.0", "v0.8.0_release_gate_rtx4090_aaa.json", 200.0, 100.0),
-                ("v0.8.3", "v0.8.3_release_gate_rtx4090_bbb.json", 194.2, 97.2),
-                ("v0.8.5", "v0.8.5_release_gate_rtx4090_ccc.json", 188.6, 94.5),
+                ("v0.8.3", "v0.8.3_release_gate_rtx4090_bbb.json", 198.4, 99.2),
+                ("v0.8.5", "v0.8.5_release_gate_rtx4090_ccc.json", 197.0, 98.5),
             ):
                 doc = copy.deepcopy(SAMPLE_BASELINE)
                 doc["tag"] = tag
@@ -3131,16 +3160,16 @@ while True:
 
             prev_v085 = json.loads((bdir / "v0.8.5_release_gate_rtx4090_ccc.json").read_text(encoding="utf-8"))
 
-            drifted = dict(base_row, decode_tok_s=183.2, verify_rounds_s=92.0)
+            drifted = dict(base_row, decode_tok_s=195.5, verify_rounds_s=97.8)
             self.assertEqual(gate.compare_against_baseline({cid: drifted}, prev_v085), [])
             hwm_fails = gate.compare_against_baselines({cid: drifted}, prev_v085, hwm)
             self.assertTrue(any("HWM(v0.8.0)" in f and "decode_tok_s" in f for f in hwm_fails), hwm_fails)
             self.assertTrue(any("HWM(v0.8.0)" in f and "verify_rounds_s" in f for f in hwm_fails), hwm_fails)
 
             prev_v080 = json.loads((bdir / "v0.8.0_release_gate_rtx4090_aaa.json").read_text(encoding="utf-8"))
-            drop_35 = dict(base_row, decode_tok_s=200.0 * 0.965, verify_rounds_s=100.0)
-            fails_35 = gate.compare_against_baselines({cid: drop_35}, prev_v080, hwm)
-            self.assertTrue(any("decode_tok_s" in f and "baseline floor" in f for f in fails_35), fails_35)
+            drop_15 = dict(base_row, decode_tok_s=200.0 * 0.985, verify_rounds_s=100.0)
+            fails_15 = gate.compare_against_baselines({cid: drop_15}, prev_v080, hwm)
+            self.assertTrue(any("decode_tok_s" in f and "baseline floor" in f for f in fails_15), fails_15)
 
             prev_lower_ctx = copy.deepcopy(prev_v085)
             prev_lower_ctx["cases"][cid]["fitted_ctx_tokens"] = int(65536 * 0.98)
@@ -3154,7 +3183,7 @@ while True:
             for col in ("HWM (tag)", "PREV (tag)", "AFTER", "vs PREV", "vs HWM"):
                 self.assertIn(col, table)
             self.assertIn("200.0 (v0.8.0)", table)
-            self.assertIn("188.6 (v0.8.5)", table)
+            self.assertIn("197.0 (v0.8.5)", table)
             self.assertIn("FAIL", table)
 
     def test_hwm_verify_rounds_s_exempt_when_decode_and_accept_improve(self) -> None:
@@ -3218,24 +3247,26 @@ while True:
 
     def test_v086_directional_non_relaxing_policy_merge(self) -> None:
         looser_old_policy = {
-            "min_decode_ratio": 0.95,
-            "min_prefill_ratio": 0.90,
-            "min_hwm_ratio": 0.85,
+            "min_decode_ratio": 0.97,
+            "min_prefill_ratio": 0.97,
+            "min_verify_ratio": 0.97,
+            "min_hwm_ratio": 0.95,
             "max_vram_leak_mb": 32.0,
             "max_logit_kl": 0.01,
             "max_fd_leak": 16,
         }
         merged = gate.merge_ratchet_policy(looser_old_policy)
-        self.assertEqual(merged["min_decode_ratio"], 0.97)
-        self.assertEqual(merged["min_prefill_ratio"], 0.97)
-        self.assertEqual(merged["min_hwm_ratio"], 0.95)
+        self.assertEqual(merged["min_decode_ratio"], 0.99)
+        self.assertEqual(merged["min_prefill_ratio"], 0.99)
+        self.assertEqual(merged["min_verify_ratio"], 0.99)
+        self.assertEqual(merged["min_hwm_ratio"], 0.99)
         self.assertEqual(merged["max_vram_leak_mb"], 0.0)
         self.assertEqual(merged["max_logit_kl"], 0.001)
         self.assertEqual(merged["max_fd_leak"], 2)
 
-        tighter = {"min_decode_ratio": 0.985, "max_logit_kl": 0.0005}
+        tighter = {"min_decode_ratio": 0.995, "max_logit_kl": 0.0005}
         merged_tight = gate.merge_ratchet_policy(tighter)
-        self.assertEqual(merged_tight["min_decode_ratio"], 0.985)
+        self.assertEqual(merged_tight["min_decode_ratio"], 0.995)
         self.assertEqual(merged_tight["max_logit_kl"], 0.0005)
 
         overridden = gate.merge_ratchet_policy(looser_old_policy, {"min_decode_ratio": 0.92, "max_vram_leak_mb": 4.0})
@@ -3249,8 +3280,8 @@ while True:
         old_base = copy.deepcopy(SAMPLE_BASELINE)
         old_base["ratchet_policy"] = dict(looser_old_policy)
         old_base["cases"] = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=200.0)}
-        cur_96 = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=200.0 * 0.96)}
-        fails = gate.compare_against_baseline(cur_96, old_base)
+        cur_985 = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=200.0 * 0.985)}
+        fails = gate.compare_against_baseline(cur_985, old_base)
         self.assertTrue(any("decode_tok_s" in f for f in fails), fails)
 
     def test_v086_hwm_isolation_corrupt_json_and_allow_hwm_reset(self) -> None:
@@ -3272,7 +3303,7 @@ while True:
             write_rec("v0.7.9_release_gate_rtx4090_old.json", "v0.7.9", "NVIDIA GeForce RTX 4090", "sm_89", 999.0)
             write_rec("v0.8.0_release_gate_rtx3090_other.json", "v0.8.0", "NVIDIA GeForce RTX 3090", "sm_86", 888.0)
             write_rec("v0.8.0_release_gate_rtx4090_a.json", "v0.8.0", "NVIDIA GeForce RTX 4090", "sm_89", 200.0)
-            write_rec("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", "NVIDIA GeForce RTX 4090", "sm_89", 191.0)
+            write_rec("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", "NVIDIA GeForce RTX 4090", "sm_89", 198.5)
 
             hwm_4090 = gate.discover_hwm_baseline(bdir, "rtx4090", "v0.8")
             assert hwm_4090 is not None
@@ -3316,7 +3347,7 @@ while True:
             out_receipt = tmp / "receipt_reset.json"
 
             def fake_run_case(_spec, **_kw):
-                return dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=186.0)
+                return dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=197.0)
 
             with (
                 mock.patch.object(
@@ -3682,7 +3713,7 @@ while True:
             "baseline_direct_experts": 128,
             "post_direct_experts": 128,
             "baseline_decode_tok_s": 100.0,
-            "post_decode_tok_s": 98.0,
+            "post_decode_tok_s": 99.2,
             "baseline_vram_mib": 18432.0,
             "post_vram_mib": 18432.0,
             "vram_leak_mb": 0.0,
@@ -3695,7 +3726,7 @@ while True:
             ("near_1m_http_200", False, "HTTP 200"),
             ("post_live_slots", 220, "live_slots"),
             ("post_direct_experts", 120, "direct_experts"),
-            ("post_decode_tok_s", 95.0, "post_decode_tok_s"),
+            ("post_decode_tok_s", 98.5, "post_decode_tok_s"),
             ("vram_leak_mb", 8.0, "vram_leak_mb"),
             ("live_graph_inst_count", 2, "live_graph_inst_count"),
         ):
@@ -3946,7 +3977,7 @@ while True:
             "baseline_direct_experts": 128,
             "post_direct_experts": 128,
             "baseline_decode_tok_s": 100.0,
-            "post_decode_tok_s": 98.0,
+            "post_decode_tok_s": 99.2,
             "baseline_vram_mib": 18432.0,
             "post_vram_mib": 18432.0,
             "vram_leak_mb": 0.0,
@@ -4227,7 +4258,7 @@ while True:
             cid = "A1_kv_8bit_reuse"
             for name, tag, dec in (
                 ("v0.8.0_release_gate_rtx4090_a.json", "v0.8.0", 200.0),
-                ("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", 191.0),
+                ("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", 198.5),
             ):
                 doc = copy.deepcopy(SAMPLE_BASELINE)
                 doc["tag"] = tag
@@ -4256,10 +4287,10 @@ while True:
                 mock.patch.object(
                     gate,
                     "_run_case",
-                    return_value=dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=186.0),
+                    return_value=dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=197.0),
                 ),
             ):
-                # 186.0 passes PREV (191.0 * 0.97 = 185.27), but MUST FAIL HWM (200.0 * 0.95 = 190.0) even with --compare-baseline!
+                # 197.0 passes PREV (198.5 * 0.99 = 196.515), but MUST FAIL HWM (200.0 * 0.99 = 198.0) even with --compare-baseline!
                 rc_cmp_hwm = gate.main([
                     "--bin", str(fake_bin),
                     "--manifest", str(manifest_path),

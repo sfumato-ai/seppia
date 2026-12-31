@@ -123,7 +123,7 @@ scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_bench -- \
 
 Part of the Tier-2 trait-routed PR merge gate in **[AGENTS.md](../AGENTS.md#2-three-tier-verification--release-matrix)** (run on every affected family/trait before merge):
 1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` — verifies repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-token prefill, and optional `--save-ref`/`--compare-ref` parity (~45s).
-2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite [--expect-pruned-head] --baseline <base>.json --max-regress-pct 3.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 3%` per-category `ms/rnd` regressions.
+2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite [--expect-pruned-head] --baseline <base>.json --max-regress-pct 1.0 --strict` — fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallbacks (`pad_bf16_n`, `dequant_8bit_rows`, `dequant_s8tc_bf16`, `cublasLt`/`ampere_s16816gemm`/`cutlass::Kernel2`, `prefill_scan_wy`/`wgemm_q8`, unpruned `s8tc_q6k_{argmax,topk}`), or `> 1%` per-category `ms/rnd` regressions.
 
 ### Hard Kernel Concurrency & Arch Invariants
 

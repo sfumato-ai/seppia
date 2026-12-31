@@ -53,11 +53,11 @@ import soak_test  # noqa: E402
 SCHEMA_VERSION = 1
 
 DEFAULT_RATCHET_POLICY: dict[str, float] = {
-    "min_prefill_ratio": 0.97,
-    "min_decode_ratio": 0.97,
-    "min_verify_ratio": 0.97,
+    "min_prefill_ratio": 0.99,
+    "min_decode_ratio": 0.99,
+    "min_verify_ratio": 0.99,
     "min_ctx_ratio": 1.0,
-    "min_hwm_ratio": 0.95,
+    "min_hwm_ratio": 0.99,
     "min_accept_delta": -0.15,
     "min_reuse_pct": 95.0,
     "max_dflash2_ws_mib": 64.0,
@@ -518,7 +518,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "M6_1m_grow_shrink_direct_recovery",
         "tiers": ("release",),
         "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
-        "description": "Near-1M auto_max_ctx -> 16K -> short prompt: exact live_slots & direct_experts recovery, post_decode>=0.97x, 0 MiB leak, 0 live cudaGraphInstantiate",
+        "description": "Near-1M auto_max_ctx -> 16K -> short prompt: exact live_slots & direct_experts recovery, post_decode>=0.99x, 0 MiB leak, 0 live cudaGraphInstantiate",
     },
     {
         "id": "M7_mixed_soak_vision_abort_diskfull",

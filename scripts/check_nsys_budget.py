@@ -796,7 +796,7 @@ def compare_baseline(
     current: dict[str, Any],
     baseline: dict[str, Any],
     *,
-    max_regress_pct: float = 3.0,
+    max_regress_pct: float = 1.0,
     min_regress_ms: float = 0.02,
     max_kernel_regress_pct: float = 8.0,
     min_kernel_regress_ms: float = 0.03,
@@ -998,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rules-json", default=None)
     ap.add_argument("--save-baseline", default=None)
     ap.add_argument("--baseline", default=None)
-    ap.add_argument("--max-regress-pct", type=float, default=3.0)
+    ap.add_argument("--max-regress-pct", type=float, default=1.0)
     ap.add_argument("--min-regress-ms", type=float, default=0.02)
     ap.add_argument("--json", default=None)
     ap.add_argument("--strict", action="store_true")
