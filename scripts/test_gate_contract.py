@@ -440,6 +440,18 @@ class GateContractTest(unittest.TestCase):
             "windows-cuda must preserve cu134 sm_89 /MD SDK verification job",
         )
 
+    def test_valid_release_tiers_shared_and_premerge_accepts_pr_tier(self) -> None:
+        import premerge_gate as pg
+
+        self.assertEqual(gc.VALID_RELEASE_TIERS, ("quick", "pr", "release"))
+        seen: list[list[str]] = []
+        with mock.patch.object(pg, "_run", side_effect=lambda cmd, env=None: seen.append(list(cmd))):
+            rc = pg.main(["--step", "release-gpu", "--manifest", "m.json", "--tier", "pr", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("--tier", seen[0])
+        self.assertEqual(seen[0][seen[0].index("--tier") + 1], "pr")
+
 
 if __name__ == "__main__":
     unittest.main()

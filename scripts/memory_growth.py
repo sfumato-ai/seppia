@@ -1,4 +1,4 @@
-"""Probe the live 64K int8 working set with exact token counts at both sides of each boundary."""
+"""Probe live elastic KV working sets with exact token counts across dynamic geometry boundaries."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-CONTEXT = 65536
-PAGE = 16
-CHUNK = 4096
-INITIAL = 512
-SHORT = 128
-GROW = INITIAL * PAGE
+DEFAULT_PAGE_TOKENS = 16
+DEFAULT_CHUNK_TOKENS = 4096
+DEFAULT_SHORT_TOKENS = 128
+DEFAULT_SAFE_VOCAB_BASE = 400
+DEFAULT_SAFE_VOCAB_SPAN = 20000
 
 FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
     {
@@ -40,26 +39,188 @@ _WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 _DECODE_GRAPH_ON_RE = re.compile(r"\bdecode_graph=ON(?:\([^)]*\))?(?=\s|$)")
 _DECODE_GRAPH_OFF_RE = re.compile(r"\bdecode_graph=OFF(?:\([^)]*\))?(?=\s|$)")
 
-# Different salts force cold admissions. Equal salts make true prefix extensions.
-CASES = (
-    (SHORT, 0),
-    (CHUNK - 1, 1), (CHUNK, 2), (CHUNK + 1, 3),
-    (GROW - 1, 4), (GROW, 5), (GROW + 1, 6),
-    (GROW + PAGE + 1, 6), (GROW + PAGE + 1, 6),
-    (2 * GROW - 1, 7), (2 * GROW, 8), (2 * GROW + 1, 9),
-    (4 * GROW + 1, 10), (CONTEXT - 32, 11), (CONTEXT - 1, 12),
-    (CONTEXT, 13), (SHORT, 0), (GROW + 1, 6), (2 * GROW + 1, 9), (SHORT, 0),
-)
+
+def _resolve_vocab_size(stats: dict[str, Any] | None, override: int | None = None) -> int | None:
+    if type(override) is int and override > 0:
+        return override
+    if not isinstance(stats, dict):
+        return None
+    raw = stats.get("vocab_size")
+    if type(raw) is int and raw > 0:
+        return raw
+    model = stats.get("model")
+    if isinstance(model, dict):
+        mraw = model.get("vocab_size")
+        if type(mraw) is int and mraw > 0:
+            return mraw
+    return None
 
 
-def _request_payload(length: int, salt: int, max_tokens: int) -> dict[str, Any]:
-    ids = [400 + ((i * 101 + salt * 887 + i // 197) % 20000) for i in range(length)]
+def _safe_token_bounds(vocab_size: int | None) -> tuple[int, int]:
+    if type(vocab_size) is int and vocab_size > 0:
+        if vocab_size <= 64:
+            return 0, vocab_size
+        base = min(DEFAULT_SAFE_VOCAB_BASE, vocab_size // 4)
+        span = min(DEFAULT_SAFE_VOCAB_SPAN, max(1, vocab_size - base - 16))
+        return base, span
+    return DEFAULT_SAFE_VOCAB_BASE, DEFAULT_SAFE_VOCAB_SPAN
+
+
+def _request_payload(
+    length: int,
+    salt: int,
+    max_tokens: int,
+    *,
+    vocab_size: int | None = None,
+) -> dict[str, Any]:
+    base, span = _safe_token_bounds(vocab_size)
+    ids = [base + ((i * 101 + salt * 887 + i // 197) % span) for i in range(length)]
     return dict(model="default", prompt=ids, max_tokens=max_tokens,
                 temperature=0.0, seed=42, stream=False, cache_prompt=True)
 
 
-def payload(length: int, salt: int) -> dict[str, Any]:
-    return _request_payload(length, salt, min(32, max(1, CONTEXT - length)))
+def payload(
+    length: int,
+    salt: int,
+    *,
+    context_tokens: int = 65536,
+    vocab_size: int | None = None,
+) -> dict[str, Any]:
+    return _request_payload(
+        length,
+        salt,
+        min(32, max(1, context_tokens - length)),
+        vocab_size=vocab_size,
+    )
+
+
+def _has_elastic_moe_cache(stats: dict[str, Any]) -> bool:
+    moe = stats.get("moe_cache")
+    if not isinstance(moe, dict):
+        return False
+    live = moe.get("live_slots")
+    max_s = moe.get("max_slots")
+    if type(live) is not int or type(max_s) is not int or live <= 0 or max_s <= 0:
+        return False
+    spill = stats.get("spill")
+    if isinstance(spill, dict) and spill.get("active") is False:
+        return False
+    return True
+
+
+def _resolve_kv_geometry(
+    initial: dict[str, Any],
+    *,
+    max_tokens: int | None = None,
+    page_tokens: int | None = None,
+    chunk_tokens: int | None = None,
+) -> dict[str, Any]:
+    original = initial.get("kv") if isinstance(initial, dict) else None
+    if not isinstance(original, dict):
+        raise ValueError("missing initial kv stats")
+    kv_format = str(original.get("format") or "").strip()
+    if not kv_format:
+        raise ValueError("missing initial kv.format")
+    kv_max = max_tokens if max_tokens is not None else original.get("max_tokens")
+    reserved_pages = original.get("reserved_pages")
+    mapped_pages = original.get("mapped_pages")
+    if (
+        type(kv_max) is not int
+        or kv_max <= 1
+        or type(reserved_pages) is not int
+        or reserved_pages <= 0
+        or type(mapped_pages) is not int
+        or mapped_pages <= 0
+        or mapped_pages > reserved_pages
+    ):
+        raise ValueError("unexpected starting KV geometry")
+
+    if page_tokens is not None:
+        if type(page_tokens) is not int or page_tokens <= 0:
+            raise ValueError(f"invalid page_tokens={page_tokens!r}")
+        eff_page_tokens = page_tokens
+    else:
+        raw_pt = original.get("page_tokens")
+        if type(raw_pt) is int and raw_pt > 0:
+            eff_page_tokens = raw_pt
+        elif kv_max % reserved_pages == 0 and (kv_max // reserved_pages) > 0:
+            eff_page_tokens = kv_max // reserved_pages
+        else:
+            eff_page_tokens = DEFAULT_PAGE_TOKENS
+    if reserved_pages * eff_page_tokens != kv_max:
+        raise ValueError("unexpected starting KV geometry")
+
+    if chunk_tokens is not None:
+        if type(chunk_tokens) is not int or chunk_tokens <= 0:
+            raise ValueError(f"invalid chunk_tokens={chunk_tokens!r}")
+        eff_chunk = chunk_tokens
+    else:
+        raw_chunk = initial.get("prefill_chunk_tokens")
+        if type(raw_chunk) is int and raw_chunk > 0:
+            eff_chunk = raw_chunk
+        else:
+            eff_chunk = min(DEFAULT_CHUNK_TOKENS, max(eff_page_tokens, kv_max // 16))
+
+    grow_tokens = mapped_pages * eff_page_tokens
+    short_tokens = min(DEFAULT_SHORT_TOKENS, max(eff_page_tokens, grow_tokens // 4, 1))
+    if short_tokens >= kv_max:
+        short_tokens = max(1, kv_max // 8)
+    return {
+        "kv_format": kv_format,
+        "max_tokens": kv_max,
+        "page_tokens": eff_page_tokens,
+        "mapped_pages": mapped_pages,
+        "reserved_pages": reserved_pages,
+        "chunk_tokens": eff_chunk,
+        "grow_tokens": grow_tokens,
+        "short_tokens": short_tokens,
+    }
+
+
+def build_growth_cases(
+    *,
+    max_tokens: int,
+    page_tokens: int,
+    mapped_pages: int,
+    chunk_tokens: int,
+    short_tokens: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Build boundary-probing (length, salt) cases dynamically for any KV geometry."""
+    grow = mapped_pages * page_tokens
+    short = short_tokens if short_tokens is not None else min(
+        DEFAULT_SHORT_TOKENS, max(page_tokens, grow // 4, 1)
+    )
+    if short >= max_tokens:
+        short = max(1, max_tokens // 8)
+
+    cases: list[tuple[int, int]] = [(short, 0)]
+    if short < chunk_tokens < max_tokens:
+        for length, salt in ((chunk_tokens - 1, 1), (chunk_tokens, 2), (chunk_tokens + 1, 3)):
+            if 0 < length < max_tokens:
+                cases.append((length, salt))
+    if grow < max_tokens:
+        for length, salt in ((grow - 1, 4), (grow, 5), (grow + 1, 6)):
+            if 0 < length < max_tokens:
+                cases.append((length, salt))
+        if grow + page_tokens + 1 < max_tokens:
+            cases.append((grow + page_tokens + 1, 6))
+            cases.append((grow + page_tokens + 1, 6))
+    for length, salt in ((2 * grow - 1, 7), (2 * grow, 8), (2 * grow + 1, 9)):
+        if grow < length < max_tokens:
+            cases.append((length, salt))
+    if grow < 4 * grow + 1 < max_tokens:
+        cases.append((4 * grow + 1, 10))
+    if max_tokens - 32 > short:
+        cases.append((max_tokens - 32, 11))
+    cases.append((max_tokens - 1, 12))
+    cases.append((max_tokens, 13))
+    cases.append((short, 0))
+    if grow + 1 < max_tokens:
+        cases.append((grow + 1, 6))
+    if 2 * grow + 1 < max_tokens:
+        cases.append((2 * grow + 1, 9))
+    cases.append((short, 0))
+    return tuple(cases)
 
 
 def check_log(log_text: str, expected_turns: int) -> None:
@@ -78,41 +239,67 @@ def check_log(log_text: str, expected_turns: int) -> None:
 
 def exercise(
     url: str,
-    initial: dict,
-    http: Callable[..., dict],
+    initial: dict[str, Any],
+    http: Callable[..., dict[str, Any]],
     *,
     log_path: Path | None = None,
     log_offset: int = 0,
-) -> dict[str, int]:
+    max_tokens: int | None = None,
+    page_tokens: int | None = None,
+    chunk_tokens: int | None = None,
+    vocab_size: int | None = None,
+    require_moe_loan: bool | None = None,
+) -> dict[str, Any]:
     """Fail on silent truncation, lost reuse, wrong replies, or a cache that never recovers."""
-    resident = initial["moe_cache"]["live_slots"]
+    geom = _resolve_kv_geometry(
+        initial,
+        max_tokens=max_tokens,
+        page_tokens=page_tokens,
+        chunk_tokens=chunk_tokens,
+    )
+    kv_format = geom["kv_format"]
+    kv_max = geom["max_tokens"]
+    eff_page = geom["page_tokens"]
+    init_pages = geom["mapped_pages"]
+    reserved_pages = geom["reserved_pages"]
+    grow_tokens = geom["grow_tokens"]
+    short_tokens = geom["short_tokens"]
+    eff_vocab = _resolve_vocab_size(initial, vocab_size)
+
     original = initial["kv"]
-    if (original["mapped_pages"], original["reserved_pages"], original["max_tokens"]) != (
-        INITIAL, CONTEXT // PAGE, CONTEXT
-    ):
-        raise ValueError("unexpected starting KV geometry")
-    page_bytes, incomplete = divmod(original["bytes"], INITIAL)
+    page_bytes, incomplete = divmod(original["bytes"], init_pages)
     if (incomplete or page_bytes <= 0 or original["vmm_committed_bytes"] < original["bytes"]
-            or original["vmm_reserved_bytes"] < page_bytes * original["reserved_pages"]):
+            or original["vmm_reserved_bytes"] < page_bytes * reserved_pages):
         raise ValueError("invalid initial page backing")
-    peak_pages = INITIAL
+
+    track_moe = _has_elastic_moe_cache(initial) if require_moe_loan is None else bool(require_moe_loan)
+    resident = int(initial["moe_cache"]["live_slots"]) if track_moe else None
+    cases = build_growth_cases(
+        max_tokens=kv_max,
+        page_tokens=eff_page,
+        mapped_pages=init_pages,
+        chunk_tokens=geom["chunk_tokens"],
+        short_tokens=short_tokens,
+    )
+
+    peak_pages = init_pages
     lowest_slots = resident
     recovered = 0
     grew = False
-    replies = {}
-    for i, (length, salt) in enumerate(CASES):
-        request = payload(length, salt)
+    replies: dict[tuple[int, int], Any] = {}
+    for i, (length, salt) in enumerate(cases):
+        request = payload(length, salt, context_tokens=kv_max, vocab_size=eff_vocab)
         try:
             response = http(f"{url}/v1/completions", request, timeout_s=320.0)
         except urllib.error.HTTPError as error:
             with error:
-                if length != CONTEXT or error.code != 400:
+                if length != kv_max or error.code != 400:
                     raise
                 rejection = json.loads(error.read())["error"]
             if rejection["param"] != "prompt" or "context_length_exceeded" not in rejection["message"]:
                 raise ValueError(f"unrelated refusal for context limit: {rejection}")
             continue
-        if length == CONTEXT:
+        if length == kv_max:
             raise ValueError("admitted a prompt with no space for generation")
         sample = http(f"{url}/v1/stats", None, timeout_s=10.0)
         usage = response["usage"]
@@ -135,38 +322,48 @@ def exercise(
         if (finish not in ("stop", "length")
                 or finish != ("length" if last["finish"] == "ctx_limit" else last["finish"])
                 or (finish == "length" and generated != request["max_tokens"])
-                or (last["finish"] == "ctx_limit" and length + generated < CONTEXT)):
+                or (last["finish"] == "ctx_limit" and length + generated < kv_max)):
             raise ValueError(f"premature completion at {length}")
-        if i and salt == CASES[i - 1][1] and last["reused_tokens"] < GROW:
+        if i and salt == cases[i - 1][1] and last["reused_tokens"] < grow_tokens:
             raise ValueError(f"lost the grown prefix at {length}")
         kv = sample["kv"]
         pages = kv["mapped_pages"]
-        slots = sample["moe_cache"]["live_slots"]
-        if (kv["format"] != "int8" or kv["max_tokens"] != CONTEXT
-                or kv["reserved_pages"] != CONTEXT // PAGE or type(pages) is not int
-                or not INITIAL <= pages <= CONTEXT // PAGE or not length <= kv["used_tokens"] <= pages * PAGE
+        if (kv["format"] != kv_format or kv["max_tokens"] != kv_max
+                or kv["reserved_pages"] != reserved_pages or type(pages) is not int
+                or not init_pages <= pages <= reserved_pages or not length <= kv["used_tokens"] <= pages * eff_page
                 or kv["bytes"] != pages * page_bytes
                 or kv["vmm_reserved_bytes"] != original["vmm_reserved_bytes"]
                 or not kv["bytes"] <= kv["vmm_committed_bytes"] <= kv["vmm_reserved_bytes"]):
             raise ValueError(f"impossible KV occupancy at {length}")
-        if (type(slots) is not int or slots != sample["spill"]["min_layer_live_slots"]
-                or not 0 < slots <= sample["moe_cache"]["max_slots"]):
-            raise ValueError(f"inconsistent cache residency at {length}")
-        if length > GROW and (pages * PAGE < length or
-                              kv["vmm_committed_bytes"] <= original["vmm_committed_bytes"]):
+        slots: int | None = None
+        if track_moe:
+            moe = sample.get("moe_cache")
+            spill = sample.get("spill")
+            if not isinstance(moe, dict):
+                raise ValueError(f"missing moe_cache stats at {length}")
+            slots = moe.get("live_slots")
+            max_slots = moe.get("max_slots")
+            min_layer_slots = spill.get("min_layer_live_slots") if isinstance(spill, dict) else slots
+            if (type(slots) is not int or type(max_slots) is not int or slots != min_layer_slots
+                    or not 0 < slots <= max_slots):
+                raise ValueError(f"inconsistent cache residency at {length}")
+            assert lowest_slots is not None
+            lowest_slots = min(lowest_slots, slots)
+        if length > grow_tokens and (pages * eff_page < length or
+                                     kv["vmm_committed_bytes"] <= original["vmm_committed_bytes"]):
             raise ValueError(f"missing physical growth at {length}")
-        grew |= pages > INITIAL
+        grew |= pages > init_pages
         peak_pages = max(peak_pages, pages)
-        lowest_slots = min(lowest_slots, slots)
-        if length == SHORT and i:
-            if (not grew or pages != INITIAL or slots < resident or
+        if length == short_tokens and i:
+            moe_unrestored = track_moe and (slots is None or resident is None or slots < resident)
+            if (not grew or pages != init_pages or moe_unrestored or
                     kv["vmm_committed_bytes"] != original["vmm_committed_bytes"]):
-                raise ValueError(f"did not restore {INITIAL} pages and {resident} expert slots at turn {i + 1}")
+                raise ValueError(f"did not restore {init_pages} pages and {resident} expert slots at turn {i + 1}")
             recovered += 1
             grew = False
-    if lowest_slots >= resident:
+    if track_moe and resident is not None and lowest_slots is not None and lowest_slots >= resident:
         raise ValueError("no expert capacity was lent to KV")
-    turns = len(CASES) - 1
+    turns = len(cases) - 1
     if log_path is not None:
         tail = log_path.read_text(encoding="utf-8", errors="replace")[log_offset:]
         check_log(tail, turns)
@@ -323,33 +520,37 @@ def exercise_auto_max_ctx(
     allowed_warn_tags: frozenset[str] | None = None,
     forbidden_warn_tags: frozenset[str] | None = None,
     max_probe_tokens: int | None = None,
+    vocab_size: int | None = None,
 ) -> dict[str, Any]:
     """Probe live --ctx auto advertised kv.max_tokens at near-max, exact max_tokens-1, and max_tokens."""
     eff_forbid = FORBIDDEN_ALWAYS_WARN_TAGS if forbidden_warn_tags is None else forbidden_warn_tags
     base_allowed = AUTO_MAX_CTX_ALLOWED_WARN_TAGS if allowed_warn_tags is None else allowed_warn_tags
     eff_allowed = base_allowed - eff_forbid
+    eff_vocab = _resolve_vocab_size(initial, vocab_size)
     init_kv = initial.get("kv") if isinstance(initial, dict) else None
     init_max = init_kv.get("max_tokens") if isinstance(init_kv, dict) else None
     if type(init_max) is int and init_max > 8:
-        warm_turn1 = min(SHORT, max(2, init_max // 8))
-        warm_turn2 = min(SHORT * 2, max(warm_turn1 + 2, init_max // 4))
+        warm_turn1 = min(DEFAULT_SHORT_TOKENS, max(2, init_max // 8))
+        warm_turn2 = min(DEFAULT_SHORT_TOKENS * 2, max(warm_turn1 + 2, init_max // 4))
         if warm_turn2 >= init_max - 1:
             warm_turn1 = max(1, init_max // 4)
             warm_turn2 = max(warm_turn1 + 1, init_max // 2)
         warm_cap = init_max
     else:
-        warm_turn1, warm_turn2, warm_cap = SHORT, SHORT * 2, CONTEXT
+        warm_turn1, warm_turn2 = DEFAULT_SHORT_TOKENS, DEFAULT_SHORT_TOKENS * 2
+        warm_cap = max(warm_turn2 + 16, DEFAULT_CHUNK_TOKENS)
 
     for step_idx, warm_len in enumerate((warm_turn1, warm_turn2), start=1):
         gen_room = min(16, max(1, warm_cap - warm_len))
         resp = http(
             f"{url}/v1/completions",
-            _request_payload(warm_len, salt=101, max_tokens=gen_room),
+            _request_payload(warm_len, salt=101, max_tokens=gen_room, vocab_size=eff_vocab),
             timeout_s=180.0,
         )
         _check_completion_usage(resp, expected_prompt_tokens=warm_len, label=f"warmup_{step_idx}")
 
     live_stats = http(f"{url}/v1/stats", None, timeout_s=10.0)
+    eff_vocab = _resolve_vocab_size(live_stats, eff_vocab)
     kv = live_stats.get("kv") if isinstance(live_stats, dict) else None
     max_tokens = kv.get("max_tokens") if isinstance(kv, dict) else None
     if type(max_tokens) is not int or max_tokens <= 1:
@@ -373,7 +574,7 @@ def exercise_auto_max_ctx(
         try:
             resp = http(
                 f"{url}/v1/completions",
-                _request_payload(expected_len, salt=salt, max_tokens=1),
+                _request_payload(expected_len, salt=salt, max_tokens=1, vocab_size=eff_vocab),
                 timeout_s=320.0,
             )
         except urllib.error.HTTPError as err:
@@ -395,7 +596,7 @@ def exercise_auto_max_ctx(
     try:
         http(
             f"{url}/v1/completions",
-            _request_payload(max_tokens, salt=203, max_tokens=1),
+            _request_payload(max_tokens, salt=203, max_tokens=1, vocab_size=eff_vocab),
             timeout_s=180.0,
         )
     except urllib.error.HTTPError as err:
@@ -420,7 +621,7 @@ def exercise_auto_max_ctx(
     rec_len = min(warm_turn1, exact_len)
     rec_resp = http(
         f"{url}/v1/completions",
-        _request_payload(rec_len, salt=101, max_tokens=1),
+        _request_payload(rec_len, salt=101, max_tokens=1, vocab_size=eff_vocab),
         timeout_s=180.0,
     )
     _check_completion_usage(
@@ -506,15 +707,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--url", required=True, help="Base URL of live seppia serve (e.g. http://127.0.0.1:8080)")
     ap.add_argument("--probe-auto-max-ctx", action="store_true", help="Run near-max_ctx and exact max_tokens-1 probe")
     ap.add_argument("--log-path", default=None, help="Optional server.log path for perf telemetry verification")
+    ap.add_argument("--vocab-size", type=int, default=None, help="Optional model vocab_size bound for synthetic token prompts")
     args = ap.parse_args(argv)
     base_url = args.url.rstrip("/")
     log_path = Path(args.log_path) if args.log_path else None
     log_offset = len(log_path.read_text(encoding="utf-8", errors="replace")) if log_path and log_path.is_file() else 0
     initial = http_json(f"{base_url}/v1/stats", None, timeout_s=10.0)
     if args.probe_auto_max_ctx:
-        result = exercise_auto_max_ctx(base_url, initial, http_json, log_path=log_path, log_offset=log_offset)
+        result = exercise_auto_max_ctx(
+            base_url, initial, http_json, log_path=log_path, log_offset=log_offset, vocab_size=args.vocab_size
+        )
     else:
-        result = exercise(base_url, initial, http_json, log_path=log_path, log_offset=log_offset)
+        result = exercise(
+            base_url, initial, http_json, log_path=log_path, log_offset=log_offset, vocab_size=args.vocab_size
+        )
     print(json.dumps(result, indent=2))
     return 0
 

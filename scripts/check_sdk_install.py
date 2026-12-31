@@ -67,19 +67,50 @@ def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) 
     facts.sms = 128;
     facts.vram_bytes = std::size_t{{24}} << 30;
     facts.has_fp8 = true;
-    const seppia::ModelConfig cfg = seppia::ModelConfig::qwen4_35b_a3b();
-    const seppia::mem::Profile prof = seppia::mem::pick(facts, seppia::mem::Preset::auto_pick, {{}}, cfg);
-    const seppia::weights::Policy pol = seppia::weights::resolve(
-        prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, cfg);
+    const seppia::ModelConfig moe_cfg = seppia::ModelConfig::qwen4_35b_a3b();
+    if (!moe_cfg.is_moe()) return 5;
+    seppia::ModelConfig dense_cfg{{}};
+    dense_cfg.hidden = 6656;
+    dense_cfg.num_layers = 52;
+    dense_cfg.num_visits = 52;
+    dense_cfg.full_visits = 13;
+    dense_cfg.sliding_visits = 39;
+    dense_cfg.q_heads = 32;
+    dense_cfg.kv_heads = 2;
+    dense_cfg.head_dim = 128;
+    dense_cfg.sliding_window = 2048;
+    dense_cfg.inter_size = 19968;
+    dense_cfg.vocab_size = 202048;
+    dense_cfg.vocab_padded = 202048;
+    dense_cfg.rotary_dim = 128;
+    dense_cfg.full_attn_interval = 4;
+    dense_cfg.max_position_embeddings = 1048576;
+    dense_cfg.orig_max_pos = 1048576;
+    dense_cfg.rope_theta = 500000.0f;
+    dense_cfg.rms_norm_eps = 1e-5f;
+    dense_cfg.rope_kind = seppia::RopeKind::neox;
+    dense_cfg.has_vision = true;
+    if (dense_cfg.is_moe()) return 6;
+    const seppia::mem::Profile moe_prof = seppia::mem::pick(facts, seppia::mem::Preset::auto_pick, {{}}, moe_cfg);
+    const seppia::mem::Profile dense_prof = seppia::mem::pick(facts, seppia::mem::Preset::auto_pick, {{}}, dense_cfg);
+    const seppia::weights::Policy moe_pol = seppia::weights::resolve(
+        moe_prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, moe_cfg);
+    const seppia::weights::Policy dense_pol = seppia::weights::resolve(
+        dense_prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, dense_cfg);
     seppia::weights::MoeShape shape{{}};
     if (shape.hidden != 0) return 4;
-    shape.hidden = cfg.hidden;
-    const uint64_t h = seppia::weights::hash(pol);
-    if ((!prof.ctx.is_uncapped_auto() && prof.ctx.tokens <= 0) || h == 0 || shape.hidden <= 0) {{
+    shape.hidden = moe_cfg.hidden;
+    const uint64_t h_moe = seppia::weights::hash(moe_pol);
+    const uint64_t h_dense = seppia::weights::hash(dense_pol);
+    if ((!moe_prof.ctx.is_uncapped_auto() && moe_prof.ctx.tokens <= 0) ||
+        (!dense_prof.ctx.is_uncapped_auto() && dense_prof.ctx.tokens <= 0) ||
+        h_moe == 0 || h_dense == 0 || shape.hidden <= 0) {{
         return 1;
     }}
-    std::printf("sdk_consumer_ok ctx=%d hash=%llu\\n",
-                prof.ctx.tokens, static_cast<unsigned long long>(h));
+    std::printf("sdk_consumer_ok moe_ctx=%d dense_ctx=%d moe_hash=%llu dense_hash=%llu\\n",
+                moe_prof.ctx.tokens, dense_prof.ctx.tokens,
+                static_cast<unsigned long long>(h_moe),
+                static_cast<unsigned long long>(h_dense));
     return 0;
 }}
 """

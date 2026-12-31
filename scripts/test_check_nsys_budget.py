@@ -873,6 +873,118 @@ def test_engine_prepare_nvtx_excludes_short_gap_warmup() -> None:
         assert rep["rounds"] == 3.0
 
 
+def test_multifamily_classification_rounds_and_blackwell_fallbacks() -> None:
+    # 1. Multi-family kernel classification (Muse-Glimmer, NemoChonk, Inkling-2, DeepSeek, MTP)
+    assert cnb.classify_kernel("swa_ring_write_one_kernel") == "swa_attn"
+    assert cnb.classify_kernel("ring_gather_kernel") == "swa_attn"
+    assert cnb.classify_kernel("rel_logits_kernel") == "swa_attn"
+    assert cnb.classify_kernel("post_norm_add_pre_norm_bf16_kernel") == "hc_norm"
+    assert cnb.classify_kernel("gdp_decode_kernel") == "gdp"
+    assert cnb.classify_kernel("gdp_mamba2_norm_gate_kernel") == "gdp"
+    assert cnb.classify_kernel("mla_decode_kernel", "seppia::kernels::attn::mla_decode_kernel") == "mla_attn"
+    assert cnb.classify_kernel("sparse_indexer_kernel", "seppia::kernels::attn::sparse_indexer_kernel") == "mla_attn"
+    assert cnb.classify_kernel("markov_decode_kernel") == "dspark"
+    assert cnb.classify_kernel("tree_greedy_accept_kernel") == "dspark"
+    assert cnb.classify_kernel("gemv_int4_g64_kernel") == "dspark"
+    assert cnb.classify_kernel("fuse_engram_gate_kernel") == "hc_norm"
+    assert cnb.classify_kernel("dequant_engram_mxfp4_kernel") == "hc_norm"
+    assert cnb.classify_kernel("mhc_post_expand_kernel") == "hc_norm"
+    assert cnb.classify_kernel("imrope_neox_bf16_kernel") == "hc_norm"
+    assert cnb.classify_kernel("vit_attn_tc_hd96_bf16_f32accum_kernel") == "vision"
+    assert cnb.classify_kernel("nvfp4_gemv_kernel") == "dense"
+    assert cnb.classify_kernel("mxfp4_gemm_kernel") == "dense"
+    assert cnb.classify_kernel("exl3_gemv_kernel") == "dense"
+    assert cnb.classify_kernel("mtp_draft_step_kernel") == "dflash2"
+
+    with tempfile.TemporaryDirectory(prefix="nsys_multi_") as td:
+        tmp = Path(td)
+
+        # 2. Dense Muse-Glimmer trace (0 moe_up, 52 layers, no --layers passed):
+        #    rounds auto-derived from cudaGraphLaunch, 0ms in "other".
+        mg_kernels: list[tuple[int, int, str, str, int]] = []
+        mg_runtimes: list[tuple[int, int, str]] = []
+        t = 1_000_000_000
+        for _ in range(3):
+            mg_runtimes.append((t, t + 20_000, "cudaGraphLaunch_v12000"))
+            for _ in range(4):
+                for sn, dn, us in (
+                    ("swa_ring_write_one_kernel", "seppia::models::muse_glimmer::swa_ring_write_one_kernel", 80),
+                    ("gqa_decode_paged_kernel", "seppia::kernels::attn::gqa_decode_paged_kernel", 120),
+                    ("post_norm_add_pre_norm_bf16_kernel", "seppia::models::muse_glimmer::post_norm_add_pre_norm_bf16_kernel", 40),
+                    ("fp8_gemv_kernel", "seppia::kernels::dense::fp8_gemv_kernel", 300),
+                ):
+                    mg_kernels.append((t, t + us * 1000, sn, dn, 1))
+                    t += us * 1000
+            mg_kernels.append((t, t + 100_000, "pruned_head_kernel", "seppia::kernels::head::pruned_head_kernel", 1))
+            t += 150_000
+        mg_db = _make_nsys_db(tmp / "muse_glimmer.sqlite", mg_kernels, mg_runtimes, gpu_cc=(12, 0))
+        rep_mg = cnb.analyze_sqlite(mg_db)
+        assert rep_mg["passed"], rep_mg["violations"]
+        assert rep_mg["rounds"] == 3.0 and rep_mg["rounds_source"] == "cuda_graph_launch"
+        assert rep_mg["categories"]["other"]["total_ms"] == 0.0
+        assert rep_mg["categories"]["swa_attn"]["total_ms"] > 0.0
+        assert rep_mg["categories"]["dense"]["total_ms"] > 0.0
+        assert rep_mg["categories"]["hc_norm"]["total_ms"] > 0.0
+
+        # 3. NemoChonk GDP + 52-layer MoE trace WITHOUT --layers: must NOT divide by Qwen4 40!
+        nc_kernels: list[tuple[int, int, str, str, int]] = []
+        nc_runtimes: list[tuple[int, int, str]] = []
+        t = 1_000_000_000
+        for _ in range(2):
+            nc_runtimes.append((t, t + 20_000, "cudaGraphLaunch_v12000"))
+            for _ in range(52):
+                nc_kernels.append((t, t + 100_000, "moe_up_s8tc_kernel", "seppia::kernels::moe::moe_up_s8tc_kernel", 1))
+                t += 100_000
+                nc_kernels.append((t, t + 80_000, "moe_down_s8tc_kernel", "seppia::kernels::moe::moe_down_s8tc_kernel", 1))
+                t += 80_000
+                nc_kernels.append((t, t + 60_000, "gdp_decode_kernel", "seppia::models::nemochonk::gdp_decode_kernel", 1))
+                t += 60_000
+            t += 100_000
+        nc_db = _make_nsys_db(tmp / "nemochonk.sqlite", nc_kernels, nc_runtimes, gpu_cc=(8, 9))
+        rep_nc_auto = cnb.analyze_sqlite(nc_db)
+        assert rep_nc_auto["passed"], rep_nc_auto["violations"]
+        assert rep_nc_auto["rounds"] == 2.0 and rep_nc_auto["rounds_source"] == "cuda_graph_launch"
+        assert rep_nc_auto["categories"]["gdp"]["total_ms"] > 0.0
+        assert rep_nc_auto["categories"]["other"]["total_ms"] == 0.0
+
+        # --plan-json resolves total_layers=52 cleanly
+        plan_p = tmp / "plan.json"
+        plan_p.write_text(json.dumps({"total_layers": 52, "is_feasible": True}), encoding="utf-8")
+        rep_nc_plan = cnb.analyze_sqlite(nc_db, plan_json=plan_p)
+        assert rep_nc_plan["passed"] and rep_nc_plan["layers"] == 52 and rep_nc_plan["rounds"] == 2.0
+        assert rep_nc_plan["rounds_source"] == "moe_up_per_layer"
+        assert cnb.main(["--sqlite", str(nc_db), "--plan-json", str(plan_p), "--strict"]) == 0
+
+        # NVTX decode_step / verify_step takes priority over graph launch / layer division
+        con = sqlite3.connect(str(nc_db))
+        con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, globalTid INTEGER)")
+        con.execute("INSERT INTO NVTX_EVENTS VALUES (1000000000, 1005000000, 'decode_step', 1)")
+        con.execute("INSERT INTO NVTX_EVENTS VALUES (1005000000, 1010000000, 'verify_step', 1)")
+        con.execute("INSERT INTO NVTX_EVENTS VALUES (1010000000, 1015000000, 'decode_step', 1)")
+        con.commit()
+        con.close()
+        rep_nvtx_rnd = cnb.analyze_sqlite(nc_db)
+        assert rep_nvtx_rnd["rounds"] == 3.0 and rep_nvtx_rnd["rounds_source"] == "nvtx_step"
+
+        # 4. Broadened cublaslt_decode catches Ada sm89, Blackwell sm120, CUTLASS 3.x, nvjet fallbacks
+        for label, sn, dn in (
+            ("sm89_gemm", "sm89_xmma_gemm_bf16_bf16", "sm89_xmma_gemm_bf16_bf16_tn"),
+            ("ada_gemm", "ada_bf16_s16816gemm_64x64", "ada_bf16_s16816gemm_64x64_tn"),
+            ("sm120_gemm", "sm120_xmma_gemm_f8_bf16", "sm120_xmma_gemm_f8_bf16_tn"),
+            ("cutlass3x", "cutlass3x_sm120_tensorop_gemm", "void cutlass::device_kernel<cutlass3x_sm120_tensorop_gemm>()"),
+            ("nvjet", "nvjet_sm120_tst_128x64_gemm", "nvjet_sm120_tst_128x64_gemm"),
+        ):
+            fb_db = _build_clean_trace(
+                tmp / f"fb_{label}.sqlite",
+                rounds=2,
+                layers=4,
+                extra_decode_kernels=[(sn, dn, 100, 1)],
+            )
+            rep_fb = cnb.analyze_sqlite(fb_db, layers=4)
+            gates = {v["gate"] for v in rep_fb["violations"]}
+            assert "forbidden:cublaslt_decode" in gates, f"{label} escaped cublaslt_decode: {gates}"
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -889,7 +1001,8 @@ def main() -> int:
     test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report()
     test_fail_closed_missing_cupti_tables_and_dropped_driver_table()
     test_engine_prepare_nvtx_excludes_short_gap_warmup()
-    print("PASS test_check_nsys_budget (15/15)")
+    test_multifamily_classification_rounds_and_blackwell_fallbacks()
+    print("PASS test_check_nsys_budget (16/16)")
     return 0
 
 

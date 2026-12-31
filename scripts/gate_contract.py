@@ -21,6 +21,7 @@ CONSERVED_CTEST_LABELS: frozenset[str] = frozenset(
 SANITIZER_KERNEL_LABEL = "sanitizer_kernel"
 SANITIZER_LIFECYCLE_LABEL = "sanitizer_lifecycle"
 
+VALID_RELEASE_TIERS: tuple[str, ...] = ("quick", "pr", "release")
 VALID_SANITIZER_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
 SANITIZER_KERNEL_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
 SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck", "initcheck")

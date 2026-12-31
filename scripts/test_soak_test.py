@@ -47,6 +47,8 @@ REQUIRED_RECEIPT_KEYS = (
     "fd_delta",
     "solo_accuracy_mismatches",
     "batch_identity_mismatches",
+    "strict_batch_exact",
+    "require_concurrency",
     "validate_max_kl",
     "tok_s_start",
     "tok_s_end",
@@ -1514,6 +1516,79 @@ class SoakTestSuite(unittest.TestCase):
             )
             self.assertFalse(rep_over["passed"])
             self.assertTrue(any("allocated_bytes" in f for f in rep_over["failures"]), rep_over["failures"])
+
+    def test_identity_defaults_strict_and_cli_opt_out_flags(self) -> None:
+        steady = _SequenceSampler([soak_test.ProcessSample(18000.0, 2048.0, 32)])
+        seen_kwargs: list[dict[str, Any]] = []
+        real_id = soak_test.serve_id.run_identity_suite
+
+        def spy_identity(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            seen_kwargs.append(dict(kwargs))
+            return real_id(*args, **kwargs)
+
+        with _FakeSoakServer() as srv, mock.patch.object(
+            soak_test.serve_id, "run_identity_suite", side_effect=spy_identity
+        ):
+            # Default C=2: strict_batch_exact=True, require_concurrency=True
+            rep_c2 = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=2,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep_c2["passed"], rep_c2["failures"])
+            self.assertTrue(rep_c2["strict_batch_exact"])
+            self.assertTrue(rep_c2["require_concurrency"])
+            self.assertEqual(len(seen_kwargs), 3)
+            for kw in seen_kwargs:
+                self.assertIs(kw.get("strict_batch_exact"), True)
+                self.assertIs(kw.get("require_concurrency"), True)
+
+            # Default C=1: strict_batch_exact=True, require_concurrency=False
+            seen_kwargs.clear()
+            rep_c1 = soak_test.run_soak(
+                srv.url,
+                server_pid=1,
+                log_path=None,
+                max_cycles=2,
+                concurrency=1,
+                cancel_burst_size=1,
+                sampler=steady,
+                clock=_FakeClock(step_s=60.0),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertTrue(rep_c1["passed"], rep_c1["failures"])
+            self.assertTrue(rep_c1["strict_batch_exact"])
+            self.assertFalse(rep_c1["require_concurrency"])
+            for kw in seen_kwargs:
+                self.assertIs(kw.get("strict_batch_exact"), True)
+                self.assertIs(kw.get("require_concurrency"), False)
+
+            # Explicit CLI opt-out flags disable strict/concurrency and record in JSON receipt
+            seen_kwargs.clear()
+            with tempfile.TemporaryDirectory(prefix="seppia_soak_optout_") as td:
+                out_json = Path(td) / "optout.json"
+                rc = soak_test.main([
+                    "--url", srv.url,
+                    "--cycles", "2",
+                    "--concurrency", "2",
+                    "--cancel-burst-size", "1",
+                    "--allow-relaxed-batch-exact",
+                    "--allow-serialized-concurrency",
+                    "--json-out", str(out_json),
+                ])
+                self.assertEqual(rc, 0)
+                doc = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertFalse(doc["strict_batch_exact"])
+                self.assertFalse(doc["require_concurrency"])
+                for kw in seen_kwargs:
+                    self.assertIs(kw.get("strict_batch_exact"), False)
+                    self.assertIs(kw.get("require_concurrency"), False)
 
 
 if __name__ == "__main__":

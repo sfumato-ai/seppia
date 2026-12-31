@@ -182,6 +182,122 @@ class LiveGrowthTests(unittest.TestCase):
                 growth.exercise("http://test", INITIAL, Records(),
                                 log_path=log, log_offset=len(prefix))
 
+    def test_dense_muse_glimmer_fp8_seal2_and_vocab_bounded_ids(self):
+        def make_dynamic_records(initial_stats, *, page_bytes, commit_gran=2097152, track_moe=False):
+            kv0 = initial_stats["kv"]
+            max_toks = kv0["max_tokens"]
+            init_pages = kv0["mapped_pages"]
+            res_pages = kv0["reserved_pages"]
+            page_toks = kv0.get("page_tokens", max_toks // res_pages)
+            grow_toks = init_pages * page_toks
+            vmm_res = kv0["vmm_reserved_bytes"]
+            vmm_init = kv0["vmm_committed_bytes"]
+            seen_prompts = []
+
+            def _http(url, request, *, timeout_s=10.0):
+                if request is None:
+                    return state["pending"]
+                ids = request["prompt"]
+                seen_prompts.append(ids)
+                n = len(ids)
+                if n == max_toks:
+                    err = {"error": {"param": "prompt", "message": "context_length_exceeded"}}
+                    raise urllib.error.HTTPError(
+                        url, 400, "rejected", {}, io.BytesIO(json.dumps(err).encode("utf-8"))
+                    )
+                count = min(32, max_toks - n)
+                pages = min(res_pages, max(init_pages, ((n + count + grow_toks - 1) // grow_toks) * init_pages))
+                logical = pages * page_bytes
+                physical = min(vmm_res, max(vmm_init, ((logical + commit_gran - 1) // commit_gran) * commit_gran))
+                sample = copy.deepcopy(initial_stats)
+                sample["kv"].update(
+                    mapped_pages=pages,
+                    used_tokens=n + count,
+                    bytes=logical,
+                    vmm_committed_bytes=physical,
+                )
+                if track_moe:
+                    live = initial_stats["moe_cache"]["live_slots"] if pages == init_pages else (
+                        initial_stats["moe_cache"]["live_slots"] - 2
+                    )
+                    sample["moe_cache"]["live_slots"] = live
+                    sample["spill"]["min_layer_live_slots"] = live
+                cached = grow_toks if (state["prev_prefix"] is not None and ids[:grow_toks] == state["prev_prefix"]) else 0
+                state["prev_prefix"] = ids[:grow_toks] if n > grow_toks else None
+                sample["last_request"] = dict(
+                    prompt_tokens=n,
+                    generated_tokens=count,
+                    reused_tokens=cached,
+                    finish="length",
+                )
+                state["pending"] = sample
+                return {
+                    "usage": dict(
+                        prompt_tokens=n,
+                        completion_tokens=count,
+                        total_tokens=n + count,
+                        prompt_tokens_details={"cached_tokens": cached},
+                    ),
+                    "choices": [{"text": f"out_{n}", "finish_reason": "length"}],
+                }
+
+            state = {"pending": None, "prev_prefix": None}
+            return _http, seen_prompts
+
+        # 1. Dense Muse-Glimmer: kv=fp8, 32K ctx, no moe_cache, spill.active=False, drafter=none
+        muse_page_bytes = 131072
+        muse_init = {
+            "kv": {
+                "format": "fp8",
+                "max_tokens": 32768,
+                "page_tokens": 16,
+                "reserved_pages": 2048,
+                "mapped_pages": 256,
+                "bytes": 256 * muse_page_bytes,
+                "vmm_committed_bytes": 256 * muse_page_bytes,
+                "vmm_reserved_bytes": 2048 * muse_page_bytes,
+                "used_tokens": 0,
+            },
+            "prefill_chunk_tokens": 2048,
+            "drafter": {"kind": "none"},
+            "spill": {"active": False, "min_layer_live_slots": 0},
+            "vocab_size": 4096,
+        }
+        muse_http, muse_prompts = make_dynamic_records(muse_init, page_bytes=muse_page_bytes, track_moe=False)
+        muse_res = growth.exercise("http://test", muse_init, muse_http)
+        self.assertEqual(muse_res["growth_peak_pages"], 2048)
+        self.assertIsNone(muse_res["growth_min_expert_slots"])
+        self.assertEqual(muse_res["growth_recoveries"], 2)
+        self.assertGreater(muse_res["growth_turns"], 10)
+        # All generated token IDs strictly bounded by vocab_size=4096
+        for prompt_ids in muse_prompts:
+            self.assertTrue(all(0 <= tid < 4096 for tid in prompt_ids))
+
+        # 2. kv=seal2 with drafter=mtp, 16K ctx, elastic MoE spill
+        seal_page_bytes = 65536
+        seal_init = {
+            "kv": {
+                "format": "seal2",
+                "max_tokens": 16384,
+                "page_tokens": 16,
+                "reserved_pages": 1024,
+                "mapped_pages": 128,
+                "bytes": 128 * seal_page_bytes,
+                "vmm_committed_bytes": 128 * seal_page_bytes,
+                "vmm_reserved_bytes": 1024 * seal_page_bytes,
+                "used_tokens": 0,
+            },
+            "prefill_chunk_tokens": 2048,
+            "drafter": {"kind": "mtp"},
+            "moe_cache": {"live_slots": 64, "max_slots": 64},
+            "spill": {"active": True, "min_layer_live_slots": 64},
+        }
+        seal_http, _ = make_dynamic_records(seal_init, page_bytes=seal_page_bytes, track_moe=True)
+        seal_res = growth.exercise("http://test", seal_init, seal_http)
+        self.assertEqual(seal_res["growth_peak_pages"], 1024)
+        self.assertEqual(seal_res["growth_min_expert_slots"], 62)
+        self.assertEqual(seal_res["growth_recoveries"], 2)
+
 
 class AutoMaxCtxRecords:
     def __init__(self, max_tokens: int = 4096, mutate=lambda *_: None):

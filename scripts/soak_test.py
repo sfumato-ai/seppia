@@ -542,6 +542,8 @@ def run_soak(
     idle_poll_timeout_s: float = 15.0,
     timeout_s: float = 120.0,
     intermediate_probe_tokens: int | None = None,
+    strict_batch_exact: bool = True,
+    require_concurrency: bool | None = None,
 ) -> dict[str, Any]:
     """Run continuous mixed soak cycles and return a fail-closed structured JSON receipt."""
     if (duration_s is None) == (max_cycles is None):
@@ -564,6 +566,8 @@ def run_soak(
     wait_fn = sleep_fn or time.sleep
     forbid_tags = DEFAULT_FORBIDDEN_WARN_TAGS if forbidden_warn_tags is None else forbidden_warn_tags
     eff_allowed = allowed_warn_tags - forbid_tags
+    eff_require_concurrency = (concurrency > 1) if require_concurrency is None else bool(require_concurrency)
+    eff_strict_batch_exact = bool(strict_batch_exact)
 
     def _call_admin(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         assert clean_admin_url is not None
@@ -750,8 +754,8 @@ def run_soak(
             concurrency=concurrency,
             timeout_s=timeout_s,
             run_long_prompt=False,
-            require_concurrency=False,
-            strict_batch_exact=False,
+            require_concurrency=eff_require_concurrency,
+            strict_batch_exact=eff_strict_batch_exact,
         )
         requests_total += _count_identity_requests(warm_id)
         golden_solo = {
@@ -848,8 +852,8 @@ def run_soak(
                 concurrency=concurrency,
                 timeout_s=timeout_s,
                 run_long_prompt=False,
-                require_concurrency=False,
-                strict_batch_exact=False,
+                require_concurrency=eff_require_concurrency,
+                strict_batch_exact=eff_strict_batch_exact,
             )
             requests_total += _count_identity_requests(cycle_id)
             cur_solo = cycle_id.get("solo") or {}
@@ -1124,6 +1128,8 @@ def run_soak(
         "fd_delta": fd_delta,
         "solo_accuracy_mismatches": solo_accuracy_mismatches,
         "batch_identity_mismatches": batch_identity_mismatches,
+        "strict_batch_exact": eff_strict_batch_exact,
+        "require_concurrency": eff_require_concurrency,
         "validate_max_kl": validate_max_kl,
         "tok_s_start": round(tok_s_start, 3),
         "tok_s_end": round(tok_s_end, 3),
@@ -1166,6 +1172,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-rss-slope-kib-per-cycle", type=float, default=64.0)
     ap.add_argument("--min-throughput-retention", type=float, default=0.95)
     ap.add_argument("--allow-warn-tag", action="append", default=[], help="Explicitly allowed [seppia:perf:warn] tag")
+    ap.add_argument(
+        "--allow-relaxed-batch-exact",
+        action="store_true",
+        help="Explicit opt-out from default strict_batch_exact=True on soak identity checks (recorded in receipt)",
+    )
+    ap.add_argument(
+        "--allow-serialized-concurrency",
+        action="store_true",
+        help="Explicit opt-out from default require_concurrency=(concurrency > 1) on soak identity checks (recorded in receipt)",
+    )
     return ap
 
 
@@ -1207,6 +1223,8 @@ def main(argv: list[str] | None = None) -> int:
         max_rss_slope_mib_per_hr=args.max_rss_slope_mib_per_hr,
         max_rss_slope_kib_per_cycle=args.max_rss_slope_kib_per_cycle,
         min_throughput_retention=args.min_throughput_retention,
+        strict_batch_exact=not args.allow_relaxed_batch_exact,
+        require_concurrency=False if args.allow_serialized_concurrency else None,
     )
     if args.json_out:
         out_p = Path(args.json_out)

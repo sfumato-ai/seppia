@@ -1757,6 +1757,72 @@ def test_tools_repeat_hard_fails_and_long_determinism_respects_top2_tie() -> Non
             s.server_close()
 
 
+def test_generalized_think_markers_vision_cap_and_live_kv_floor() -> None:
+    def _row(tok: str, lp: float, tops: list[tuple[str, float]]) -> dict[str, Any]:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": p} for t, p in tops],
+        }
+
+    # 1. Generalized Inkling-2 <|content_thinking|> / <|content_text|> marker alignment
+    ink_lp = {
+        "text": "<think>plan alpha</think>42",
+        "logprobs": [
+            _row("<|content_thinking|>", -0.001, [("<|content_thinking|>", -0.001)]),
+            _row("plan ", -0.01, [("plan ", -0.01)]),
+            _row("alpha", -0.50, [("alpha", -0.50), ("beta", -0.53)]),
+            _row("<|content_text|>", -0.001, [("<|content_text|>", -0.001)]),
+            _row("42", -0.40, [("42", -0.40), ("43", -0.44)]),
+        ],
+    }
+    fails_in: list[str] = []
+    ok_in, info_in = csi._check_batch_equal(
+        "slot_ink_in",
+        {"text": "<think>plan alpha</think>42", "finish_reason": "stop"},
+        {"text": "<think>plan beta</think>42", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: ink_lp,
+        failures=fails_in,
+    )
+    assert ok_in and not fails_in and info_in is not None, (ok_in, fails_in, info_in)
+    assert abs(info_in["gap_nats"] - 0.03) < 1e-4
+
+    fails_post: list[str] = []
+    ok_post, info_post = csi._check_batch_equal(
+        "slot_ink_post",
+        {"text": "<think>plan alpha</think>42", "finish_reason": "stop"},
+        {"text": "<think>plan alpha</think>43", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: ink_lp,
+        failures=fails_post,
+    )
+    assert ok_post and not fails_post and info_post is not None, (ok_post, fails_post, info_post)
+    assert abs(info_post["gap_nats"] - 0.04) < 1e-4
+
+    # 2. Vision concurrent burst capped to min(4, concurrency)
+    srv, url, _ = _start_mock("clean")
+    try:
+        rep_c1 = csi.run_identity_suite(url, concurrency=1, run_long_prompt=False, run_vision=True)
+        assert rep_c1["passed"], rep_c1["failures"]
+        assert rep_c1["vision"]["concurrent"]["concurrency"] == 1
+
+        rep_c2 = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False, run_vision=True)
+        assert rep_c2["passed"], rep_c2["failures"]
+        assert rep_c2["vision"]["concurrent"]["concurrency"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. Live /v1/stats KV floor derivation (mapped_pages * page_tokens)
+    assert csi._kv_reuse_floor_from_stats(None) == (2048, None)
+    assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 64, "page_tokens": 16, "max_tokens": 8192}}) == (1024, 8192)
+    assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 128, "reserved_pages": 512, "max_tokens": 32768}}) == (8192, 32768)
+    assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 256, "reserved_pages": 2048, "max_tokens": 32768}}) == (4096, 32768)
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1781,7 +1847,8 @@ def main() -> int:
     test_multi_wave_namespace_isolation_and_1024_floors()
     test_strict_batch_exact_mutually_exclusive_with_allow_top2_tie()
     test_tools_repeat_hard_fails_and_long_determinism_respects_top2_tie()
-    print("PASS test_check_serve_identity (23/23)")
+    test_generalized_think_markers_vision_cap_and_live_kv_floor()
+    print("PASS test_check_serve_identity (24/24)")
     return 0
 
 

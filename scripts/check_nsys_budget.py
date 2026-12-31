@@ -12,29 +12,57 @@ import sys
 from pathlib import Path
 from typing import Any
 
-CATEGORIES = ("moe_up", "moe_down", "gdn", "dense", "hc_norm", "qsa_attn", "lm_head", "dflash2", "other")
+CATEGORIES = (
+    "moe_up",
+    "moe_down",
+    "gdn",
+    "gdp",
+    "dense",
+    "hc_norm",
+    "qsa_attn",
+    "swa_attn",
+    "mla_attn",
+    "lm_head",
+    "dflash2",
+    "dspark",
+    "vision",
+    "other",
+)
 
 # (rule_name, regex, reason, kind: "fallback" | "pruned_head" | "decode_prefill")
 DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
     ("pad_bf16_n", r"pad_bf16_n", "unnecessary BF16 weight copy/pad during decode", "fallback"),
     ("dequant_decode", r"dequant_8bit_rows|dequant_s8tc_bf16", "weight dequant fallback during decode", "fallback"),
-    ("cublaslt_decode", r"cublasLt::|ampere_(?:bf16_)?s168(?:16|8)gemm|cutlass::Kernel2", "cuBLASLt/CUTLASS fallback in M<=32 decode", "fallback"),
+    (
+        "cublaslt_decode",
+        r"cublasLt::|ampere_(?:bf16_)?s168(?:16|8)gemm|ada_(?:bf16_)?s168(?:16|8)gemm"
+        r"|sm(?:80|86|89|90|100|120)_.*gemm|cutlass::Kernel2|cutlass3x_.*gemm"
+        r"|cutlass::device_kernel|nvjet_(?:sm\d+_)?[a-z0-9_]*gemm",
+        "cuBLASLt/CUTLASS fallback in M<=32 decode",
+        "fallback",
+    ),
     ("unpruned_head", r"s8tc_q6k_argmax|s8tc_q6k_topk", "full-vocab LM head ran instead of pruned_unembed", "pruned_head"),
     ("decode_prefill_gdn", r"prefill_scan_wy", "mid-decode GDN WY re-prefill storm", "decode_prefill"),
     ("decode_prefill_moe", r"wgemm_q8", "mid-decode MoE prefill GEMM storm", "decode_prefill"),
 )
 
 _CAT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("dflash2", ("seppia::dflash2::",), ("dflash2", "block_attention_", "int4_g32_gemv", "int4_gemv_swiglu", "grouped_conv", "q4_topk_mma", "q4_topk", "q6k_topk", "q4_hot_tail", "selector_tree", "selector_walk", "topk_stage2", "fused_qkv_norm_rope", "fused_kv_norm_rope_store", "gather_pred_rows", "override_draft_tokens", "set_params_kernel", "set_commit_pos_kernel", "mtp_gather_slot_hc", "mtp_gather_step", "mtp_scatter_draft", "mtp_sample_batch")),
-    ("moe_up", (), ("moe_up", "wgemm_q8", "router_softmax", "route_smem", "topk_generic", "moe_ring")),
-    ("moe_down", (), ("moe_down", "combine_vec_", "moe_merge")),
-    ("lm_head", ("seppia::kernels::head::",), ("s8tc_q6k_argmax", "s8tc_q6k_topk", "s8tc_argmax_merge", "quantize_x_q8_topk_s8tc", "pruned_head", "pruned_unembed", "argmax_fast", "sample_slots", "apply_bitmask", "greedy_accept", "verify_accept", "verify_coupled")),
+    ("dflash2", ("seppia::dflash2::",), ("dflash2", "block_attention_", "int4_g32_gemv", "int4_gemv_swiglu", "grouped_conv", "q4_topk_mma", "q4_topk", "q6k_topk", "q4_hot_tail", "selector_tree", "selector_walk", "topk_stage2", "fused_qkv_norm_rope", "fused_kv_norm_rope_store", "gather_pred_rows", "override_draft_tokens", "set_params_kernel", "set_commit_pos_kernel", "mtp_gather_slot_hc", "mtp_gather_step", "mtp_scatter_draft", "mtp_sample_batch", "mtp_")),
+    ("dspark", ("dspark::",), ("dspark", "markov_pre_", "markov_decode_", "markov_adjust_", "copy_markov_", "fill_block_tokens", "eval_conf_pre_norm", "sample_sparse_gumbel", "tree_graft_", "tree_verify_", "tree_branch_", "tree_greedy_accept", "tree_publish_", "gemv_int4_g64", "dequant_int4_g64", "quantize_int4_g64", "fold_w_", "fold_b_", "topk_hist_", "topk_collect_", "topk_gather_", "copy_tap_rows_", "copy_ring_to_linear", "add_main_hidden", "remap_expert_indices")),
+    ("moe_up", (), ("moe_up", "wgemm_q8", "router_softmax", "router_", "route_smem", "topk_generic", "moe_ring", "moe_route", "moe_gate", "moe_prepare", "moe_scatter")),
+    ("moe_down", (), ("moe_down", "combine_vec_", "moe_merge", "moe_combine", "moe_reduce")),
+    ("lm_head", ("seppia::kernels::head::",), ("s8tc_q6k_argmax", "s8tc_q6k_topk", "s8tc_argmax_merge", "quantize_x_q8_topk_s8tc", "pruned_head", "pruned_unembed", "argmax_fast", "sample_slots", "apply_bitmask", "greedy_accept", "verify_accept", "verify_coupled", "softcap_", "logit_softcap", "lm_head", "unembed")),
     ("gdn", ("seppia::kernels::gdn::",), ("gdn_", "conv1d_", "recurrent_step_", "prefill_scan_wy", "prefill_prep_wy", "prefill_chunk32", "commit_rec_", "commit_conv_", "rms_norm_gated_sigmoid")),
-    ("qsa_attn", ("seppia::kernels::attn::",), ("qsa_", "gqa_", "pack_gqa_", "patch_block_tables", "flash_attn")),
-    ("hc_norm", ("seppia::kernels::norm::",), ("hc_post_combine", "hc_pre_mix", "hc_silu_", "broadcast_hc_", "grouped_rms_norm", "row_norm", "rms_norm", "layer_norm", "ple_dilated_conv", "ple_gate_value", "ple_uva_gather", "compact_rows_", "compact_batch_rows_", "bf16_to_f32")),
-    ("dense", ("seppia::kernels::dense::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "w8a8_gemm", "q8_tc_gemm", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2")),
+    ("gdp", (), ("gdp_", "mamba2_", "strided_slice_rows", "reorder_updates_rows")),
+    ("mla_attn", (), ("mla_", "sparse_indexer")),
+    ("swa_attn", (), ("swa_ring_", "swa_", "ring_gather", "ring_update", "rel_logits")),
+    ("qsa_attn", ("seppia::kernels::attn::",), ("qsa_", "gqa_", "pack_gqa_", "patch_block_tables", "flash_attn", "decode_tc", "decode_m1", "decode_lb", "decode_paged", "decode_seal", "seal_step", "seal_prefill", "pack_paged", "pack_lb", "pack_bf16", "pack_fp8", "kv_resident", "prefill_attn", "lb_prefill")),
+    ("vision", ("seppia::vision::",), ("vit_", "patchify_", "pixel_shuffle")),
+    ("hc_norm", ("seppia::kernels::norm::", "seppia::kernels::rope::", "seppia::kernels::control::"), ("hc_post_combine", "hc_pre_mix", "hc_silu_", "broadcast_hc_", "grouped_rms_norm", "row_norm", "rms_norm", "layer_norm", "post_norm_", "pre_norm_", "mhc_", "ple_dilated_conv", "ple_gate_value", "ple_uva_gather", "compact_rows_", "compact_batch_rows_", "bf16_to_f32", "f32_to_bf16", "add_inplace_", "add_f32_to_bf16", "add_bias_", "act_inplace", "swiglu_kernel", "swiglu_split_kernel", "squared_relu_", "split_qkv", "select_row_", "select_last_row_", "copy_strided_", "zero_inactive_", "apply_edit_", "add_steer_", "write_tap_slice_", "repeat_streams_", "init_pre_mix_", "engram_", "fuse_engram_", "rope_", "imrope_", "set_step_inputs")),
+    ("dense", ("seppia::kernels::dense::", "seppia::kernels::blas::", "cublasLt::", "cutlass::"), ("s8tc_gemv_", "s8tc_silu_", "s8tc_gated_mix", "s8tc_swiglu_", "small_gemm_", "gemv_", "gemm_", "w8a8_gemm", "q8_tc_gemm", "fp8_gemv", "fp8_gemm", "bf16_gemv", "bf16_gemm", "nvfp4_", "mxfp4_", "exl3_", "iq4_", "q4_k_", "q6_k_", "dequant_", "quantize_x_q8", "quantize_act_", "quantize_q8", "pad_bf16_n", "ampere_", "ada_", "sm80_", "sm86_", "sm89_", "sm90_", "sm100_", "sm120_", "cutlass3x_", "nvjet_", "splitKreduce", "bf16_row1_dot", "int8_rows", "repack_s8tc", "Kernel2", "device_kernel", "embed_lookup", "embedding_")),
 )
-_DECODE_START = ("moe_up", "moe_down", "conv1d_recurrent", "gqa_decode")
+_DECODE_START = ("moe_up", "moe_down", "conv1d_recurrent", "gdp_decode", "gqa_decode", "mla_decode", "swa_ring_write", "decode_tc", "decode_m1", "decode_lb", "decode_paged")
+_STEP_NVTX_RE = re.compile(r"^(?:decode_step|verify_step)$")
 _FORBID_NVTX_SYNC_APIS = ("cudaEventSynchronize", "cudaStreamSynchronize", "cudaDeviceSynchronize")
 _DRIVER_SYNC_APIS = ("cuCtxSynchronize", "cuStreamSynchronize")
 DEFAULT_FORBID_NVTX_SYNC_REGEX = r"^(stage_ple_tree_async|decode_step|verify_step)$"
@@ -583,11 +611,51 @@ def _analyze_live_graph_inst_on_admit(
     return check, viols
 
 
-def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30, arch: str | None = None, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, max_host_register_ms: float | None = None, max_vmm_handles: int | None = None, max_load_and_capture_ms: float | None = None, strict_startup: bool = False, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None, forbid_nvtx_sync: list[str] | None = None, max_vmm_sync_per_remap: float | None = None, forbid_live_graph_inst_on_admit: bool = False) -> dict[str, Any]:
+def _load_plan_geometry(plan_json: Path) -> tuple[int | None, int | None]:
+    if not plan_json.is_file():
+        raise FileNotFoundError(f"plan JSON file not found: {plan_json}")
+    doc = json.loads(plan_json.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"plan JSON must be an object: {plan_json}")
+    layers: int | None = None
+    for key in ("total_layers", "num_layers", "layers"):
+        val = doc.get(key)
+        if type(val) is int and val > 0:
+            layers = val
+            break
+    gdn_layers: int | None = None
+    for key in ("gdn_layers", "num_gdn_layers"):
+        val = doc.get(key)
+        if type(val) is int and val > 0:
+            gdn_layers = val
+            break
+    return layers, gdn_layers
+
+
+def _count_window_step_nvtx(con: sqlite3.Connection, w0: int, w1: int) -> int:
+    nvtx_ranges, _, _ = _read_nvtx_ranges(con)
+    if not nvtx_ranges:
+        return 0
+    return sum(
+        1
+        for ns, ne, lbl, _ in nvtx_ranges
+        if ns >= w0 and ns <= w1 and ne >= w0 and _STEP_NVTX_RE.match(lbl)
+    )
+
+
+def analyze_sqlite(sqlite_path: Path, *, layers: int | None = None, gdn_layers: int | None = None, plan_json: Path | None = None, arch: str | None = None, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, max_host_register_ms: float | None = None, max_vmm_handles: int | None = None, max_load_and_capture_ms: float | None = None, strict_startup: bool = False, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None, forbid_nvtx_sync: list[str] | None = None, max_vmm_sync_per_remap: float | None = None, forbid_live_graph_inst_on_admit: bool = False) -> dict[str, Any]:
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"SQLite file not found: {sqlite_path}")
-    if layers <= 0 or gdn_layers <= 0:
-        raise ValueError("--layers and --gdn-layers must be positive")
+    if plan_json is not None:
+        plan_layers, plan_gdn = _load_plan_geometry(plan_json)
+        if layers is None:
+            layers = plan_layers
+        if gdn_layers is None:
+            gdn_layers = plan_gdn
+    if layers is not None and layers <= 0:
+        raise ValueError("--layers must be positive")
+    if gdn_layers is not None and gdn_layers <= 0:
+        raise ValueError("--gdn-layers must be positive")
     rules, allow_res = _load_rules(extra_forbid or [], allow_patterns or [], rules_json)
 
     con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
@@ -691,6 +759,7 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
                     pageable_h2d_bytes = int(row[1] or 0)
                     pageable_h2d_ms = float(row[2] or 0) / 1e6
 
+        nvtx_step_cnt = _count_window_step_nvtx(con, w0, w1)
         nvtx_sync_checks, nvtx_sync_viols = _analyze_nvtx_syncs(con, list(forbid_nvtx_sync or []))
         vmm_sync_check, vmm_sync_viols = _analyze_vmm_syncs(con, w0, w1, max_vmm_sync_per_remap)
         admit_graph_inst_check, admit_graph_inst_viols = _analyze_live_graph_inst_on_admit(
@@ -705,13 +774,29 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
     gaps_us = [(merged[i][0] - merged[i - 1][1]) / 1e3 for i in range(1, len(merged)) if merged[i][0] > merged[i - 1][1]]
     big_gaps = [g for g in gaps_us if g > idle_gap_us]
     idle_max_ms = (max(big_gaps) / 1e3) if big_gaps else 0.0
-    rounds = (moe_up_cnt / float(layers)) if moe_up_cnt > 0 else float(api["graph_launch"])
+    if nvtx_step_cnt > 0:
+        rounds = float(nvtx_step_cnt)
+        rounds_source = "nvtx_step"
+    elif layers is not None and moe_up_cnt > 0:
+        rounds = moe_up_cnt / float(layers)
+        rounds_source = "moe_up_per_layer"
+    elif api["graph_launch"] > 0:
+        rounds = float(api["graph_launch"])
+        rounds_source = "cuda_graph_launch"
+    elif moe_up_cnt > 0:
+        rounds = moe_up_cnt / float(layers if layers is not None else 40)
+        rounds_source = "moe_up_fallback"
+    else:
+        rounds = 0.0
+        rounds_source = "none"
     denom = rounds if rounds > 0.0 else 1.0
     eager_per_rnd = api["eager_launch"] / denom
     graphs_per_rnd = api["graph_launch"] / denom
 
     gdn_pf, moe_pf = fhits.get("decode_prefill_gdn", {}).get("count", 0), fhits.get("decode_prefill_moe", {}).get("count", 0)
-    storms = math.ceil(gdn_pf / float(gdn_layers)) if gdn_pf else (math.ceil(moe_pf / float(2 * layers)) if moe_pf else 0)
+    eff_gdn_layers = gdn_layers if gdn_layers is not None else (layers if layers is not None else 1)
+    eff_layers = layers if layers is not None else 1
+    storms = math.ceil(gdn_pf / float(eff_gdn_layers)) if gdn_pf else (math.ceil(moe_pf / float(2 * eff_layers)) if moe_pf else 0)
 
     cats = {c: {"total_ms": round(cat_ms[c], 4), "ms_per_round": round(cat_ms[c] / denom, 4), "pct_gpu": round(100.0 * cat_ms[c] / gpu_sum_ms, 2) if gpu_sum_ms else 0.0, "count": cat_cnt[c]} for c in CATEGORIES}
     all_k_sorted = sorted(kagg.values(), key=lambda x: -x["total_ms"])
@@ -789,7 +874,7 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
     viols.extend(admit_graph_inst_viols)
 
     api_out = {**api, **{k: round(v, 3) for k, v in api_ms.items()}, "has_runtime_table": has_rt, "has_memcpy_table": has_memcpy, "pageable_h2d_count": pageable_h2d_count, "pageable_h2d_bytes": pageable_h2d_bytes, "pageable_h2d_ms": round(pageable_h2d_ms, 3)}
-    return {"sqlite": str(sqlite_path), "gpu_arch": gpu_arch, "window": win, "startup": startup, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "graphs_per_round": round(graphs_per_rnd, 2), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "hot_kernels": hot_kernels, "top_kernels": top_k, "forbidden": flist, "nvtx_sync_checks": nvtx_sync_checks, "vmm_sync_check": vmm_sync_check, "admit_graph_inst_check": admit_graph_inst_check, "violations": viols, "passed": len(viols) == 0}
+    return {"sqlite": str(sqlite_path), "gpu_arch": gpu_arch, "window": win, "startup": startup, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "rounds_source": rounds_source, "nvtx_step_launches": nvtx_step_cnt, "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "graphs_per_round": round(graphs_per_rnd, 2), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "hot_kernels": hot_kernels, "top_kernels": top_k, "forbidden": flist, "nvtx_sync_checks": nvtx_sync_checks, "vmm_sync_check": vmm_sync_check, "admit_graph_inst_check": admit_graph_inst_check, "violations": viols, "passed": len(viols) == 0}
 
 
 def compare_baseline(
@@ -806,9 +891,9 @@ def compare_baseline(
     cur_arch = str(current.get("gpu_arch") or "unknown")
     if base_arch != "unknown" and cur_arch != "unknown" and base_arch != cur_arch:
         raise ValueError(f"gpu_arch mismatch: baseline={base_arch!r} vs current={cur_arch!r}")
-    if "layers" in baseline and "layers" in current and int(baseline["layers"]) != int(current["layers"]):
+    if "layers" in baseline and "layers" in current and baseline["layers"] != current["layers"]:
         raise ValueError(f"layers mismatch: baseline={baseline['layers']} vs current={current['layers']}")
-    if "gdn_layers" in baseline and "gdn_layers" in current and int(baseline["gdn_layers"]) != int(current["gdn_layers"]):
+    if "gdn_layers" in baseline and "gdn_layers" in current and baseline["gdn_layers"] != current["gdn_layers"]:
         raise ValueError(f"gdn_layers mismatch: baseline={baseline['gdn_layers']} vs current={current['gdn_layers']}")
 
     rows, regs = [], []
@@ -900,11 +985,12 @@ def compare_baseline(
 def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
     w, a = r["window"], r["api"]
     st = r.get("startup") or {}
+    layers_s = f"/{r['layers']}" if r.get("layers") is not None else ""
     out = [
         f"=== nsys Budget Gate: {Path(r['sqlite']).name} (arch={r.get('gpu_arch', 'unknown')}) ===",
         f"Window     : [{w['window_start_s']:.3f}s .. {w['window_end_s']:.3f}s] wall={w['wall_ms']:.2f} ms (middle={w['middle_pct']:.0f}%, init_prefill_trimmed={w['initial_prefill_trimmed_ms']:.2f} ms)",
         f"Startup    : load+cap={st.get('load_and_capture_ms', 0.0):.2f} ms | host_reg={st.get('host_register_calls', 0)} ({st.get('host_register_ms', 0.0):.2f} ms) | vmm create/map/access={st.get('vmm_create_calls', 0)}/{st.get('vmm_map_calls', 0)}/{st.get('vmm_set_access_calls', 0)} ({st.get('vmm_api_ms', 0.0):.2f} ms)",
-        f"Rounds     : {r['rounds']:.1f} (moe_up={r['moe_up_launches']}/{r['layers']}) | wall={r['wall_ms_per_round']:.3f} ms/rnd | gpu_sum={r['gpu_ms_per_round']:.3f} ms/rnd",
+        f"Rounds     : {r['rounds']:.1f} (src={r.get('rounds_source', 'auto')}, moe_up={r['moe_up_launches']}{layers_s}) | wall={r['wall_ms_per_round']:.3f} ms/rnd | gpu_sum={r['gpu_ms_per_round']:.3f} ms/rnd",
         f"GPU Busy   : {r['gpu_busy_pct']:.1f}% ({r['gpu_busy_ms']:.2f}/{w['wall_ms']:.2f} ms) | gaps>{r['idle_gap_threshold_us']:.0f}us: {r['idle_gaps_over_threshold']} (sum={r['idle_gaps_total_ms']:.2f} ms, max={r['idle_gap_max_ms']:.2f} ms)",
         f"CUDA API   : graph={a['graph_launch']} ({r['graphs_per_round']:.2f}/rnd, {a['graph_launch_ms']:.2f} ms) | eager={a['eager_launch']} ({r['eager_launches_per_round']:.1f}/rnd; eager_k={r['eager_kernels']}) | inst={a['live_graph_inst']} | alloc={a['cuda_alloc']} | pageable_h2d={a['pageable_h2d_count']} | dev_sync={a['device_sync']} | ev_sync={a['event_sync']} ({a['event_sync_ms']:.2f} ms) | storms={r['decode_prefill_storms']}",
         "\nPer-Category Budget:\n  Category       Total ms     ms/rnd    GPU %    Calls",
@@ -955,8 +1041,9 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Seppia nsys SQLite budget & forbidden-kernel gate")
     ap.add_argument("--sqlite", required=True)
-    ap.add_argument("--layers", type=int, default=40)
-    ap.add_argument("--gdn-layers", type=int, default=30)
+    ap.add_argument("--layers", type=int, default=None, help="Optional layer count override (auto-derived from NVTX/cudaGraphLaunch/--plan-json)")
+    ap.add_argument("--gdn-layers", type=int, default=None, help="Optional GDN layer count override")
+    ap.add_argument("--plan-json", default=None, help="Optional `seppia plan --json` path for layer geometry")
     ap.add_argument("--arch", default=None, help="Override detected gpu_arch (e.g. sm_120 vs sm_120a)")
     ap.add_argument("--warmup-gap-ms", type=float, default=200.0)
     ap.add_argument("--window-start-s", type=float, default=None)
@@ -1007,7 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.forbid_ple_sync:
         forbid_nvtx_sync.append(PLE_SYNC_REGEX)
     try:
-        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, arch=a.arch, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, expect_mega_graph=a.expect_mega_graph, max_graphs_per_round=a.max_graphs_per_round, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_cuda_alloc=a.max_cuda_alloc, max_pageable_h2d=a.max_pageable_h2d, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, max_host_register_ms=a.max_host_register_ms, max_vmm_handles=a.max_vmm_handles, max_load_and_capture_ms=a.max_load_and_capture_ms, strict_startup=a.strict_startup, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None, forbid_nvtx_sync=forbid_nvtx_sync, max_vmm_sync_per_remap=a.max_vmm_sync_per_remap, forbid_live_graph_inst_on_admit=a.forbid_live_graph_inst_on_admit)
+        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, plan_json=Path(a.plan_json) if a.plan_json else None, arch=a.arch, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, expect_mega_graph=a.expect_mega_graph, max_graphs_per_round=a.max_graphs_per_round, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_cuda_alloc=a.max_cuda_alloc, max_pageable_h2d=a.max_pageable_h2d, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, max_host_register_ms=a.max_host_register_ms, max_vmm_handles=a.max_vmm_handles, max_load_and_capture_ms=a.max_load_and_capture_ms, strict_startup=a.strict_startup, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None, forbid_nvtx_sync=forbid_nvtx_sync, max_vmm_sync_per_remap=a.max_vmm_sync_per_remap, forbid_live_graph_inst_on_admit=a.forbid_live_graph_inst_on_admit)
     except (FileNotFoundError, ValueError, sqlite3.Error, json.JSONDecodeError, re.error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

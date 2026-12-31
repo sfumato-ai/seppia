@@ -281,6 +281,18 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 },
             )
 
+    def test_resolve_build_dir_autodetects_blackwell_and_ada_dirs(self) -> None:
+        for cand in ("build/sm120", "build/sm120a", "build/sm121", "build/sm89", "build/sm86"):
+            self.assertIn(cand, mod.DEFAULT_BUILD_DIR_CANDIDATES)
+            with tempfile.TemporaryDirectory() as td:
+                old_cwd = Path.cwd()
+                try:
+                    os.chdir(td)
+                    (Path(td) / cand).mkdir(parents=True)
+                    self.assertEqual(mod.resolve_build_dir(None), Path(cand))
+                finally:
+                    os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

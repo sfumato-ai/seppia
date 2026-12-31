@@ -9,7 +9,7 @@ endpoint (`temperature=0.0`, `seed=42`, `max_tokens=64`):
   4. Long-prompt prefill  : ~1,500-token deterministic prompt (`--long-prompt`) -> valid output.
   5. Cross-mode / build   : `--save-ref` / `--compare-ref` exact greedy diff (e.g. spec vs no-spec).
   6. Multi-size vision    : `--vision` sweeps `{33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}`,
-                            repeat determinism, 2-image turn, C=4 concurrent mixed-size burst, and post-vision text turn.
+                            repeat determinism, 2-image turn, min(4, C) concurrent mixed-size burst, and post-vision text turn.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import base64
 import concurrent.futures
 import json
 import math
+import re
 import struct
 import sys
 import threading
@@ -754,6 +755,34 @@ def _check_equal(label: str, ref: dict[str, Any], got: dict[str, Any], failures:
     return True
 
 
+_THINK_OPEN_MARKER_RE = re.compile(
+    r"^(?:\[THINK\]|<think>|<\|(?:content_thinking|think|thought)\|>)$",
+    re.IGNORECASE,
+)
+_THINK_CLOSE_MARKER_RE = re.compile(
+    r"^(?:\[/THINK\]|</think>|<\|(?:/think|end_think|end_thought)\|>)$",
+    re.IGNORECASE,
+)
+_THINK_TO_CONTENT_MARKER_RE = re.compile(
+    r"^<\|(?:content_text|end_message|end)\|>$",
+    re.IGNORECASE,
+)
+_CHANNEL_HEADER_SEP_RE = re.compile(
+    r"^<\|(?:message|content_thinking|content_text|channel|end_message)\|?>$",
+    re.IGNORECASE,
+)
+_CHANNEL_CONTROL_TOK_RE = re.compile(r"^(?:<\|[^|>]{1,48}\|?>|\[/?[A-Z_]{2,24}\])$")
+
+
+def _canon_lp_tok(tok: str) -> str:
+    stripped = tok.strip()
+    if _THINK_OPEN_MARKER_RE.match(stripped):
+        return "<think>"
+    if _THINK_CLOSE_MARKER_RE.match(stripped):
+        return "</think>"
+    return tok
+
+
 def _check_batch_equal(
     label: str,
     ref: dict[str, Any],
@@ -777,13 +806,6 @@ def _check_batch_equal(
     ref_lps = solo_lp.get("logprobs")
     if not isinstance(lp_text, str) or not (isinstance(ref_lps, list) and ref_lps):
         return _check_equal(label, ref, got, failures), None
-
-    def _canon_lp_tok(tok: str) -> str:
-        if tok == "[THINK]":
-            return "<think>"
-        if tok == "[/THINK]":
-            return "</think>"
-        return tok
 
     lp_full = "".join(
         _canon_lp_tok(e.get("token"))
@@ -841,7 +863,7 @@ def _check_batch_equal(
             for k in range(max_hdr):
                 cand = ref_lps[k]
                 cand_tok = cand.get("token") if isinstance(cand, dict) else None
-                if isinstance(cand_tok, str) and cand_tok.strip() == "<|message|>":
+                if isinstance(cand_tok, str) and _CHANNEL_HEADER_SEP_RE.match(cand_tok.strip()):
                     sep_idx = k
                     break
             if 0 <= sep_idx + 1 < len(ref_lps) and _matches_aligned_prefix(sep_idx + 1):
@@ -873,14 +895,16 @@ def _check_batch_equal(
                 continue
             if (
                 in_synthetic_think
-                and stripped.startswith("<|")
-                and stripped.endswith("|>")
-                and not aligned_lp[pos:].startswith("<|")
+                and _CHANNEL_CONTROL_TOK_RE.match(stripped)
+                and not aligned_lp[pos:].startswith(stripped)
             ):
                 continue
             if aligned_lp[:pos].endswith("</think>") and aligned_lp[pos:].startswith(tok_s.lstrip()):
                 tok_s = tok_s.lstrip()
-            elif stripped == "</think>" and aligned_lp[pos:].startswith("</think>"):
+            elif (
+                (stripped == "</think>" or _THINK_TO_CONTENT_MARKER_RE.match(stripped))
+                and aligned_lp[pos:].startswith("</think>")
+            ):
                 tok_s = "</think>"
             elif (
                 aligned_lp[pos:].startswith(tok_s.rstrip())
@@ -890,7 +914,7 @@ def _check_batch_equal(
             elif (
                 in_synthetic_think
                 and aligned_lp[pos:].startswith("</think>")
-                and (stripped.startswith("<|") or stripped in ("assistant", "final", "thought", "commentary", "self", "to=user", "to=self"))
+                and (_CHANNEL_CONTROL_TOK_RE.match(stripped) or stripped in ("assistant", "final", "thought", "commentary", "self", "to=user", "to=self"))
             ):
                 continue
             elif (
@@ -1083,6 +1107,7 @@ def _run_vision_checks(
     solo_text_name: str,
     solo_text_prompt: str,
     solo_text_ref: dict[str, Any],
+    concurrency: int = 4,
     max_tokens: int,
     seed: int,
     api_key: str,
@@ -1167,8 +1192,10 @@ def _run_vision_checks(
         failures.append(f"vision_multi_image: {exc}")
     checks["vision_multi_image"] = "PASS" if multi_ok else "FAIL"
 
-    # V4: Concurrent C=4 mixed-size image requests
-    conc_labels = ("33x19", "256x256", "720x1280", "3000x40")
+    # V4: Concurrent min(4, concurrency) mixed-size image requests
+    all_conc_labels = ("33x19", "256x256", "720x1280", "3000x40")
+    conc_width = max(1, min(len(all_conc_labels), int(concurrency)))
+    conc_labels = all_conc_labels[:conc_width]
     barrier = threading.Barrier(len(conc_labels))
     conc_out: dict[str, dict[str, Any]] = {}
     conc_ok = True
@@ -1235,6 +1262,33 @@ def _run_vision_checks(
     }
 
 
+def _kv_reuse_floor_from_stats(stats: dict[str, Any] | None) -> tuple[int, int | None]:
+    default_floor = 2048
+    if not isinstance(stats, dict):
+        return default_floor, None
+    kv = stats.get("kv")
+    if not isinstance(kv, dict):
+        return default_floor, None
+    max_toks = kv.get("max_tokens")
+    max_ctx = max_toks if type(max_toks) is int and max_toks > 0 else None
+    mapped = kv.get("mapped_pages")
+    if type(mapped) is not int or mapped <= 0:
+        return default_floor, max_ctx
+    page_toks = kv.get("page_tokens")
+    if type(page_toks) is not int or page_toks <= 0:
+        res_pages = kv.get("reserved_pages")
+        if (
+            max_ctx is not None
+            and type(res_pages) is int
+            and res_pages > 0
+            and max_ctx % res_pages == 0
+        ):
+            page_toks = max_ctx // res_pages
+        else:
+            page_toks = 16
+    return mapped * page_toks, max_ctx
+
+
 def _run_kv_reuse_checks(
     base_url: str,
     model: str,
@@ -1247,8 +1301,14 @@ def _run_kv_reuse_checks(
     checks: dict[str, str],
     failures: list[str],
 ) -> dict[str, Any]:
-    eff_tokens = max(2560, int(target_tokens))
+    init_stats = fetch_server_stats(base_url, api_key, timeout_s)
+    kv_floor_tokens, kv_max_ctx = _kv_reuse_floor_from_stats(init_stats)
     gen_tokens = min(max(16, max_tokens), 48)
+    eff_tokens = max(kv_floor_tokens + 512, int(target_tokens))
+    if kv_max_ctx is not None:
+        headroom_cap = max(kv_floor_tokens + 64, kv_max_ctx - gen_tokens - 64)
+        if headroom_cap < eff_tokens:
+            eff_tokens = headroom_cap
 
     def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
         out = _complete_messages(
@@ -1271,9 +1331,9 @@ def _run_kv_reuse_checks(
         reuse = str(next_turn.get("reuse") or "")
         min_cached = max(1, base_prompt // 2)
         ok = True
-        if base_prompt <= 2048:
+        if base_prompt <= kv_floor_tokens:
             failures.append(
-                f"{label}: base prompt_tokens={base_prompt} <= 2048 (must exceed elastic VMM initial floor)"
+                f"{label}: base prompt_tokens={base_prompt} <= {kv_floor_tokens} (must exceed elastic VMM initial floor)"
             )
             ok = False
         if cached < min_cached:
@@ -1287,7 +1347,7 @@ def _run_kv_reuse_checks(
             ok = False
         return ok
 
-    # 1. Single-conversation growth (S1 -> S2) above the 2,048-token elastic VMM floor.
+    # 1. Single-conversation growth (S1 -> S2) above the elastic VMM initial floor.
     s1_prompt = make_long_prompt(eff_tokens, tag="CONV_SINGLE_S1")
     s1_msgs: list[dict[str, Any]] = [{"role": "user", "content": s1_prompt}]
     s1 = send(s1_msgs)
@@ -1329,6 +1389,7 @@ def _run_kv_reuse_checks(
     checks["kv_reuse"] = "PASS" if all_ok else "FAIL"
     return {
         "target_tokens": eff_tokens,
+        "kv_floor_tokens": kv_floor_tokens,
         "single": {"s1": s1, "s2": s2},
         "alternating": {"a1": a1, "b1": b1, "a2": a2, "b2": b2},
         "passed": all_ok,
@@ -1829,6 +1890,7 @@ def run_identity_suite(
             solo_text_name=active[0][0],
             solo_text_prompt=active[0][1],
             solo_text_ref=solo[active[0][0]],
+            concurrency=max_c,
             max_tokens=max_tokens,
             seed=seed,
             api_key=api_key,
@@ -2084,7 +2146,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--vision",
         action="store_true",
-        help="Run multi-size vision checks: single images {33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}, repeat determinism, 2-image turn, C=4 concurrent mixed-size burst, and post-vision text turn",
+        help="Run multi-size vision checks: single images {33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}, repeat determinism, 2-image turn, min(4, C) concurrent mixed-size burst, and post-vision text turn",
     )
     ap.add_argument(
         "--kv-reuse",

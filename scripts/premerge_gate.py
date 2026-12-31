@@ -257,7 +257,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
     ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")
     ap.add_argument("--record-baseline", default=None, help="Write release baseline JSON for --step release-gpu")
-    ap.add_argument("--tier", choices=("quick", "release"), default="release", help="Tier for --step release-gpu")
+    ap.add_argument(
+        "--tier",
+        choices=gate_contract.VALID_RELEASE_TIERS,
+        default="release",
+        help="Tier for --step release-gpu",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Dry-run mode for --step release-gpu")
     args = ap.parse_args(argv)
     build_dir = Path(args.build) if Path(args.build).is_absolute() else (ROOT / args.build)

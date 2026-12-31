@@ -60,10 +60,22 @@ def find_sanitizer() -> str | None:
     return str(cuda_bin) if cuda_bin.is_file() else None
 
 
+DEFAULT_BUILD_DIR_CANDIDATES: tuple[str, ...] = (
+    "build/sm121",
+    "build/sm120a",
+    "build/sm120",
+    "build/sm89",
+    "build/sm86",
+    "build/sm80",
+    "build/dev",
+    "build",
+)
+
+
 def resolve_build_dir(arg: str | None) -> Path:
     if arg:
         return Path(arg)
-    for cand in ("build/sm89", "build/sm86", "build/dev", "build"):
+    for cand in DEFAULT_BUILD_DIR_CANDIDATES:
         p = Path(cand)
         if p.is_dir():
             return p
