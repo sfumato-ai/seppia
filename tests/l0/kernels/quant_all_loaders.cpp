@@ -122,6 +122,7 @@ void run_linear_parity(const GpuContext& gpu, weights::Q8WorkspaceView q8_ws, Rn
     lin.facts = &gpu.facts;
     lin.paths = &gpu.paths;
     lin.blas_workspace_bytes = std::size_t{4} << 20;
+    lin.prefer_a16_decode = true;
 
     for (int m : {1, 4, 16}) {
         const bool nvfp4_w4a4 =
