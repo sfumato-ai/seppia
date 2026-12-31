@@ -829,6 +829,47 @@ def test_fail_closed_missing_cupti_tables_and_dropped_driver_table() -> None:
         assert any(r["name"] == "startup:driver_table_missing" for r in diff["regressions"]), diff["regressions"]
 
 
+def test_engine_prepare_nvtx_excludes_short_gap_warmup() -> None:
+    with tempfile.TemporaryDirectory(prefix="seppia_nsys_prepare_") as td:
+        db = Path(td) / "short_gap.sqlite"
+        kernels: list[tuple[int, int, str, str, int]] = []
+        runtimes: list[tuple[int, int, str]] = []
+        t = 1_000_000_000
+        prepare_start = t
+        for _ in range(12):
+            runtimes.append((t, t + 50_000, "cudaGraphInstantiate_v12000"))
+            kernels.append((t, t + 100_000, "wgemm_q8_kernel", "seppia::kernels::moe::wgemm_q8_kernel", 0))
+            kernels.append((t + 100_000, t + 200_000, "moe_up_s8tc_persistent_kernel", "seppia::kernels::moe::moe_up_s8tc_persistent_kernel", 1))
+            t += 250_000
+        prepare_end = t
+
+        # Only 50 ms gap (< 200 ms default warmup_gap_ms) before decode starts.
+        t = prepare_end + 50_000_000
+        decode_start = t
+        for _ in range(3):
+            runtimes.append((t, t + 40_000, "cudaGraphLaunch_v10000"))
+            for _ in range(4):
+                kernels.append((t, t + 200_000, "moe_up_s8tc_persistent_kernel", "seppia::kernels::moe::moe_up_s8tc_persistent_kernel", 1))
+                t += 200_000
+                kernels.append((t, t + 100_000, "moe_down_s8tc_persistent_kernel", "seppia::kernels::moe::moe_down_s8tc_persistent_kernel", 1))
+                t += 100_000
+            kernels.append((t, t + 100_000, "pruned_head_kernel", "seppia::kernels::head::pruned::pruned_head_kernel", 1))
+            t += 100_000
+
+        _make_nsys_db(db, kernels, runtimes)
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, globalTid INTEGER)")
+        con.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, ?)", (prepare_start, prepare_end, "engine_prepare", 1))
+        con.commit()
+        con.close()
+
+        rep = cnb.analyze_sqlite(db, layers=4, expect_pruned_head=True)
+        assert rep["passed"], f"engine_prepare NVTX anchor must exclude startup burst: {rep['violations']}"
+        assert rep["window"]["window_start_ns"] >= decode_start
+        assert rep["api"]["live_graph_inst"] == 0
+        assert rep["rounds"] == 3.0
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
@@ -844,7 +885,8 @@ def main() -> int:
     test_default_nvtx_sync_vmm_sync_per_remap_and_live_graph_inst_on_admit()
     test_driver_sync_in_nvtx_zero_remap_fail_closed_and_admit_union_report()
     test_fail_closed_missing_cupti_tables_and_dropped_driver_table()
-    print("PASS test_check_nsys_budget (14/14)")
+    test_engine_prepare_nvtx_excludes_short_gap_warmup()
+    print("PASS test_check_nsys_budget (15/15)")
     return 0
 
 

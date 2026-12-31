@@ -513,6 +513,7 @@ class LiveEngine final : public Engine {
     void handle_worker_start(WorkerRole role, const CudaLoopDevice::StartupParams& params) {
         cuda::bind_thread_device(device_index_);
         if (role == WorkerRole::parking) return;
+        perf::Range prepare_range("engine_prepare");
         auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
         static std::atomic<uint64_t> next_generation{1};
         const auto generation = next_generation.fetch_add(1, std::memory_order_relaxed);

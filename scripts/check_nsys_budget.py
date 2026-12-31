@@ -158,9 +158,24 @@ def detect_window(con: sqlite3.Connection, warmup_gap_ms: float, start_s: float 
     if not row or row[0] is None or row[2] == 0:
         raise ValueError("CUPTI_ACTIVITY_KIND_KERNEL contains no kernel rows")
     t0, t1, total = int(row[0]), int(row[1]), int(row[2])
+    prepare_end_ns: int | None = None
+    nvtx_rows, _, _ = _read_nvtx_ranges(con)
+    if nvtx_rows:
+        prepare_ends = [e for _, e, lbl, _ in nvtx_rows if lbl == "engine_prepare"]
+        if prepare_ends:
+            prepare_end_ns = max(prepare_ends)
+
     gap_ns = int(warmup_gap_ms * 1e6)
+    all_krows = con.execute("SELECT start, end FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start").fetchall()
+    krows = all_krows
+    anchored_after_prepare = False
+    if start_s is None and prepare_end_ns is not None:
+        post_prepare = [(s, e) for s, e in all_krows if int(s) >= prepare_end_ns]
+        if post_prepare:
+            krows = post_prepare
+            anchored_after_prepare = True
+
     bursts: list[tuple[int, int, int]] = []
-    krows = con.execute("SELECT start, end FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start").fetchall()
     bs, be, bc = int(krows[0][0]), int(krows[0][1]), 1
     for s, e in krows[1:]:
         si, ei = int(s), int(e)
@@ -171,14 +186,15 @@ def detect_window(con: sqlite3.Connection, warmup_gap_ms: float, start_s: float 
             be = max(be, ei)
             bc += 1
     bursts.append((bs, be, bc))
-    qual = [b for b in bursts if b[2] >= max(1, min(50, total // 10))]
+    burst_total = len(krows)
+    qual = [b for b in bursts if b[2] >= max(1, min(50, burst_total // 10))]
     auto_s, auto_e = (qual[-1] if qual else bursts[-1])[:2]
 
     trimmed_ms = 0.0
     if start_s is not None:
         w0 = t0 + int(start_s * 1e9)
     else:
-        w0 = auto_s
+        w0 = max(auto_s, prepare_end_ns) if anchored_after_prepare and prepare_end_ns is not None else auto_s
         if not include_init_prefill:
             kcols = _cols(con, "CUPTI_ACTIVITY_KIND_KERNEL")
             preds = (["(k.graphId IS NOT NULL AND k.graphId != 0)"] if "graphId" in kcols else []) + (
@@ -186,9 +202,9 @@ def detect_window(con: sqlite3.Connection, warmup_gap_ms: float, start_s: float 
             )
             if preds:
                 join = "LEFT JOIN StringIds s ON k.shortName = s.id" if "shortName" in kcols else ""
-                hit = con.execute(f"SELECT MIN(k.start) FROM CUPTI_ACTIVITY_KIND_KERNEL k {join} WHERE k.start>=? AND k.end<=? AND ({' OR '.join(preds)})", (auto_s, auto_e)).fetchone()
-                if hit and hit[0] is not None and int(hit[0]) > auto_s:
-                    trimmed_ms = (int(hit[0]) - auto_s) / 1e6
+                hit = con.execute(f"SELECT MIN(k.start) FROM CUPTI_ACTIVITY_KIND_KERNEL k {join} WHERE k.start>=? AND k.end<=? AND ({' OR '.join(preds)})", (w0, auto_e)).fetchone()
+                if hit and hit[0] is not None and int(hit[0]) > w0:
+                    trimmed_ms = (int(hit[0]) - w0) / 1e6
                     w0 = int(hit[0])
     w1 = t0 + int(end_s * 1e9) if end_s is not None else auto_e
     if w1 <= w0:

@@ -2550,19 +2550,21 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         state_->active_spill_prefill->is_staged();
     const int decode_limit = seppia::kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool has_expert_lora = !lw.moe.expert_lora.empty();
-    const int cache_chunk_m =
-        (!is_prefill && !use_spill_moe && cache.active() && shape.top_k > 0)
-            ? std::min(decode_limit,
-                       (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+    const int s8tc_chunk_m =
+        (!is_prefill && !use_spill_moe && shape.top_k > 0)
+            ? (cache.active()
+                   ? std::min(decode_limit,
+                              (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+                   : decode_limit)
             : 0;
-    const bool chunk_s8tc_cache =
-        !is_prefill && !use_spill_moe && cache.active() && !has_expert_lora &&
-        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 2 && tokens > cache_chunk_m &&
-        tokens <= k_max_step_rows &&
-        seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
+    const bool chunk_s8tc_decode =
+        !is_prefill && !use_spill_moe && !has_expert_lora && lw.moe.shared_gate_inp.rows == 1 &&
+        s8tc_chunk_m >= 2 && tokens > s8tc_chunk_m && tokens <= k_max_step_rows &&
+        seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, s8tc_chunk_m, shape);
     const bool can_s8tc =
         !is_prefill && !use_spill_moe && !has_expert_lora &&
-        (chunk_s8tc_cache || seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
+        (chunk_s8tc_decode ||
+         seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
     const bool can_nvfp4 =
         !is_prefill && !use_spill_moe && !has_expert_lora &&
         seppia::kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
@@ -2573,7 +2575,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         use_spill_moe
             ? (is_prefill &&
                (spill_staged_prefill || c.is_measuring() || tokens > moe::k_spill_max_decode_rows))
-            : (!chunk_s8tc_cache &&
+            : (!chunk_s8tc_decode &&
                nn::use_prefill_moe_path({.is_prefill = is_prefill,
                                          .tokens = tokens,
                                          .decode_limit = decode_limit,
@@ -2723,7 +2725,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 auto dec_sc = c.scope();
                 moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x, .ws = mws});
             }
-            if (chunk_s8tc_cache) {
+            if (chunk_s8tc_decode) {
                 auto tail_sc = c.scope();
                 (void)c.alloc<float>(1, hidden);
                 const nn::Tensor<const __nv_bfloat16> x_tail{x.data, 1, hidden};
@@ -2747,7 +2749,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto mpol = nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
-            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
+            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_decode &&
             nn::can_split_moe_fill(
                 tokens, cache, lw.moe.experts,
                 {.fused_s8tc = fused_s8tc,
@@ -2777,7 +2779,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
-        if (chunk_s8tc_cache) {
+        if (chunk_s8tc_decode) {
             if (shared_fork) {
                 if (!early_aux_fork) launch_forked_shared();
                 shared_fork->join();
@@ -2787,17 +2789,20 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const std::size_t hc_stride =
                 static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden);
-            const int num_chunks = balanced_chunk_count(tokens, cache_chunk_m);
+            const int num_chunks = balanced_chunk_count(tokens, s8tc_chunk_m);
             for (int ci = 0, r0 = 0; ci < num_chunks; ++ci) {
-                const int cm = balanced_chunk_size(tokens, cache_chunk_m, ci);
+                const int cm = balanced_chunk_size(tokens, s8tc_chunk_m, ci);
                 const std::size_t pair_off =
                     static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
                 const int32_t* const chunk_top = top_idx.data + pair_off;
                 int32_t* const chunk_slot = slot_idx.data + pair_off;
                 const float* const chunk_wts = top_wts.data + pair_off;
-                seppia::kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k, chunk_slot, c.stream,
-                                           use_pdl);
-                seppia::kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                if (cache.active()) {
+                    seppia::kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k,
+                                                       chunk_slot, c.stream, use_pdl);
+                    seppia::kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                }
+                const int32_t* const chunk_exec = cache.active() ? chunk_slot : chunk_top;
                 __nv_bfloat16* const chunk_hc_norm =
                     hc_norm_out.data != nullptr
                         ? (hc_norm_out.data + static_cast<std::size_t>(r0) * hc_stride)
@@ -2805,11 +2810,11 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 if (seppia::kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cm, shape)) {
                     const float* const chunk_slots_f32 = seppia::kernels::moe::up_down_s8tc_slots(
                         x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
-                        chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
+                        chunk_exec, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
                         nullptr, nullptr, nullptr, nullptr);
                     (void)kernels::hc_post_combine_moe_slots(
                         hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
-                        chunk_slot, shape.top_k, shape.experts,
+                        chunk_exec, shape.top_k, shape.experts,
                         shared_out.data +
                             static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
                         shared_gate.data + static_cast<std::size_t>(r0),
@@ -2824,7 +2829,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                         x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
                         cm, hidden};
                     moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x_tail,
-                                                            .idx = chunk_slot,
+                                                            .idx = chunk_exec,
                                                             .wts = chunk_wts,
                                                             .out_f32 = tail_acc.data,
                                                             .ws = mws});
