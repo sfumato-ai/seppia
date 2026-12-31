@@ -1,6 +1,7 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
+#include "cuda/arena.h"
 #include "cuda/buffer.h"
 #include "core/os.h"
 #include "kernels/dense/dense.h"
@@ -889,6 +890,377 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
     }
 }
 
+void test_zero_padding_measure_runtime_parity(GpuContext& ctx) {
+    LockGen gen(0x740740740ULL);
+    const Stream stream = ctx.stream.get();
+    constexpr int k_hidden = 256;
+    constexpr int k_inter = 128;
+    constexpr int k_experts = 64;
+    constexpr int k_top_k = 2;
+    constexpr int k_vram_slots = 8;
+
+    {
+        nn::Ctx m = nn::Ctx::measure();
+        const auto r_dec = nn::route_spill_moe(m, false, 16, nullptr);
+        SEPPIA_TEST_CHECK(r_dec.run_decode && !r_dec.run_prefill);
+        const auto r_pf_small = nn::route_spill_moe(m, true, 16, nullptr);
+        SEPPIA_TEST_CHECK(r_pf_small.run_decode && r_pf_small.run_prefill);
+        const auto r_pf_large = nn::route_spill_moe(m, true, 48, nullptr);
+        SEPPIA_TEST_CHECK(!r_pf_large.run_decode && r_pf_large.run_prefill);
+
+        const auto sp = nn::stage_spill_prefill(m, nullptr, 0, 16, k_top_k);
+        SEPPIA_TEST_CHECK(!sp.top_idx.empty());
+        SEPPIA_TEST_CHECK(sp.stage_ptr() != nullptr);
+    }
+
+    struct FormatCase {
+        Fmt fmt;
+        const char* label;
+    };
+    std::vector<FormatCase> cases = {
+        {Fmt::q4_k, "q4_k"},
+        {Fmt::bf16, "bf16"},
+    };
+    if (ctx.facts.has_fp8) cases.push_back({Fmt::fp8, "fp8"});
+
+    constexpr int k_lora_rank = 8;
+    DeviceArray<uint16_t> d_lora_a(static_cast<std::size_t>(k_experts) * k_lora_rank * k_hidden);
+    DeviceArray<uint16_t> d_lora_b(static_cast<std::size_t>(k_experts) * k_inter * k_lora_rank);
+    d_lora_a.zero(stream);
+    d_lora_b.zero(stream);
+    kmoe::ExpertLora lora_up{};
+    lora_up.n_w1 = 1;
+    lora_up.w1[0] = kmoe::LoraProj{
+        .a = d_lora_a.get(),
+        .b = d_lora_b.get(),
+        .a_experts = k_experts,
+        .b_experts = k_experts,
+        .rank = k_lora_rank,
+        .scale = 0.05f,
+    };
+
+    std::vector<uint16_t> h_router_w(static_cast<std::size_t>(k_experts) * k_hidden);
+    for (uint16_t& w : h_router_w) w = f32_to_bf16(uniform_f32(gen, -0.05f, 0.05f));
+    DeviceArray<uint16_t> d_router_w(h_router_w);
+
+    for (const FormatCase& fc : cases) {
+        DualExpertSet ds{};
+        ds.build(fc.fmt, fc.fmt, k_hidden, k_inter, k_experts, k_top_k, 0, 0, false, gen, stream);
+
+        SpillConfig scfg{};
+        scfg.device_id = 0;
+        scfg.max_decode_rows = moe::k_spill_max_decode_rows;
+        scfg.use_vmm = false;
+        scfg.layers.push_back(SpillLayerSpec{
+            .layer = 0,
+            .vram_slots = k_vram_slots,
+            .plane_strides = ds.strides,
+            .host_experts = ds.host_ex,
+            .shape = ds.shape,
+        });
+        auto spill = Spill::create(scfg, ctx.facts, stream);
+        const weights::Expert gpu_view = spill->layer_gpu_view(0);
+
+        for (int tokens : {16, 48}) {
+            std::vector<uint16_t> h_x(static_cast<std::size_t>(tokens) * k_hidden);
+            for (uint16_t& v : h_x) v = f32_to_bf16(uniform_f32(gen, -0.5f, 0.5f));
+            std::vector<float> h_logits(static_cast<std::size_t>(tokens) * k_experts, -5.0f);
+            for (int t = 0; t < tokens; ++t) {
+                h_logits[static_cast<std::size_t>(t) * k_experts + ((t * 7 + 1) % k_experts)] =
+                    3.0f;
+                h_logits[static_cast<std::size_t>(t) * k_experts + ((t * 11 + 52) % k_experts)] =
+                    2.5f;
+            }
+            DeviceArray<uint16_t> d_x(h_x);
+            DeviceArray<float> d_logits(h_logits);
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(tokens) * k_hidden);
+            DeviceArray<uint16_t> d_down(static_cast<std::size_t>(tokens) * k_top_k * k_hidden);
+            DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * k_top_k);
+            DeviceArray<int32_t> d_top_idx(static_cast<std::size_t>(tokens) * k_top_k);
+
+            auto guard = spill->start_prefill(spill->crossover_tokens() + 64, 0, stream);
+            SEPPIA_TEST_CHECK(guard.is_staged());
+            const auto stage = guard.stage_layer(0, stream);
+            SEPPIA_TEST_CHECK(stage.wave_count >= 2);
+
+            for (bool with_lora_up : {false, true}) {
+                for (bool precomputed_logits : {false, true}) {
+                    for (bool provide_top_idx : {false, true}) {
+                        nn::MoE moe{gpu_view,
+                                    reinterpret_cast<const Bf16*>(d_router_w.get()),
+                                    nullptr,
+                                    &ctx.facts,
+                                    &ctx.paths,
+                                    ds.shape};
+                        moe.lora = with_lora_up ? &lora_up : nullptr;
+
+                        weights::PrefillMissStage dummy_stage{};
+                        nn::Ctx m = nn::Ctx::measure();
+                        auto m_logits = precomputed_logits ? m.alloc<float>(tokens, k_experts)
+                                                           : nn::Tensor<float>{};
+                        auto m_top_idx = provide_top_idx ? m.alloc<int32_t>(tokens, k_top_k)
+                                                         : nn::Tensor<int32_t>{};
+                        moe.prefill(m, nn::MoePrefillArgs{
+                                           .x = {nullptr, tokens, k_hidden},
+                                           .router_logits = m_logits,
+                                           .out = {nullptr, tokens, k_hidden},
+                                           .score = RouterScore::softmax,
+                                           .prefill_miss_stage = &dummy_stage,
+                                           .top_idx_out = m_top_idx,
+                                       });
+                        const std::size_t exact_bytes = m.total_bytes();
+                        SEPPIA_TEST_CHECK(exact_bytes > 0u);
+                        cuda::Arena arena(exact_bytes);
+                        nn::Ctx r = nn::Ctx::over(arena.data(), exact_bytes, stream);
+                        auto r_logits = precomputed_logits ? r.alloc<float>(tokens, k_experts)
+                                                           : nn::Tensor<float>{};
+                        if (precomputed_logits) {
+                            CUDA_CHECK(cudaMemcpyAsync(r_logits.data, d_logits.get(),
+                                                       d_logits.bytes(), cudaMemcpyDeviceToDevice,
+                                                       stream));
+                        }
+                        auto r_top_idx = provide_top_idx ? r.alloc<int32_t>(tokens, k_top_k)
+                                                         : nn::Tensor<int32_t>{};
+                        moe.prefill(r, nn::MoePrefillArgs{
+                                           .x = {reinterpret_cast<const Bf16*>(d_x.get()), tokens,
+                                                 k_hidden},
+                                           .router_logits = r_logits,
+                                           .out = {reinterpret_cast<Bf16*>(d_out.get()), tokens,
+                                                   k_hidden},
+                                           .score = RouterScore::softmax,
+                                           .prefill_miss_stage = &stage,
+                                           .top_idx_out = r_top_idx,
+                                       });
+                        SEPPIA_TEST_CHECK(r.total_bytes() <= exact_bytes);
+
+                        nn::Ctx mr = nn::Ctx::measure();
+                        auto mr_logits = precomputed_logits ? mr.alloc<float>(tokens, k_experts)
+                                                            : nn::Tensor<float>{};
+                        auto mr_top_idx = provide_top_idx ? mr.alloc<int32_t>(tokens, k_top_k)
+                                                          : nn::Tensor<int32_t>{};
+                        moe.prefill_routed(mr, nn::MoePrefillArgs{
+                                                   .x = {nullptr, tokens, k_hidden},
+                                                   .router_logits = mr_logits,
+                                                   .down_out = {nullptr, tokens * k_top_k,
+                                                                k_hidden},
+                                                   .wts_out = {nullptr, tokens, k_top_k},
+                                                   .score = RouterScore::softmax,
+                                                   .prefill_miss_stage = &dummy_stage,
+                                                   .top_idx_out = mr_top_idx,
+                                               });
+                        const std::size_t exact_routed = mr.total_bytes();
+                        cuda::Arena arena_r(exact_routed);
+                        nn::Ctx rr = nn::Ctx::over(arena_r.data(), exact_routed, stream);
+                        auto rr_logits = precomputed_logits ? rr.alloc<float>(tokens, k_experts)
+                                                            : nn::Tensor<float>{};
+                        if (precomputed_logits) {
+                            CUDA_CHECK(cudaMemcpyAsync(rr_logits.data, d_logits.get(),
+                                                       d_logits.bytes(), cudaMemcpyDeviceToDevice,
+                                                       stream));
+                        }
+                        auto rr_top_idx = provide_top_idx ? rr.alloc<int32_t>(tokens, k_top_k)
+                                                          : nn::Tensor<int32_t>{};
+                        moe.prefill_routed(
+                            rr, nn::MoePrefillArgs{
+                                    .x = {reinterpret_cast<const Bf16*>(d_x.get()), tokens,
+                                          k_hidden},
+                                    .router_logits = rr_logits,
+                                    .down_out = {reinterpret_cast<Bf16*>(d_down.get()),
+                                                 tokens * k_top_k, k_hidden},
+                                    .wts_out = {d_wts.get(), tokens, k_top_k},
+                                    .score = RouterScore::softmax,
+                                    .prefill_miss_stage = &stage,
+                                    .top_idx_out = rr_top_idx,
+                                });
+                        SEPPIA_TEST_CHECK(rr.total_bytes() <= exact_routed);
+                    }
+                }
+            }
+            cuda::sync_setup(stream);
+
+            if (fc.fmt == Fmt::q4_k) {
+                nn::MoE moe{gpu_view,
+                            reinterpret_cast<const Bf16*>(d_router_w.get()),
+                            nullptr,
+                            &ctx.facts,
+                            &ctx.paths,
+                            ds.shape};
+                nn::Ctx m_ok = nn::Ctx::measure();
+                moe.prefill(m_ok, nn::MoePrefillArgs{
+                                      .x = {nullptr, tokens, k_hidden},
+                                      .router_logits = {nullptr, tokens, k_experts},
+                                      .out = {nullptr, tokens, k_hidden},
+                                      .top_idx_out = {nullptr, tokens, k_top_k},
+                                  });
+                nn::Ctx mr_ok = nn::Ctx::measure();
+                moe.prefill_routed(mr_ok, nn::MoePrefillArgs{
+                                              .x = {nullptr, tokens, k_hidden},
+                                              .router_logits = {nullptr, tokens, k_experts},
+                                              .down_out = {nullptr, tokens * k_top_k, k_hidden},
+                                              .wts_out = {nullptr, tokens, k_top_k},
+                                              .top_idx_out = {nullptr, tokens, k_top_k},
+                                          });
+                cuda::Arena scratch_chk(std::max(m_ok.total_bytes(), mr_ok.total_bytes()));
+                {
+                    nn::Ctx rt = nn::Ctx::over(scratch_chk.data(), scratch_chk.capacity_bytes(),
+                                               stream);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill(rt, nn::MoePrefillArgs{
+                                            .x = {reinterpret_cast<const Bf16*>(d_x.get()), tokens,
+                                                  k_hidden},
+                                            .router_logits = {nullptr, tokens, k_experts},
+                                            .out = {reinterpret_cast<Bf16*>(d_out.get()), tokens,
+                                                    k_hidden},
+                                        }),
+                        std::invalid_argument);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill(rt, nn::MoePrefillArgs{
+                                            .x = {reinterpret_cast<const Bf16*>(d_x.get()), tokens,
+                                                  k_hidden},
+                                            .router_logits = {d_logits.get(), tokens, k_experts},
+                                            .out = {reinterpret_cast<Bf16*>(d_out.get()), tokens,
+                                                    k_hidden},
+                                            .top_idx_out = {nullptr, tokens, k_top_k},
+                                        }),
+                        std::invalid_argument);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill_routed(rt, nn::MoePrefillArgs{
+                                                   .x = {reinterpret_cast<const Bf16*>(d_x.get()),
+                                                         tokens, k_hidden},
+                                                   .router_logits = {nullptr, tokens, k_experts},
+                                                   .down_out = {reinterpret_cast<Bf16*>(d_down.get()),
+                                                                tokens * k_top_k, k_hidden},
+                                                   .wts_out = {d_wts.get(), tokens, k_top_k},
+                                               }),
+                        std::invalid_argument);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill_routed(rt, nn::MoePrefillArgs{
+                                                   .x = {reinterpret_cast<const Bf16*>(d_x.get()),
+                                                         tokens, k_hidden},
+                                                   .router_logits = {d_logits.get(), tokens,
+                                                                     k_experts},
+                                                   .down_out = {reinterpret_cast<Bf16*>(d_down.get()),
+                                                                tokens * k_top_k, k_hidden},
+                                                   .wts_out = {d_wts.get(), tokens, k_top_k},
+                                                   .top_idx_out = {nullptr, tokens, k_top_k},
+                                               }),
+                        std::invalid_argument);
+                }
+                {
+                    nn::Ctx bm = nn::Ctx::measure();
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill(bm, nn::MoePrefillArgs{
+                                            .x = {nullptr, tokens, k_hidden},
+                                            .router_logits = {nullptr, tokens + 1, k_experts},
+                                            .out = {nullptr, tokens, k_hidden},
+                                        }),
+                        std::invalid_argument);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill(bm, nn::MoePrefillArgs{
+                                            .x = {nullptr, tokens, k_hidden},
+                                            .out = {nullptr, tokens, k_hidden},
+                                            .top_idx_out = {nullptr, tokens, k_top_k + 1},
+                                        }),
+                        std::invalid_argument);
+                    nn::Ctx br = nn::Ctx::over(scratch_chk.data(), scratch_chk.capacity_bytes(),
+                                               stream);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill_routed(br, nn::MoePrefillArgs{
+                                                   .x = {reinterpret_cast<const Bf16*>(d_x.get()),
+                                                         tokens, k_hidden},
+                                                   .router_logits = {d_logits.get(), tokens,
+                                                                     k_experts - 1},
+                                                   .down_out = {reinterpret_cast<Bf16*>(d_down.get()),
+                                                                tokens * k_top_k, k_hidden},
+                                                   .wts_out = {d_wts.get(), tokens, k_top_k},
+                                               }),
+                        std::invalid_argument);
+                    SEPPIA_TEST_THROWS(
+                        moe.prefill_routed(br, nn::MoePrefillArgs{
+                                                   .x = {reinterpret_cast<const Bf16*>(d_x.get()),
+                                                         tokens, k_hidden},
+                                                   .router_logits = {d_logits.get(), tokens,
+                                                                     k_experts},
+                                                   .down_out = {reinterpret_cast<Bf16*>(d_down.get()),
+                                                                tokens * k_top_k, k_hidden},
+                                                   .wts_out = {d_wts.get(), tokens, k_top_k},
+                                                   .top_idx_out = {d_top_idx.get(), tokens - 1,
+                                                                   k_top_k},
+                                               }),
+                        std::invalid_argument);
+                }
+            }
+        }
+
+        const auto wb = kmoe::workspace_bytes(nn::moe_launch_config(ctx.facts, ctx.paths),
+                                              moe::k_spill_max_decode_rows, 48, ds.shape);
+        DeviceArray<uint8_t> d_mws_sc(std::max<std::size_t>(wb.scratch_bytes, 4096u));
+        auto d_mws_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+        const kmoe::Workspace mws{d_mws_sc.get(), d_mws_sc.bytes(), d_mws_cnt.get(),
+                                  d_mws_cnt.bytes()};
+        const auto rwb = kdense::router_workspace_bytes(moe::k_spill_max_decode_rows, k_experts);
+        DeviceArray<uint8_t> d_rws_sc(std::max<std::size_t>(rwb.scratch_bytes, 4096u));
+        auto d_rws_cnt = DeviceArray<uint32_t>::zeroed(
+            std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 64u));
+        const kdense::Workspace rws{d_rws_sc.get(), d_rws_sc.bytes(), d_rws_cnt.get(),
+                                    d_rws_cnt.bytes()};
+
+        nn::MoeLayerWeights mw{};
+        mw.router_w = reinterpret_cast<const Bf16*>(d_router_w.get());
+        mw.experts = gpu_view;
+        mw.spill_index = 0;
+
+        for (int tokens : {16, 48}) {
+            DeviceArray<uint16_t> d_x(static_cast<std::size_t>(tokens) * k_hidden);
+            DeviceArray<uint16_t> d_h(static_cast<std::size_t>(tokens) * k_hidden);
+            d_x.zero(stream);
+            d_h.zero(stream);
+
+            nn::MoeLayerArgs m_args{};
+            m_args.facts = &ctx.facts;
+            m_args.paths = &ctx.paths;
+            m_args.shape = ds.shape;
+            m_args.x = {nullptr, tokens, k_hidden};
+            m_args.h = {nullptr, tokens, k_hidden};
+            m_args.is_prefill = true;
+            m_args.router_ws = rws;
+            m_args.moe_ws = mws;
+            m_args.spill_moe = spill.get();
+            m_args.active_spill_prefill = nullptr;
+
+            nn::Ctx m = nn::Ctx::measure();
+            nn::run_moe_layer(m, mw, m_args);
+            const std::size_t exact_layer_bytes = m.total_bytes();
+            SEPPIA_TEST_CHECK(exact_layer_bytes > 0u);
+            cuda::Arena layer_arena(exact_layer_bytes);
+
+            for (bool staged_mode : {false, true}) {
+                auto pf_scope =
+                    spill->start_prefill(staged_mode ? (spill->crossover_tokens() + 64) : 1, 0,
+                                         stream);
+                SEPPIA_TEST_EQ(pf_scope.is_staged(), staged_mode);
+                nn::MoeLayerArgs r_args = m_args;
+                r_args.x = {reinterpret_cast<const Bf16*>(d_x.get()), tokens, k_hidden};
+                r_args.h = {reinterpret_cast<Bf16*>(d_h.get()), tokens, k_hidden};
+                r_args.active_spill_prefill = &pf_scope;
+                if (!staged_mode && tokens <= moe::k_spill_max_decode_rows) {
+                    spill->start_window(stream);
+                }
+                nn::Ctx r = nn::Ctx::over(layer_arena.data(), exact_layer_bytes, stream);
+                nn::run_moe_layer(r, mw, r_args);
+                SEPPIA_TEST_CHECK(r.total_bytes() <= exact_layer_bytes);
+                if (!staged_mode && tokens <= moe::k_spill_max_decode_rows) {
+                    spill->after_graph_launch(stream);
+                    spill->settle_accepted(tokens);
+                }
+                cuda::sync_setup(stream);
+            }
+        }
+        std::printf("  [zero-pad-parity] fmt=%s PASS\n", fc.label);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -902,5 +1274,6 @@ int main(int argc, char** argv) {
         test_all29_and_heterogeneous_gpu_vs_cpu(ctx, fast_mode);
         test_pinned_host_va_resolution_and_vram_rejection(ctx);
         test_multiplane_spill_moe_lifecycle(ctx);
+        test_zero_padding_measure_runtime_parity(ctx);
     });
 }

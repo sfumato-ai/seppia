@@ -2634,7 +2634,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const seppia::kernels::moe::cache::Table& cache = lw.moe.cache;
     const bool use_spill_moe = (weights_->spill_moe != nullptr && lw.moe.spill_index >= 0);
     const bool spill_staged_prefill =
-        use_spill_moe && state_->active_spill_prefill != nullptr &&
+        use_spill_moe && !c.is_measuring() && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
     const int decode_limit = seppia::kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool has_expert_lora = !lw.moe.expert_lora.empty();
@@ -2660,23 +2660,26 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool allow_chunked_decode =
         (lw.moe.experts.w13_format == weights::QuantFormat::nvfp4 ||
          lw.moe.experts.w13_format == weights::QuantFormat::mxfp4);
-    const bool use_prefill_moe =
+    const nn::SpillRoute route =
         use_spill_moe
-            ? (is_prefill &&
-               (spill_staged_prefill || c.is_measuring() || tokens > moe::k_spill_max_decode_rows))
-            : (!chunk_s8tc_decode &&
-               nn::use_prefill_moe_path({.is_prefill = is_prefill,
-                                         .tokens = tokens,
-                                         .decode_limit = decode_limit,
-                                         .cache_active = cache.active(),
-                                         .live_slots = cache.min_occupied_slots,
-                                         .fetch_scratch_slots = cache.fetch_scratch_slots,
-                                         .experts = shape.experts,
-                                         .top_k = shape.top_k,
-                                         .allow_chunked_decode = allow_chunked_decode,
-                                         .max_chunked_tokens = 128}));
+            ? nn::route_spill_moe(c, is_prefill, tokens, state_->active_spill_prefill)
+            : [&]() noexcept -> nn::SpillRoute {
+                  const bool pf =
+                      !chunk_s8tc_decode &&
+                      nn::use_prefill_moe_path({.is_prefill = is_prefill,
+                                                .tokens = tokens,
+                                                .decode_limit = decode_limit,
+                                                .cache_active = cache.active(),
+                                                .live_slots = cache.min_occupied_slots,
+                                                .fetch_scratch_slots = cache.fetch_scratch_slots,
+                                                .experts = shape.experts,
+                                                .top_k = shape.top_k,
+                                                .allow_chunked_decode = allow_chunked_decode,
+                                                .max_chunked_tokens = 128});
+                  return {.run_decode = !pf, .run_prefill = pf};
+              }();
     const bool piggyback_gate =
-        !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::QuantFormat::bf16 &&
+        route.run_decode && lw.moe.shared_gate_inp.format == weights::QuantFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
         shape.experts == 256 && shape.top_k == 8 && shape.hidden == 2048;
 
@@ -2685,10 +2688,10 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const seppia::kernels::moe::SharedExpert sh_spec{lw.moe.shared_gate, lw.moe.shared_up,
                                              lw.moe.shared_down, shared_out.data};
     const bool use_sh9 =
-        !use_prefill_moe && !use_spill_moe && !has_expert_lora && piggyback_gate && !cache.active() &&
+        route.run_decode && !use_spill_moe && !has_expert_lora && piggyback_gate && !cache.active() &&
         seppia::kernels::moe::supports_fused_s8tc_shared_decode(lw.moe.experts, sh_spec, tokens, shape);
-    const bool fused_s8tc = !use_prefill_moe && can_s8tc;
-    const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
+    const bool fused_s8tc = route.run_decode && can_s8tc;
+    const bool fused_nvfp4 = route.run_decode && !fused_s8tc && can_nvfp4;
     const bool fused_nvfp4_combine = fused_nvfp4 && tokens <= seppia::kernels::dense::k_max_decode_m;
     const bool shared_pair_mx =
         seppia::kernels::dense::supports_mx_mma_pair(lw.moe.shared_gate, lw.moe.shared_up, tokens,
@@ -2700,21 +2703,6 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         !shared_pair_mx && (!is_prefill || tokens <= k_fp8_decode_strip_m) &&
         supports_fp8_a16_pair(lw.moe.shared_gate, lw.moe.shared_up, shared_fp8_m);
 
-    nn::Tensor<int32_t> top_idx{}, slot_idx{};
-    nn::Tensor<float> top_wts{}, moe_acc{};
-    nn::Tensor<__nv_bfloat16> up_act{};
-    if (!use_prefill_moe) {
-        top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx =
-            (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
-        top_wts = c.alloc<float>(tokens, shape.top_k);
-        if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
-            if (fused_nvfp4_combine) {
-                up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
-            }
-            moe_acc = c.alloc<float>(tokens, hidden);
-        }
-    }
     const bool shared_swiglu_q8 =
         seppia::kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up, tokens);
     const bool shared_down_q8 = seppia::kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens);
@@ -2723,9 +2711,9 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                      nn::prepare_shared_q8(c, x,
                                            {&lw.moe.shared_gate, &lw.moe.shared_up,
                                             piggyback_gate ? nullptr : &lw.moe.shared_gate_inp}));
-    auto run_shared = [&](nn::Ctx& sc) {
+    auto run_shared = [&](nn::Ctx& sc, bool skip_gate_logit) {
         const bool q8_x = q8_x_shared;
-        if (!piggyback_gate) {
+        if (!skip_gate_logit) {
             run_linear_bf16_prepared(sc, lw.moe.shared_gate_inp, x, shared_gate, q8_x, nullptr, 0,
                                      is_prefill);
         }
@@ -2843,7 +2831,20 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                  nullptr, gate_q8_slot, is_prefill);
     };
 
-    if (!use_prefill_moe) {
+    auto run_decode_branch = [&]() {
+        auto dec_sc = c.scope();
+        auto top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+        auto slot_idx =
+            (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        auto top_wts = c.alloc<float>(tokens, shape.top_k);
+        nn::Tensor<float> moe_acc{};
+        nn::Tensor<__nv_bfloat16> up_act{};
+        if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
+            if (fused_nvfp4_combine) {
+                up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            }
+            moe_acc = c.alloc<float>(tokens, hidden);
+        }
         const cudaStream_t main_stream = c.stream;
         const bool is_exl3_moe = lw.moe.experts.w13_format == weights::QuantFormat::exl3 ||
                                  lw.moe.experts.w2_format == weights::QuantFormat::exl3;
@@ -2861,7 +2862,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         nn::Workspace shared_ws{};
         if (fork_shared) {
             nn::Ctx sh_m = nn::Ctx::measure();
-            run_shared(sh_m);
+            run_shared(sh_m, piggyback_gate);
             shared_ws = c.alloc_ws(std::max<std::size_t>(sh_m.peak_bytes, 256));
         }
         const seppia::kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
@@ -2870,7 +2871,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     &cfg_.profile.precision.paths, shape};
         moe.lora = has_expert_lora ? &lw.moe.expert_lora : nullptr;
         if (c.is_measuring()) {
-            if (!use_sh9 && !fork_shared) run_shared(c);
+            if (!use_sh9 && !fork_shared) run_shared(c, piggyback_gate);
             if (!use_exl3_v2 && !use_sh9 && !fused_s8tc && !fused_nvfp4) {
                 auto dec_sc = c.scope();
                 moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x, .ws = mws});
@@ -2910,7 +2911,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         auto launch_forked_shared = [&]() {
             nn::Ctx aux_ctx =
                 nn::Ctx::over(shared_ws.data, shared_ws.bytes, shared_fork->stream(), {}, c.q8_ws);
-            run_shared(aux_ctx);
+            run_shared(aux_ctx, piggyback_gate);
             if (!split_moe_fill) {
                 shared_fork->mark_done();
             }
@@ -2934,7 +2935,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 if (!early_aux_fork) launch_forked_shared();
                 shared_fork->join();
             } else {
-                run_shared(c);
+                run_shared(c, piggyback_gate);
             }
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const std::size_t hc_stride =
@@ -3106,7 +3107,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 if (!early_aux_fork) launch_forked_shared();
                 shared_fork->join();
             } else {
-                run_shared(c);
+                run_shared(c, piggyback_gate);
             }
         }
         if (fused_nvfp4_hc_write) {
@@ -3133,28 +3134,24 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
                       model_.rms_norm_eps, c.stream, q8.qs, q8.ds, cvec_dir);
         if (hc_cache != nullptr) hc_cache->valid = false;
-        return;
-    }
+    };
+    if (route.run_decode) run_decode_branch();
+    if (!route.run_prefill) return;
 
-    run_shared(c);
+    auto pf_sc = c.scope();
+    run_shared(c, false);
 
     nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                 &cfg_.profile.precision.paths, shape};
     moe.lora = has_expert_lora ? &lw.moe.expert_lora : nullptr;
     const seppia::kernels::moe::cache::Table* const cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
-    weights::PrefillMissStage spill_stage{};
-    const weights::PrefillMissStage* spill_stage_ptr = nullptr;
-    nn::Tensor<int32_t> spill_top_idx{};
+    nn::SpillPrefill spill_prefill{};
     if (use_spill_moe) {
-        if (!c.is_measuring() && spill_staged_prefill) {
-            spill_stage =
-                state_->active_spill_prefill->stage_layer(lw.moe.spill_index, c.stream);
-        }
-        spill_stage_ptr = &spill_stage;
-        spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+        spill_prefill = nn::stage_spill_prefill(c, state_->active_spill_prefill, lw.moe.spill_index,
+                                                tokens, shape.top_k);
     }
-    if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_stage_ptr)) {
+    if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_prefill.stage_ptr())) {
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
         moe.prefill_routed(c, nn::MoePrefillArgs{
@@ -3163,11 +3160,11 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                   .wts_out = wts,
                                   .cache = cache_ptr,
                                   .score = RouterScore::softmax,
-                                  .prefill_miss_stage = spill_stage_ptr,
-                                  .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr});
-        if (!c.is_measuring() && spill_staged_prefill) {
+                                  .prefill_miss_stage = spill_prefill.stage_ptr(),
+                                  .top_idx_out = spill_prefill.top_idx});
+        if (spill_staged_prefill) {
             state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens,
-                                                       spill_top_idx.data, c.stream);
+                                                       spill_prefill.top_idx.data, c.stream);
         }
         kernels::HcReadPrefillArgs ra{};
         ra.hc_state = hc_state.data;
@@ -3189,11 +3186,11 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                        .out = moe_bf16,
                        .cache = cache_ptr,
                        .score = RouterScore::softmax,
-                       .prefill_miss_stage = spill_stage_ptr,
-                       .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr});
-    if (!c.is_measuring() && spill_staged_prefill) {
-        state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens, spill_top_idx.data,
-                                                   c.stream);
+                       .prefill_miss_stage = spill_prefill.stage_ptr(),
+                       .top_idx_out = spill_prefill.top_idx});
+    if (spill_staged_prefill) {
+        state_->active_spill_prefill->record_pe128(lw.moe.spill_index, tokens,
+                                                   spill_prefill.top_idx.data, c.stream);
     }
 
     if (!c.is_measuring()) {

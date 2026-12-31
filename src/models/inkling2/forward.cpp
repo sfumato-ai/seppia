@@ -415,7 +415,7 @@ void Model::emit_moe_prefill_step(nn::Ctx& c, int rows, const Layer& layer,
     moe_layer.blas_workspace_bytes = blas_ws_bytes(arch_);
     moe_layer.prefill(c, nn::MoePrefillArgs{
                              .x = xm,
-                             .router_logits = router_logits.data,
+                             .router_logits = router_logits,
                              .out = moe_sum,
                          });
 }

@@ -471,11 +471,11 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     nn::Ctx m_staged = nn::Ctx::measure();
     moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
                                   .x = {nullptr, tokens, syn.hidden},
-                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .router_logits = {nullptr, tokens, syn.experts},
                                   .out = {nullptr, tokens, syn.hidden},
                                   .score = RouterScore::softmax,
                                   .prefill_miss_stage = &dummy_stage,
-                                  .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                  .top_idx_out = {nullptr, tokens, syn.top_k},
                               });
 
     const std::size_t scratch_bytes =
@@ -487,7 +487,8 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         moe_ref.prefill(c, nn::MoePrefillArgs{
                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                      syn.hidden},
-                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .router_logits = {static_cast<const float*>(d_logits.data()), tokens,
+                                                 syn.experts},
                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
                                        syn.hidden},
                                .score = RouterScore::softmax,
@@ -504,12 +505,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             moe_sp0.prefill(c, nn::MoePrefillArgs{
                                    .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                          syn.hidden},
-                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                     tokens, syn.experts},
                                    .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                            tokens, syn.hidden},
                                    .score = RouterScore::softmax,
                                    .prefill_miss_stage = &st0,
-                                   .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                   .top_idx_out = {static_cast<int32_t*>(d_top_idx.data()), tokens,
+                                                   syn.top_k},
                                });
         }
         guard.record_pe128(0, tokens, static_cast<const int32_t*>(d_top_idx.data()),
@@ -520,12 +523,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         moe_sp1.prefill(c1, nn::MoePrefillArgs{
                                 .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                       syn.hidden},
-                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                  tokens, syn.experts},
                                 .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                         tokens, syn.hidden},
                                 .score = RouterScore::softmax,
                                 .prefill_miss_stage = &st1,
-                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                .top_idx_out = {static_cast<int32_t*>(d_top_idx.data()), tokens,
+                                                syn.top_k},
                             });
         guard.record_pe128(1, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
@@ -535,12 +540,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         moe_sp0.prefill(c0, nn::MoePrefillArgs{
                                 .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                       syn.hidden},
-                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                  tokens, syn.experts},
                                 .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                         tokens, syn.hidden},
                                 .score = RouterScore::softmax,
                                 .prefill_miss_stage = &st0_chk,
-                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                .top_idx_out = {static_cast<int32_t*>(d_top_idx.data()), tokens,
+                                                syn.top_k},
                             });
     }
 
@@ -664,12 +671,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                 moe_l.prefill(cl, nn::MoePrefillArgs{
                                       .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
                                             tokens, syn.hidden},
-                                      .router_logits = static_cast<const float*>(d_logits.data()),
+                                      .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                        tokens, syn.experts},
                                       .out = {reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
                                               tokens, syn.hidden},
                                       .score = RouterScore::softmax,
                                       .prefill_miss_stage = &st,
-                                      .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                      .top_idx_out = {static_cast<int32_t*>(d_top_idx.data()),
+                                                      tokens, syn.top_k},
                                   });
             }
         }
@@ -679,7 +688,8 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
             moe_r.prefill(cr, nn::MoePrefillArgs{
                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                         syn.hidden},
-                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                    tokens, syn.experts},
                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
                                           tokens, syn.hidden},
                                   .score = RouterScore::softmax,
@@ -1083,14 +1093,16 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
                                          static_cast<std::size_t>(off) * k_hidden,
                                      cur, k_hidden},
-                               .router_logits = static_cast<const float*>(d_logits.data()) +
-                                                static_cast<std::size_t>(off) * k_experts,
+                               .router_logits = {static_cast<const float*>(d_logits.data()) +
+                                                     static_cast<std::size_t>(off) * k_experts,
+                                                 cur, k_experts},
                                .out = {reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
                                            static_cast<std::size_t>(off) * k_hidden,
                                        cur, k_hidden},
                                .score = RouterScore::softmax,
                                .prefill_miss_stage = &st,
-                               .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                               .top_idx_out = {static_cast<int32_t*>(d_top_idx.data()), cur,
+                                               k_top_k},
                            });
                     guard.record_pe128(l, cur, static_cast<const int32_t*>(d_top_idx.data()),
                                        ctx.stream.get());
@@ -1115,8 +1127,9 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                             .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
                                       static_cast<std::size_t>(off) * k_hidden,
                                   cur, k_hidden},
-                            .router_logits = static_cast<const float*>(d_logits.data()) +
-                                             static_cast<std::size_t>(off) * k_experts,
+                            .router_logits = {static_cast<const float*>(d_logits.data()) +
+                                                  static_cast<std::size_t>(off) * k_experts,
+                                              cur, k_experts},
                             .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
                                         static_cast<std::size_t>(off) * k_hidden,
                                     cur, k_hidden},
@@ -1261,7 +1274,7 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     nn::Ctx m_staged = nn::Ctx::measure();
     moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
                                   .x = {nullptr, tokens, syn.hidden},
-                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .router_logits = {nullptr, tokens, syn.experts},
                                   .out = {nullptr, tokens, syn.hidden},
                                   .score = RouterScore::softmax,
                                   .prefill_miss_stage = &dummy_stage,
@@ -1273,7 +1286,8 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
         moe_ref.prefill(c, nn::MoePrefillArgs{
                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                      syn.hidden},
-                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .router_logits = {static_cast<const float*>(d_logits.data()), tokens,
+                                                 syn.experts},
                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
                                        syn.hidden},
                                .score = RouterScore::softmax,
@@ -1292,7 +1306,8 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
             moe_sp0.prefill(c, nn::MoePrefillArgs{
                                    .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                          syn.hidden},
-                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                     tokens, syn.experts},
                                    .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                            tokens, syn.hidden},
                                    .score = RouterScore::softmax,
@@ -1306,7 +1321,8 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
             moe_sp1.prefill(c, nn::MoePrefillArgs{
                                    .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                          syn.hidden},
-                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                     tokens, syn.experts},
                                    .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                            tokens, syn.hidden},
                                    .score = RouterScore::softmax,
@@ -1320,7 +1336,8 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
             moe_sp0.prefill(c, nn::MoePrefillArgs{
                                    .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                          syn.hidden},
-                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                     tokens, syn.experts},
                                    .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
                                            tokens, syn.hidden},
                                    .score = RouterScore::softmax,
@@ -1385,7 +1402,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     nn::Ctx m = nn::Ctx::measure();
     moe_sp0.prefill(m, nn::MoePrefillArgs{
                            .x = {nullptr, tokens, syn.hidden},
-                           .router_logits = static_cast<const float*>(d_logits.data()),
+                           .router_logits = {nullptr, tokens, syn.experts},
                            .out = {nullptr, tokens, syn.hidden},
                            .score = RouterScore::softmax,
                            .prefill_miss_stage = &dummy,
@@ -1397,7 +1414,8 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
         moe_ref.prefill(c, nn::MoePrefillArgs{
                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                      syn.hidden},
-                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .router_logits = {static_cast<const float*>(d_logits.data()), tokens,
+                                                 syn.experts},
                                .out = {reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
                                        syn.hidden},
                                .score = RouterScore::softmax,
@@ -1450,7 +1468,8 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
             moe_sp.prefill(c, nn::MoePrefillArgs{
                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
                                         syn.hidden},
-                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .router_logits = {static_cast<const float*>(d_logits.data()),
+                                                    tokens, syn.experts},
                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
                                           tokens, syn.hidden},
                                   .score = RouterScore::softmax,

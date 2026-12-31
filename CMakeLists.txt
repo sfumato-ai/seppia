@@ -1614,6 +1614,10 @@ if(SEPPIA_BUILD_TESTS)
                     seppia_test_family_laws seppia_test_synthetic seppia_runtime
                     SANITIZER_LIFECYCLE)
 
+    seppia_add_test(l0 models_moe_prefill_scratch_parity tests/l0/models/moe_prefill_scratch_parity.cpp
+                    seppia_test_synthetic seppia_runtime seppia_cuda
+                    SANITIZER_LIFECYCLE)
+
     seppia_add_test(l1 real_weight_contract tests/l1/real_weight_contract.cpp
                     seppia_test_family_laws seppia_test_synthetic seppia_runtime)
   endif()

@@ -488,9 +488,8 @@ void test_measure_embedding_attn_moe_head() {
         nn::Ctx mc_pf = nn::Ctx::measure();
         const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, seppia::models::inkling2::k_hidden};
         const nn::Tensor<__nv_bfloat16> y_pf{nullptr, 16, seppia::models::inkling2::k_hidden};
-        const float dummy_logits = 0.0f;
-        moe.prefill(mc_pf,
-                    nn::MoePrefillArgs{.x = x_pf, .router_logits = &dummy_logits, .out = y_pf});
+        const nn::Tensor<const float> logits_pf{nullptr, 16, seppia::models::inkling2::k_experts};
+        moe.prefill(mc_pf, nn::MoePrefillArgs{.x = x_pf, .router_logits = logits_pf, .out = y_pf});
         SEPPIA_TEST_EQ(y_pf.rows, 16);
         SEPPIA_TEST_EQ(y_pf.cols, seppia::models::inkling2::k_hidden);
         SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16, moe.shape));

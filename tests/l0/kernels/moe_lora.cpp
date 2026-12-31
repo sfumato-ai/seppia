@@ -285,7 +285,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         nn::Ctx measure = nn::Ctx::measure();
         mod.prefill(measure, nn::MoePrefillArgs{
                                  .x = {nullptr, prefill_tokens, kH},
-                                 .router_logits = d_rl.get(),
+                                 .router_logits = {nullptr, prefill_tokens, kE},
                                  .out = {nullptr, prefill_tokens, kH},
                              });
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
@@ -294,7 +294,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         mod.prefill(run_ctx, nn::MoePrefillArgs{
                                  .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
                                        prefill_tokens, kH},
-                                 .router_logits = d_rl.get(),
+                                 .router_logits = {d_rl.get(), prefill_tokens, kE},
                                  .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                          prefill_tokens, kH},
                              });
@@ -486,7 +486,7 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
             nn::Ctx measure = nn::Ctx::measure();
             mod.prefill(measure, nn::MoePrefillArgs{
                                      .x = {nullptr, prefill_tokens, kH},
-                                     .router_logits = d_rl.get(),
+                                     .router_logits = {nullptr, prefill_tokens, kE},
                                      .out = {nullptr, prefill_tokens, kH},
                                  });
             cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
@@ -494,7 +494,7 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
             mod.prefill(run_ctx, nn::MoePrefillArgs{
                                      .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
                                            prefill_tokens, kH},
-                                     .router_logits = d_rl.get(),
+                                     .router_logits = {d_rl.get(), prefill_tokens, kE},
                                      .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                              prefill_tokens, kH},
                                  });

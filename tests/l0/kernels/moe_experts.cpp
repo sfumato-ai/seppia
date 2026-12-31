@@ -2401,11 +2401,10 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         moe_fp8.paths = &fp8_paths;
 
         auto measure_prefill = [&](const nn::MoE& layer, int tok) {
-            const float dummy = 0.0f;
             nn::Ctx m = nn::Ctx::measure();
             layer.prefill(m, nn::MoePrefillArgs{
                                  .x = {nullptr, tok, k_q4.hidden},
-                                 .router_logits = &dummy,
+                                 .router_logits = {nullptr, tok, k_q4.experts},
                                  .out = {nullptr, tok, k_q4.hidden},
                                  .score = RouterScore::softmax,
                              });
@@ -2432,7 +2431,7 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                 layer.prefill(c, nn::MoePrefillArgs{
                                      .x = {reinterpret_cast<const __nv_bfloat16*>(pf.d_x.get()),
                                            tokens, k_q4.hidden},
-                                     .router_logits = pf.d_logits.get(),
+                                     .router_logits = {pf.d_logits.get(), tokens, k_q4.experts},
                                      .out = {reinterpret_cast<__nv_bfloat16*>(out.get()), tokens,
                                              k_q4.hidden},
                                      .score = RouterScore::softmax,
@@ -3241,10 +3240,9 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
         const moe::Workspace ws{d_ws.get(), d_ws.bytes(), nullptr, 0};
         const nn::Tensor<const __nv_bfloat16> tx{nullptr, tok, sh.hidden};
         const nn::Tensor<__nv_bfloat16> tout{nullptr, tok, sh.hidden};
-        const float dummy_r = 0.0f;
         mod.prefill(mc, nn::MoePrefillArgs{
                             .x = tx,
-                            .router_logits = &dummy_r,
+                            .router_logits = {nullptr, tok, sh.experts},
                             .out = tout,
                             .ws = ws,
                         });

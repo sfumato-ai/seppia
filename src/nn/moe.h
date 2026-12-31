@@ -56,7 +56,7 @@ struct MoeDecodeArgs {
 
 struct MoePrefillArgs {
     Tensor<const Bf16> x{};
-    const float* router_logits = nullptr;
+    Tensor<const float> router_logits{};
     Tensor<Bf16> out{};
     Tensor<Bf16> down_out{};
     Tensor<float> wts_out{};
@@ -65,8 +65,45 @@ struct MoePrefillArgs {
     std::optional<RouterScore> score = std::nullopt;
     const std::uint8_t* alt_bias_mask = nullptr;
     const weights::PrefillMissStage* prefill_miss_stage = nullptr;
-    std::int32_t* top_idx_out = nullptr;
+    Tensor<std::int32_t> top_idx_out{};
 };
+
+struct SpillRoute {
+    bool run_decode = false;
+    bool run_prefill = false;
+};
+
+[[nodiscard]] inline SpillRoute route_spill_moe(
+    const Ctx& c, bool is_prefill, int tokens,
+    const moe::Spill::PrefillScope* active_prefill) noexcept {
+    if (!is_prefill) return {.run_decode = true, .run_prefill = false};
+    if (c.is_measuring()) {
+        return {.run_decode = (tokens <= moe::k_spill_max_decode_rows), .run_prefill = true};
+    }
+    const bool staged = active_prefill != nullptr && active_prefill->is_staged();
+    const bool prefill = staged || tokens > moe::k_spill_max_decode_rows;
+    return {.run_decode = !prefill, .run_prefill = prefill};
+}
+
+struct SpillPrefill {
+    weights::PrefillMissStage stage{};
+    Tensor<std::int32_t> top_idx{};
+
+    [[nodiscard]] const weights::PrefillMissStage* stage_ptr() const & noexcept {
+        return top_idx.empty() ? nullptr : &stage;
+    }
+    const weights::PrefillMissStage* stage_ptr() const && = delete;
+};
+
+[[nodiscard]] inline SpillPrefill stage_spill_prefill(
+    Ctx& c, moe::Spill::PrefillScope* active_prefill, int spill_index, int tokens, int top_k) {
+    SpillPrefill out{};
+    out.top_idx = c.alloc<std::int32_t>(tokens, top_k);
+    if (!c.is_measuring() && active_prefill != nullptr && active_prefill->is_staged()) {
+        out.stage = active_prefill->stage_layer(spill_index, c.stream);
+    }
+    return out;
+}
 
 struct MoE {
     weights::Expert experts{};

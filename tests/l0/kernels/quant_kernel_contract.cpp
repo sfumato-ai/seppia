@@ -1523,7 +1523,7 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, weights::Q8Workspac
             nn::Ctx mc = nn::Ctx::measure();
             moe_layer.prefill(mc, nn::MoePrefillArgs{
                                       .x = {nullptr, m, k_mh},
-                                      .router_logits = d_rlog.get(),
+                                      .router_logits = {nullptr, m, moe_layer.shape.experts},
                                       .out = {nullptr, m, k_mh},
                                       .ws = mws,
                                   });
@@ -1538,7 +1538,7 @@ void test_non_monotonic_scratch_sweep(const GpuContext& ctx, weights::Q8Workspac
             moe_layer.prefill(
                 exec, nn::MoePrefillArgs{
                           .x = {reinterpret_cast<const __nv_bfloat16*>(d_mx.get()), m, k_mh},
-                          .router_logits = d_rlog.get(),
+                          .router_logits = {d_rlog.get(), m, moe_layer.shape.experts},
                           .out = {reinterpret_cast<__nv_bfloat16*>(d_my.get()), m, k_mh},
                           .ws = mws,
                       });

@@ -926,65 +926,27 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                                 const seppia::kernels::dense::Q8Scratch* x_shared_q8,
                                 const void* next_dense_weight, std::size_t next_dense_bytes) {
     auto sc = c.scope();
-    const int32_t* const pre_idx_remapped =
-        (pre != nullptr) ? (pre->use_remapped_idx ? pre->idx_remap.data : pre->idx_raw.data)
-                         : nullptr;
-    const int32_t* const pre_idx_raw = (pre != nullptr) ? pre->idx_raw.data : nullptr;
-    const float* const pre_wts = (pre != nullptr) ? pre->wts.data : nullptr;
-    const __nv_bfloat16* const pre_x_lat = (pre != nullptr) ? pre->x_lat.data : nullptr;
-    float* const pre_lat_out_f32 = (pre != nullptr) ? pre->lat_out_f32.data : nullptr;
+    const nn::Tensor<const int32_t> pre_idx_remapped =
+        (pre != nullptr) ? (pre->use_remapped_idx ? nn::Tensor<const int32_t>(pre->idx_remap)
+                                                  : nn::Tensor<const int32_t>(pre->idx_raw))
+                         : nn::Tensor<const int32_t>{};
+    const nn::Tensor<const int32_t> pre_idx_raw =
+        (pre != nullptr) ? nn::Tensor<const int32_t>(pre->idx_raw) : nn::Tensor<const int32_t>{};
+    const nn::Tensor<const float> pre_wts =
+        (pre != nullptr) ? nn::Tensor<const float>(pre->wts) : nn::Tensor<const float>{};
+    const nn::Tensor<const __nv_bfloat16> pre_x_lat =
+        (pre != nullptr) ? nn::Tensor<const __nv_bfloat16>(pre->x_lat)
+                         : nn::Tensor<const __nv_bfloat16>{};
+    const nn::Tensor<float> pre_lat_out_f32 =
+        (pre != nullptr) ? pre->lat_out_f32 : nn::Tensor<float>{};
     cuda::StreamFork* const pre_fork =
         (pre != nullptr && pre->fork.has_value()) ? &(*pre->fork) : nullptr;
     const ArchConfig& arch = weights_->arch;
     const bool enable_pdl = !is_prefill && paths().pdl;
     const bool use_spill_moe = (weights_->spill_moe != nullptr && moe_w.spill_index >= 0);
     const bool spill_staged_prefill =
-        use_spill_moe && state_->active_spill_prefill != nullptr &&
+        use_spill_moe && !c.is_measuring() && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
-    const bool spill_decode_path =
-        use_spill_moe && !spill_staged_prefill &&
-        (!is_prefill || rows <= moe::k_spill_max_decode_rows);
-    const bool spill_wave_decode = spill_decode_path && rows > moe::k_spill_max_decode_rows;
-
-    nn::Tensor<const __nv_bfloat16> x_lat_view{};
-    nn::Tensor<__nv_bfloat16> x_lat_buf{};
-    auto ensure_x_lat = [&]() {
-        if (x_lat_view.data != nullptr) return;
-        if (pre_x_lat != nullptr) {
-            x_lat_view = {pre_x_lat, rows, arch.moe_latent_dim};
-        } else {
-            x_lat_buf = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
-            nn::Linear{.w = moe_w.latent_down,
-                       .facts = &facts(),
-                       .paths = &paths(),
-                       .prefer_a16_decode = !is_prefill}
-                .forward(c, x_routed, x_lat_buf);
-            x_lat_view = x_lat_buf;
-        }
-    };
-
-    nn::Tensor<int32_t> inline_spill_raw{};
-    nn::Tensor<int32_t> inline_spill_remap{};
-    nn::Tensor<float> inline_spill_wts{};
-    const bool inline_spill_ring =
-        spill_decode_path && (pre_idx_remapped == nullptr || pre_wts == nullptr ||
-                              pre_idx_raw == nullptr || pre_x_lat == nullptr);
-    if (inline_spill_ring) {
-        ensure_x_lat();
-        inline_spill_raw = c.alloc<int32_t>(rows, model_.top_k);
-        inline_spill_remap = c.alloc<int32_t>(rows, model_.top_k);
-        inline_spill_wts = c.alloc<float>(rows, model_.top_k);
-        if (!c.is_measuring()) {
-            launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w, moe_w.router_bias,
-                                         inline_spill_raw.data, inline_spill_wts.data, model_,
-                                         *state_, facts(), paths(), c.stream);
-            if (!spill_wave_decode) {
-                weights_->spill_moe->record_layer_ring(
-                    moe_w.spill_index, rows, inline_spill_raw.data, inline_spill_remap.data,
-                    reinterpret_cast<const uint16_t*>(x_lat_view.data), c.stream, enable_pdl);
-            }
-        }
-    }
 
     const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
     const int max_resident_rows = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
@@ -998,15 +960,21 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                            mshape.top_k)
             : 0;
     const bool cached_wave_decode =
-        !is_prefill && !use_spill_moe && !cached_dec && pre_idx_remapped == nullptr &&
+        !is_prefill && !use_spill_moe && !cached_dec && pre_idx_remapped.empty() &&
         cache_wave_rows >= 1 && rows <= max_resident_rows;
     const bool resident_dec =
         !is_prefill && !use_spill_moe && !moe_w.cache.active() && rows <= k_max_step_rows;
-    const bool use_decode_path =
-        spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) || resident_dec ||
-        cached_dec || cached_wave_decode;
+    const bool non_spill_decode =
+        (!pre_idx_remapped.empty() && !pre_wts.empty()) || resident_dec || cached_dec ||
+        cached_wave_decode;
+    const nn::SpillRoute route =
+        use_spill_moe
+            ? nn::route_spill_moe(c, is_prefill, rows, state_->active_spill_prefill)
+            : nn::SpillRoute{.run_decode = non_spill_decode, .run_prefill = !non_spill_decode};
+    const bool spill_decode_path = use_spill_moe && route.run_decode;
+    const bool spill_wave_decode = spill_decode_path && rows > moe::k_spill_max_decode_rows;
     const bool overlap_shared =
-        !is_prefill && use_decode_path && !use_spill_moe && pre_lat_out_f32 == nullptr &&
+        !is_prefill && route.run_decode && !use_spill_moe && pre_lat_out_f32.empty() &&
         state_->shared_stream_.get() != nullptr && is_side_stream_safe_dense(moe_w.shared_w1) &&
         is_side_stream_safe_dense(moe_w.shared_w2);
 
@@ -1025,11 +993,24 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                            x_shared_q8, shared_out, facts(), paths(), !is_prefill);
             shared_fork->mark_done();
         }
-    } else {
-        run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
-                       shared_out, facts(), paths(), !is_prefill);
     }
 
+    nn::Tensor<const __nv_bfloat16> x_lat_view{};
+    nn::Tensor<__nv_bfloat16> x_lat_buf{};
+    auto ensure_x_lat = [&]() {
+        if (!x_lat_view.empty()) return;
+        if (!pre_x_lat.empty()) {
+            x_lat_view = pre_x_lat;
+        } else {
+            x_lat_buf = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
+            nn::Linear{.w = moe_w.latent_down,
+                       .facts = &facts(),
+                       .paths = &paths(),
+                       .prefer_a16_decode = !is_prefill}
+                .forward(c, x_routed, x_lat_buf);
+            x_lat_view = x_lat_buf;
+        }
+    };
     ensure_x_lat();
 
     const seppia::kernels::moe::Workspace mws{
@@ -1048,22 +1029,54 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
 
     auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
 
-    if (use_decode_path) {
+    if (route.run_decode) {
+        auto dec_sc = c.scope();
+        nn::Tensor<int32_t> inline_spill_raw{};
+        nn::Tensor<int32_t> inline_spill_remap{};
+        nn::Tensor<float> inline_spill_wts{};
+        const bool inline_spill_ring =
+            spill_decode_path && (pre_idx_remapped.empty() || pre_wts.empty() ||
+                                  pre_idx_raw.empty() || pre_x_lat.empty());
+        if (inline_spill_ring) {
+            inline_spill_raw = c.alloc<int32_t>(rows, model_.top_k);
+            inline_spill_remap = c.alloc<int32_t>(rows, model_.top_k);
+            inline_spill_wts = c.alloc<float>(rows, model_.top_k);
+            if (!c.is_measuring()) {
+                launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w, moe_w.router_bias,
+                                             inline_spill_raw.data, inline_spill_wts.data, model_,
+                                             *state_, facts(), paths(), c.stream);
+                if (!spill_wave_decode) {
+                    weights_->spill_moe->record_layer_ring(
+                        moe_w.spill_index, rows, inline_spill_raw.data, inline_spill_remap.data,
+                        reinterpret_cast<const uint16_t*>(x_lat_view.data), c.stream, enable_pdl);
+                }
+            }
+        }
+        if (!overlap_shared) {
+            run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared,
+                           x_shared_q8, shared_out, facts(), paths(), !is_prefill);
+        }
+
         nn::Tensor<float> lat_out_f32_buf{};
-        float* lat_out_f32_ptr = pre_lat_out_f32;
-        if (lat_out_f32_ptr == nullptr) {
+        float* lat_out_f32_ptr = pre_lat_out_f32.data;
+        if (pre_lat_out_f32.empty()) {
             lat_out_f32_buf = c.alloc<float>(rows, arch.moe_latent_dim);
             lat_out_f32_ptr = lat_out_f32_buf.data;
         }
-        const int32_t* idx_for_decode =
-            inline_spill_ring ? inline_spill_remap.data : pre_idx_remapped;
-        const int32_t* raw_idx_for_merge = inline_spill_ring ? inline_spill_raw.data : pre_idx_raw;
-        const float* wts_for_decode = inline_spill_ring ? inline_spill_wts.data : pre_wts;
-        if (pre_lat_out_f32 != nullptr) {
+        const nn::Tensor<const int32_t> idx_for_decode_t =
+            inline_spill_ring ? nn::Tensor<const int32_t>(inline_spill_remap) : pre_idx_remapped;
+        const nn::Tensor<const int32_t> raw_idx_t =
+            inline_spill_ring ? nn::Tensor<const int32_t>(inline_spill_raw) : pre_idx_raw;
+        const nn::Tensor<const float> wts_for_decode_t =
+            inline_spill_ring ? nn::Tensor<const float>(inline_spill_wts) : pre_wts;
+        const int32_t* idx_for_decode = idx_for_decode_t.data;
+        const int32_t* raw_idx_for_merge = raw_idx_t.data;
+        const float* wts_for_decode = wts_for_decode_t.data;
+        if (!pre_lat_out_f32.empty()) {
             if (pre_fork != nullptr && !c.is_measuring()) pre_fork->join();
         } else {
             int32_t* cached_wave_remap = nullptr;
-            if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
+            if (idx_for_decode_t.empty() || wts_for_decode_t.empty()) {
                 auto idx = c.alloc<int32_t>(rows, model_.top_k);
                 auto wts = c.alloc<float>(rows, model_.top_k);
                 nn::Tensor<int32_t> idx_remap{};
@@ -1158,7 +1171,11 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                                             arch.moe_latent_dim, model_.rms_norm_eps, lat_norm.data,
                                             c.stream);
         }
-    } else {
+    }
+    if (route.run_prefill) {
+        auto pf_sc = c.scope();
+        run_sqrelu_mlp(c, moe_w.shared_w1, moe_w.shared_w2, arch.act_clamp, x_shared, x_shared_q8,
+                       shared_out, facts(), paths(), !is_prefill);
         auto lat_out_bf16 = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
         auto router_logits = c.alloc<float>(rows, model_.experts);
         {
@@ -1173,31 +1190,25 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
             }
         }
         const seppia::kernels::moe::cache::Table* cache_ptr =
-            (!use_spill_moe && moe_w.cache.active()) ? &moe_w.cache : nullptr;
-        nn::Tensor<int32_t> spill_top_idx{};
-        weights::PrefillMissStage spill_stage{};
-        const weights::PrefillMissStage* spill_stage_ptr = nullptr;
+            (!use_spill_moe && moe_w.cache.is_backed()) ? &moe_w.cache : nullptr;
+        nn::SpillPrefill spill_prefill{};
         if (use_spill_moe) {
-            spill_top_idx = c.alloc<int32_t>(rows, mshape.top_k);
-            if (!c.is_measuring() && state_->active_spill_prefill != nullptr) {
-                spill_stage =
-                    state_->active_spill_prefill->stage_layer(moe_w.spill_index, c.stream);
-                spill_stage_ptr = &spill_stage;
-            }
+            spill_prefill = nn::stage_spill_prefill(c, state_->active_spill_prefill,
+                                                    moe_w.spill_index, rows, mshape.top_k);
         }
         moe.prefill(c, {
                            .x = x_lat_view,
-                           .router_logits = router_logits.data,
+                           .router_logits = router_logits,
                            .out = lat_out_bf16,
                            .ws = mws,
                            .cache = cache_ptr,
                            .score = model_.router_score,
-                           .prefill_miss_stage = spill_stage_ptr,
-                           .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr,
+                           .prefill_miss_stage = spill_prefill.stage_ptr(),
+                           .top_idx_out = spill_prefill.top_idx,
                        });
-        if (use_spill_moe && !c.is_measuring() && state_->active_spill_prefill != nullptr) {
-            state_->active_spill_prefill->record_pe128(moe_w.spill_index, rows, spill_top_idx.data,
-                                                       c.stream);
+        if (spill_staged_prefill) {
+            state_->active_spill_prefill->record_pe128(moe_w.spill_index, rows,
+                                                       spill_prefill.top_idx.data, c.stream);
         }
         nn::RmsNorm<Bf16, float>{moe_w.routed_norm, model_.rms_norm_eps}.forward(c, lat_out_bf16,
                                                                                  lat_norm);

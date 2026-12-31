@@ -1027,7 +1027,7 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
                                DeviceArray<uint16_t>& d_out) {
             const nn::MoePrefillArgs pargs{
                 .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, hidden},
-                .router_logits = d_logits.get(),
+                .router_logits = {d_logits.get(), tokens, experts},
                 .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, hidden},
                 .ws = mws,
                 .cache = c_tbl,
@@ -1267,11 +1267,12 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
                                DeviceArray<uint16_t>& d_out, int32_t* idx_out) {
             const nn::MoePrefillArgs pargs{
                 .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, hidden},
-                .router_logits = d_logits.get(),
+                .router_logits = {d_logits.get(), tokens, experts},
                 .out = {reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, hidden},
                 .ws = mws,
                 .cache = c_tbl,
-                .top_idx_out = idx_out,
+                .top_idx_out = idx_out != nullptr ? nn::Tensor<int32_t>{idx_out, tokens, top_k}
+                                                  : nn::Tensor<int32_t>{},
             };
             nn::Ctx mctx = nn::Ctx::measure();
             m_mod.prefill(mctx, pargs);

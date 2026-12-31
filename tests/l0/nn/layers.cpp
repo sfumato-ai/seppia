@@ -797,7 +797,7 @@ void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContex
         nn::Ctx mcm = nn::Ctx::measure();
         moe.prefill(mcm, nn::MoePrefillArgs{
                              .x = {nullptr, k_m, k_h},
-                             .router_logits = d_rlog.get(),
+                             .router_logits = {nullptr, k_m, k_experts},
                              .out = {nullptr, k_m, k_h},
                              .ws = mws,
                          });
@@ -806,7 +806,7 @@ void test_nemochonk_squared_relu_tanh_and_nongated_moe(Rng& rng, const GpuContex
             nn::Ctx cm = nn::Ctx::over(sc_moe.at(0), sc_moe.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
             moe.prefill(cm, nn::MoePrefillArgs{
                                 .x = {d_x.get(), k_m, k_h},
-                                .router_logits = d_rlog.get(),
+                                .router_logits = {d_rlog.get(), k_m, k_experts},
                                 .out = {d_out.get(), k_m, k_h},
                                 .ws = mws,
                             });
@@ -1590,7 +1590,7 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
         nn::Ctx mc = nn::Ctx::measure();
         moe.prefill(mc, nn::MoePrefillArgs{
                             .x = {nullptr, r, shape.hidden},
-                            .router_logits = d_rlog.get(),
+                            .router_logits = {nullptr, r, shape.experts},
                             .out = {nullptr, r, shape.hidden},
                             .ws = mws,
                             .score = RouterScore::softmax,
@@ -1599,7 +1599,7 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
         moe.prefill(c, nn::MoePrefillArgs{
                            .x = {d_x.get(), r, shape.hidden},
-                           .router_logits = d_rlog.get(),
+                           .router_logits = {d_rlog.get(), r, shape.experts},
                            .out = {d_out.get(), r, shape.hidden},
                            .ws = mws,
                            .score = RouterScore::softmax,
