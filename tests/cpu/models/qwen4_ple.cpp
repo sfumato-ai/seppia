@@ -466,97 +466,70 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     constexpr std::size_t k_gib = std::size_t{1} << 30;
     constexpr std::size_t k_bf16_per_tok = std::size_t{q4::k_ple_embed_dim} * sizeof(uint16_t);
 
-    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(q4::PleRingBudget{}), std::size_t{0});
+    SEPPIA_TEST_EQ(q4::plan_ple_ring(q4::PleRingBudget{}).ring_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(q4::plan_ple_ring(q4::PleRingBudget{}).max_stage_tokens, 0);
 
-    const std::size_t default_24g_2k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan default_24g_2k = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 2048,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 24u * k_gib,
-        .ram_avail_bytes = 64u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 32u * k_gib,
     });
-    SEPPIA_TEST_EQ(default_24g_2k, 8u * k_mib);
+    SEPPIA_TEST_EQ(default_24g_2k.ring_bytes, 8u * k_mib);
+    SEPPIA_TEST_EQ(default_24g_2k.max_stage_tokens, 2048);
 
-    const std::size_t default_24g_16k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan default_24g_16k = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 24u * k_gib,
-        .ram_avail_bytes = 64u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 32u * k_gib,
     });
-    SEPPIA_TEST_EQ(default_24g_16k, 32u * k_mib);
+    SEPPIA_TEST_EQ(default_24g_16k.ring_bytes, 32u * k_mib);
+    SEPPIA_TEST_EQ(default_24g_16k.max_stage_tokens, 8192);
 
-    const std::size_t high_96g_16k = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan high_96g_16k = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 96u * k_gib,
-        .ram_avail_bytes = 128u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 64u * k_gib,
     });
-    SEPPIA_TEST_EQ(high_96g_16k, 64u * k_mib);
+    SEPPIA_TEST_EQ(high_96g_16k.ring_bytes, 64u * k_mib);
+    SEPPIA_TEST_EQ(high_96g_16k.max_stage_tokens, 16384);
 
-    const std::size_t high_96g_wide = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan high_96g_wide = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = 4u * k_bf16_per_tok,
         .vram_bytes = 96u * k_gib,
-        .ram_avail_bytes = 128u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 64u * k_gib,
     });
-    SEPPIA_TEST_EQ(high_96g_wide, 128u * k_mib);
+    SEPPIA_TEST_EQ(high_96g_wide.ring_bytes, 128u * k_mib);
+    SEPPIA_TEST_EQ(high_96g_wide.max_stage_tokens, 8192);
 
-    const std::size_t low_ram = q4::choose_ple_ring_bytes(q4::PleRingBudget{
-        .chunk_tokens = 16384,
-        .min_step_rows = q4::k_max_step_rows,
-        .per_tok_bytes = k_bf16_per_tok,
-        .vram_bytes = 96u * k_gib,
-        .ram_avail_bytes = 2u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 64u * k_gib,
-    });
-    SEPPIA_TEST_EQ(low_ram, q4::k_ple_ring_floor_bytes);
-
-    const std::size_t tight_pin = q4::choose_ple_ring_bytes(q4::PleRingBudget{
-        .chunk_tokens = 16384,
-        .min_step_rows = q4::k_max_step_rows,
-        .per_tok_bytes = k_bf16_per_tok,
-        .vram_bytes = 96u * k_gib,
-        .ram_avail_bytes = 64u * k_gib,
-        .ram_headroom_bytes = 4u * k_gib,
-        .host_pin_limit_bytes = 128u * k_mib,
-    });
-    SEPPIA_TEST_EQ(tight_pin, q4::k_ple_ring_floor_bytes);
-
-    const std::size_t unknown_vram = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan unknown_vram = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 0u,
     });
-    SEPPIA_TEST_EQ(unknown_vram, q4::k_ple_ring_default_cap_bytes);
+    SEPPIA_TEST_EQ(unknown_vram.ring_bytes, q4::k_ple_ring_default_cap_bytes);
 
-    const std::size_t small_chunk = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan small_chunk = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 32,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 24u * k_gib,
     });
-    SEPPIA_TEST_EQ(small_chunk, static_cast<std::size_t>(q4::k_max_step_rows) * k_bf16_per_tok);
+    SEPPIA_TEST_EQ(small_chunk.ring_bytes,
+                   static_cast<std::size_t>(q4::k_max_step_rows) * k_bf16_per_tok);
+    SEPPIA_TEST_EQ(small_chunk.max_stage_tokens, q4::k_max_step_rows);
 
-    const std::size_t huge_saturated = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan huge_saturated = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = std::numeric_limits<std::size_t>::max(),
         .vram_bytes = 96u * k_gib,
     });
-    SEPPIA_TEST_EQ(huge_saturated,
+    SEPPIA_TEST_EQ(huge_saturated.ring_bytes,
                    std::numeric_limits<std::size_t>::max() - (q4::k_ple_ring_align_bytes - 1u));
 
     ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
@@ -570,47 +543,63 @@ void test_choose_ple_ring_bytes_and_probe_parity() {
     in.facts.cc_minor = 9;
     in.facts.has_fp8 = true;
 
-    mem::HostSnapshot synth_host{};
-    synth_host.mem.total_bytes = 128u * k_gib;
-    synth_host.mem.available_bytes = 96u * k_gib;
-    synth_host.mem.commit_available_bytes = 96u * k_gib;
-    synth_host.pin_limit_bytes = 64u * k_gib;
-    synth_host.pin_headroom_bytes = 4u * k_gib;
-    synth_host.page_bytes = 4096;
-    in.host = synth_host;
-
-    const std::size_t ram_avail = synth_host.mem.effective_available_bytes();
-    const std::size_t ram_headroom = synth_host.pin_headroom_bytes;
-    const std::size_t pin_limit = synth_host.pin_limit_bytes;
-
     in.facts.vram_bytes = 24u * k_gib;
     const mem::ModelFootprint fp24 = q4::family().probe_footprint(in);
-    const std::size_t ring24 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan ring24 = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 24u * k_gib,
-        .ram_avail_bytes = ram_avail,
-        .ram_headroom_bytes = ram_headroom,
-        .host_pin_limit_bytes = pin_limit,
     });
 
     in.facts.vram_bytes = 96u * k_gib;
     const mem::ModelFootprint fp96 = q4::family().probe_footprint(in);
-    const std::size_t ring96 = q4::choose_ple_ring_bytes(q4::PleRingBudget{
+    const q4::PleRingPlan ring96 = q4::plan_ple_ring(q4::PleRingBudget{
         .chunk_tokens = 16384,
         .min_step_rows = q4::k_max_step_rows,
         .per_tok_bytes = k_bf16_per_tok,
         .vram_bytes = 96u * k_gib,
-        .ram_avail_bytes = ram_avail,
-        .ram_headroom_bytes = ram_headroom,
-        .host_pin_limit_bytes = pin_limit,
     });
 
-    SEPPIA_TEST_CHECK(ring96 >= ring24);
-    SEPPIA_TEST_EQ(fp96.decode_scratch_bytes - fp24.decode_scratch_bytes, 2u * (ring96 - ring24));
-    SEPPIA_TEST_EQ(fp24.aux_pinned_ram_bytes, q4::k_qwen4_base_pinned_ram_bytes + 2u * ring24);
-    SEPPIA_TEST_EQ(fp96.aux_pinned_ram_bytes, q4::k_qwen4_base_pinned_ram_bytes + 2u * ring96);
+    SEPPIA_TEST_CHECK(ring96.ring_bytes >= ring24.ring_bytes);
+    SEPPIA_TEST_EQ(fp24.staged_aux_prefill_chunk_tokens, ring24.max_stage_tokens);
+    SEPPIA_TEST_EQ(fp96.staged_aux_prefill_chunk_tokens, ring96.max_stage_tokens);
+    SEPPIA_TEST_EQ(fp96.decode_scratch_bytes - fp24.decode_scratch_bytes,
+                   2u * (ring96.ring_bytes - ring24.ring_bytes));
+    SEPPIA_TEST_EQ(fp24.aux_pinned_ram_bytes,
+                   q4::k_qwen4_base_pinned_ram_bytes + 2u * ring24.ring_bytes);
+    SEPPIA_TEST_EQ(fp96.aux_pinned_ram_bytes,
+                   q4::k_qwen4_base_pinned_ram_bytes + 2u * ring96.ring_bytes);
+
+    for (weights::Storage storage :
+         {weights::Storage::iq4_nl, weights::Storage::q4_1, weights::Storage::q8_0,
+          weights::Storage::bf16, weights::Storage::f32, weights::Storage::fp8_e4m3}) {
+        const q4::PleParams dims = q4::PleParams::dimensions(cfg);
+        const std::size_t per_tok = q4::ple_staging_bytes_per_token(storage, cfg);
+        SEPPIA_TEST_EQ(per_tok, static_cast<std::size_t>(dims.n_heads) *
+                                    q4::storage_row_bytes(storage, dims.head_dim));
+        const q4::PleRingPlan plan_18g = q4::plan_ple_ring(q4::PleRingBudget{
+            .chunk_tokens = 16384,
+            .min_step_rows = q4::k_max_step_rows,
+            .per_tok_bytes = per_tok,
+            .vram_bytes = 18u * k_gib,
+        });
+        SEPPIA_TEST_CHECK(plan_18g.ring_bytes >= q4::k_ple_ring_floor_bytes);
+        SEPPIA_TEST_CHECK(plan_18g.ring_bytes <= q4::k_ple_ring_max_cap_bytes);
+        SEPPIA_TEST_CHECK(plan_18g.max_stage_tokens >= q4::k_max_step_rows);
+        const q4::PleRingPlan rt_idempotent = q4::plan_ple_ring(q4::PleRingBudget{
+            .chunk_tokens = plan_18g.max_stage_tokens,
+            .min_step_rows = q4::k_max_step_rows,
+            .per_tok_bytes = per_tok,
+            .vram_bytes = 18u * k_gib,
+        });
+        SEPPIA_TEST_EQ(rt_idempotent.max_stage_tokens, plan_18g.max_stage_tokens);
+    }
+
+    SEPPIA_TEST_EQ(q4::prefill_chunk_cap(16384, 6144, false), 6144);
+    SEPPIA_TEST_EQ(q4::prefill_chunk_cap(16384, 6144, true), 16384);
+    SEPPIA_TEST_EQ(q4::prefill_chunk_cap(4096, 6144, false), 4096);
+    SEPPIA_TEST_EQ(q4::prefill_chunk_cap(4096, 0, false), 4096);
 }
 
 void test_plan_uva_slices_matrix() {

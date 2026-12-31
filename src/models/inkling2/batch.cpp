@@ -609,6 +609,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (fast_head) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
     if (state_->slots.max_slots > 1) warm_flags |= models::k_warm_second_slot;
+    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
     const int max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows);
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
@@ -627,6 +629,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const mem::PoolConfig warm_pool{
         .max_slots = std::max(1, state_->slots.max_slots),
         .max_spec_verify_rows = std::max(0, max_verify_rows),
+        .suffix_slots = has_suffix ? 1 : 0,
     };
     const std::size_t warm_cap = mem::step_graph_cache_capacity(
         mem::count_warm_graphs(profile, warm_pool, cfg_.enable_spec, mem::GraphCostFlags{}),

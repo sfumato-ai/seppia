@@ -153,6 +153,7 @@ struct StartupElasticFillInput {
     bool trim_inactive_graphs = true;
     bool embed_on_host = false;
     bool kv_is_sealed = false;
+    mem::SoloWideMode solo_wide = mem::SoloWideMode::none;
     std::size_t reserved_vram_grow_bytes = 0;
 };
 
@@ -172,11 +173,9 @@ constexpr bool should_retain_dual_dispatch_graphs(bool has_elastic_kv,
     return has_elastic_kv || has_reclaimable_moe;
 }
 
-ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
-                                                  std::size_t budget_cap_bytes,
-                                                  std::size_t cur_free_bytes,
-                                                  std::size_t cur_owned_bytes,
-                                                  std::size_t headroom_bytes) noexcept;
+ElasticFillCeilings compute_elastic_fill_ceilings(
+    std::size_t vram_floor_bytes, std::size_t budget_cap_bytes, std::size_t cur_free_bytes,
+    std::size_t cur_owned_bytes, const mem::ElasticFillHeadroom& headroom) noexcept;
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept;
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 

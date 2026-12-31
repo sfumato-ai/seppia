@@ -276,12 +276,8 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
     }
     if (spill) spill->fence_lending(ctx.stream);
     const std::size_t elastic_headroom_bytes =
-        (!ctx.is_initial_map && !cache.layers.empty())
-            ? (ctx.elastic_headroom_bytes > 0
-                   ? ctx.elastic_headroom_bytes
-                   : (!shrink && cache_ptr != nullptr ? cache_ptr->runtime_headroom_bytes
-                                                      : std::size_t{0}))
-            : std::size_t{0};
+        (!ctx.is_initial_map && !cache.layers.empty()) ? ctx.elastic_headroom_bytes
+                                                       : std::size_t{0};
     const ElasticRequest req{
         .current_mapped_pages = cur,
         .init_mapped_pages = ctx.init_mapped_pages,
@@ -396,7 +392,7 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
         for (std::size_t i = 0; i < cache.layers.size(); ++i) {
             const int cur_slots =
                 i < applied.plan.counts.size() ? applied.plan.counts[i] : cache.live[i];
-            still_degraded |= cur_slots < cache.layers[i].max_slots;
+            still_degraded |= cur_slots < cache.layers[i].effective_restore_target();
         }
         if (still_degraded) {
             perf::state().note("expert_restore_pressure", "retained the backed cache prefix");

@@ -49,6 +49,7 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
                  std::span<const int8_t> tree_parents = {}) noexcept;
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols);
+std::size_t ple_staging_bytes_per_token(weights::Storage storage, const ModelConfig& cfg);
 
 using PleIoMode = weights::HostTableIoMode;
 using PleCacheStats = weights::HostTableCacheStats;

@@ -70,7 +70,7 @@ struct CacheSummary {
     int direct_experts = 0;
 
     bool is_degraded() const noexcept {
-        return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
+        return partial || spill_lent_bytes > 0;
     }
 };
 
@@ -84,8 +84,6 @@ constexpr int spill_vmm_cap_slots(int vram_slots, int experts, bool elastic_laye
     return std::max(vram_slots, experts - 1);
 }
 
-void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
-                                     std::span<const int> committed_counts);
 std::size_t plane_target_bytes(const PlaneSpec& plane, int slots);
 std::size_t bytes_to_full_direct(std::span<const PlaneSpec> planes);
 std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,

@@ -64,11 +64,9 @@ struct Cache {
     std::vector<mem::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
     std::vector<int> layer_live_slots;
-    std::vector<int> layer_max_slots;
     int max_slots = 0;
     int live_slots = 0;
     int floor_slots = 0;
-    std::size_t runtime_headroom_bytes = 0;
     Spill* spill = nullptr;
     bool partial = false;
 
@@ -89,9 +87,9 @@ struct Cache {
     bool is_degraded() const noexcept {
         if (!has_planes()) return false;
         if (partial) return true;
-        if (layer_live_slots.size() == layer_max_slots.size() && !layer_live_slots.empty()) {
+        if (layer_live_slots.size() == layers.size() && !layers.empty()) {
             for (std::size_t i = 0; i < layer_live_slots.size(); ++i) {
-                if (layer_live_slots[i] < layer_max_slots[i]) return true;
+                if (layer_live_slots[i] < layers[i].effective_restore_target()) return true;
             }
             return false;
         }
@@ -142,7 +140,6 @@ struct Cache {
     std::size_t mapped_bytes() const noexcept;
     void sync_slot_summary() noexcept;
 
-    std::vector<int> desired_live_slots_{};
     std::size_t initial_vmm_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
     bool direct_dispatch_ready_ = false;

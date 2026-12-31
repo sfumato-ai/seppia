@@ -273,7 +273,6 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
     layers.reserve(layers.size() + 1);
     tables.reserve(tables.size() + 1);
     layer_live_slots.reserve(layer_live_slots.size() + 1);
-    layer_max_slots.reserve(layer_max_slots.size() + 1);
     cache::seed(table, stream);
     ex.w13 = pointers[0];
     if (!exl3_shared_w13_suh) ex.w13_scale = pointers[1];
@@ -287,10 +286,9 @@ std::size_t Cache::add_layer(int id, int experts, int slots, int fetch, int floo
         ex.w2_factor = static_cast<const float*>(pointers[5]);
     }
     for (auto& plane : added_planes) planes.push_back(std::move(plane));
-    layers.push_back({id, live, slots, 1});
+    layers.push_back({id, live, slots, 1, live});
     tables.push_back(&table);
     layer_live_slots.push_back(live);
-    layer_max_slots.push_back(slots);
     initial_vmm_bytes_ = mapped_bytes();
     sync_slot_summary();
     return backed;
@@ -321,18 +319,16 @@ std::size_t Cache::live_reclaimable_bytes() const noexcept {
 }
 
 void Cache::sync_slot_summary() noexcept {
-    if (layer_live_slots.empty() || layer_live_slots.size() != layer_max_slots.size()) return;
+    if (layer_live_slots.empty() || layer_live_slots.size() != layers.size()) return;
     live_slots = *std::ranges::min_element(layer_live_slots);
-    max_slots = *std::ranges::max_element(layer_max_slots);
-    if (!layers.empty()) {
-        floor_slots = layers.front().floor_slots;
-        for (const auto& layer : layers) floor_slots = std::min(floor_slots, layer.floor_slots);
-    }
+    max_slots = 0;
+    floor_slots = layers.front().floor_slots;
     partial = false;
-    for (std::size_t i = 0; i < layer_live_slots.size(); ++i) {
-        if (layer_live_slots[i] < layer_max_slots[i]) {
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        max_slots = std::max(max_slots, layers[i].max_slots);
+        floor_slots = std::min(floor_slots, layers[i].floor_slots);
+        if (layer_live_slots[i] < layers[i].effective_restore_target()) {
             partial = true;
-            break;
         }
     }
 }
@@ -544,11 +540,12 @@ void Cache::fill_finalize_counts(std::span<const int> counts, bool partial_fill,
                                 std::to_string(req_min) + " slots)";
         perf::state().note_engine("expert_fill_pressure", msg.c_str());
     }
-    finalize_startup_fill_max_slots(layers, counts);
-    for (auto& plane : planes) plane.max_slots = counts[plane.layer_index];
+    for (std::size_t i = 0; i < layers.size() && i < counts.size(); ++i) {
+        layers[i].restore_target_slots =
+            std::clamp(counts[i], layers[i].floor_slots, layers[i].max_slots);
+    }
     layer_live_slots.assign(counts.begin(), counts.end());
-    layer_max_slots.assign(counts.begin(), counts.end());
-    initial_vmm_bytes_ = mapped_bytes();
+    initial_vmm_bytes_ = std::max(initial_vmm_bytes_, mapped_bytes());
     lent_bytes_ = 0;
     sync_slot_summary();
     if (!tables.empty() && live_slots > floor_slots) {
@@ -608,11 +605,12 @@ void Cache::finalize_floor_slots() {
         committed[i] = (i < tables.size() && tables[i] != nullptr) ? tables[i]->live_slots
                                                                    : layers[i].floor_slots;
     }
-    finalize_startup_fill_max_slots(layers, committed);
-    for (auto& plane : planes) plane.max_slots = committed.at(plane.layer_index);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        layers[i].restore_target_slots =
+            std::clamp(committed[i], layers[i].floor_slots, layers[i].max_slots);
+    }
     layer_live_slots = committed;
-    layer_max_slots = committed;
-    initial_vmm_bytes_ = mapped_bytes();
+    initial_vmm_bytes_ = std::max(initial_vmm_bytes_, mapped_bytes());
     lent_bytes_ = 0;
     sync_slot_summary();
 }
@@ -636,10 +634,6 @@ CacheView Cache::cache_view() {
 void Cache::commit_slots(std::span<const int> counts, Stream stream,
                             FunctionRef<void(bool, bool)> bind_dispatch) {
     namespace cache = kernels::moe::cache;
-    if (layer_max_slots.size() != layers.size()) {
-        layer_max_slots.resize(layers.size());
-        for (std::size_t i = 0; i < layers.size(); ++i) layer_max_slots[i] = layers[i].max_slots;
-    }
     bool any_shrunk = false;
     bool any_grew = false;
     for (std::size_t i = 0; i < counts.size(); ++i) {
@@ -657,6 +651,11 @@ void Cache::commit_slots(std::span<const int> counts, Stream stream,
         table.min_occupied_slots = counts[i];
         table.has_remapped = !allow_direct_expert_dispatch(
             direct_dispatch_ready_, counts[i] == table.experts && table.fetch_scratch_slots == 0);
+        if (i < layers.size()) {
+            layers[i].restore_target_slots =
+                std::clamp(std::max(layers[i].restore_target_slots, counts[i]),
+                           layers[i].floor_slots, layers[i].max_slots);
+        }
     }
     layer_live_slots.assign(counts.begin(), counts.end());
 
@@ -681,6 +680,7 @@ void Cache::commit_slots(std::span<const int> counts, Stream stream,
     }
 
     const std::size_t mapped = mapped_bytes();
+    initial_vmm_bytes_ = std::max(initial_vmm_bytes_, mapped);
     lent_bytes_ = initial_vmm_bytes_ > mapped ? (initial_vmm_bytes_ - mapped) : 0;
     sync_slot_summary();
 }
@@ -696,7 +696,11 @@ std::size_t Cache::lend_vram(std::size_t target_lent_bytes, Stream stream,
     if (target_lent_bytes <= cur_lent) return cur_lent;
 
     const auto view = cache_view();
-    if (desired_live_slots_.empty()) desired_live_slots_ = view.live;
+    for (std::size_t i = 0; i < layers.size() && i < view.live.size(); ++i) {
+        layers[i].restore_target_slots =
+            std::clamp(std::max(layers[i].restore_target_slots, view.live[i]),
+                       layers[i].floor_slots, layers[i].max_slots);
+    }
 
     const BorrowPlan plan =
         plan_borrow_counts(view.layers, view.live, view.planes, target_lent_bytes - cur_lent);
@@ -726,16 +730,17 @@ void Cache::restore_vram(std::size_t target_lent_bytes, Stream stream,
         }
         return;
     }
-    if (!has_planes() || desired_live_slots_.size() != layers.size()) return;
+    if (!has_planes() || layers.empty()) return;
     if (target_lent_bytes >= lent_bytes_) return;
     if (stream != nullptr) cuda::sync_setup(stream);
     auto view = cache_view();
-    const std::vector<int> target_counts = plan_restore_counts(
-        layers, view.live, desired_live_slots_, view.planes, initial_vmm_bytes_, target_lent_bytes);
-    if (view.live == target_counts) {
-        if (layer_live_slots == desired_live_slots_) desired_live_slots_.clear();
-        return;
+    std::vector<int> restore_targets(layers.size(), 0);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        restore_targets[i] = layers[i].effective_restore_target();
     }
+    const std::vector<int> target_counts = plan_restore_counts(
+        layers, view.live, restore_targets, view.planes, initial_vmm_bytes_, target_lent_bytes);
+    if (view.live == target_counts) return;
     for (std::size_t i = 0; i < layers.size(); ++i) {
         view.layers[i].max_slots = std::min(layers[i].max_slots, target_counts[i]);
     }
@@ -744,9 +749,7 @@ void Cache::restore_vram(std::size_t target_lent_bytes, Stream stream,
     CUDA_CHECK(cudaGetDevice(&device));
     const std::vector<int> committed = restore_vmm(view, device, nullptr, stream);
     if (committed != view.live) commit_slots(committed, stream, bind_dispatch);
-    if (layer_live_slots == desired_live_slots_) {
-        desired_live_slots_.clear();
-    } else if (layer_live_slots != target_counts) {
+    if (layer_live_slots != target_counts) {
         perf::state().note("expert_restore_pressure",
                            "retained partial moe cache restore under VRAM pressure");
     }
@@ -757,6 +760,7 @@ CacheSummary summarize_cache(const Cache& cache, const Spill* spill) noexcept {
     if (spill != nullptr) {
         out.spill_lent_bytes = spill->lent_bytes();
         out.moe_vram_used_bytes = spill->live_vram_bytes();
+        out.partial = spill->is_degraded();
         const int n = spill->layer_count();
         try {
             out.layer_residency.reserve(static_cast<std::size_t>(std::max(0, n)));
@@ -791,8 +795,7 @@ CacheSummary summarize_cache(const Cache& cache, const Spill* spill) noexcept {
                     (i < cache.tables.size() && cache.tables[i] != nullptr &&
                      cache.tables[i]->experts > 0)
                         ? cache.tables[i]->experts
-                        : (i < cache.layer_max_slots.size() ? cache.layer_max_slots[i]
-                                                            : cache.layers[i].max_slots);
+                        : cache.layers[i].max_slots;
                 out.layer_residency.push_back(LayerResidency{
                     .layer_idx = static_cast<uint16_t>(std::max(0, cache.layers[i].layer)),
                     .gpu_slots = static_cast<uint16_t>(std::max(0, live)),

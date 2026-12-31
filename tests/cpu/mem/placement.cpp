@@ -192,10 +192,10 @@ void test_rank() {
     }
     choices[0].preference.ctx_tokens = 4095;
     choices[1].preference.profile_order = 2;
-    choices[2].preference.protected_work[2] = 0;
-    choices[3].preference.uses_kv_resident = true;
-    choices[4].preference.protected_work[3] = 64;
-    choices[5].capacity.is_fully_resident = false;
+    choices[2].preference.uses_kv_resident = true;
+    choices[3].capacity.is_fully_resident = false;
+    choices[4].preference.protected_work[2] = 0;
+    choices[5].preference.protected_work[3] = 64;
     choices[6].preference.tier_order = 2;
     choices[7].preference.allows_direct_dispatch = false;
     choices[8].preference.working_set_order = 2;

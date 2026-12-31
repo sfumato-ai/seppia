@@ -672,10 +672,15 @@ void check_resident(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& de
     SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
+    const std::size_t prefill_bytes =
+        (fp.min_prefill_chunk_tokens > 0 &&
+         plan.pool.prefill_chunk_tokens <= fp.min_prefill_chunk_tokens)
+            ? fp.prefill.minimum_bytes
+            : fp.prefill.preferred_bytes;
     const std::size_t scratch_bytes =
         fp.aliases_prefill_decode_scratch
-            ? std::max(fp.decode_scratch_bytes, fp.prefill.preferred_bytes)
-            : (fp.decode_scratch_bytes + fp.prefill.preferred_bytes);
+            ? std::max(fp.decode_scratch_bytes, prefill_bytes)
+            : (fp.decode_scratch_bytes + prefill_bytes);
     const int solo_verify_rows = req.has_drafter ? std::max(1, req.max_decode_m) : 1;
     const std::size_t verify_rows = static_cast<std::size_t>(
         std::max({plan.pool.max_spec_verify_rows, plan.pool.max_slots, solo_verify_rows,

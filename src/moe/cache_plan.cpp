@@ -50,20 +50,6 @@ bool take_le(std::span<const std::byte> buf, std::size_t& off, T& out) noexcept 
 
 }  // namespace
 
-void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
-                                     std::span<const int> committed_counts) {
-    if (layers.size() != committed_counts.size()) {
-        throw std::invalid_argument("VMM: startup fill layer count mismatch");
-    }
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        if (committed_counts[i] < layers[i].floor_slots ||
-            committed_counts[i] > layers[i].max_slots) {
-            throw std::invalid_argument("VMM: committed startup slots outside bounds");
-        }
-        layers[i].max_slots = committed_counts[i];
-    }
-}
-
 std::size_t plane_target_bytes(const PlaneSpec& plane, int slots) {
     if (plane.is_fallback) return plane.mapped_bytes;
     if (slots < 0 || plane.fetch_scratch_slots < 0 || plane.max_slots < 0) {

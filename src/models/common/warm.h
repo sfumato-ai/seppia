@@ -23,6 +23,7 @@ using mem::k_warm_pool_ready;
 using mem::k_warm_record_taps;
 using mem::k_warm_seal_after;
 using mem::k_warm_second_slot;
+using mem::k_warm_suffix_burst;
 using mem::k_warm_topk_verify;
 using mem::k_warm_trees;
 using mem::WarmBatch;

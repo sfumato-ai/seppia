@@ -240,6 +240,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
+    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -251,6 +253,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
         .max_spec_verify_rows = state_->batch_logits_rows,
+        .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
     const std::size_t need_entries = mem::step_graph_cache_capacity(
@@ -261,7 +264,6 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (need_entries > step_graphs_.max_entries()) {
         step_graphs_.set_max_entries(need_entries);
     }
-
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,

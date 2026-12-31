@@ -720,7 +720,11 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         }
 
         const int m = is_tree ? tree_m : (k_draft + 1);
-        const int exec_rows = is_tree ? tree_m : mem::pick_verify_bucket_rows(m);
+        const int exec_rows =
+            is_tree ? tree_m
+                    : ((is_wide || is_cascade)
+                           ? mem::pick_wide_solo_bucket_rows(m, cfg.max_wide_rows)
+                           : mem::pick_verify_bucket_rows(m));
         batch_tokens[0] = anchor;
         if (!is_tree && !use_device_handoff && !use_device_overlap) {
             for (int i = 0; i < k_draft; ++i) {

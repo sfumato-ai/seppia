@@ -104,14 +104,17 @@ struct PleRingBudget {
     int min_step_rows = 1;
     std::size_t per_tok_bytes = 0;
     std::size_t vram_bytes = 0;
-    std::size_t ram_avail_bytes = 0;
-    std::size_t ram_headroom_bytes = 0;
-    std::size_t host_pin_limit_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<PleRingBudget>);
 
-constexpr std::size_t choose_ple_ring_bytes(const PleRingBudget& in) noexcept {
-    if (in.per_tok_bytes == 0u) return 0u;
+struct PleRingPlan {
+    std::size_t ring_bytes = 0;
+    int max_stage_tokens = 0;
+};
+static_assert(std::is_trivially_copyable_v<PleRingPlan>);
+
+constexpr PleRingPlan plan_ple_ring(const PleRingBudget& in) noexcept {
+    if (in.per_tok_bytes == 0u) return {};
     const int min_rows = std::max(1, in.min_step_rows);
     const int chunk = std::max(min_rows, std::min(in.chunk_tokens, k_max_prefill_chunk_tokens));
     const std::size_t max_aligned =
@@ -124,28 +127,28 @@ constexpr std::size_t choose_ple_ring_bytes(const PleRingBudget& in) noexcept {
         in.per_tok_bytes > max_aligned / static_cast<std::size_t>(chunk)
             ? max_aligned
             : static_cast<std::size_t>(chunk) * in.per_tok_bytes;
-
-    std::size_t cap_bytes =
+    const std::size_t cap_bytes =
         in.vram_bytes > 0u
             ? std::clamp(in.vram_bytes / std::size_t{768}, k_ple_ring_floor_bytes,
                          k_ple_ring_max_cap_bytes)
             : k_ple_ring_default_cap_bytes;
-
-    if (in.ram_avail_bytes > 0u || in.ram_headroom_bytes > 0u) {
-        const std::size_t ram_excess =
-            in.ram_avail_bytes > in.ram_headroom_bytes
-                ? (in.ram_avail_bytes - in.ram_headroom_bytes)
-                : std::size_t{0};
-        const std::size_t ram_slot_cap = ram_excess / std::size_t{2};
-        cap_bytes = std::min(cap_bytes, std::max(k_ple_ring_floor_bytes, ram_slot_cap));
-    }
-    if (in.host_pin_limit_bytes > 0u) {
-        const std::size_t pin_slot_cap = in.host_pin_limit_bytes / std::size_t{16};
-        cap_bytes = std::min(cap_bytes, std::max(k_ple_ring_floor_bytes, pin_slot_cap));
-    }
-
     const std::size_t bounded = std::max(min_bytes, std::min(want_bytes, cap_bytes));
-    return math::align_up(bounded, k_ple_ring_align_bytes);
+    const std::size_t ring_bytes = math::align_up(bounded, k_ple_ring_align_bytes);
+    const std::size_t raw_tokens = ring_bytes / in.per_tok_bytes;
+    const int max_stage_tokens =
+        raw_tokens > static_cast<std::size_t>(std::numeric_limits<int>::max())
+            ? std::numeric_limits<int>::max()
+            : static_cast<int>(raw_tokens);
+    return {ring_bytes, max_stage_tokens};
+}
+
+constexpr int prefill_chunk_cap(int pool_chunk, int ple_max_stage_tokens,
+                                bool ple_uva_active) noexcept {
+    int cap = std::clamp(pool_chunk, 1, k_max_prefill_chunk_tokens);
+    if (!ple_uva_active && ple_max_stage_tokens > 0) {
+        cap = std::min(cap, ple_max_stage_tokens);
+    }
+    return cap;
 }
 
 constexpr bool is_full_attn(int layer, int interval = k_full_interval) noexcept {
@@ -379,11 +382,11 @@ constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     return k_step_row_buckets.back();
 }
 
-constexpr uint8_t pick_solo_verify_rows(int rows) noexcept {
+constexpr uint8_t pick_solo_verify_rows(int rows, int max_wide_rows = k_max_step_rows) noexcept {
     if (rows <= k_max_decode_m) {
         return static_cast<uint8_t>(rows > 1 ? rows : 1);
     }
-    return pick_step_row_bucket(rows);
+    return static_cast<uint8_t>(mem::pick_wide_solo_bucket_rows(rows, max_wide_rows));
 }
 
 inline constexpr uint8_t k_head_prefill_last = 3u;
@@ -496,9 +499,7 @@ inline constexpr std::size_t k_decode_scratch_bf16_hidden_vecs = 176u;
 
 constexpr std::size_t decode_scratch_row_bytes(const ModelConfig& cfg) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
-    const std::size_t logits_row =
-        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
-    return logits_row + hidden * k_decode_scratch_bf16_hidden_vecs * sizeof(uint16_t);
+    return hidden * k_decode_scratch_bf16_hidden_vecs * sizeof(uint16_t);
 }
 
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
@@ -664,6 +665,7 @@ struct SoloWarmConfig {
     int linear_limit = k_max_decode_m;
     int solo_cap = k_max_step_rows;
     bool can_overlap_ctx = false;
+    mem::SoloWideMode solo_wide = mem::SoloWideMode::none;
 };
 
 inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
@@ -706,8 +708,7 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
                     emit_variants(rows, nn::StepKind::solo_verify_only, head, false);
                 }
             }
-            for (std::uint8_t br : k_step_row_buckets) {
-                const int rows = static_cast<int>(br);
+            for (int rows : mem::solo_wide_warm_buckets(cfg.solo_wide)) {
                 if (rows <= k_max_decode_m) continue;
                 if (head == nn::StepHeadKind::pruned_topk &&
                     rows > mem::k_max_pruned_batch_rows) {
@@ -740,6 +741,8 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_solo = 0;
     int extra_verify_solo = 0;
+    std::uint8_t solo_wide_per_bucket = 0;
+    std::uint8_t solo_wide_above_pruned = 0;
     if (!in.staged_ple) {
         extra_solo += 1 + (in.has_sparse_attn ? 1 : 0);
         for (std::uint8_t br : k_step_row_buckets) {
@@ -750,26 +753,22 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.has_drafter) {
         const int sparse_mult = in.has_sparse_attn ? 2 : 1;
         const int ple_slot_mult = in.staged_ple ? 2 : 1;
-        int wide_step_graphs = 0;
         if (in.fast_head) {
-            for (std::uint8_t br : k_step_row_buckets) {
-                const int rows = static_cast<int>(br);
-                if (rows > k_max_decode_m) {
-                    wide_step_graphs += (rows <= mem::k_max_pruned_batch_rows) ? 2 : 1;
-                }
-            }
-            wide_step_graphs *= sparse_mult;
+            solo_wide_per_bucket = static_cast<std::uint8_t>(2 * sparse_mult);
+            solo_wide_above_pruned = static_cast<std::uint8_t>(sparse_mult);
         }
         const int solo_verify =
             in.use_trees ? (2 * (in.fast_head ? 5 : 1) * ple_slot_mult * sparse_mult)
                          : ((k_max_decode_m - 1) * (in.fast_head ? 3 : 1) * sparse_mult);
-        extra_verify_solo += solo_verify + wide_step_graphs;
+        extra_verify_solo += solo_verify;
     }
     mem::WarmGraphProfile profile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
         .extra_solo_graphs = extra_solo,
         .extra_verify_solo_graphs = extra_verify_solo,
+        .solo_wide_graphs_per_bucket = solo_wide_per_bucket,
+        .solo_wide_graphs_above_pruned = solo_wide_above_pruned,
         .doubles_sparse_batches = in.has_sparse_attn,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);

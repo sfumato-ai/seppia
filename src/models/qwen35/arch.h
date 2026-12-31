@@ -294,6 +294,7 @@ struct SoloWarmConfig {
     bool can_overlap_ctx = false;
     int linear_limit = k_max_decode_m;
     int cap = k_max_step_rows;
+    mem::SoloWideMode solo_wide = mem::SoloWideMode::none;
 };
 
 inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
@@ -328,8 +329,7 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
         for (int rows = 2; rows <= limit; ++rows) {
             emit_one(rows, nn::StepKind::solo_verify_only, head, false);
         }
-        for (std::uint8_t br : k_step_row_buckets) {
-            const int rows = static_cast<int>(br);
+        for (int rows : mem::solo_wide_warm_buckets(cfg.solo_wide)) {
             if (rows > k_max_decode_m) {
                 emit_one(rows, nn::StepKind::solo_verify_only, head, false);
             }
@@ -347,6 +347,7 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
     if (in.use_trees) flags |= mem::k_warm_trees;
     int extra_verify_solo = 0;
     int extra_verify_solo_gpu_embed = 0;
+    std::uint8_t solo_wide_per_bucket = 0;
     if (in.has_drafter) {
         const int per_verify = in.record_taps ? (in.fast_head ? 6 : 2) : (in.fast_head ? 3 : 1);
         int unbucketed_linear_widths = 0;
@@ -363,20 +364,18 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
         extra_verify_solo += unbucketed_linear_widths * per_verify;
         const int heads = in.fast_head ? 3 : 1;
         const int overlap_mult = in.record_taps ? 2 : 1;
-        int wide_solo = 0;
-        for (std::uint8_t br : k_step_row_buckets) {
-            const int rows = static_cast<int>(br);
-            if (rows > k_max_decode_m) wide_solo += heads;
-        }
+        solo_wide_per_bucket = static_cast<std::uint8_t>(heads * overlap_mult);
         const int tree_solo = in.use_trees ? (2 * (in.fast_head ? 5 : 1)) : 0;
         const int linear_solo = (k_max_decode_m - 1) * heads;
-        extra_verify_solo_gpu_embed += (tree_solo + linear_solo + wide_solo) * overlap_mult;
+        extra_verify_solo_gpu_embed += (tree_solo + linear_solo) * overlap_mult;
     }
     mem::WarmGraphProfile profile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
         .extra_verify_solo_graphs = extra_verify_solo,
         .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .solo_wide_graphs_per_bucket = solo_wide_per_bucket,
+        .solo_wide_requires_gpu_embed = true,
         .solo_requires_unsealed_kv = true,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);

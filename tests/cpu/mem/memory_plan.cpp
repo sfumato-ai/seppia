@@ -4909,14 +4909,15 @@ void test_warm_graph_measure_equals_execute_ssot() {
     SEPPIA_TEST_EQ(count_verify(1, 8, mem::k_warm_record_taps).size(), std::size_t{2});
     SEPPIA_TEST_EQ(count_verify(2, 8, mem::k_warm_record_taps).size(), std::size_t{2});
 
-    const auto count_suffix_burst = [](bool with_taps) {
+    const auto count_suffix_burst = [](bool with_taps, bool with_suffix_burst) {
         std::vector<mem::WarmBatch> out;
         const std::array<int, 1> sb{1};
         const std::array<int, 1> vb{16};
         const mem::WarmGraphPlan plan{
             .flags = mem::k_warm_graphs_enabled | mem::k_warm_pool_ready |
                      mem::k_warm_topk_verify | mem::k_warm_fast_head |
-                     (with_taps ? mem::k_warm_record_taps : mem::k_warm_none),
+                     (with_taps ? mem::k_warm_record_taps : mem::k_warm_none) |
+                     (with_suffix_burst ? mem::k_warm_suffix_burst : mem::k_warm_none),
             .max_slots = 1,
             .max_verify_rows = 16,
             .max_decode_m = 8,
@@ -4927,10 +4928,12 @@ void test_warm_graph_measure_equals_execute_ssot() {
         mem::for_each_warm_graph(plan, sb, vb, emit);
         return out;
     };
-    const auto burst_taps = count_suffix_burst(true);
-    const auto burst_notaps = count_suffix_burst(false);
+    const auto burst_taps = count_suffix_burst(true, true);
+    const auto burst_notaps = count_suffix_burst(false, true);
     SEPPIA_TEST_EQ(burst_taps.size(), std::size_t{2});
     SEPPIA_TEST_EQ(burst_notaps.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(count_suffix_burst(true, false).size(), std::size_t{0});
+    SEPPIA_TEST_EQ(count_suffix_burst(false, false).size(), std::size_t{0});
     for (const mem::WarmBatch& b : burst_taps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
     for (const mem::WarmBatch& b : burst_notaps) SEPPIA_TEST_EQ(b.head, mem::WarmHead::greedy);
 
@@ -4967,10 +4970,15 @@ void test_warm_graph_measure_equals_execute_ssot() {
         .doubles_sparse_batches = true,
     };
     const mem::PoolConfig p1_v16{.max_slots = 1, .max_spec_verify_rows = 16};
+    const mem::PoolConfig p1_v16_suffix{
+        .max_slots = 1, .max_spec_verify_rows = 16, .suffix_slots = 1};
     const std::size_t nemo_s1_graphs = mem::count_warm_graphs(nemo_taps, p1_v16, true);
+    const std::size_t nemo_s1_suffix_graphs =
+        mem::count_warm_graphs(nemo_taps, p1_v16_suffix, true);
     const mem::PoolConfig p1_v0{.max_slots = 1, .max_spec_verify_rows = 0};
     const std::size_t nemo_s1_decode_only = mem::count_warm_graphs(nemo_taps, p1_v0, true);
-    SEPPIA_TEST_EQ(nemo_s1_graphs - nemo_s1_decode_only, std::size_t{56});
+    SEPPIA_TEST_EQ(nemo_s1_graphs - nemo_s1_decode_only, std::size_t{48});
+    SEPPIA_TEST_EQ(nemo_s1_suffix_graphs - nemo_s1_decode_only, std::size_t{56});
 }
 
 void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
@@ -5332,12 +5340,23 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     }
 
     const std::size_t measured_first_set = 900 * k_mib;
-    const std::size_t dual_headroom = mem::elastic_fill_headroom_bytes(
-        dual_b, measured_first_set, true, false, measured_first_set);
-    SEPPIA_TEST_CHECK(dual_headroom >= measured_first_set);
-    SEPPIA_TEST_EQ(mem::elastic_fill_headroom_bytes(single_b, measured_first_set, true,
-                                                            true, 0),
-                   mem::k_min_safety_bytes);
+    const mem::ElasticFillHeadroom dual_headroom = mem::plan_elastic_fill_headroom({
+        .planned_graph_bytes = dual_b,
+        .graph_pool_reserved_bytes = measured_first_set,
+        .use_cuda_graphs = true,
+        .graphs_captured = false,
+        .pending_second_graph_set_bytes = measured_first_set,
+    });
+    SEPPIA_TEST_CHECK(dual_headroom.floor_bytes >= measured_first_set);
+    const mem::ElasticFillHeadroom captured_single = mem::plan_elastic_fill_headroom({
+        .planned_graph_bytes = single_b,
+        .graph_pool_reserved_bytes = measured_first_set,
+        .use_cuda_graphs = true,
+        .graphs_captured = true,
+        .pending_second_graph_set_bytes = 0,
+    });
+    SEPPIA_TEST_EQ(captured_single.floor_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(captured_single.cap_bytes, mem::k_min_safety_bytes);
 
     mem::PoolConfig s2_v48{};
     s2_v48.max_slots = 2;
@@ -5355,6 +5374,15 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s4_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s4_v128 = s4_v48;
     s4_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_EQ(
+        mem::prepare_graph_bytes(40, true, true, s4_v64, q4_prof, {.dual_dispatch = true}),
+        mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, {.dual_dispatch = true}));
+    SEPPIA_TEST_EQ(
+        mem::prepare_graph_bytes(40, true, true, s4_v128, q4_prof, {.dual_dispatch = true}),
+        mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, {.dual_dispatch = true}));
+    s4_v48.suffix_slots = 1;
+    s4_v64.suffix_slots = 1;
+    s4_v128.suffix_slots = 1;
     const std::size_t b4_48 =
         mem::prepare_graph_bytes(40, true, true, s4_v48, q4_prof, {.dual_dispatch = true});
     const std::size_t b4_64 =
@@ -5369,6 +5397,11 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     s8_v64.max_spec_verify_rows = 64;
     mem::PoolConfig s8_v128 = s8_v64;
     s8_v128.max_spec_verify_rows = 128;
+    SEPPIA_TEST_EQ(
+        mem::prepare_graph_bytes(40, true, true, s8_v128, q4_prof, {.dual_dispatch = true}),
+        mem::prepare_graph_bytes(40, true, true, s8_v64, q4_prof, {.dual_dispatch = true}));
+    s8_v64.suffix_slots = 1;
+    s8_v128.suffix_slots = 1;
     SEPPIA_TEST_CHECK(
         mem::prepare_graph_bytes(40, true, true, s8_v128, q4_prof, {.dual_dispatch = true}) >
         mem::prepare_graph_bytes(40, true, true, s8_v64, q4_prof, {.dual_dispatch = true}));
@@ -5504,12 +5537,23 @@ void test_issue663b_prepare_graph_bytes_no_verify_double_count() {
         mem::PoolConfig p32{};
         p32.max_slots = slots;
         p32.max_spec_verify_rows = 32;
+        p32.suffix_slots = 1;
         mem::PoolConfig p48 = p32;
         p48.max_spec_verify_rows = 48;
         mem::PoolConfig p64 = p32;
         p64.max_spec_verify_rows = 64;
         mem::PoolConfig p128 = p32;
         p128.max_spec_verify_rows = 128;
+
+        mem::PoolConfig p32_no_suf = p32;
+        p32_no_suf.suffix_slots = 0;
+        mem::PoolConfig p128_no_suf = p128;
+        p128_no_suf.suffix_slots = 0;
+        if (slots <= 4) {
+            SEPPIA_TEST_EQ(
+                mem::prepare_graph_bytes(40, true, true, p128_no_suf, {}, {.dual_dispatch = false}),
+                mem::prepare_graph_bytes(40, true, true, p32_no_suf, {}, {.dual_dispatch = false}));
+        }
 
         const std::size_t e0_32 =
             mem::prepare_graph_bytes(40, true, true, p32, {}, {.dual_dispatch = false});
@@ -7144,11 +7188,11 @@ void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
 
         mem::ChoiceRank vmm_fewer_slots = vmm;
         vmm_fewer_slots.protected_work[1] = 3;
-        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_fewer_slots, kv_res), -1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_fewer_slots, kv_res), 1);
 
         mem::ChoiceRank vmm_smaller_chunk = vmm;
         vmm_smaller_chunk.protected_work[0] = 2048;
-        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_smaller_chunk, kv_res), -1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(vmm_smaller_chunk, kv_res), 1);
 
         for (const int w_ctx : {65536, 1048576}) {
             for (const std::size_t w_prof : {std::size_t{0}, std::size_t{1}}) {
@@ -8136,6 +8180,9 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
     });
 
     int prev_verify_rows = 0;
+    bool have_prev = false;
+    bool prev_spilled = true;
+    bool prev_kv_res = true;
     int verify_at_18g = 0;
     int verify_at_20g = 0;
     for (std::size_t budget_gib = 16; budget_gib <= 24; ++budget_gib) {
@@ -8158,7 +8205,19 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
         SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows != 1);
         if (budget_gib >= 18) {
             SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 16);
-            SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= prev_verify_rows);
+            if (have_prev) {
+                if (!prev_kv_res) SEPPIA_TEST_CHECK(!p.uses_kv_resident());
+                if (!prev_spilled) SEPPIA_TEST_CHECK(!p.has_spilled_experts);
+                const bool upgraded_residency =
+                    (prev_kv_res && !p.uses_kv_resident()) ||
+                    (prev_spilled && !p.has_spilled_experts);
+                if (!upgraded_residency) {
+                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= prev_verify_rows);
+                }
+            }
+            have_prev = true;
+            prev_spilled = p.has_spilled_experts;
+            prev_kv_res = p.uses_kv_resident();
             prev_verify_rows = p.pool.max_spec_verify_rows;
         }
         if (budget_gib == 18) verify_at_18g = p.pool.max_spec_verify_rows;
@@ -8166,7 +8225,7 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
         if (budget_gib >= 20) SEPPIA_TEST_CHECK(!p.uses_kv_resident());
     }
     SEPPIA_TEST_CHECK(verify_at_18g >= 16);
-    SEPPIA_TEST_CHECK(verify_at_20g >= verify_at_18g);
+    SEPPIA_TEST_CHECK(verify_at_20g >= 16);
 
     {
         mem::PlanRequest q4_fixed_ctx{};
@@ -8650,6 +8709,210 @@ void test_issue740_residency_denominator_ssot() {
     }
 }
 
+void test_s2_real_probe_residency_priority_m5_and_choice_rank_soundness() {
+    auto set_pw = [](mem::ChoiceRank& r, int chunk, int a, int b, int c, int verify, int d,
+                     int e) {
+        r.protected_work[0] = chunk;
+        r.protected_work[1] = a;
+        r.protected_work[2] = b;
+        r.protected_work[3] = c;
+        r.protected_work[4] = verify;
+        r.protected_work[5] = d;
+        r.protected_work[6] = e;
+    };
+    {
+        std::vector<mem::ChoiceRank> ranks;
+        for (const int ctx : {65536, 131072}) {
+            for (const std::size_t prof : {std::size_t{0}, std::size_t{1}}) {
+                for (const bool kv_res : {false, true}) {
+                    for (const bool full_res : {false, true}) {
+                        for (const int verify : {16, 48}) {
+                            for (const int chunk : {2048, 8192}) {
+                                mem::ChoiceRank r{};
+                                r.ctx_tokens = ctx;
+                                r.profile_order = prof;
+                                r.uses_kv_resident = kv_res;
+                                r.is_fully_resident = full_res;
+                                set_pw(r, chunk, 1, 1, 2, verify, 2, 512);
+                                r.tier_order = full_res ? 0u : 2u;
+                                r.has_pinned_host_table = true;
+                                r.allows_direct_dispatch = true;
+                                ranks.push_back(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            SEPPIA_TEST_EQ(mem::compare_choice_rank(ranks[i], ranks[i]), 0);
+            for (std::size_t j = 0; j < ranks.size(); ++j) {
+                const int cmp_ij = mem::compare_choice_rank(ranks[i], ranks[j]);
+                const int cmp_ji = mem::compare_choice_rank(ranks[j], ranks[i]);
+                SEPPIA_TEST_EQ(cmp_ij, -cmp_ji);
+                if (cmp_ij > 0) {
+                    for (std::size_t k = 0; k < ranks.size(); ++k) {
+                        if (mem::compare_choice_rank(ranks[j], ranks[k]) >= 0) {
+                            SEPPIA_TEST_EQ(mem::compare_choice_rank(ranks[i], ranks[k]), 1);
+                        }
+                    }
+                }
+                for (const bool can_beat_pw : {false, true}) {
+                    const bool valid_pw_ub =
+                        can_beat_pw ||
+                        !std::lexicographical_compare(
+                            std::begin(ranks[j].protected_work),
+                            std::end(ranks[j].protected_work),
+                            std::begin(ranks[i].protected_work),
+                            std::end(ranks[i].protected_work));
+                    if (!valid_pw_ub) continue;
+                    mem::ChoiceUpperBound ub{};
+                    ub.max_ctx_tokens = ranks[i].ctx_tokens;
+                    ub.min_profile_order = ranks[i].profile_order;
+                    ub.must_use_kv_resident = ranks[i].uses_kv_resident;
+                    ub.can_be_fully_resident = ranks[i].is_fully_resident;
+                    ub.can_beat_protected_work = can_beat_pw;
+                    ub.min_tier_order = ranks[i].tier_order;
+                    ub.can_have_pinned_host_table = ranks[i].has_pinned_host_table;
+                    ub.can_allow_direct_dispatch = ranks[i].allows_direct_dispatch;
+                    ub.min_working_set_order = ranks[i].working_set_order;
+                    ub.max_resident_experts = ranks[i].resident_experts;
+                    ub.max_min_cached_slots = ranks[i].min_cached_slots;
+                    ub.min_vision_order = ranks[i].vision_order;
+                    ub.max_active_slots = ranks[i].active_slots;
+                    ub.min_upgrade_order = ranks[i].upgrade_order;
+                    ub.max_checkpoint_slots = ranks[i].checkpoint_slots;
+                    if (cmp_ij >= 0) {
+                        SEPPIA_TEST_CHECK(mem::can_outrank(ub, ranks[j]));
+                    }
+                }
+            }
+        }
+
+        mem::ChoiceRank full_res_min_chunk{};
+        full_res_min_chunk.ctx_tokens = 65536;
+        full_res_min_chunk.profile_order = 0;
+        full_res_min_chunk.uses_kv_resident = false;
+        full_res_min_chunk.is_fully_resident = true;
+        set_pw(full_res_min_chunk, 2048, 1, 1, 1, 16, 1, 512);
+        full_res_min_chunk.tier_order = 0;
+
+        mem::ChoiceRank spilled_big_verify = full_res_min_chunk;
+        spilled_big_verify.is_fully_resident = false;
+        set_pw(spilled_big_verify, 8192, 1, 1, 2, 48, 2, 512);
+        spilled_big_verify.tier_order = 2;
+
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(full_res_min_chunk, spilled_big_verify), 1);
+        SEPPIA_TEST_EQ(mem::compare_choice_rank(spilled_big_verify, full_res_min_chunk), -1);
+
+        mem::ChoiceUpperBound spilled_ub{};
+        spilled_ub.max_ctx_tokens = 65536;
+        spilled_ub.min_profile_order = 0;
+        spilled_ub.must_use_kv_resident = false;
+        spilled_ub.can_be_fully_resident = false;
+        spilled_ub.can_beat_protected_work = true;
+        spilled_ub.min_tier_order = 2;
+        SEPPIA_TEST_CHECK(!mem::can_outrank(spilled_ub, full_res_min_chunk));
+    }
+
+    {
+        const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+        const models::Family* q4 = models::find_family(models::ArchFamily::qwen4);
+        SEPPIA_TEST_CHECK(q4 != nullptr && q4->probe_footprint != nullptr);
+
+        mem::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+        dev24.vmm_granularity_bytes = 2 * k_mib;
+        dev24.facts.can_map_host_memory = true;
+
+        models::FootprintProbeInput pin{};
+        pin.config = cfg;
+        pin.facts = dev24.facts;
+        pin.profile.prefill_chunk_tokens = 8192;
+        pin.profile.precision.kv = kv::Format::fp8;
+        pin.has_drafter = true;
+
+        mem::ModelFootprint fp = q4->probe_footprint(pin);
+        SEPPIA_TEST_CHECK(fp.min_prefill_chunk_tokens > 0);
+        SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes < fp.prefill.preferred_bytes);
+        SEPPIA_TEST_CHECK(fp.bytes_per_verify_row > 0);
+
+        fp.static_dense_bytes = 2100u * k_mib;
+        fp.lm_head_bytes = 600u * k_mib;
+        fp.embed_bytes = 600u * k_mib;
+        fp.moe_layers.clear();
+        fp.moe_layers.reserve(40);
+        for (int l = 0; l < 40; ++l) {
+            fp.moe_layers.push_back(mem::LayerExpertFootprint{
+                .layer = l,
+                .experts = 256,
+                .top_k = 8,
+                .expert_slab_bytes = 1480u * k_kib,
+                .size_class_id = 0,
+            });
+        }
+        fp.supports_cpu_miss_compute = true;
+
+        const mem::HostSnapshot host = make_host(128, 96);
+        const mem::PoolLimits lim = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = 64,
+            .recommended_max_slots = 32,
+            .checkpoint_slots = 8,
+            .max_spec_verify_rows = 128,
+            .requested_max_batch_slots = 0,
+            .requested_checkpoint_slots = std::nullopt,
+            .cache_isolation_enabled = true,
+            .use_multi_slot_spec = true,
+            .max_neural_slots = 8,
+            .max_suffix_slots = 0,
+            .hybrid_max_decode_rows = 32,
+            .auto_expand_slots = true,
+        });
+
+        const std::array<mem::DeviceSnapshot, 1> devs24{dev24};
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.solo_wide = mem::SoloWideMode::none;
+        req.use_cuda_graphs = true;
+        req.max_decode_m = 8;
+        req.preferred_prefill_tokens = 8192;
+        req.kv_host_mode = tier::HostMode::auto_size;
+        req.pool_limits = lim;
+
+        const mem::MemoryPlan plan24 = mem::plan(devs24, host, fp, req);
+        SEPPIA_TEST_CHECK(plan24.is_feasible);
+        SEPPIA_TEST_CHECK(!plan24.has_spilled_experts);
+        SEPPIA_TEST_EQ(plan24.expert_backing, mem::ExpertBacking::none);
+        SEPPIA_TEST_CHECK(plan24.pool.max_spec_verify_rows >= 48);
+
+        mem::DeviceSnapshot dev96 = make_dev(0, 96, 95, false, false, true);
+        dev96.vmm_granularity_bytes = 2 * k_mib;
+        dev96.facts.can_map_host_memory = true;
+        const std::array<mem::DeviceSnapshot, 1> devs96{dev96};
+        const mem::MemoryPlan plan96 = mem::plan(devs96, host, fp, req);
+        SEPPIA_TEST_CHECK(plan96.is_feasible);
+        SEPPIA_TEST_CHECK(!plan96.has_spilled_experts);
+        SEPPIA_TEST_EQ(plan96.expert_backing, mem::ExpertBacking::none);
+        SEPPIA_TEST_EQ(plan96.pool.max_slots, 32);
+        SEPPIA_TEST_EQ(plan96.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(plan96.pool.prefill_chunk_tokens, 8192);
+
+        mem::ModelFootprint fp_tight_chunk = fp;
+        fp_tight_chunk.prefill = mem::WorkingSet{256u * k_mib, 2600u * k_mib};
+        mem::PlanRequest req_tight = req;
+        req_tight.vram_budget_bytes = 20u * k_gib;
+        const mem::MemoryPlan plan_tight = mem::plan(devs24, host, fp_tight_chunk, req_tight);
+        SEPPIA_TEST_CHECK(plan_tight.is_feasible);
+        SEPPIA_TEST_CHECK(!plan_tight.has_spilled_experts);
+        SEPPIA_TEST_EQ(plan_tight.expert_backing, mem::ExpertBacking::none);
+        SEPPIA_TEST_EQ(plan_tight.pool.prefill_chunk_tokens, fp_tight_chunk.min_prefill_chunk_tokens);
+    }
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -8715,5 +8978,6 @@ int main() {
         test_direct_dispatch_ranking_and_no_squeeze_auto_expand();
         test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity();
         test_issue740_residency_denominator_ssot();
+        test_s2_real_probe_residency_priority_m5_and_choice_rank_soundness();
     });
 }

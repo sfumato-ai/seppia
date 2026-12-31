@@ -16,6 +16,7 @@
 #include "models/common/registry.h"
 #include "moe/isa.h"
 #include "vision/probe.h"
+#include "seppia/function_ref.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "seppia/mem.h"
@@ -900,7 +901,8 @@ inline std::optional<weights::QuantFormat> infer_moe_expert_format(
 struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
-    void (*host_table)(const weights::checkpoint::Bundle&, const ModelConfig&, mem::ModelFootprint&) = nullptr;
+    FunctionRef<void(const weights::checkpoint::Bundle&, const ModelConfig&, mem::ModelFootprint&)>
+        host_table{};
     ProjectionConfig fold_policy{};
 };
 

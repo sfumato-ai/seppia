@@ -156,9 +156,11 @@ void verify_muse_glimmer_closure() {
                 const mem::PoolConfig pool{
                     .max_slots = k_max_slots,
                     .max_spec_verify_rows = has_drafter ? k_max_verify : 0,
+                    .suffix_slots = has_drafter ? 1 : 0,
                 };
                 const mem::WarmGraphPlan plan{
-                    .flags = profile.flags | mem::k_warm_graphs_enabled | mem::k_warm_pool_ready,
+                    .flags = profile.flags | mem::k_warm_graphs_enabled | mem::k_warm_pool_ready |
+                             (pool.suffix_slots > 0 ? mem::k_warm_suffix_burst : mem::k_warm_none),
                     .max_slots = k_max_slots,
                     .max_verify_rows = has_drafter ? k_max_verify : 0,
                     .max_decode_m = mg::k_max_decode_m,
@@ -333,13 +335,18 @@ void verify_qwen4_closure() {
                             .has_sparse_attn = has_sparse,
                             .staged_ple = staged_ple,
                         });
+                        const mem::SoloWideMode solo_wide =
+                            has_drafter ? mem::SoloWideMode::wide_suffix : mem::SoloWideMode::none;
                         const mem::PoolConfig pool{
                             .max_slots = k_max_slots,
                             .max_spec_verify_rows = has_drafter ? k_max_verify : 0,
+                            .suffix_slots = has_drafter ? 1 : 0,
                         };
                         const mem::WarmGraphPlan plan{
                             .flags = profile.flags | mem::k_warm_graphs_enabled |
-                                     mem::k_warm_pool_ready,
+                                     mem::k_warm_pool_ready |
+                                     (pool.suffix_slots > 0 ? mem::k_warm_suffix_burst
+                                                            : mem::k_warm_none),
                             .max_slots = k_max_slots,
                             .max_verify_rows = has_drafter ? k_max_verify : 0,
                             .max_decode_m = q4::k_max_decode_m,
@@ -354,6 +361,7 @@ void verify_qwen4_closure() {
                             .linear_limit = has_drafter ? q4::k_max_decode_m : 1,
                             .solo_cap = has_drafter ? q4::k_max_step_rows : 1,
                             .can_overlap_ctx = record_taps,
+                            .solo_wide = solo_wide,
                         };
 
                         KeySet warmed;
@@ -515,8 +523,7 @@ void verify_qwen4_closure() {
                                         }
                                     }
                                     if (fast_head) {
-                                        for (std::uint8_t br : q4::k_step_row_buckets) {
-                                            const int w = static_cast<int>(br);
+                                        for (int w : mem::solo_wide_warm_buckets(solo_wide)) {
                                             if (w <= q4::k_max_decode_m) continue;
                                             const std::uint8_t wf = q4::make_step_flags(
                                                 true, false, sparse, false, false, false);
@@ -538,7 +545,7 @@ void verify_qwen4_closure() {
                             }
                         }
                         assert_closure_and_budget("qwen4", warmed, live, profile, pool, has_drafter,
-                                                  mem::GraphCostFlags{}, true);
+                                                  {.solo_wide = solo_wide}, true);
                     }
                 }
             }
@@ -575,6 +582,8 @@ void verify_qwen35_closure() {
                     .max_verify_rows = has_drafter ? k_max_verify : 0,
                     .max_decode_m = q35::k_max_decode_m,
                 };
+                const mem::SoloWideMode solo_wide =
+                    has_drafter ? mem::SoloWideMode::wide_suffix : mem::SoloWideMode::none;
                 const q35::SoloWarmConfig solo_cfg{
                     .fast_head = fast_head,
                     .has_drafter = has_drafter,
@@ -583,7 +592,8 @@ void verify_qwen35_closure() {
                     .kv_is_sealed = false,
                     .can_overlap_ctx = record_taps,
                     .linear_limit = has_drafter ? q35::k_max_decode_m : 1,
-                    .cap = q35::k_max_step_rows,
+                    .cap = has_drafter ? k_max_verify : 1,
+                    .solo_wide = solo_wide,
                 };
 
                 KeySet warmed;
@@ -656,7 +666,8 @@ void verify_qwen35_closure() {
                         }
                     }
                     if (has_drafter) {
-                        for (int w : {12, 16, 20, 24, 32, 48, 64, 96, 128}) {
+                        for (int w : mem::solo_wide_warm_buckets(solo_wide)) {
+                            if (w <= q35::k_max_decode_m || w > k_max_verify) continue;
                             const nn::StepHeadKind whk = fast_head
                                                              ? nn::StepHeadKind::pruned_argmax
                                                              : nn::StepHeadKind::dense_logits;
@@ -677,7 +688,7 @@ void verify_qwen35_closure() {
                     }
                 }
                 assert_closure_and_budget("qwen35", warmed, live, profile, pool, has_drafter,
-                                          mem::GraphCostFlags{}, true);
+                                          {.solo_wide = solo_wide}, true);
             }
         }
     }

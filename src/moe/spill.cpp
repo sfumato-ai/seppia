@@ -264,10 +264,10 @@ struct Spill::Impl final : weights::PrefillWaveSource {
 
     struct LayerRuntime {
         SpillLayerSpec desc{};
-        int cap_slots = 0;
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
+        int restore_target_slots = 0;
         std::size_t tab_offset = 0;
         std::size_t log_offset = 0;
         std::array<cuda::Heap, k_spill_planes> plane_heaps;
@@ -1250,6 +1250,7 @@ void Spill::sync_summary() noexcept {
             .experts = impl.layers[i].desc.shape.experts,
             .live_slots = impl.layers[i].live_slots,
             .max_slots = impl.layers[i].max_slots,
+            .restore_target_slots = impl.layers[i].restore_target_slots,
         };
     }
     crossover_tokens_ = impl.crossover_tokens;
@@ -1393,15 +1394,15 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         Impl::LayerRuntime& lr = impl.layers[i];
         lr.desc = d;
         const bool elastic_layer = use_vmm && any_vmm_plane;
-        lr.cap_slots = spill_vmm_cap_slots(d.vram_slots, d.shape.experts, elastic_layer);
+        lr.max_slots = spill_vmm_cap_slots(d.vram_slots, d.shape.experts, elastic_layer);
         lr.floor_slots = elastic_layer ? (d.initial_slots ? d.initial_slots : minimum) : d.vram_slots;
-        lr.max_slots = lr.live_slots =
-            (elastic_layer && d.initial_slots) ? d.initial_slots : d.vram_slots;
+        lr.live_slots = (elastic_layer && d.initial_slots) ? d.initial_slots : d.vram_slots;
+        lr.restore_target_slots = lr.live_slots;
         lr.tab_offset = impl.total_tab_elems;
         lr.log_offset = impl.total_log_elems;
         lr.done_ev = cuda::Event::create();
         lr.promo_ev = cuda::Event::create();
-        lr.lru.reset(d.shape.experts, lr.cap_slots, cfg.policy);
+        lr.lru.reset(d.shape.experts, lr.max_slots, cfg.policy);
         lr.lru.seed_initial(lr.live_slots);
 
         impl.total_tab_elems += static_cast<std::size_t>(d.shape.experts);
@@ -1420,7 +1421,7 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             const std::size_t stride = d.plane_strides[p];
             if (stride == 0u) continue;
-            const std::size_t cap_bytes = checked::mul(lr.cap_slots, stride);
+            const std::size_t cap_bytes = checked::mul(lr.max_slots, stride);
             const std::size_t live_bytes = checked::mul(lr.live_slots, stride);
             if (use_vmm && cap_bytes >= vmm_gran) {
                 lr.plane_is_vmm[p] = true;
@@ -1954,10 +1955,13 @@ void Spill::recover(Stream compute_stream) {
     cuda::sync_setup(compute_stream);
 
     if (lent_bytes() > 0 && !is_fallback_vmm()) {
-        std::vector<int> max_counts;
-        max_counts.reserve(impl.layers.size());
-        for (const Impl::LayerRuntime& lr : impl.layers) max_counts.push_back(lr.max_slots);
-        restore_slots(max_counts, compute_stream, impl.reservoir);
+        std::vector<int> target_counts;
+        target_counts.reserve(impl.layers.size());
+        for (const Impl::LayerRuntime& lr : impl.layers) {
+            target_counts.push_back(
+                std::clamp(lr.restore_target_slots, lr.floor_slots, lr.max_slots));
+        }
+        restore_slots(target_counts, compute_stream, impl.reservoir);
         cuda::sync_setup(compute_stream);
     }
     sync_summary();
@@ -1972,10 +1976,10 @@ CacheView Spill::cache_view(bool startup) {
     for (std::size_t i = 0; i < layers.size(); ++i) {
         auto& lr = impl_->layers[i];
         const auto& d = lr.desc;
-        const int slots = startup ? lr.cap_slots : lr.max_slots;
+        const int slots = lr.max_slots;
         const int floor = startup ? std::max(lr.floor_slots, lr.live_slots) : lr.floor_slots;
         const auto weight = static_cast<uint32_t>(std::ldexp(d.slot_weight, shift));
-        view.layers.push_back({d.layer, floor, slots, weight});
+        view.layers.push_back({d.layer, floor, slots, weight, lr.restore_target_slots});
         view.live.push_back(lr.live_slots);
         for (std::size_t p = 0; p < k_spill_planes; ++p) {
             if (!lr.plane_is_vmm[p] || d.plane_strides[p] == 0u) continue;
@@ -2009,6 +2013,8 @@ void Spill::commit_slots(std::span<const int> counts, Stream stream) {
     for (std::size_t i = 0; i < counts.size(); ++i) {
         auto& lr = impl.layers.at(i);
         const int old_live = lr.live_slots;
+        lr.restore_target_slots =
+            std::clamp(std::max(lr.restore_target_slots, counts[i]), lr.floor_slots, lr.max_slots);
         if (counts[i] == old_live) continue;
         any_live_changed = true;
         Impl::clear_layer_claims(lr);
@@ -2036,6 +2042,7 @@ void Spill::commit_slots(std::span<const int> counts, Stream stream) {
     }
     impl.upload_slot_tables_async(stream);
     const auto mapped = impl.current_mapped_bytes();
+    impl.initial_vmm_bytes = std::max(impl.initial_vmm_bytes, mapped);
     impl.lent_bytes = impl.initial_vmm_bytes > mapped ? (impl.initial_vmm_bytes - mapped) : 0;
     sync_summary();
     if (any_live_changed && impl.prefill.active) impl.rebuild_active_prefill_staging(stream);
@@ -2138,7 +2145,8 @@ void Spill::fill(Stream stream) {
                 lr.lru.seed_initial(counts[i]);
                 lr.live_slots = counts[i];
             }
-            lr.max_slots = counts[i];
+            lr.restore_target_slots =
+                std::clamp(counts[i], lr.floor_slots, lr.max_slots);
         }
         impl.upload_slot_tables_async(stream);
         cuda::sync_setup(stream);
@@ -2156,10 +2164,9 @@ void Spill::fill(Stream stream) {
         }
     }
     if (counts.size() == impl.layers.size()) {
-        std::vector<mem::CacheLayer> finalized = view.layers;
-        finalize_startup_fill_max_slots(finalized, counts);
-        for (std::size_t i = 0; i < finalized.size(); ++i) {
-            impl.layers[i].max_slots = finalized[i].max_slots;
+        for (std::size_t i = 0; i < counts.size(); ++i) {
+            auto& lr = impl.layers[i];
+            lr.restore_target_slots = std::clamp(counts[i], lr.floor_slots, lr.max_slots);
         }
     }
     if (!impl.layers.empty() && impl.layers[0].desc.shape.experts > 0) {
@@ -2167,7 +2174,7 @@ void Spill::fill(Stream stream) {
                                         static_cast<double>(impl.layers[0].desc.shape.experts);
         impl.crossover_tokens = compute_crossover_tokens(impl.crossover_input);
     }
-    impl.initial_vmm_bytes = impl.current_mapped_bytes();
+    impl.initial_vmm_bytes = std::max(impl.initial_vmm_bytes, impl.current_mapped_bytes());
     impl.lent_bytes = 0;
     sync_summary();
 }
@@ -2175,15 +2182,10 @@ void Spill::fill(Stream stream) {
 void Spill::finalize_floor_slots() {
     if (impl_ == nullptr || impl_->layers.empty()) return;
     auto& impl = *impl_;
-    const auto view = cache_view(true);
-    std::vector<int> committed(impl.layers.size(), 0);
-    for (std::size_t i = 0; i < impl.layers.size(); ++i) committed[i] = impl.layers[i].live_slots;
-    std::vector<mem::CacheLayer> finalized = view.layers;
-    finalize_startup_fill_max_slots(finalized, committed);
-    for (std::size_t i = 0; i < finalized.size(); ++i) {
-        impl.layers[i].max_slots = finalized[i].max_slots;
+    for (Impl::LayerRuntime& lr : impl.layers) {
+        lr.restore_target_slots = std::clamp(lr.live_slots, lr.floor_slots, lr.max_slots);
     }
-    impl.initial_vmm_bytes = impl.current_mapped_bytes();
+    impl.initial_vmm_bytes = std::max(impl.initial_vmm_bytes, impl.current_mapped_bytes());
     impl.lent_bytes = 0;
     sync_summary();
 }
@@ -2226,7 +2228,11 @@ std::size_t Spill::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream strea
     cuda::sync_setup(stream);
     fence_lending(stream);
     const auto view = cache_view();
-    const mem::CacheSchedule schedule(view.layers);
+    std::vector<mem::CacheLayer> capped_layers = view.layers;
+    for (mem::CacheLayer& layer : capped_layers) {
+        layer.max_slots = layer.effective_restore_target();
+    }
+    const mem::CacheSchedule schedule(capped_layers);
     const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
     const auto max_bytes =
         impl_->initial_vmm_bytes - std::min(target_lent_bytes, impl_->initial_vmm_bytes);

@@ -144,6 +144,13 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (any_overlap_ctx) warm_flags |= models::k_warm_record_taps;
     if (trees) warm_flags |= models::k_warm_trees;
+    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
+    const mem::SoloWideMode solo_wide =
+        drafter_ != nullptr
+            ? mem::plan_solo_wide_mode(drafter_->kind(), has_suffix,
+                                       family().caps.max_dflash2_cascade_passes)
+            : mem::SoloWideMode::none;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -154,17 +161,18 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
         .max_spec_verify_rows = batch_logits_rows_,
+        .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
     const std::size_t need_entries = mem::step_graph_cache_capacity(
         mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
                                {.embed_on_host = weights_ != nullptr && weights_->embed_on_host,
-                                .kv_is_sealed = kv::is_sealed(kv_.format)}),
+                                .kv_is_sealed = kv::is_sealed(kv_.format),
+                                .solo_wide = solo_wide}),
         has_dual_dispatch);
     if (need_entries > step_graphs_.max_entries()) {
         step_graphs_.set_max_entries(need_entries);
     }
-
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
@@ -201,6 +209,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
             .can_overlap_ctx = any_overlap_ctx,
             .linear_limit = linear_limit,
             .cap = cap,
+            .solo_wide = solo_wide,
         };
         const auto check_overlap = [&](int rows) { return can_overlap_draft_ctx_proj(rows); };
         const auto run_solo_spec = [&](const SoloWarmSpec& sp) {

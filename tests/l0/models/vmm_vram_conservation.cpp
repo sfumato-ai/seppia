@@ -165,7 +165,6 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
         moe_bank.layers.push_back({0, 1, k_experts, 1});
         moe_bank.tables.push_back(&table);
         moe_bank.layer_live_slots.push_back(1);
-        moe_bank.layer_max_slots.push_back(k_experts);
         for (int p = 0; p < 2; ++p) {
             auto& plane = moe_bank.planes.emplace_back();
             plane.layer_index = 0;
@@ -251,7 +250,6 @@ void test_grow_excess_moe_donated_chunk_releases_to_driver(const GpuContext& ctx
             moe_bank.layers.push_back({0, 1, k_experts, 2});
             moe_bank.tables.push_back(&table);
             moe_bank.layer_live_slots.push_back(2);
-            moe_bank.layer_max_slots.push_back(k_experts);
             for (int p = 0; p < 3; ++p) {
                 auto& plane = moe_bank.planes.emplace_back();
                 plane.layer_index = 0;

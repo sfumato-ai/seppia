@@ -156,13 +156,15 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 
 constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
 
-void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg, mem::ModelFootprint& fp) {
+void measure_ple(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg,
+                 mem::ModelFootprint& fp, std::optional<weights::Storage>& ple_storage) {
     if (cfg.ple_layer_idx < 0) return;
     const auto source = PleTableSource::find(bundle, cfg.ple_layer_idx);
     if (source.shards.empty()) return;
     const auto dim = PleParams::dimensions(cfg).head_dim;
+    ple_storage = source.shards.front()->storage;
     fp.aux_mmap_bytes = source.bytes;
-    fp.supports_ple_ram = can_map_ple(source.shards.front()->storage, dim) && source.rows(dim);
+    fp.supports_ple_ram = can_map_ple(*ple_storage, dim) && source.rows(dim);
 }
 
 bool is_qwen4_bf16_projection(std::string_view name) noexcept {
@@ -240,11 +242,16 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         .extra_bf16_projection = is_qwen4_bf16_projection,
         .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack,
     };
+    std::optional<weights::Storage> ple_storage;
+    const auto measure_ple_table = [&](const weights::checkpoint::Bundle& bundle,
+                                       const ModelConfig& model_cfg, mem::ModelFootprint& out_fp) {
+        measure_ple(bundle, model_cfg, out_fp, ple_storage);
+    };
     mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
         {.reload_tied_head = true,
          .native_host_only = true,
-         .host_table = measure_ple,
+         .host_table = measure_ple_table,
          .fold_policy = k_qwen4_fold_policy},
         adapters);
     const int eff_prefill_chunk =
@@ -349,28 +356,20 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const std::size_t eff_vram_bytes =
         in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
                              : in.facts.vram_bytes;
-    if (needs_ple_staging_ring(has_ple, ple_uva_expected, eff_prefill_chunk)) {
-        const std::size_t ple_dim =
-            static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
-        const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const std::size_t ram_avail_bytes =
-            in.host ? in.host->mem.effective_available_bytes() : std::size_t{0};
-        const std::size_t ram_headroom_bytes =
-            in.host ? in.host->pin_headroom_bytes : std::size_t{0};
-        const std::size_t pin_rem_bytes =
-            in.host ? mem::sat_sub(in.host->pin_limit_bytes, in.host->pinned_bytes)
-                    : std::size_t{0};
-        const std::size_t slot_bytes = choose_ple_ring_bytes(PleRingBudget{
+    if (has_ple) {
+        const std::size_t per_tok_bytes =
+            ple_staging_bytes_per_token(ple_storage.value_or(weights::Storage::bf16), cfg);
+        const PleRingPlan ple_ring = plan_ple_ring(PleRingBudget{
             .chunk_tokens = eff_prefill_chunk,
             .min_step_rows = k_max_step_rows,
             .per_tok_bytes = per_tok_bytes,
             .vram_bytes = eff_vram_bytes,
-            .ram_avail_bytes = ram_avail_bytes,
-            .ram_headroom_bytes = ram_headroom_bytes,
-            .host_pin_limit_bytes = pin_rem_bytes,
         });
-        ple_dev_bytes = 2u * slot_bytes;
-        ple_host_ring_bytes = 2u * slot_bytes;
+        fp.staged_aux_prefill_chunk_tokens = ple_ring.max_stage_tokens;
+        if (needs_ple_staging_ring(has_ple, ple_uva_expected, eff_prefill_chunk)) {
+            ple_dev_bytes = 2u * ple_ring.ring_bytes;
+            ple_host_ring_bytes = 2u * ple_ring.ring_bytes;
+        }
     }
     fp.aux_pinned_ram_bytes = std::max(
         fp.aux_pinned_ram_bytes,

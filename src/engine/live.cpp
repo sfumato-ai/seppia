@@ -161,6 +161,7 @@ class LiveEngine final : public Engine {
             bool is_unified_memory = false;
             std::size_t primary_vram_bytes = 0;
             mem::WarmGraphProfile warm_graphs{};
+            mem::SoloWideMode solo_wide = mem::SoloWideMode::none;
             bool is_auto_ctx = false;
             std::size_t vmm_granularity_bytes = 0;
             std::size_t park_chunk_bytes = 0;
@@ -493,6 +494,12 @@ class LiveEngine final : public Engine {
             init_park_stage(park_chunk_bytes);
         }
 
+        const mem::SoloWideMode solo_wide =
+            drafter_ != nullptr
+                ? mem::plan_solo_wide_mode(
+                      drafter_->kind(), drafter_->slot_caps().max_suffix_slots > 0,
+                      fam != nullptr ? fam->caps.max_dflash2_cascade_passes : 1)
+                : mem::SoloWideMode::none;
         return std::make_unique<CudaLoopDevice>(
             *this, CudaLoopDevice::StartupParams{
                        .vram_floor = vram_floor,
@@ -504,6 +511,7 @@ class LiveEngine final : public Engine {
                        .is_unified_memory = selection.facts.is_unified_memory,
                        .primary_vram_bytes = selection.facts.vram_bytes,
                        .warm_graphs = selection.footprint.warm_graphs,
+                       .solo_wide = solo_wide,
                        .is_auto_ctx = is_auto_ctx,
                        .vmm_granularity_bytes = vmm_granularity_bytes,
                        .park_chunk_bytes = park_chunk_bytes,
@@ -636,11 +644,11 @@ class LiveEngine final : public Engine {
                 .trim_inactive_graphs = !keep_dual_graphs,
                 .embed_on_host = runtime_->resolved_policy().is_embed_host,
                 .kv_is_sealed = kv::is_sealed(kv_format_),
+                .solo_wide = params.solo_wide,
                 .reserved_vram_grow_bytes = kv_grow_reserve_bytes,
             };
             models::StartupElasticFillPlan fill_plan =
                 models::plan_startup_elastic_fill(fill_input);
-            cache->runtime_headroom_bytes = mem::k_min_safety_bytes;
             if (fill_plan.should_fill) {
                 const bool was_offloaded_before_fill =
                     runtime_->batch_spec().has_offloaded_experts;
@@ -675,10 +683,16 @@ class LiveEngine final : public Engine {
                                 ? std::max(dev_retry->account.owned_bytes,
                                            dev_retry->account.observed_used_bytes)
                                 : 0;
+                        const mem::ElasticFillHeadroom retry_headroom =
+                            mem::plan_elastic_fill_headroom({
+                                .use_cuda_graphs = params.use_graphs,
+                                .graphs_captured = true,
+                                .reserved_vram_grow_bytes = kv_grow_reserve_bytes,
+                            });
                         const models::ElasticFillCeilings retry_ceilings =
                             models::compute_elastic_fill_ceilings(
                                 steady_primary_floor, params.budget_cap, retry_free, retry_owned,
-                                mem::sat_add(mem::k_min_safety_bytes, kv_grow_reserve_bytes));
+                                retry_headroom);
                         fill_budget = std::make_unique<mem::CeilingScope>(
                             charges,
                             std::vector<mem::Ceiling>{

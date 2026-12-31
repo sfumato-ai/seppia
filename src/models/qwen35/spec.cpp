@@ -16,7 +16,7 @@
 namespace seppia::models::qwen35 {
 
 spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req,
-                                                spec::Drafter&) {
+                                                spec::Drafter&, int max_wide_rows) {
     Stream stream = stream_.get();
     spec_last_used_deferred_ = false;
     spec_last_ctx_preproj_rows_ = 0;
@@ -159,7 +159,10 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
          (req.m > 1 && fast_greedy && !(req.constraint != nullptr && req.constraint->is_active())));
 
     if (use_solo_linear) {
-        const uint8_t bucket_rows = step_row_bucket_for(req.m);
+        const uint8_t bucket_rows =
+            (req.path == spec::VerifyPath::wide || req.path == spec::VerifyPath::cascade)
+                ? static_cast<uint8_t>(mem::pick_wide_solo_bucket_rows(req.m, max_wide_rows))
+                : step_row_bucket_for(req.m);
         const int exec_rows = static_cast<int>(bucket_rows);
         if (pending_gdn_.batch_active()) flush_pending_gdn_if_needed(stream);
         const int next_gdn_bank = pending_gdn_.next_bank();
@@ -389,8 +392,11 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
 
     class Qwen35Verify final : public models::ModelVerify {
       public:
-        Qwen35Verify(Model& self, const std::vector<int32_t>* slot0_pages) noexcept
-            : models::ModelVerify(self, slot0_pages), self_(self) {}
+        Qwen35Verify(Model& self, const std::vector<int32_t>* slot0_pages,
+                     int max_wide_rows) noexcept
+            : models::ModelVerify(self, slot0_pages),
+              self_(self),
+              max_wide_rows_(max_wide_rows) {}
 
         spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter&, int,
                               int) override {
@@ -399,7 +405,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
 
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
                                             spec::Drafter& d) override {
-            return self_.spec_verify_step(req, d);
+            return self_.spec_verify_step(req, d, max_wide_rows_);
         }
 
         void commit_or_rollback(const spec::StateCommit& sc) override {
@@ -408,6 +414,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
 
       private:
         Model& self_;
+        int max_wide_rows_ = k_max_decode_m;
     };
 
     struct SessionScope {
@@ -439,6 +446,18 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
     const std::vector<int32_t>* slot0_pages =
         !slots_.host_slot_pages.empty() ? &slots_.host_slot_pages[0] : nullptr;
 
+    const mem::SoloWideMode solo_wide = mem::plan_solo_wide_mode(
+        drafter.kind(), drafter.slot_caps().max_suffix_slots > 0,
+        family().caps.max_dflash2_cascade_passes);
+    const int raw_wide_cap =
+        kv::is_sealed(kv_.format)
+            ? k_max_decode_m
+            : std::min({gdn_stash_max_rows_, batch_logits_rows_,
+                        kernels::head::pruned::k_max_batch_rows, k_max_step_rows});
+    const int max_wide_rows =
+        kv::is_sealed(kv_.format)
+            ? k_max_decode_m
+            : mem::floor_solo_wide_bucket_rows(solo_wide, raw_wide_cap, k_max_decode_m);
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
@@ -449,11 +468,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .vocab_size = model_.vocab_size,
         .max_ctx_tokens = kv_.max_ctx,
         .max_decode_m = k_max_decode_m,
-        .max_wide_rows =
-            kv::is_sealed(kv_.format)
-                ? k_max_decode_m
-                : std::min({gdn_stash_max_rows_, batch_logits_rows_,
-                            kernels::head::pruned::k_max_batch_rows, k_max_step_rows}),
+        .max_wide_rows = max_wide_rows,
         .max_tree_nodes = k_qwen35_max_tree_nodes,
         .evict_tree_nodes = k_evict_tree_m,
         .has_taps = drafter.has_taps(),
@@ -461,7 +476,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .has_offloaded_experts = batch_spec().has_offloaded_experts,
     };
 
-    Qwen35Verify vm(*this, slot0_pages);
+    Qwen35Verify vm(*this, slot0_pages, max_wide_rows);
     const spec::Stats stats = spec::run_verify(
         vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens, req.sampling,
         req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);

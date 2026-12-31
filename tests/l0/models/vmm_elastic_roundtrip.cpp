@@ -63,7 +63,6 @@ void test_remapped_recovery(const GpuContext& ctx) {
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(1);
-        bank.layer_max_slots.push_back(experts);
         auto& plane = bank.planes.emplace_back();
         const auto unit = cuda::vmm_granularity_bytes();
         SEPPIA_TEST_CHECK(unit > 0);
@@ -1439,7 +1438,6 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             bank.layers.push_back({0, 1, k_experts, 1});
             bank.tables.push_back(&table);
             bank.layer_live_slots.push_back(1);
-            bank.layer_max_slots.push_back(k_experts);
             auto& plane = bank.planes.emplace_back();
             plane.layer_index = 0;
             plane.max_slots = k_experts;
@@ -1559,7 +1557,6 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         bank.layers.push_back({0, 1, experts, 1});
         bank.tables.push_back(&table);
         bank.layer_live_slots.push_back(2);
-        bank.layer_max_slots.push_back(experts);
         auto& plane = bank.planes.emplace_back();
         const auto unit = cuda::vmm_granularity_bytes();
         plane.layer_index = 0;

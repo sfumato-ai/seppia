@@ -238,7 +238,7 @@ class Model final : public models::Model {
     spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
     void reset_spec_session_state(spec::Drafter* d) noexcept;
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req,
-                                             spec::Drafter& drafter);
+                                             spec::Drafter& drafter, int max_wide_rows);
     void spec_commit_or_rollback(const spec::StateCommit& sc);
     cuda::GraphOutcome run_step_graph(const nn::StepKey& key, bool allow_graph,
                                               const BatchStepSlots* bs,

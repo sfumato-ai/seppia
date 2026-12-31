@@ -69,6 +69,9 @@ std::string validate_inputs(std::span<const DeviceSnapshot> devices,
     if (footprint.min_prefill_chunk_tokens < 0) {
         return "min_prefill_chunk_tokens must be non-negative";
     }
+    if (footprint.staged_aux_prefill_chunk_tokens < 0) {
+        return "staged_aux_prefill_chunk_tokens must be non-negative";
+    }
     if (footprint.min_prefill_chunk_tokens > 0 && footprint.max_prefill_chunk_tokens > 0 &&
         footprint.min_prefill_chunk_tokens > footprint.max_prefill_chunk_tokens) {
         return "min_prefill_chunk_tokens exceeds max_prefill_chunk_tokens";
@@ -360,6 +363,13 @@ constexpr bool has_spec_verify_target(bool has_drafter, int max_verify_rows, int
            (max_verify_rows > 1 && (max_neural_slots > 0 || max_suffix_slots > 0));
 }
 
+constexpr int needed_verify_rows_cap(int cap, int max_neural_slots, int max_suffix_slots,
+                                     bool use_multi_slot_spec, int slots) noexcept {
+    if (max_neural_slots <= 0 && max_suffix_slots <= 0) return 0;
+    return (use_multi_slot_spec && slots > 1) ? cap
+                                              : std::min(cap, k_initial_auto_expand_verify_rows);
+}
+
 template <class AcceptsFn>
 PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                            PoolGeometry base_geom, int seal_tail_if_ckpt,
@@ -428,10 +438,8 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
     const auto fit_verify_rows = [&](int cap) {
-        if (max_neural_slots <= 0 && max_suffix_slots <= 0) return;
-        const int effective_cap = (limits.use_multi_slot_spec && pool.max_slots > 1)
-                                      ? cap
-                                      : std::min(cap, k_initial_auto_expand_verify_rows);
+        const int effective_cap = needed_verify_rows_cap(
+            cap, max_neural_slots, max_suffix_slots, limits.use_multi_slot_spec, pool.max_slots);
         if (effective_cap > 1) maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
     };
 
@@ -581,7 +589,8 @@ struct Planner {
                             const Inventory& inventory, kv::Format format, std::size_t format_rank,
                             int ctx_tokens, int prefix_slots, EvalMode mode,
                             const PoolConfig* fixed_pool = nullptr,
-                            PoolConfig* chosen_pool_out = nullptr, int resident_pages = 0) {
+                            PoolConfig* chosen_pool_out = nullptr, int resident_pages = 0,
+                            bool force_min_prefill = false) {
         const bool record_refusal = mode != EvalMode::probe;
         const bool publish_winner = mode == EvalMode::publish;
         const bool prepare_only = mode != EvalMode::publish;
@@ -603,13 +612,19 @@ struct Planner {
         const int seal_tail_if_ckpt =
             kv::checkpoint_tail_pages(format, allow_seal_checkpoints, plan.kv_layout.page_tokens);
         const bool use_min_prefill =
-            placement.mode == SpillMode::hybrid && !placement.cache_layers.empty() &&
+            (force_min_prefill ||
+             (placement.mode == SpillMode::hybrid && !placement.cache_layers.empty())) &&
             footprint.min_prefill_chunk_tokens > 0;
         int effective_max_prefill_chunk =
             footprint.max_prefill_chunk_tokens > 0
                 ? std::min(std::max(1, request.preferred_prefill_tokens),
                            footprint.max_prefill_chunk_tokens)
                 : std::max(1, request.preferred_prefill_tokens);
+        if (footprint.staged_aux_prefill_chunk_tokens > 0 &&
+            policy.ple_io != PleIoPreference::ram) {
+            effective_max_prefill_chunk =
+                std::min(effective_max_prefill_chunk, footprint.staged_aux_prefill_chunk_tokens);
+        }
         if (use_min_prefill) {
             effective_max_prefill_chunk =
                 std::min(effective_max_prefill_chunk, footprint.min_prefill_chunk_tokens);
@@ -891,7 +906,8 @@ struct Planner {
                                          ? pool_candidate.prefill_chunk_tokens
                                          : prefill_chunk;
             const std::size_t prefill_working_bytes =
-                (use_min_prefill && active_chunk <= footprint.min_prefill_chunk_tokens)
+                (footprint.min_prefill_chunk_tokens > 0 &&
+                 active_chunk <= footprint.min_prefill_chunk_tokens)
                     ? footprint.prefill.minimum_bytes
                     : footprint.prefill.preferred_bytes;
             const std::size_t base_scratch_bytes =
@@ -913,7 +929,8 @@ struct Planner {
                 footprint.warm_graphs,
                 {.dual_dispatch = dual_dispatch_graphs,
                  .embed_on_host = policy.is_embed_host,
-                 .kv_is_sealed = kv::is_sealed(format)});
+                 .kv_is_sealed = kv::is_sealed(format),
+                 .solo_wide = request.solo_wide});
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())
@@ -1087,16 +1104,15 @@ struct Planner {
                     ? plan.drafter_placement->max_neural_slots
                     : lim.max_neural_slots;
             const int max_suffix = std::min(lim.max_suffix_slots, lim.max_slots);
-            const int raw_verify_cap =
+            const int initial_verify_cap =
                 lim.auto_expand_slots
                     ? std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows)
-                    : ((lim.use_multi_slot_spec && protected_slots_target > 1)
-                           ? lim.max_spec_verify_rows
-                           : std::min(lim.max_spec_verify_rows, k_initial_auto_expand_verify_rows));
+                    : lim.max_spec_verify_rows;
+            const int raw_verify_cap = needed_verify_rows_cap(
+                initial_verify_cap, max_neural, max_suffix, lim.use_multi_slot_spec,
+                protected_slots_target);
             const int target_verify_rows =
-                (max_neural > 0 || max_suffix > 0) && raw_verify_cap > 1
-                    ? floor_verify_bucket_rows(raw_verify_cap)
-                    : 0;
+                raw_verify_cap > 1 ? floor_verify_bucket_rows(raw_verify_cap) : 0;
             const int slot_cap = target_verify_rows > 0 ? protected_slots_target : 1;
             const int target_neural = std::min(max_neural, slot_cap);
             const int target_suffix = std::min(max_suffix, slot_cap);
@@ -1132,7 +1148,17 @@ struct Planner {
                 }
             }
         }
-        if (!chosen_pool) return false;
+        if (!chosen_pool) {
+            if (!force_min_prefill && fixed_pool == nullptr &&
+                placement.backing == ExpertBacking::none &&
+                footprint.min_prefill_chunk_tokens > 0 &&
+                prefill_chunk > footprint.min_prefill_chunk_tokens) {
+                return evaluate_candidate(policy, placement, inventory, format, format_rank,
+                                          ctx_tokens, prefix_slots, mode, fixed_pool,
+                                          chosen_pool_out, resident_pages, true);
+            }
+            return false;
+        }
         const bool accepted = publish_winner ? score_pool(*chosen_pool, true) : true;
         if (accepted && chosen_pool_out) *chosen_pool_out = *chosen_pool;
         return accepted;

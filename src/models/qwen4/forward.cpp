@@ -157,7 +157,8 @@ std::span<const int32_t> slot_ple_prev_span(const State& st, const Weights& w, i
 }
 
 bool wants_ple_async(const State& st, const Weights& w, int tokens) noexcept {
-    return st.has_ple && st.has_ple_staging_ring() &&
+    return st.has_ple && st.has_ple_staging_ring() && tokens > 0 &&
+           tokens <= st.ple_max_stage_tokens &&
            (!w.ple_uva.active() || tokens >= k_ple_async_min_tokens);
 }
 
@@ -1055,11 +1056,10 @@ int Model::prefill_chunk_cap() const noexcept {
     if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
         return state_->prefill_chunk_cap;
     }
-    int cap = std::max(1, cfg_.profile.prefill_chunk_tokens);
-    if (state_ != nullptr && state_->has_ple && state_->ple_max_stage_tokens > 0) {
-        cap = std::min(cap, state_->ple_max_stage_tokens);
-    }
-    return cap;
+    const bool ple_uva = weights_ != nullptr && weights_->ple_uva.active();
+    const int stage_tokens =
+        (state_ != nullptr && state_->has_ple) ? state_->ple_max_stage_tokens : 0;
+    return qwen4::prefill_chunk_cap(cfg_.profile.prefill_chunk_tokens, stage_tokens, ple_uva);
 }
 
 void Model::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,

@@ -867,7 +867,9 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
+    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
     if (trees) warm_flags |= models::k_warm_trees;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -878,6 +880,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
         .max_spec_verify_rows = batch_logits_rows_,
+        .suffix_slots = has_suffix ? 1 : 0,
     };
     const std::size_t need_entries = mem::step_graph_cache_capacity(
         mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,

@@ -98,8 +98,12 @@ void upload_flush_staged(State& st, T* host_pinned, T* dev_dst, const T& val, St
 
 class Qwen4Verify final : public models::ModelVerify {
   public:
-    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, spec::Drafter& drafter) noexcept
-        : models::ModelVerify(rt, slot0_pages), rt_(rt), drafter_(drafter) {}
+    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, spec::Drafter& drafter,
+                int max_wide_rows) noexcept
+        : models::ModelVerify(rt, slot0_pages),
+          rt_(rt),
+          drafter_(drafter),
+          max_wide_rows_(max_wide_rows) {}
 
     const uint16_t* taps_ptr() const noexcept {
         return rt_.wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(rt_.state_->dev_hc_mid)
@@ -442,7 +446,7 @@ class Qwen4Verify final : public models::ModelVerify {
              req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
              tree_linear_bucket <= rem_ctx)
                 ? static_cast<uint8_t>(tree_linear_bucket)
-                : pick_solo_verify_rows(m);
+                : pick_solo_verify_rows(m, max_wide_rows_);
         const int exec_rows = static_cast<int>(bucket_rows);
         rt.ensure_kv_capacity(req.pos + exec_rows);
 
@@ -682,6 +686,7 @@ class Qwen4Verify final : public models::ModelVerify {
   private:
     Model& rt_;
     spec::Drafter& drafter_;
+    int max_wide_rows_ = k_max_decode_m;
     bool tree_disabled_noted_ = false;
     int last_next_gdn_bank_ = 0;
     int last_tree_m_ = 0;
@@ -771,15 +776,17 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
     const bool seal_wide_ready =
         !kv::is_sealed(state_->kv.format) || state_->kv.num_layers == 0 ||
         (slot0_block_table() != nullptr && state_->has_solo_stash(state_->gdn_stash_max_rows));
+    const mem::SoloWideMode solo_wide = mem::plan_solo_wide_mode(
+        drafter.kind(), drafter.slot_caps().max_suffix_slots > 0,
+        family().caps.max_dflash2_cascade_passes);
     int max_wide_rows = k_max_decode_m;
     if (seal_wide_ready) {
         int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
         if (kv::is_sealed(state_->kv.format) && state_->kv.num_layers > 0) {
             raw_wide_cap = std::min(raw_wide_cap, kv::k_seal_max_exact_verify_rows);
         }
-        for (uint8_t br : k_step_row_buckets) {
-            if (static_cast<int>(br) <= raw_wide_cap) max_wide_rows = static_cast<int>(br);
-        }
+        max_wide_rows =
+            mem::floor_solo_wide_bucket_rows(solo_wide, raw_wide_cap, k_max_decode_m);
     }
 
     struct SessionScope {
@@ -815,7 +822,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         (slot0_block_table() != nullptr && !state_->slots.host_slot_pages.empty())
             ? &state_->slots.host_slot_pages[0]
             : nullptr;
-    Qwen4Verify vm(*this, slot0_pages, drafter);
+    Qwen4Verify vm(*this, slot0_pages, drafter, max_wide_rows);
     spec::VerifyConfig cfg{};
     cfg.sampler = &sampler_;
     cfg.solo_draft_cost = &solo_draft_cost_;

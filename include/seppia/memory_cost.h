@@ -975,18 +975,13 @@ struct ChoiceRank {
 constexpr int compare_choice_rank(const ChoiceRank& a, const ChoiceRank& b) noexcept {
     if (a.ctx_tokens != b.ctx_tokens) return a.ctx_tokens > b.ctx_tokens ? 1 : -1;
     if (a.profile_order != b.profile_order) return a.profile_order < b.profile_order ? 1 : -1;
-    for (int i = 0; i < 3; ++i) {
-        if (a.protected_work[i] != b.protected_work[i]) {
-            return a.protected_work[i] > b.protected_work[i] ? 1 : -1;
-        }
-    }
     if (a.uses_kv_resident != b.uses_kv_resident) return !a.uses_kv_resident ? 1 : -1;
-    for (int i = 3; i < 7; ++i) {
+    if (a.is_fully_resident != b.is_fully_resident) return a.is_fully_resident ? 1 : -1;
+    for (int i = 0; i < 7; ++i) {
         if (a.protected_work[i] != b.protected_work[i]) {
             return a.protected_work[i] > b.protected_work[i] ? 1 : -1;
         }
     }
-    if (a.is_fully_resident != b.is_fully_resident) return a.is_fully_resident ? 1 : -1;
     if (a.tier_order != b.tier_order) return a.tier_order < b.tier_order ? 1 : -1;
     if (a.has_pinned_host_table != b.has_pinned_host_table) {
         return a.has_pinned_host_table ? 1 : -1;
@@ -1051,9 +1046,9 @@ constexpr bool can_outrank(const ChoiceUpperBound& ub, const ChoiceRank& winner)
     if (ub.min_profile_order != winner.profile_order) {
         return ub.min_profile_order < winner.profile_order;
     }
-    if (ub.can_beat_protected_work) return true;
     if (ub.must_use_kv_resident != winner.uses_kv_resident) return !ub.must_use_kv_resident;
     if (ub.can_be_fully_resident != winner.is_fully_resident) return ub.can_be_fully_resident;
+    if (ub.can_beat_protected_work) return true;
     const std::size_t eff_tier = choice_effective_min_tier_order(ub);
     if (eff_tier != winner.tier_order) return eff_tier < winner.tier_order;
     if (ub.can_have_pinned_host_table != winner.has_pinned_host_table) {

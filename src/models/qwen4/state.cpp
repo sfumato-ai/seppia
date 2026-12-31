@@ -431,11 +431,13 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
     }
 
     {
-        int ring_cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-        if (state_->kv.max_ctx > 0) ring_cap = std::min(ring_cap, state_->kv.max_ctx);
-        if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
-            ring_cap = std::min(ring_cap, state_->ple_max_stage_tokens);
-        }
+        const int base_chunk =
+            state_->kv.max_ctx > 0
+                ? std::min(cfg_.profile.prefill_chunk_tokens, state_->kv.max_ctx)
+                : cfg_.profile.prefill_chunk_tokens;
+        const int ring_cap = qwen4::prefill_chunk_cap(
+            base_chunk, state_->has_ple ? state_->ple_max_stage_tokens : 0,
+            weights_->ple_uva.active());
         state_->prefill_tok_ring.init(
             ring_cap, "qwen4: prefill token staging ring fell back to pageable host RAM");
         if (state_->ple_prev_in_flight && state_->ev_ple_prev_done) {

@@ -718,20 +718,16 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
                 state_->tree_spec_ready_ev[idx] = cuda::Event::create();
                 state_->tree_spec_d2h_ev[idx] = cuda::Event::create();
             }
-            const int n_heads = weights_->ple_table.params.n_heads;
             const std::size_t per_tok_bytes =
-                static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
-            const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
+                ple_staging_bytes_per_token(weights_->ple_table.storage, model_);
+            const PleRingPlan ple_ring = plan_ple_ring(PleRingBudget{
                 .chunk_tokens = cfg_.profile.prefill_chunk_tokens,
                 .min_step_rows = k_max_step_rows,
                 .per_tok_bytes = per_tok_bytes,
                 .vram_bytes = effective_vram_bytes(),
-                .ram_avail_bytes = cuda::available_ram_above_floor(0),
-                .ram_headroom_bytes = os::host_pin_headroom_bytes(),
-                .host_pin_limit_bytes = mem::sat_sub(
-                    os::host_pin_limit_bytes(), cuda::PinnedHost::total_pinned_bytes()),
             });
-            state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
+            const std::size_t stage_bytes = ple_ring.ring_bytes;
+            state_->ple_max_stage_tokens = ple_ring.max_stage_tokens;
             const std::size_t inv_bytes = math::align_up(
                 static_cast<std::size_t>(k_max_step_rows) *
                     static_cast<std::size_t>(k_max_ple_heads) * sizeof(uint16_t),
@@ -893,11 +889,13 @@ void Model::allocate_scratch() {
         std::max(raw_batch_rows, static_cast<int>(pick_step_row_bucket(raw_batch_rows)));
     state_->decode_scratch.resize(measure_decode_scratch_bytes(max_batch_rows), stream_.get());
 
-    int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-    if (state_->kv.max_ctx > 0) cap = std::min(cap, state_->kv.max_ctx);
-    if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
-        cap = std::min(cap, state_->ple_max_stage_tokens);
-    }
+    const int base_chunk =
+        state_->kv.max_ctx > 0
+            ? std::min(cfg_.profile.prefill_chunk_tokens, state_->kv.max_ctx)
+            : cfg_.profile.prefill_chunk_tokens;
+    const int cap = qwen4::prefill_chunk_cap(
+        base_chunk, state_->has_ple ? state_->ple_max_stage_tokens : 0,
+        weights_->ple_uva.active());
     const std::size_t peak_prefill = measure_prefill_peak_for_cap(
         cap, [&](int m) { return measure_prefill_scratch_bytes(m); });
     state_->prefill_chunk_cap = cap;

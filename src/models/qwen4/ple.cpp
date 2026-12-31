@@ -331,6 +331,12 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     return *rb;
 }
 
+std::size_t ple_staging_bytes_per_token(weights::Storage storage, const ModelConfig& cfg) {
+    const PleParams params = PleParams::dimensions(cfg);
+    return static_cast<std::size_t>(params.n_heads) *
+           storage_row_bytes(storage, params.head_dim);
+}
+
 PleIoMode pick_ple_host_io_mode(std::size_t table_bytes,
                                   std::optional<std::size_t> avail_ram_bytes) noexcept {
     return weights::pick_host_table_io_mode(table_bytes, avail_ram_bytes);

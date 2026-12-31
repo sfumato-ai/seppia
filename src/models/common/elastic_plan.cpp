@@ -45,19 +45,26 @@ std::vector<std::size_t> collect_unborrowed_pool_indices(
     return drop;
 }
 
+std::size_t elastic_fill_available_bytes(std::size_t cur_free_bytes, std::size_t cur_owned_bytes,
+                                         const ElasticFillCeilings& ceilings) noexcept {
+    std::size_t avail = mem::sat_sub(cur_free_bytes, ceilings.floor_bytes);
+    if (ceilings.cap_bytes.has_value()) {
+        avail = std::min(avail, mem::sat_sub(*ceilings.cap_bytes, cur_owned_bytes));
+    }
+    return avail;
+}
+
 }  // namespace
 
-ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
-                                                  std::size_t budget_cap_bytes,
-                                                  std::size_t cur_free_bytes,
-                                                  std::size_t cur_owned_bytes,
-                                                  std::size_t headroom_bytes) noexcept {
+ElasticFillCeilings compute_elastic_fill_ceilings(
+    std::size_t vram_floor_bytes, std::size_t budget_cap_bytes, std::size_t cur_free_bytes,
+    std::size_t cur_owned_bytes, const mem::ElasticFillHeadroom& headroom) noexcept {
     ElasticFillCeilings out{};
-    const std::size_t desired_floor = mem::sat_add(vram_floor_bytes, headroom_bytes);
+    const std::size_t desired_floor = mem::sat_add(vram_floor_bytes, headroom.floor_bytes);
     out.floor_bytes =
         cur_free_bytes > vram_floor_bytes ? std::min(cur_free_bytes, desired_floor) : vram_floor_bytes;
     if (budget_cap_bytes > 0) {
-        const std::size_t desired_cap = mem::sat_sub(budget_cap_bytes, headroom_bytes);
+        const std::size_t desired_cap = mem::sat_sub(budget_cap_bytes, headroom.cap_bytes);
         out.cap_bytes = cur_owned_bytes < budget_cap_bytes
                             ? std::max(cur_owned_bytes, desired_cap)
                             : budget_cap_bytes;
@@ -77,53 +84,36 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
                   measured_first_graph_bytes, in.extra_resident_verify_pairs,
                   {.trim_inactive = in.trim_inactive_graphs,
                    .embed_on_host = in.embed_on_host,
-                   .kv_is_sealed = in.kv_is_sealed})
+                   .kv_is_sealed = in.kv_is_sealed,
+                   .solo_wide = in.solo_wide})
             : std::size_t{0};
     const std::size_t budget_cap = in.budget_cap_bytes.value_or(0);
-    if (in.use_cuda_graphs && in.can_become_direct) {
-        const std::size_t direct_planned_graph_bytes = mem::prepare_graph_bytes(
-            in.num_layers, true, in.has_drafter, in.pool, in.warm_graphs,
-            {.dual_dispatch = concurrent_dual,
-             .embed_on_host = in.embed_on_host,
-             .kv_is_sealed = in.kv_is_sealed});
-        const std::size_t direct_fill_headroom = mem::sat_add(
-            mem::elastic_fill_headroom_bytes(direct_planned_graph_bytes, in.spent_graph_bytes,
-                                             true, true, out.second_graph_est_bytes),
-            in.reserved_vram_grow_bytes);
-        const std::size_t direct_cap_headroom =
-            mem::sat_add(direct_fill_headroom, mem::k_dual_cap_safety_bytes);
+    if (in.can_become_direct && (in.use_cuda_graphs || in.reserved_vram_grow_bytes > 0)) {
+        const std::size_t direct_planned_graph_bytes =
+            in.use_cuda_graphs
+                ? mem::prepare_graph_bytes(in.num_layers, true, in.has_drafter, in.pool,
+                                           in.warm_graphs,
+                                           {.dual_dispatch = concurrent_dual,
+                                            .embed_on_host = in.embed_on_host,
+                                            .kv_is_sealed = in.kv_is_sealed,
+                                            .solo_wide = in.solo_wide})
+                : std::size_t{0};
+        const mem::ElasticFillHeadroom direct_headroom = mem::plan_elastic_fill_headroom({
+            .planned_graph_bytes = direct_planned_graph_bytes,
+            .graph_pool_reserved_bytes = in.spent_graph_bytes,
+            .use_cuda_graphs = in.use_cuda_graphs,
+            .graphs_captured = true,
+            .pending_second_graph_set_bytes =
+                in.use_cuda_graphs ? out.second_graph_est_bytes : std::size_t{0},
+            .reserved_vram_grow_bytes = in.reserved_vram_grow_bytes,
+            .add_dual_cap_safety = in.use_cuda_graphs,
+        });
         const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
             in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
-            direct_fill_headroom);
-        std::optional<std::size_t> direct_cap_bytes = direct_ceilings.cap_bytes;
-        if (in.budget_cap_bytes.has_value() && direct_cap_headroom > direct_fill_headroom) {
-            direct_cap_bytes = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes,
-                                                             budget_cap, in.cur_free_bytes,
-                                                             in.cur_owned_bytes,
-                                                             direct_cap_headroom)
-                                   .cap_bytes;
-        }
-        std::size_t direct_fill_avail =
-            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
-        if (direct_cap_bytes.has_value()) {
-            direct_fill_avail =
-                std::min(direct_fill_avail, mem::sat_sub(*direct_cap_bytes, in.cur_owned_bytes));
-        }
-        out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
-    } else if (in.can_become_direct && in.reserved_vram_grow_bytes > 0) {
-        const std::size_t direct_fill_headroom = mem::sat_add(
-            mem::elastic_fill_headroom_bytes(0, in.spent_graph_bytes, false, true, 0),
-            in.reserved_vram_grow_bytes);
-        const ElasticFillCeilings direct_ceilings = compute_elastic_fill_ceilings(
-            in.steady_primary_floor_bytes, budget_cap, in.cur_free_bytes, in.cur_owned_bytes,
-            direct_fill_headroom);
-        std::size_t direct_fill_avail =
-            mem::sat_sub(in.cur_free_bytes, direct_ceilings.floor_bytes);
-        if (direct_ceilings.cap_bytes.has_value()) {
-            direct_fill_avail = std::min(
-                direct_fill_avail, mem::sat_sub(*direct_ceilings.cap_bytes, in.cur_owned_bytes));
-        }
-        out.allow_direct = in.bytes_to_full_direct <= direct_fill_avail;
+            direct_headroom);
+        out.allow_direct =
+            in.bytes_to_full_direct <=
+            elastic_fill_available_bytes(in.cur_free_bytes, in.cur_owned_bytes, direct_ceilings);
     } else {
         out.allow_direct = true;
     }
@@ -133,28 +123,24 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
         in.num_layers, in.use_cuda_graphs, in.has_drafter, in.pool, in.warm_graphs,
         {.dual_dispatch = out.expects_dual_dispatch && concurrent_dual,
          .embed_on_host = in.embed_on_host,
-         .kv_is_sealed = in.kv_is_sealed});
-    const std::size_t second_graph_reserve =
-        out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0};
-    out.fill_headroom_bytes = mem::sat_add(
-        mem::elastic_fill_headroom_bytes(out.planned_graph_bytes, in.spent_graph_bytes,
-                                         in.use_cuda_graphs, true, second_graph_reserve),
-        in.reserved_vram_grow_bytes);
-    out.cap_headroom_bytes =
-        out.expects_dual_dispatch
-            ? mem::sat_add(out.fill_headroom_bytes, mem::k_dual_cap_safety_bytes)
-            : out.fill_headroom_bytes;
+         .kv_is_sealed = in.kv_is_sealed,
+         .solo_wide = in.solo_wide});
+    const mem::ElasticFillHeadroom fill_headroom = mem::plan_elastic_fill_headroom({
+        .planned_graph_bytes = out.planned_graph_bytes,
+        .graph_pool_reserved_bytes = in.spent_graph_bytes,
+        .use_cuda_graphs = in.use_cuda_graphs,
+        .graphs_captured = true,
+        .pending_second_graph_set_bytes =
+            out.expects_dual_dispatch ? out.second_graph_est_bytes : std::size_t{0},
+        .reserved_vram_grow_bytes = in.reserved_vram_grow_bytes,
+        .add_dual_cap_safety = out.expects_dual_dispatch,
+    });
+    out.fill_headroom_bytes = fill_headroom.floor_bytes;
+    out.cap_headroom_bytes = fill_headroom.cap_bytes;
     out.should_fill = !in.budget_cap_bytes.has_value() || in.cur_owned_bytes < *in.budget_cap_bytes;
     out.fill_ceilings = compute_elastic_fill_ceilings(in.steady_primary_floor_bytes, budget_cap,
                                                       in.cur_free_bytes, in.cur_owned_bytes,
-                                                      out.fill_headroom_bytes);
-    if (in.budget_cap_bytes.has_value() && out.cap_headroom_bytes > out.fill_headroom_bytes) {
-        out.fill_ceilings.cap_bytes =
-            compute_elastic_fill_ceilings(in.steady_primary_floor_bytes, budget_cap,
-                                          in.cur_free_bytes, in.cur_owned_bytes,
-                                          out.cap_headroom_bytes)
-                .cap_bytes;
-    }
+                                                      fill_headroom);
     return out;
 }
 
@@ -182,7 +168,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
             throw std::logic_error("cache occupancy outside admitted bounds");
         }
         live_prefix = checked::add(live_prefix, in.live[i] - layer.floor_slots);
-        degraded |= in.live[i] < layer.max_slots;
+        degraded |= in.live[i] < layer.effective_restore_target();
     }
     if (pages == cur && !degraded) return out;
     out.is_noop = false;
@@ -409,7 +395,7 @@ bool is_partial_full_restore(const ElasticRequest& req, const ElasticState& stat
     for (std::size_t i = 0; i < req.layers.size(); ++i) {
         const int planned =
             i < state.outcome.plan.counts.size() ? state.outcome.plan.counts[i] : req.live[i];
-        if (planned < req.layers[i].max_slots) return true;
+        if (planned < req.layers[i].effective_restore_target()) return true;
     }
     return false;
 }

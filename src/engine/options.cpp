@@ -1421,12 +1421,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
     probe.host = hardware.host;
     if (resolved.options.vram_budget_bytes > 0) {
-        const std::size_t cap_safety =
-            resolved.options.vram_reserve_bytes
-                ? mem::min_size(*resolved.options.vram_reserve_bytes, mem::k_min_safety_bytes)
-                : mem::k_min_safety_bytes;
-        probe.vram_budget_bytes = mem::effective_vram_budget_bytes(
-            resolved.options.vram_budget_bytes, primary.process_used_bytes, cap_safety);
+        probe.vram_budget_bytes = resolved.options.vram_budget_bytes;
     }
     const auto vision = models::resolve_vision(out.detected.family, probe);
     if (!vision.path) {
@@ -1562,13 +1557,17 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             .auto_expand_slots = resolved.options.max_batch_slots == 0,
         };
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
+            const bool has_suffix =
+                choice.kind == spec::Kind::suffix || choice.kind == spec::Kind::hybrid ||
+                (choice.kind == spec::Kind::dflash2 && settings.has_dflash2_suffix);
+            req.solo_wide = mem::plan_solo_wide_mode(
+                choice.kind, has_suffix, family->caps.max_dflash2_cascade_passes);
             if (choice.kind != spec::Kind::suffix) {
                 lim_in.max_neural_slots =
                     mtp ? spec::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
                 lim_in.use_drafter_placement_neural_cap = true;
             }
-            if (choice.kind == spec::Kind::suffix || choice.kind == spec::Kind::hybrid ||
-                (choice.kind == spec::Kind::dflash2 && settings.has_dflash2_suffix)) {
+            if (has_suffix) {
                 lim_in.max_suffix_slots = batch.max_slots;
             }
         }

@@ -330,6 +330,7 @@ struct ModelFootprint {
     int num_layers = 0;
     int max_prefill_chunk_tokens = 0;
     int min_prefill_chunk_tokens = 0;
+    int staged_aux_prefill_chunk_tokens = 0;
     int min_verify_rows = 0;
     WarmGraphProfile warm_graphs{};
 
@@ -377,6 +378,7 @@ struct PlanRequest {
     std::optional<bool> is_embed_host;
     gpu::VisionPreference vision_preference = gpu::VisionPreference::off;
     bool has_drafter = false;
+    SoloWideMode solo_wide = SoloWideMode::none;
     mem::DenseRepackMode dense_repack = mem::DenseRepackMode::auto_pick;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;

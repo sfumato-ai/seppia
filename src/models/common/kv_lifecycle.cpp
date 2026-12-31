@@ -119,11 +119,7 @@ std::vector<KvVmmPlane> PagedKv::collect_vmm_planes() const {
 bool PagedKv::is_moe_degraded(const ElasticKvArgs& args) const noexcept {
     if (resident.is_active()) return false;
     if (args.spill_moe != nullptr && !args.spill_moe->is_fallback_vmm()) {
-        const int n = args.spill_moe->layer_count();
-        for (int i = 0; i < n; ++i) {
-            if (args.spill_moe->live_slots(i) < args.spill_moe->max_slots(i)) return true;
-        }
-        return false;
+        return args.spill_moe->is_degraded();
     }
     return args.moe_cache != nullptr && args.moe_cache->is_degraded();
 }

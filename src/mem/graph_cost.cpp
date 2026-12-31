@@ -93,6 +93,7 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
     const bool supports_trees = has_warm_flag(plan.flags, k_warm_trees);
     const bool warm_second = has_warm_flag(plan.flags, k_warm_second_slot);
     const bool warm_topk_verify = has_warm_flag(plan.flags, k_warm_topk_verify);
+    const bool warm_suffix_burst = has_warm_flag(plan.flags, k_warm_suffix_burst);
     const WarmFlags base_flags = plan.flags & (k_warm_fast_head | k_warm_record_taps);
     for (int slots : slot_buckets) {
         if (slots < 1 || slots > plan.max_slots) continue;
@@ -102,7 +103,9 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
         }
         const int max_per_slot =
             plan.max_decode_m > 0
-                ? std::max(plan.max_decode_m, 1 + k_batch_suffix_burst_tokens)
+                ? (warm_suffix_burst
+                       ? std::max(plan.max_decode_m, 1 + k_batch_suffix_burst_tokens)
+                       : plan.max_decode_m)
                 : 0;
         const int max_rows_for_slots =
             max_per_slot > 0 ? pick_verify_bucket_rows(slots * max_per_slot) : 0;
@@ -182,8 +185,10 @@ std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig&
         }
     }
 
+    WarmFlags plan_flags = eff.flags | k_warm_graphs_enabled | k_warm_pool_ready;
+    if (pool.suffix_slots > 0) plan_flags |= k_warm_suffix_burst;
     const WarmGraphPlan plan{
-        .flags = eff.flags | k_warm_graphs_enabled | k_warm_pool_ready,
+        .flags = plan_flags,
         .max_slots = max_slots,
         .max_verify_rows = verify_cap,
         .max_decode_m = eff.max_decode_m,
@@ -209,6 +214,26 @@ std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig&
             total = checked::add(
                 total,
                 static_cast<std::size_t>(std::max(0, eff.extra_verify_solo_gpu_embed_graphs)));
+        }
+        if (eff.solo_wide_graphs_per_bucket > 0 && flags.solo_wide != SoloWideMode::none &&
+            (!eff.solo_wide_requires_gpu_embed || !flags.embed_on_host) &&
+            (!eff.solo_requires_unsealed_kv || !flags.kv_is_sealed)) {
+            const int wide_cap = std::max(verify_cap, pool.max_slots);
+            const int pruned_cap = eff.max_pruned_batch_rows > 0 ? eff.max_pruned_batch_rows
+                                                                 : k_max_pruned_batch_rows;
+            const std::size_t above_pruned =
+                eff.solo_wide_graphs_above_pruned > 0
+                    ? static_cast<std::size_t>(eff.solo_wide_graphs_above_pruned)
+                    : static_cast<std::size_t>(eff.solo_wide_graphs_per_bucket);
+            for (int rows : solo_wide_warm_buckets(flags.solo_wide)) {
+                if (rows > eff.max_decode_m && rows <= wide_cap) {
+                    const std::size_t per_bucket =
+                        rows <= pruned_cap
+                            ? static_cast<std::size_t>(eff.solo_wide_graphs_per_bucket)
+                            : above_pruned;
+                    total = checked::add(total, per_bucket);
+                }
+            }
         }
     }
     return total;
@@ -279,16 +304,26 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
     return sat_add(planned_second, incremental_bytes);
 }
 
-std::size_t elastic_fill_headroom_bytes(
-    std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
-    bool graphs_captured, std::size_t pending_second_graph_set_bytes) noexcept {
-    if (!use_cuda_graphs) return k_min_safety_bytes;
-    if (graphs_captured) {
-        return std::max(k_min_safety_bytes, pending_second_graph_set_bytes);
+ElasticFillHeadroom plan_elastic_fill_headroom(
+    const ElasticFillHeadroomConfig& cfg) noexcept {
+    std::size_t graph_floor_bytes = 0;
+    if (cfg.use_cuda_graphs) {
+        if (cfg.graphs_captured) {
+            graph_floor_bytes = cfg.pending_second_graph_set_bytes;
+        } else {
+            const std::size_t unspent_graph_bytes =
+                sat_sub(cfg.planned_graph_bytes, cfg.graph_pool_reserved_bytes);
+            graph_floor_bytes =
+                std::max(unspent_graph_bytes, cfg.pending_second_graph_set_bytes);
+        }
     }
-    const std::size_t unspent_graph_bytes =
-        sat_sub(planned_graph_bytes, graph_pool_reserved_bytes);
-    return std::max({k_min_safety_bytes, unspent_graph_bytes, pending_second_graph_set_bytes});
+    const std::size_t floor_bytes = sat_add(graph_floor_bytes, cfg.reserved_vram_grow_bytes);
+    const std::size_t base_cap_bytes =
+        sat_add(std::max(k_min_safety_bytes, graph_floor_bytes), cfg.reserved_vram_grow_bytes);
+    const std::size_t cap_bytes = cfg.add_dual_cap_safety
+                                      ? sat_add(base_cap_bytes, k_dual_cap_safety_bytes)
+                                      : base_cap_bytes;
+    return {floor_bytes, cap_bytes};
 }
 
 }  // namespace seppia::mem

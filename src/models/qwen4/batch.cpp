@@ -82,7 +82,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
+    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
     if (trees) warm_flags |= models::k_warm_trees;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
+    const mem::SoloWideMode solo_wide =
+        drafter_ != nullptr
+            ? mem::plan_solo_wide_mode(drafter_->kind(), has_suffix,
+                                       family().caps.max_dflash2_cascade_passes)
+            : mem::SoloWideMode::none;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -94,12 +101,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, state_->slots.max_slots),
         .max_spec_verify_rows = state_->batch_logits_rows,
+        .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
     const std::size_t need_entries = mem::step_graph_cache_capacity(
         mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
                                {.embed_on_host = weights_ != nullptr && weights_->embed_on_host,
-                                .kv_is_sealed = kv::is_sealed(state_->kv.format)}),
+                                .kv_is_sealed = kv::is_sealed(state_->kv.format),
+                                .solo_wide = solo_wide}),
         has_dual_dispatch);
     if (need_entries > step_graphs_.max_entries()) {
         step_graphs_.set_max_entries(need_entries);
@@ -121,7 +130,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             };
             mem::for_each_warm_graph(plan, slot_buckets, verify_row_buckets, emit_sparse);
         }
-        if (!state_->has_ple || weights_->ple_uva.active()) {
+        const bool staged_ple = state_->has_ple && !weights_->ple_uva.active();
+        if (!staged_ple) {
             const auto warm_short_prefill = [&](int rows) {
                 const int pages = math::ceil_div(rows + 1, spec.page_tokens);
                 if (pages > spec.mapped_kv_pages) return;
@@ -157,27 +167,31 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             }
         }
         if (state_->kv.resident.is_active()) return;
-        const int ple_stage_cap =
-            (state_->has_ple && !weights_->ple_uva.active() && state_->ple_max_stage_tokens > 0)
-                ? state_->ple_max_stage_tokens
-                : k_max_step_rows;
+        const int ple_stage_cap = qwen4::prefill_chunk_cap(
+            k_max_step_rows, state_->has_ple ? state_->ple_max_stage_tokens : 0,
+            weights_->ple_uva.active());
+        const int bucket_max =
+            verify_row_buckets.empty()
+                ? k_max_decode_m
+                : std::max(k_max_decode_m, *std::ranges::max_element(verify_row_buckets));
+        const int wide_limit = std::max(bucket_max, state_->slots.max_slots);
         const int solo_cap =
             (drafter_ == nullptr && verify_row_buckets.empty())
                 ? std::min({state_->batch_logits_rows, state_->kv.max_ctx, ple_stage_cap, 1})
                 : std::min({state_->gdn_stash_max_rows, state_->kv.max_ctx, ple_stage_cap,
-                            k_max_step_rows});
+                            wide_limit, k_max_step_rows});
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
             .has_drafter = drafter_ != nullptr && !verify_row_buckets.empty(),
             .supports_tree = drafter_ != nullptr && drafter_->supports_tree_mode(),
             .warm_sparse_qsa = warm_sparse_qsa,
-            .warm_ple_slot1 =
-                state_->has_ple && !weights_->ple_uva.active() && allow_staged_ple_graph(),
+            .warm_ple_slot1 = staged_ple && allow_staged_ple_graph(),
             .kv_resident = state_->kv.resident.is_active(),
             .linear_limit =
                 drafter_ != nullptr ? std::min(drafter_->max_tokens() + 1, k_max_decode_m) : 1,
             .solo_cap = solo_cap,
             .can_overlap_ctx = any_overlap_ctx,
+            .solo_wide = solo_wide,
         };
         const auto check_sparse = [&](int rows) { return wants_sparse_qsa(rows); };
         const auto check_overlap = [&](int rows) { return can_overlap_draft_ctx_proj(rows); };
@@ -217,7 +231,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                                                cudaMemcpyHostToDevice, stream));
                 }
                 stage_embed_if_host(tokens);
-                if (state_->has_ple && !weights_->ple_uva.active()) {
+                if (staged_ple) {
                     state_->ple_prefetch.drain();
                     stage_ple_from_slot(sp.ple_slot, 0, tokens);
                     state_->ple_ready_event[static_cast<std::size_t>(sp.ple_slot)].wait(stream);

@@ -2,7 +2,9 @@
 
 #include "mem/pool.h"
 #include "seppia/function_ref.h"
+#include "seppia/spec.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,62 @@ inline constexpr std::size_t k_prepare_graph_context_baseline_bytes = std::size_
 inline constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{32} << 20;
 inline constexpr std::size_t k_prepare_drafter_slot_graph_bytes = std::size_t{12} << 20;
 
+enum class SoloWideMode : std::uint8_t {
+    none = 0,
+    cascade_16 = 1,
+    wide_suffix = 2,
+};
+
+inline constexpr std::array<int, 1> k_cascade_solo_warm_buckets = {16};
+inline constexpr std::array<int, 4> k_wide_suffix_warm_buckets = {16, 32, 64, 128};
+
+constexpr std::span<const int> solo_wide_warm_buckets(SoloWideMode mode) noexcept {
+    switch (mode) {
+        case SoloWideMode::none: return {};
+        case SoloWideMode::cascade_16: return k_cascade_solo_warm_buckets;
+        case SoloWideMode::wide_suffix: return k_wide_suffix_warm_buckets;
+    }
+    return {};
+}
+
+constexpr int pick_wide_solo_bucket_rows(int rows, int max_wide_rows) noexcept {
+    if (rows <= 0) return 0;
+    const int clamped = max_wide_rows > 0 ? std::min(rows, max_wide_rows) : rows;
+    int largest_valid = 0;
+    for (int bucket : k_wide_suffix_warm_buckets) {
+        if (max_wide_rows > 0 && bucket > max_wide_rows) break;
+        largest_valid = bucket;
+        if (clamped <= bucket) return bucket;
+    }
+    return largest_valid > 0 ? largest_valid : clamped;
+}
+
+constexpr int floor_solo_wide_bucket_rows(SoloWideMode mode, int raw_cap,
+                                          int min_fallback_rows) noexcept {
+    int snapped = min_fallback_rows;
+    for (int bucket : solo_wide_warm_buckets(mode)) {
+        if (bucket <= raw_cap) snapped = bucket;
+    }
+    return snapped;
+}
+
+constexpr SoloWideMode plan_solo_wide_mode(spec::Kind kind, bool has_suffix,
+                                           int max_dflash2_cascade_passes) noexcept {
+    switch (kind) {
+        case spec::Kind::suffix:
+        case spec::Kind::hybrid:
+            return SoloWideMode::wide_suffix;
+        case spec::Kind::dflash2:
+            if (has_suffix) return SoloWideMode::wide_suffix;
+            return max_dflash2_cascade_passes >= 2 ? SoloWideMode::cascade_16 : SoloWideMode::none;
+        case spec::Kind::none:
+        case spec::Kind::mtp:
+        case spec::Kind::dspark:
+            return SoloWideMode::none;
+    }
+    return SoloWideMode::none;
+}
+
 enum class WarmHead : std::uint8_t { greedy, dense, topk, masked };
 
 enum WarmFlag : std::uint32_t {
@@ -33,6 +91,7 @@ enum WarmFlag : std::uint32_t {
     k_warm_second_slot = 1u << 5,
     k_warm_topk_verify = 1u << 6,
     k_warm_seal_after = 1u << 7,
+    k_warm_suffix_burst = 1u << 8,
 };
 using WarmFlags = std::uint32_t;
 
@@ -94,6 +153,9 @@ struct WarmGraphProfile {
     int extra_verify_solo_gpu_embed_graphs = 0;
     std::array<std::uint8_t, 24> step_row_buckets{};
     std::uint8_t step_row_bucket_count = 0;
+    std::uint8_t solo_wide_graphs_per_bucket = 0;
+    std::uint8_t solo_wide_graphs_above_pruned = 0;
+    bool solo_wide_requires_gpu_embed = false;
     bool doubles_sparse_batches = false;
     bool solo_requires_unsealed_kv = false;
 
@@ -102,7 +164,9 @@ struct WarmGraphProfile {
                max_pruned_batch_rows == k_max_pruned_batch_rows && graph_layers == 0 &&
                extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
                extra_verify_solo_gpu_embed_graphs == 0 && step_row_bucket_count == 0 &&
-               !doubles_sparse_batches && !solo_requires_unsealed_kv;
+               solo_wide_graphs_per_bucket == 0 && solo_wide_graphs_above_pruned == 0 &&
+               !solo_wide_requires_gpu_embed && !doubles_sparse_batches &&
+               !solo_requires_unsealed_kv;
     }
 
     constexpr bool operator==(const WarmGraphProfile&) const noexcept = default;
@@ -154,6 +218,7 @@ struct GraphCostFlags {
     bool trim_inactive = false;
     bool embed_on_host = false;
     bool kv_is_sealed = false;
+    SoloWideMode solo_wide = SoloWideMode::none;
 };
 
 std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
@@ -170,8 +235,24 @@ std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs
                                             int extra_resident_verify_pairs = 0,
                                             GraphCostFlags flags = {});
 
-std::size_t elastic_fill_headroom_bytes(
-    std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
-    bool graphs_captured = false, std::size_t pending_second_graph_set_bytes = 0) noexcept;
+struct ElasticFillHeadroomConfig {
+    std::size_t planned_graph_bytes = 0;
+    std::size_t graph_pool_reserved_bytes = 0;
+    bool use_cuda_graphs = false;
+    bool graphs_captured = false;
+    std::size_t pending_second_graph_set_bytes = 0;
+    std::size_t reserved_vram_grow_bytes = 0;
+    bool add_dual_cap_safety = false;
+};
+static_assert(std::is_trivially_copyable_v<ElasticFillHeadroomConfig>);
+
+struct ElasticFillHeadroom {
+    std::size_t floor_bytes = 0;
+    std::size_t cap_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<ElasticFillHeadroom>);
+
+ElasticFillHeadroom plan_elastic_fill_headroom(
+    const ElasticFillHeadroomConfig& cfg) noexcept;
 
 }  // namespace seppia::mem

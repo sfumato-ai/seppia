@@ -2581,6 +2581,168 @@ void test_qwen4_solo_tree_capability_seam_and_embed_host_parity() {
     }
 }
 
+void test_s2_single_logits_exact_warm_graph_count_and_wide_solo_buckets() {
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const std::size_t expected_scratch =
+        static_cast<std::size_t>(cfg.hidden) * q4::k_decode_scratch_bf16_hidden_vecs *
+        sizeof(uint16_t);
+    SEPPIA_TEST_EQ(q4::decode_scratch_row_bytes(cfg), expected_scratch);
+    ModelConfig double_vocab = cfg;
+    double_vocab.vocab_size = cfg.vocab_size * 2;
+    SEPPIA_TEST_EQ(q4::decode_scratch_row_bytes(double_vocab), expected_scratch);
+    const std::size_t single_vocab_bytes =
+        static_cast<std::size_t>(cfg.vocab_size) * sizeof(float);
+    SEPPIA_TEST_EQ(q4::estimate_spec_verify_row_bytes(double_vocab, kv::Format::fp8, true, 0) -
+                       q4::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, true, 0),
+                   single_vocab_bytes);
+
+    for (const mem::SoloWideMode mode :
+         {mem::SoloWideMode::none, mem::SoloWideMode::cascade_16,
+          mem::SoloWideMode::wide_suffix}) {
+        const auto buckets = mem::solo_wide_warm_buckets(mode);
+        for (const int raw_cap : {8, 16, 32, 48, 64, 96, 128}) {
+            const int snapped =
+                mem::floor_solo_wide_bucket_rows(mode, raw_cap, q4::k_max_decode_m);
+            SEPPIA_TEST_CHECK(snapped <= raw_cap);
+            SEPPIA_TEST_CHECK(snapped >= q4::k_max_decode_m);
+            if (mode == mem::SoloWideMode::wide_suffix && raw_cap == 48) {
+                SEPPIA_TEST_EQ(snapped, 32);
+            }
+            if (mode == mem::SoloWideMode::cascade_16 && raw_cap == 48) {
+                SEPPIA_TEST_EQ(snapped, 16);
+            }
+            if (mode == mem::SoloWideMode::none) {
+                SEPPIA_TEST_EQ(snapped, q4::k_max_decode_m);
+            }
+            if (snapped > q4::k_max_decode_m) {
+                SEPPIA_TEST_CHECK(std::ranges::find(buckets, snapped) != buckets.end());
+                for (int rows = q4::k_max_decode_m + 1; rows <= snapped; ++rows) {
+                    const int picked = mem::pick_wide_solo_bucket_rows(rows, snapped);
+                    SEPPIA_TEST_CHECK(picked >= rows);
+                    SEPPIA_TEST_CHECK(picked <= snapped);
+                    SEPPIA_TEST_CHECK(picked <= raw_cap);
+                    SEPPIA_TEST_CHECK(std::ranges::find(buckets, picked) != buckets.end());
+                    SEPPIA_TEST_EQ(static_cast<int>(q4::pick_solo_verify_rows(rows, snapped)),
+                                   picked);
+                }
+            }
+        }
+    }
+
+    for (const bool use_trees : {false, true}) {
+        for (const bool staged_ple : {false, true}) {
+            for (const mem::SoloWideMode solo_wide :
+                 {mem::SoloWideMode::none, mem::SoloWideMode::cascade_16,
+                  mem::SoloWideMode::wide_suffix}) {
+                for (const int suffix_slots : {0, 2}) {
+                    for (const int verify_rows : {16, 48, 128}) {
+                        const mem::WarmGraphProfile prof = q4::warm_graph_profile({
+                            .fast_head = true,
+                            .has_drafter = true,
+                            .record_taps = use_trees,
+                            .use_trees = use_trees,
+                            .has_sparse_attn = true,
+                            .staged_ple = staged_ple,
+                        });
+                        mem::PoolConfig pool{};
+                        pool.max_slots = 4;
+                        pool.max_spec_verify_rows = verify_rows;
+                        pool.neural_slots = 4;
+                        pool.suffix_slots = suffix_slots;
+
+                        const std::array<int, 3> slot_buckets{1, 2, 4};
+                        std::vector<int> verify_buckets;
+                        for (int r : mem::k_verify_bucket_rows) {
+                            if (r > 1 && r <= verify_rows) verify_buckets.push_back(r);
+                        }
+
+                        std::vector<std::uint64_t> batch_keys;
+                        mem::WarmFlags wf =
+                            prof.flags | mem::k_warm_graphs_enabled | mem::k_warm_pool_ready;
+                        if (suffix_slots > 0) wf |= mem::k_warm_suffix_burst;
+                        const mem::WarmGraphPlan wplan{
+                            .flags = wf,
+                            .max_slots = pool.max_slots,
+                            .max_verify_rows = verify_rows,
+                            .max_decode_m = q4::k_max_decode_m,
+                        };
+                        const auto record_batch = [&](const mem::WarmBatch& b) {
+                            batch_keys.push_back(mem::warm_batch_graph_key(b, prof));
+                        };
+                        mem::for_each_warm_graph(wplan, slot_buckets, verify_buckets, record_batch);
+                        std::sort(batch_keys.begin(), batch_keys.end());
+                        batch_keys.erase(std::unique(batch_keys.begin(), batch_keys.end()),
+                                         batch_keys.end());
+
+                        std::size_t short_prefill_count = 0;
+                        if (!staged_ple) {
+                            for (std::uint8_t br : q4::k_step_row_buckets) {
+                                const int rows = static_cast<int>(br);
+                                if (rows > q4::k_short_prefill_tokens || rows > verify_rows) break;
+                                ++short_prefill_count;
+                            }
+                            ++short_prefill_count;
+                        }
+
+                        std::size_t solo_count = 0;
+                        const q4::SoloWarmConfig solo_cfg{
+                            .fast_head = true,
+                            .has_drafter = true,
+                            .supports_tree = use_trees,
+                            .warm_sparse_qsa = true,
+                            .warm_ple_slot1 = staged_ple,
+                            .kv_resident = false,
+                            .linear_limit = q4::k_max_decode_m,
+                            .solo_cap = verify_rows,
+                            .can_overlap_ctx = use_trees,
+                            .solo_wide = solo_wide,
+                        };
+                        const auto wants_sparse = [](int rows) noexcept {
+                            return rows > q4::k_idx_budget;
+                        };
+                        const auto can_overlap = [](int rows) noexcept {
+                            return rows <= q4::k_max_decode_m;
+                        };
+                        const auto record_solo = [&](const q4::SoloWarmSpec&) { ++solo_count; };
+                        q4::for_each_solo_warm_spec(solo_cfg, wants_sparse, can_overlap,
+                                                    record_solo);
+
+                        const std::size_t emitted_total =
+                            batch_keys.size() * std::size_t{2} + short_prefill_count + solo_count;
+                        const std::size_t counted_total = mem::count_warm_graphs(
+                            prof, pool, true, {.solo_wide = solo_wide});
+                        SEPPIA_TEST_EQ(counted_total, emitted_total);
+                    }
+                }
+            }
+        }
+    }
+
+    const mem::WarmGraphProfile q4_mtp = q4::warm_graph_profile({
+        .fast_head = true,
+        .has_drafter = true,
+        .record_taps = false,
+        .use_trees = false,
+        .has_sparse_attn = true,
+        .staged_ple = false,
+    });
+    mem::PoolConfig mtp_pool{};
+    mtp_pool.max_slots = 4;
+    mtp_pool.max_spec_verify_rows = 128;
+    mtp_pool.neural_slots = 4;
+    mtp_pool.suffix_slots = 0;
+    mem::PoolConfig hybrid_pool = mtp_pool;
+    hybrid_pool.suffix_slots = 4;
+    const std::size_t mtp_none_count =
+        mem::count_warm_graphs(q4_mtp, mtp_pool, true, {.solo_wide = mem::SoloWideMode::none});
+    const std::size_t cascade_count = mem::count_warm_graphs(
+        q4_mtp, mtp_pool, true, {.solo_wide = mem::SoloWideMode::cascade_16});
+    const std::size_t wide_suffix_count = mem::count_warm_graphs(
+        q4_mtp, hybrid_pool, true, {.solo_wide = mem::SoloWideMode::wide_suffix});
+    SEPPIA_TEST_EQ(cascade_count, mtp_none_count + 4u);
+    SEPPIA_TEST_CHECK(wide_suffix_count > cascade_count);
+}
+
 }  // namespace
 
 int main() {
@@ -2614,5 +2776,6 @@ int main() {
         test_decode_linear_chunk_rows_and_dispatch_parity();
         test_solo_verify_mode_sparse_qsa_linear_guard();
         test_qwen4_solo_tree_capability_seam_and_embed_host_parity();
+        test_s2_single_logits_exact_warm_graph_count_and_wide_solo_buckets();
     });
 }
