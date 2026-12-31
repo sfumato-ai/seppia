@@ -1,5 +1,6 @@
 #include "l0_harness.h"
 
+#include "core/convert.h"
 #include "cuda/graph.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
@@ -36,14 +37,6 @@ double e4m3_to_f64(uint8_t b) {
     return sign ? -v : v;
 }
 
-double e2m1_to_f64(uint8_t nib) {
-    static constexpr double k_tbl[16] = {
-        0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    };
-    return k_tbl[nib & 0xFu];
-}
-
 double ue8m0_to_f64(uint8_t e) {
     uint32_t u = static_cast<uint32_t>(e) << 23;
     float f = 0.0f;
@@ -64,7 +57,8 @@ std::vector<double> dequant_compressed_fp4_row(const uint8_t* row) {
     for (int d = 0; d < 512; ++d) {
         const uint8_t packed = row[d >> 1];
         const uint8_t nib = (d & 1) == 0 ? (packed & 0x0Fu) : (packed >> 4);
-        out[static_cast<std::size_t>(d)] = e2m1_to_f64(nib) * e4m3_to_f64(row[256 + (d >> 4)]);
+        out[static_cast<std::size_t>(d)] =
+            static_cast<double>(e2m1_nibble_to_f32(nib)) * e4m3_to_f64(row[256 + (d >> 4)]);
     }
     return out;
 }

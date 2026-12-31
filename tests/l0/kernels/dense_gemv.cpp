@@ -1816,8 +1816,6 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng, bool fast
             return;
         }
         if (fmt == F::nvfp4) {
-            constexpr double k_e2m1[16] = {0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
-                                           -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0};
             data_h.resize(sz(rows, cols / 2));
             sc_u8_h.resize(sz(rows, cols / 16));
             for (int r = 0; r < rows; ++r) {
@@ -1829,8 +1827,10 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng, bool fast
                         const uint8_t lo = static_cast<uint8_t>(rng.next() & 0x0Fu);
                         const uint8_t hi = static_cast<uint8_t>(rng.next() & 0x0Fu);
                         data_h[sz(r, cols / 2) + sz(b * 8 + j)] = static_cast<uint8_t>(lo | (hi << 4));
-                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 0)] = k_e2m1[lo] * s;
-                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 1)] = k_e2m1[hi] * s;
+                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 0)] =
+                            static_cast<double>(seppia::e2m1_nibble_to_f32(lo)) * s;
+                        ref_w[sz(r, cols) + sz(b * 16 + 2 * j + 1)] =
+                            static_cast<double>(seppia::e2m1_nibble_to_f32(hi)) * s;
                     }
                 }
             }

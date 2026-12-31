@@ -1,6 +1,7 @@
 #include "l0_harness.h"
 #include "tq_tables.h"
 
+#include "core/convert.h"
 #include "kernels/attn/attn.h"
 
 #include <algorithm>
@@ -41,11 +42,6 @@ constexpr float k_rsqrt_d = 0.08838834764831845f;
 
 inline constexpr uint64_t k_sign_lo = math::splitmix64(0x534841444B560001ULL);
 inline constexpr uint64_t k_sign_hi = math::splitmix64(0x534841444B560002ULL);
-
-inline constexpr float k_e2m1[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
 
 float fwht_sign(int d) noexcept {
     return (((d < 64 ? k_sign_lo : k_sign_hi) >> (d & 63)) & 1ULL) ? -1.0f : 1.0f;
@@ -272,7 +268,9 @@ double key_at(const LbFmt& f, const uint8_t* blk, int j, int d) noexcept {
         case Code::i8: return half_at(blk, i8_k_scale_off(j)) * (n - 128);
         case Code::tq4: return half_at(blk, i4_k_scale_off(j)) * tq4_val(n);
         case Code::tq3: return half_at(blk, tq3_k_scale_off(j)) * tq3_val(n);
-        default: return static_cast<double>(k_e2m1[n]) * f4_scale_val(blk[f4_k_scale_off(j, d >> 4)]);
+        default:
+            return static_cast<double>(e2m1_nibble_to_f32(static_cast<uint8_t>(n))) *
+                   f4_scale_val(blk[f4_k_scale_off(j, d >> 4)]);
     }
 }
 
@@ -287,7 +285,9 @@ double value_at(const LbFmt& f, const uint8_t* blk, int j, int d) noexcept {
             const float sc = std::min(std::fabs(raw_sc), 2.0f);
             return f16_to_f32(f32_to_f16(static_cast<float>(n - 128) * sc));
         }
-        default: return static_cast<double>(k_e2m1[n]) * f4_scale_val(blk[f4_v_scale_off(j, d >> 4)]);
+        default:
+            return static_cast<double>(e2m1_nibble_to_f32(static_cast<uint8_t>(n))) *
+                   f4_scale_val(blk[f4_v_scale_off(j, d >> 4)]);
     }
 }
 

@@ -10,6 +10,7 @@
 #include "l0_harness.h"
 #include "weights/host_table.h"
 #include "weights/host_table_uva.h"
+#include "weights/iq_grids.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/kernels.h"
@@ -35,10 +36,6 @@ using namespace seppia;
 using namespace seppia::test::l0;
 namespace q4 = seppia::models::qwen4;
 namespace q4k = seppia::models::qwen4::kernels;
-
-constexpr int8_t k_iq4nl_vals[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-};
 
 float fp8_e4m3_to_f32_ref(uint8_t b) noexcept {
     const int sign = (b >> 7) & 1;
@@ -121,7 +118,8 @@ uint16_t ref_dequant_elem_bf16(weights::Storage st, const uint8_t* bp, int off,
             const uint8_t qb = bp[2 + (off & 15)];
             const uint8_t nib =
                 (off >= 16) ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
-            return seppia::f32_to_bf16(static_cast<float>(k_iq4nl_vals[nib]) * d);
+            return seppia::f32_to_bf16(
+                static_cast<float>(weights::iq_tables::k_iq4nl_values[nib]) * d);
         }
         default:
             return 0u;
