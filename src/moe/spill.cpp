@@ -1380,6 +1380,7 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
     impl.try_init_prefill_io_stage_ring(false);
 
     impl.layers.resize(impl.cfg.layers.size());
+    bool grew_any = false;
     for (std::size_t i = 0; i < impl.cfg.layers.size(); ++i) {
         const SpillLayerSpec& d = impl.cfg.layers[i];
         const int minimum = std::min(d.vram_slots, d.shape.top_k);
@@ -1424,7 +1425,9 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
             if (use_vmm && cap_bytes >= vmm_gran) {
                 lr.plane_is_vmm[p] = true;
                 lr.plane_heaps[p].reserve(cap_bytes);
-                lr.plane_heaps[p].grow(live_bytes, d.initial_slots ? live_bytes : 0u);
+                lr.plane_heaps[p].grow(live_bytes, d.initial_slots ? live_bytes : 0u, true, false);
+                grew_any |=
+                    (!lr.plane_heaps[p].is_fallback() && lr.plane_heaps[p].mapped_bytes() > 0u);
                 impl.initial_vmm_bytes =
                     checked::add(impl.initial_vmm_bytes, lr.plane_heaps[p].mapped_bytes());
             } else {
@@ -1433,7 +1436,11 @@ std::unique_ptr<Spill> Spill::create(const SpillConfig& cfg, const gpu::Facts& f
                     cuda::DeviceBuffer(checked::align_up(cap_bytes, std::size_t{256}));
             }
         }
-
+    }
+    if (grew_any && cuda::detail::is_wddm_device(cfg.device_id)) {
+        cuda::detail::sync_wddm_device(cfg.device_id);
+    }
+    for (Impl::LayerRuntime& lr : impl.layers) {
         const ContiguousRun init_run{
             .dst_offset = 0u,
             .src_offset = 0u,
@@ -2053,25 +2060,40 @@ void Spill::fill(Stream stream) {
         return {snapshot.limits, snapshot.epoch};
     };
     const auto grow_to = [&](std::span<const int> target_counts) {
+        bool grew_any = false;
         for (std::size_t i = 0; i < view.planes.size(); ++i) {
             const auto& plane = view.planes[i];
             const auto target = plane_target_bytes(plane, target_counts[plane.layer_index]);
-            if (target > view.heaps[i]->mapped_bytes()) {
-                view.heaps[i]->grow(target, plane.granularity_bytes);
+            const std::size_t before = view.heaps[i]->mapped_bytes();
+            if (target > before) {
+                view.heaps[i]->grow(target, plane.granularity_bytes, true, false);
+                grew_any |=
+                    (!view.heaps[i]->is_fallback() && view.heaps[i]->mapped_bytes() > before);
             }
+        }
+        if (grew_any && cuda::detail::is_wddm_device(impl.cfg.device_id)) {
+            cuda::detail::sync_wddm_device(impl.cfg.device_id);
         }
         verify();
     };
     const auto shrink_to = [&](std::span<const int> target_counts) {
+        bool shrunk_any = false;
         for (std::size_t i = 0; i < view.planes.size(); ++i) {
             auto& heap = *view.heaps[i];
             const auto target = std::max(
                 view.planes[i].mapped_bytes,
                 plane_target_bytes(view.planes[i], target_counts[view.planes[i].layer_index]));
-            if (heap.mapped_bytes() > target) heap.shrink(target);
+            const std::size_t before = heap.mapped_bytes();
+            if (before > target) {
+                heap.shrink(target, false);
+                shrunk_any |= (!heap.is_fallback() && heap.mapped_bytes() < before);
+            }
             if (heap.mapped_bytes() != target) {
                 throw std::logic_error("failed to restore the protected spill cache");
             }
+        }
+        if (shrunk_any && cuda::detail::is_wddm_device(impl.cfg.device_id)) {
+            cuda::detail::sync_wddm_device(impl.cfg.device_id);
         }
         verify();
     };

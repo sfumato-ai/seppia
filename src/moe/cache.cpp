@@ -411,15 +411,23 @@ Cache::FillPass Cache::fill_pass(int device, Stream stream, bool remap_only) {
     };
     const auto shrink_to = [&](std::span<const int> target_counts) {
         cuda::sync_setup(stream);
+        bool shrunk_any = false;
         for (std::size_t i = 0; i < planes.size(); ++i) {
             auto& heap = planes[i].heap;
             const auto target = std::max(
                 base[i].mapped_bytes,
                 plane_target_bytes(base[i], target_counts[planes[i].layer_index]));
-            if (heap.mapped_bytes() > target) heap.shrink(target);
+            const std::size_t before = heap.mapped_bytes();
+            if (before > target) {
+                heap.shrink(target, false);
+                shrunk_any |= (!heap.is_fallback() && heap.mapped_bytes() < before);
+            }
             if (heap.mapped_bytes() != target) {
                 throw std::logic_error("failed to restore the protected cache");
             }
+        }
+        if (shrunk_any && cuda::detail::is_wddm_device(device)) {
+            cuda::detail::sync_wddm_device(device);
         }
         verify();
     };
@@ -476,13 +484,21 @@ void Cache::fill_rollback_direct(int device, Stream stream) {
     }
     cuda::sync_setup(stream);
     const auto base = plane_specs();
+    bool shrunk_any = false;
     for (std::size_t i = 0; i < planes.size(); ++i) {
         auto& heap = planes[i].heap;
         const auto target = plane_target_bytes(base[i], floor_counts[planes[i].layer_index]);
-        if (heap.mapped_bytes() > target) heap.shrink(target);
+        const std::size_t before = heap.mapped_bytes();
+        if (before > target) {
+            heap.shrink(target, false);
+            shrunk_any |= (!heap.is_fallback() && heap.mapped_bytes() < before);
+        }
         if (heap.mapped_bytes() != target) {
             throw std::logic_error("failed to restore the protected cache");
         }
+    }
+    if (shrunk_any && cuda::detail::is_wddm_device(device)) {
+        cuda::detail::sync_wddm_device(device);
     }
     for (std::size_t i = 0; i < tables.size(); ++i) {
         tables[i]->min_occupied_slots = layers[i].floor_slots;

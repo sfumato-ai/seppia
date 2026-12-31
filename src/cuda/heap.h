@@ -107,7 +107,7 @@ class Heap {
     void reserve(std::size_t bytes);
     void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0, bool is_elastic = true,
               bool sync_wddm = true);
-    void shrink(std::size_t target_bytes);
+    void shrink(std::size_t target_bytes, bool sync_wddm = true);
     void trim();
     void release() noexcept;
 

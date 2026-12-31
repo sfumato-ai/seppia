@@ -475,7 +475,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
     }
 }
 
-void Heap::shrink(std::size_t target_bytes) {
+void Heap::shrink(std::size_t target_bytes, bool sync_wddm) {
     if (is_fallback_ || handles_.empty()) return;
     const std::size_t keep_bytes = std::max(target_bytes, used_bytes_);
     std::size_t keep_chunks = 0;
@@ -483,7 +483,11 @@ void Heap::shrink(std::size_t target_bytes) {
     while (keep_chunks < chunk_bytes_.size() && covered < keep_bytes) {
         covered += chunk_bytes_[keep_chunks++];
     }
+    const bool shrunk = keep_chunks < handles_.size();
     unmap_from(keep_chunks);
+    if (shrunk && sync_wddm && detail::is_wddm_device(device_)) {
+        detail::sync_wddm_device(device_);
+    }
 }
 
 void Heap::unmap_from(std::size_t keep_chunks, bool sync_device) {
