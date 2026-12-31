@@ -52,23 +52,25 @@ void run_gdn_layer(Ctx& c, const GdnLayerWeights& gw, const GdnLayerArgs& args) 
         }
     }
 
+    const bool is_prefill = (args.mode == GdnMode::prefill);
+    const bool prefer_a16_decode = !is_prefill;
     const bool shared_q8 =
         args.q8_in != Q8Input::none &&
         (args.q8_in == Q8Input::ready ||
          prepare_shared_q8(c, args.x_norm, {&gw.qkv_z, &gw.qkv, &gw.z, &gw.ba, &gw.b, &gw.a}));
 
     if (has_qkvz) {
-        run_dense_proj(c, args.x_norm, gw.qkv_z, qkvz_buf, f, p, shared_q8);
+        run_dense_proj(c, args.x_norm, gw.qkv_z, qkvz_buf, f, p, shared_q8, 0, prefer_a16_decode);
     } else {
-        run_dense_proj(c, args.x_norm, gw.qkv, qkv_buf, f, p, shared_q8);
-        run_dense_proj(c, args.x_norm, gw.z, z_buf, f, p, shared_q8);
+        run_dense_proj(c, args.x_norm, gw.qkv, qkv_buf, f, p, shared_q8, 0, prefer_a16_decode);
+        run_dense_proj(c, args.x_norm, gw.z, z_buf, f, p, shared_q8, 0, prefer_a16_decode);
     }
     if (!gw.qkv_z_has_ba) {
         if (has_ba) {
-            run_dense_proj(c, args.x_norm, gw.ba, ba_buf, f, p, shared_q8);
+            run_dense_proj(c, args.x_norm, gw.ba, ba_buf, f, p, shared_q8, 0, prefer_a16_decode);
         } else {
-            run_dense_proj(c, args.x_norm, gw.b, b_buf, f, p, shared_q8);
-            run_dense_proj(c, args.x_norm, gw.a, a_buf, f, p, shared_q8);
+            run_dense_proj(c, args.x_norm, gw.b, b_buf, f, p, shared_q8, 0, prefer_a16_decode);
+            run_dense_proj(c, args.x_norm, gw.a, a_buf, f, p, shared_q8, 0, prefer_a16_decode);
         }
     }
 
@@ -87,7 +89,6 @@ void run_gdn_layer(Ctx& c, const GdnLayerWeights& gw, const GdnLayerArgs& args) 
 
     auto gated_out = c.alloc<Bf16>(tokens, val_dim);
     auto o_out = c.alloc<Bf16>(tokens, hidden);
-    const bool is_prefill = (args.mode == GdnMode::prefill);
     const bool want_out_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(gw.out, tokens);
     const auto out_q8 = q8_scratch_if(c, !c.is_measuring() && want_out_q8);
     bool out_q8_ready = false;
@@ -228,7 +229,7 @@ void run_gdn_layer(Ctx& c, const GdnLayerWeights& gw, const GdnLayerArgs& args) 
         }
     }
 
-    run_dense_proj(c, gated_out, gw.out, o_out, f, p, out_q8_ready);
+    run_dense_proj(c, gated_out, gw.out, o_out, f, p, out_q8_ready, 0, prefer_a16_decode);
 
     if (args.post_norm_w != nullptr && args.post_norm_out.has_data()) {
         if (!c.is_measuring()) {

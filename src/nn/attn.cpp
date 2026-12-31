@@ -54,12 +54,13 @@ void* offset_slot_bytes(void* base, int slot, std::int64_t stride) noexcept {
 void run_gqa_linear(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const GqaLayerArgs& args, const gpu::Facts& f, const gpu::Paths& p,
                     bool x_q8_ready) {
+    const bool prefer_a16_decode = (args.phase == GqaPhase::decode);
     if (args.q8_in != Q8Input::none) {
-        run_dense_proj(c, x, w, out, f, p, x_q8_ready);
+        run_dense_proj(c, x, w, out, f, p, x_q8_ready, 0, prefer_a16_decode);
         return;
     }
     Linear lin{w, nullptr, &f, &p};
-    lin.prefer_a16_decode = args.prefer_a16_decode;
+    lin.prefer_a16_decode = prefer_a16_decode;
     lin.forward(c, x, out);
 }
 

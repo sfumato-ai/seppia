@@ -932,10 +932,12 @@ void run_moe_layer(Ctx& c, const MoeLayerWeights& mw, const MoeLayerArgs& args) 
     auto sh_g = has_shared ? c.alloc<Bf16>(tokens, sh_inter) : Tensor<Bf16>{};
     auto sh_u = has_shared ? c.alloc<Bf16>(tokens, sh_inter) : Tensor<Bf16>{};
 
+    const bool prefer_a16_decode = !args.is_prefill;
     auto run_shared = [&](Ctx& sh_c, bool skip_gate_logit) {
         if (!has_shared) return;
         if (has_shared_gate && !skip_gate_logit) {
-            run_dense_proj(sh_c, args.x, mw.shared_gate_inp, shared_gate_logit, f, p, false);
+            run_dense_proj(sh_c, args.x, mw.shared_gate_inp, shared_gate_logit, f, p, false, 0,
+                           prefer_a16_decode);
         }
         const bool fused_mx_swiglu =
             kernels::dense::supports_mx_mma_pair(mw.shared_gate, mw.shared_up, tokens, f, p);
@@ -967,8 +969,8 @@ void run_moe_layer(Ctx& c, const MoeLayerWeights& mw, const MoeLayerArgs& args) 
                                                     p, sh_c.stream);
             }
         } else {
-            run_dense_proj(sh_c, args.x, mw.shared_gate, sh_g, f, p, false);
-            run_dense_proj(sh_c, args.x, mw.shared_up, sh_u, f, p, false);
+            run_dense_proj(sh_c, args.x, mw.shared_gate, sh_g, f, p, false, 0, prefer_a16_decode);
+            run_dense_proj(sh_c, args.x, mw.shared_up, sh_u, f, p, false, 0, prefer_a16_decode);
             if (!sh_c.is_measuring()) {
                 kernels::norm::swiglu_split(detail::as_bf16(sh_g.data), detail::as_bf16(sh_u.data),
                                             detail::as_bf16(sh_g.data),
@@ -976,7 +978,7 @@ void run_moe_layer(Ctx& c, const MoeLayerWeights& mw, const MoeLayerArgs& args) 
                                             sh_c.stream);
             }
         }
-        run_dense_proj(sh_c, sh_g, mw.shared_down, shared_out, f, p, false);
+        run_dense_proj(sh_c, sh_g, mw.shared_down, shared_out, f, p, false, 0, prefer_a16_decode);
     };
 
     const bool use_spill_moe = (args.spill_moe != nullptr && mw.spill_index >= 0);

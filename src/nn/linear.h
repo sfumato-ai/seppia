@@ -36,7 +36,7 @@ struct Linear {
     int chunk_rows = 4096;
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
     bool allow_native_wide = true;
-    bool prefer_a16_decode = true;
+    bool prefer_a16_decode = false;
 
     constexpr int out_features() const noexcept { return w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }
@@ -91,7 +91,7 @@ inline bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
 
 void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready = false,
-                    int q8_slot = 0);
+                    int q8_slot = 0, bool prefer_a16_decode = false);
 
 inline std::size_t dense_l2_warm_bytes(const weights::Dense& w) noexcept {
     if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return 0;

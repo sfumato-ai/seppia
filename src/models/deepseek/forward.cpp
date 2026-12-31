@@ -143,7 +143,7 @@ void run_router_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const void* 
 bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                    const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    const uint8_t* image_mask_dev, nn::Tensor<__nv_bfloat16> out,
-                   const gpu::Facts& facts, const gpu::Paths& paths,
+                   const gpu::Facts& facts, const gpu::Paths& paths, bool is_prefill,
                    std::vector<int64_t>* expert_freq_out, int chunk_prompt_offset,
                    int total_prompt_tokens) {
     const ModelConfig& cfg = weights.cfg;
@@ -155,9 +155,19 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                             lw.shared_down.data != nullptr;
     nn::Mlp shared_mlp{};
     if (has_shared) {
-        shared_mlp.fc1 = nn::Linear{.w = lw.shared_gate, .facts = &facts, .paths = &paths};
-        shared_mlp.up = nn::Linear{.w = lw.shared_up, .facts = &facts, .paths = &paths};
-        shared_mlp.fc2 = nn::Linear{.w = lw.shared_down, .facts = &facts, .paths = &paths};
+        const bool prefer_a16_decode = !is_prefill;
+        shared_mlp.fc1 = nn::Linear{.w = lw.shared_gate,
+                                    .facts = &facts,
+                                    .paths = &paths,
+                                    .prefer_a16_decode = prefer_a16_decode};
+        shared_mlp.up = nn::Linear{.w = lw.shared_up,
+                                   .facts = &facts,
+                                   .paths = &paths,
+                                   .prefer_a16_decode = prefer_a16_decode};
+        shared_mlp.fc2 = nn::Linear{.w = lw.shared_down,
+                                    .facts = &facts,
+                                    .paths = &paths,
+                                    .prefer_a16_decode = prefer_a16_decode};
         shared_mlp.act = Activation::swiglu;
     }
 
@@ -864,6 +874,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                          .candidate_block_mask = cand_mask_in,
                          .out_candidate_block_mask = cand_mask_out,
                          .candidate_mask_stride = cand_mask_stride,
+                         .prefer_a16_decode = !is_prefill,
                      });
 
         if (!c.is_measuring() && state != nullptr && !is_multi_slot && is_kv_src &&
@@ -908,7 +919,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         }
 
         const bool joined_side = run_layer_moe(
-            c, weights, state, lw, norm_in, args.image_mask_dev, sub_out, facts, paths,
+            c, weights, state, lw, norm_in, args.image_mask_dev, sub_out, facts, paths, is_prefill,
             args.expert_freq_out, args.chunk_prompt_offset, args.total_prompt_tokens);
 
         if (!c.is_measuring()) {
@@ -990,7 +1001,7 @@ void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& s
         seppia::kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
                                 norm_in.data, c.stream);
     }
-    nn::Linear wkv_op{.w = lw.wkv_a, .facts = &facts, .paths = &paths};
+    nn::Linear wkv_op{.w = lw.wkv_a, .facts = &facts, .paths = &paths, .prefer_a16_decode = false};
     wkv_op.forward(c, norm_in, kv_raw);
     if (!c.is_measuring()) {
         seppia::kernels::norm::rms_norm(kv_raw.data, lw.kv_norm, tokens, cfg.head_dim, cfg.rms_norm_eps,

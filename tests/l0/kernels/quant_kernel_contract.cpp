@@ -434,7 +434,7 @@ DenseMat quantize_from_f64(const std::vector<double>& src, int rows, int cols,
 
 void run_dense_linear_checked(const GpuContext& ctx, const weights::Dense& w,
                               const std::vector<float>& x_f, int m, std::vector<uint16_t>& out_bits,
-                              weights::Q8WorkspaceView q8_ws = {}) {
+                              weights::Q8WorkspaceView q8_ws = {}, bool prefer_a16_decode = true) {
     DeviceArray<uint16_t> d_x(to_bf16(x_f));
     DeviceArray<uint16_t> d_y = DeviceArray<uint16_t>::uninit(sz(m, w.rows));
 
@@ -443,6 +443,7 @@ void run_dense_linear_checked(const GpuContext& ctx, const weights::Dense& w,
     lin.facts = &ctx.facts;
     lin.paths = &ctx.paths;
     lin.blas_workspace_bytes = std::size_t{4} << 20;
+    lin.prefer_a16_decode = prefer_a16_decode;
 
     nn::Ctx mc = nn::Ctx::measure();
     lin.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, w.cols},
@@ -580,7 +581,8 @@ void test_dense_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, Ma
             std::vector<double> ref_bf16(ref.size());
             for (std::size_t ri = 0; ri < ref.size(); ++ri) ref_bf16[ri] = rbf(ref[ri]);
             const double l2 = rel_l2(got_f, ref_bf16);
-            const nn::LinearPath lpath = nn::pick_linear_path({w, m, ctx.facts, ctx.paths});
+            const nn::LinearPath lpath = nn::pick_linear_path(
+                {.w = w, .rows = m, .facts = ctx.facts, .paths = ctx.paths, .prefer_a16_decode = true});
             const double exact_bar = linear_path_exact_bar(lpath, fmt);
             if (!(std::isfinite(l2) && l2 <= exact_bar)) {
                 std::fprintf(stderr, "FAIL linear fmt=%s m=%d path=%d l2=%.6e bar=%.4g\n",
@@ -2103,7 +2105,7 @@ void test_uncalibrated_nvfp4_fp64_oracle_and_m_invariance(const GpuContext& ctx,
                 std::vector<float> x_sub_f(x_full_f.begin(),
                                            x_full_f.begin() + static_cast<std::ptrdiff_t>(sz(m, cols)));
                 std::vector<uint16_t> out_bits;
-                run_dense_linear_checked(ctx, w, x_sub_f, m, out_bits, q8_ws);
+                run_dense_linear_checked(ctx, w, x_sub_f, m, out_bits, q8_ws, false);
 
                 std::vector<float> y_f(out_bits.size());
                 for (std::size_t i = 0; i < out_bits.size(); ++i) {

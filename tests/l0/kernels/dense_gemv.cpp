@@ -2697,8 +2697,10 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
             packed_mlp.fc2.w = fc2_mat.desc();
             packed_mlp.fc1.facts = &ctx.facts;
             packed_mlp.fc1.paths = &ctx.paths;
+            packed_mlp.fc1.prefer_a16_decode = true;
             packed_mlp.fc2.facts = &ctx.facts;
             packed_mlp.fc2.paths = &ctx.paths;
+            packed_mlp.fc2.prefer_a16_decode = true;
             packed_mlp.act = Activation::swiglu;
 
             nn::Mlp split_mlp = packed_mlp;
@@ -2706,14 +2708,23 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
             split_mlp.up.w = *up_w;
             split_mlp.up.facts = &ctx.facts;
             split_mlp.up.paths = &ctx.paths;
+            split_mlp.up.prefer_a16_decode = true;
 
             for (int m : ms) {
                 const bool split_want_fused =
-                    nn::pick_linear_path({split_mlp.fc1.w, m, ctx.facts, ctx.paths}) ==
+                    nn::pick_linear_path({.w = split_mlp.fc1.w,
+                                          .rows = m,
+                                          .facts = ctx.facts,
+                                          .paths = ctx.paths,
+                                          .prefer_a16_decode = true}) ==
                     nn::LinearPath::mx_mma;
                 const bool packed_want_fused =
                     (m == 1 || m > 16) &&
-                    nn::pick_linear_path({packed_mlp.fc1.w, m, ctx.facts, ctx.paths}) ==
+                    nn::pick_linear_path({.w = packed_mlp.fc1.w,
+                                          .rows = m,
+                                          .facts = ctx.facts,
+                                          .paths = ctx.paths,
+                                          .prefer_a16_decode = true}) ==
                         nn::LinearPath::mx_mma;
                 const auto pick_mlp = [&](const nn::Mlp& mlp) {
                     return nn::pick_mlp_path({.fc1_w = mlp.fc1.w,
@@ -2724,7 +2735,8 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
                                               .hidden = mlp.hidden_features(),
                                               .rows = m,
                                               .facts = ctx.facts,
-                                              .paths = ctx.paths});
+                                              .paths = ctx.paths,
+                                              .prefer_a16_decode = true});
                 };
                 SEPPIA_TEST_EQ(pick_mlp(packed_mlp),
                                packed_want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
@@ -2789,11 +2801,19 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
                 const double l2_packed = rel_l2(bf16_download(dy_packed), ref);
                 const double l2_split = rel_l2(bf16_download(dy_split), ref);
                 const nn::LinearPath fc1_path =
-                    nn::pick_linear_path({packed_mlp.fc1.w, m, ctx.facts, ctx.paths});
+                    nn::pick_linear_path({.w = packed_mlp.fc1.w,
+                                          .rows = m,
+                                          .facts = ctx.facts,
+                                          .paths = ctx.paths,
+                                          .prefer_a16_decode = true});
                 const double bar_packed =
                     (fc1_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
                 const nn::LinearPath gate_path =
-                    nn::pick_linear_path({split_mlp.fc1.w, m, ctx.facts, ctx.paths});
+                    nn::pick_linear_path({.w = split_mlp.fc1.w,
+                                          .rows = m,
+                                          .facts = ctx.facts,
+                                          .paths = ctx.paths,
+                                          .prefer_a16_decode = true});
                 const double bar_split =
                     (gate_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
                 const bool pass_packed = std::isfinite(l2_packed) && l2_packed <= bar_packed;

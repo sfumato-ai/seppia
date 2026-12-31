@@ -220,7 +220,10 @@ void Dspark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor
     if (weights_->main_proj.data != nullptr && anchor_tap_bf16 != nullptr) {
         auto mp_scope = c.scope();
         auto main_h = c.alloc<__nv_bfloat16>(1, hidden);
-        nn::Linear mp{.w = weights_->main_proj, .facts = &facts_, .paths = &paths_};
+        nn::Linear mp{.w = weights_->main_proj,
+                      .facts = &facts_,
+                      .paths = &paths_,
+                      .prefer_a16_decode = true};
         nn::Tensor<const __nv_bfloat16> tap_in{anchor_tap_bf16, 1, hidden * 3};
         mp.forward(c, tap_in, main_h);
         if (weights_->main_norm != nullptr) {
@@ -296,7 +299,9 @@ void Dspark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor
         cache_view.kv_format = seppia::kernels::attn::mla::LatentKvFormat::fp8_fp4;
 
         attn.forward(c, norm_in, cache_view, sub_out,
-                     nn::MlaForwardArgs{.pos_base = pos_base, .update_cache = true});
+                     nn::MlaForwardArgs{.pos_base = pos_base,
+                                        .update_cache = true,
+                                        .prefer_a16_decode = true});
 
         seppia::kernels::norm::mhc::post_expand(sub_out.data, x_a.data, post_mix.data, comb_mix.data, blk,
                                         hidden, hc_count, x_b.data, stream);

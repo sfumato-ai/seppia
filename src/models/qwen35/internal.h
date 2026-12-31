@@ -219,7 +219,7 @@ class Model final : public models::Model {
 
     void run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const weights::Dense& w,
                         nn::Tensor<__nv_bfloat16> out, bool x_q8_ready = false,
-                        int q8_slot = 0) const;
+                        int q8_slot = 0, bool prefer_a16_decode = false) const;
     void run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> h, const float* next_norm_w,
                        nn::Tensor<__nv_bfloat16> next_norm_out, bool is_prefill,

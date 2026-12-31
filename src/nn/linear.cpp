@@ -1046,7 +1046,7 @@ bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
 
 void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
                     const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready,
-                    int q8_slot) {
+                    int q8_slot, bool prefer_a16_decode) {
     const int m = x.rows;
     if (m <= 0) return;
     if (x_q8_ready && kernels::dense::can_prepare_q8_1(w, m)) {
@@ -1056,7 +1056,8 @@ void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tenso
         }
         return;
     }
-    const Linear lin{w, nullptr, &facts, &paths};
+    Linear lin{w, nullptr, &facts, &paths};
+    lin.prefer_a16_decode = prefer_a16_decode;
     lin.forward(c, x, out);
 }
 

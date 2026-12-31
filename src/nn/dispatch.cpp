@@ -562,7 +562,7 @@ weights::ActMode preferred_quant_act_kind(const weights::Dense& w, int rows,
 
 bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMode kind,
                               const gpu::Facts& facts, const gpu::Paths& paths,
-                              bool allow_block_scaled_lt) noexcept {
+                              bool allow_block_scaled_lt, bool prefer_a16_decode) noexcept {
     if (rows <= 0 || w.rows <= 0 || w.cols <= 0 || w.data == nullptr ||
         kind == weights::ActMode::none) {
         return false;
@@ -573,7 +573,8 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, weights::ActMod
                                               .facts = facts,
                                               .paths = paths,
                                               .prefill_act = &probe,
-                                              .allow_block_scaled_lt = allow_block_scaled_lt});
+                                              .allow_block_scaled_lt = allow_block_scaled_lt,
+                                              .prefer_a16_decode = prefer_a16_decode});
     switch (kind) {
         case weights::ActMode::mxfp8:
             return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;

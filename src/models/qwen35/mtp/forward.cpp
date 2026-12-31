@@ -130,7 +130,7 @@ void MtpBackend::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         kernels::control::mtp_concat_eh_bf16(e_norm.data, h_norm.data, concat.data, tokens, hidden, 1,
                                        c.stream);
     }
-    rt_.run_dense_proj(c, concat, weights_->eh_proj, h_out, false);
+    rt_.run_dense_proj(c, concat, weights_->eh_proj, h_out, false, 0, true);
 }
 
 void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
@@ -168,7 +168,7 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     nn::Tensor<__nv_bfloat16> v_solo{};
     if (aw.has_fused_qkv()) {
         auto qkv = c.alloc<__nv_bfloat16>(rows, qg_dim + 2 * kv_dim);
-        rt_.run_dense_proj(c, x, aw.qkv, qkv, false);
+        rt_.run_dense_proj(c, x, aw.qkv, qkv, false, 0, true);
         qg_ptr = qkv.data;
         k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
         v_src = qkv.data ? (qkv.data + qg_dim + kv_dim) : nullptr;
@@ -182,9 +182,9 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
         auto qg = c.alloc<__nv_bfloat16>(rows, qg_dim);
         k_solo = c.alloc<__nv_bfloat16>(rows, kv_dim);
         v_solo = c.alloc<__nv_bfloat16>(rows, kv_dim);
-        rt_.run_dense_proj(c, x, aw.q, qg, false);
-        rt_.run_dense_proj(c, x, aw.k, k_solo, false);
-        rt_.run_dense_proj(c, x, aw.v, v_solo, false);
+        rt_.run_dense_proj(c, x, aw.q, qg, false, 0, true);
+        rt_.run_dense_proj(c, x, aw.k, k_solo, false, 0, true);
+        rt_.run_dense_proj(c, x, aw.v, v_solo, false, 0, true);
         qg_ptr = qg.data;
         k_src = k_solo.data;
         v_src = v_solo.data;
@@ -302,7 +302,7 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
         }
     }
 
-    rt_.run_dense_proj(c, attn_out, aw.o, o_out, false);
+    rt_.run_dense_proj(c, attn_out, aw.o, o_out, false, 0, true);
     if (!c.is_measuring()) {
         kernels::norm::hc_post_combine(h.data, nullptr, o_out.data, nullptr, nullptr, nullptr,
                                     lw.post_norm, post_x.data, rows, hidden, 1,
@@ -407,7 +407,7 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     nn::Tensor<__nv_bfloat16> v{};
     if (kv_slice.has_value()) {
         auto kv = c.alloc<__nv_bfloat16>(tokens, 2 * kv_dim);
-        rt_.run_dense_proj(c, x, *kv_slice, kv, false);
+        rt_.run_dense_proj(c, x, *kv_slice, kv, false, 0, true);
         if (tokens == 1) {
             k = {kv.data, 1, kv_dim};
             v = {kv.data ? (kv.data + kv_dim) : nullptr, 1, kv_dim};
@@ -421,7 +421,7 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
         }
     } else if (aw.has_fused_qkv()) {
         auto qkv = c.alloc<__nv_bfloat16>(tokens, qg_dim + 2 * kv_dim);
-        rt_.run_dense_proj(c, x, aw.qkv, qkv, false);
+        rt_.run_dense_proj(c, x, aw.qkv, qkv, false, 0, true);
         auto qg_unused = c.alloc<__nv_bfloat16>(tokens, qg_dim);
         k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
@@ -432,8 +432,8 @@ void MtpBackend::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     } else {
         k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-        rt_.run_dense_proj(c, x, aw.k, k, false);
-        rt_.run_dense_proj(c, x, aw.v, v, false);
+        rt_.run_dense_proj(c, x, aw.k, k, false, 0, true);
+        rt_.run_dense_proj(c, x, aw.v, v, false, 0, true);
     }
 
     if (!c.is_measuring()) {
@@ -507,21 +507,21 @@ void MtpBackend::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     int v_stride = kv_dim;
     if (kv_slice.has_value()) {
         auto kv = c.alloc<__nv_bfloat16>(total_rows, 2 * kv_dim);
-        rt_.run_dense_proj(c, x, *kv_slice, kv, false);
+        rt_.run_dense_proj(c, x, *kv_slice, kv, false, 0, true);
         k_src = kv.data;
         v_src = kv.data ? (kv.data + kv_dim) : nullptr;
         k_stride = v_stride = 2 * kv_dim;
     } else if (aw.has_fused_qkv()) {
         auto qkv = c.alloc<__nv_bfloat16>(total_rows, qg_dim + 2 * kv_dim);
-        rt_.run_dense_proj(c, x, aw.qkv, qkv, false);
+        rt_.run_dense_proj(c, x, aw.qkv, qkv, false, 0, true);
         k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
         v_src = qkv.data ? (qkv.data + qg_dim + kv_dim) : nullptr;
         k_stride = v_stride = qg_dim + 2 * kv_dim;
     } else {
         auto k = c.alloc<__nv_bfloat16>(total_rows, kv_dim);
         auto v = c.alloc<__nv_bfloat16>(total_rows, kv_dim);
-        rt_.run_dense_proj(c, x, aw.k, k, false);
-        rt_.run_dense_proj(c, x, aw.v, v, false);
+        rt_.run_dense_proj(c, x, aw.k, k, false, 0, true);
+        rt_.run_dense_proj(c, x, aw.v, v, false, 0, true);
         k_src = k.data;
         v_src = v.data;
     }

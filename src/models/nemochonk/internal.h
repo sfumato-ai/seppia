@@ -145,7 +145,8 @@ struct StackedProjGroup {
     void forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const gpu::Facts& facts,
                  const gpu::Paths& paths, std::span<__nv_bfloat16*> out_slices,
                  int contiguous_prefix_slices = 0,
-                 const seppia::kernels::dense::Q8Scratch* q8_in = nullptr) const;
+                 const seppia::kernels::dense::Q8Scratch* q8_in = nullptr,
+                 bool prefer_a16_decode = false) const;
 };
 
 struct WideResWeights {

@@ -64,6 +64,7 @@ struct MlaForwardArgs {
     const std::uint8_t* candidate_block_mask = nullptr;
     std::uint8_t* out_candidate_block_mask = nullptr;
     int candidate_mask_stride = 0;
+    bool prefer_a16_decode = false;
 };
 static_assert(std::is_trivially_copyable_v<MlaForwardArgs>);
 

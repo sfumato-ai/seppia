@@ -740,7 +740,8 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                                const gpu::Facts& facts, const gpu::Paths& paths,
                                std::span<__nv_bfloat16*> out_slices,
                                int contiguous_prefix_slices,
-                               const seppia::kernels::dense::Q8Scratch* q8_in) const {
+                               const seppia::kernels::dense::Q8Scratch* q8_in,
+                               bool prefer_a16_decode) const {
     SEPPIA_CHECK(out_slices.size() == slices.size(),
                  "StackedProjGroup::forward: out_slices size mismatch");
     const int rows = x.rows;
@@ -757,6 +758,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                 }
             } else {
                 nn::Linear lin{runs[r], nullptr, &facts, &paths};
+                lin.prefer_a16_decode = prefer_a16_decode;
                 lin.forward(c, x, dst);
             }
         }
@@ -776,6 +778,7 @@ void StackedProjGroup::forward(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
             }
         } else {
             nn::Linear lin{runs[r], nullptr, &facts, &paths};
+            lin.prefer_a16_decode = prefer_a16_decode;
             run_outs[r] = lin(c, x);
         }
     }

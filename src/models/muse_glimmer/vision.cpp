@@ -405,6 +405,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         lin.facts = &facts_;
         lin.paths = &paths_;
         lin.chunk_rows = k_mlp_tile_rows;
+        lin.allow_native_wide = false;
         return lin;
     };
 

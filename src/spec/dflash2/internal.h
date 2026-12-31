@@ -33,6 +33,7 @@ inline nn::Linear make_linear_desc(int rows, int cols, weights::QuantFormat fmt,
     lin.paths = paths;
     lin.chunk_rows = k_ctx_chunk_rows;
     lin.blas_workspace_bytes = k_blas_ws_bytes;
+    lin.prefer_a16_decode = true;
     return lin;
 }
 

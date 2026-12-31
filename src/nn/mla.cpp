@@ -134,9 +134,19 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         }
     }
 
-    Linear lin_qa{.w = wq_a, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
-    Linear lin_qb{.w = wq_b, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
-    Linear lin_ob{.w = wo_b, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
+    const auto make_linear = [&](const weights::Dense& w) -> Linear {
+        return Linear{
+            .w = w,
+            .facts = &f,
+            .paths = &p,
+            .blas_workspace_bytes = blas_workspace_bytes,
+            .prefer_a16_decode = args.prefer_a16_decode,
+        };
+    };
+
+    const Linear lin_qa = make_linear(wq_a);
+    const Linear lin_qb = make_linear(wq_b);
+    const Linear lin_ob = make_linear(wo_b);
     lin_qa.forward(c, x, q_low);
     if (!c.is_measuring() && q_norm_w != nullptr) {
         RmsNorm<Bf16, float>{q_norm_w, rms_eps}.forward(c, q_low, q_low);
@@ -144,8 +154,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
     lin_qb.forward(c, q_low, q_buf);
 
     if (update_cache && wkv_a.data != nullptr) {
-        Linear lin_kv{.w = wkv_a, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
-        lin_kv.forward(c, x, kv_lat);
+        make_linear(wkv_a).forward(c, x, kv_lat);
         if (!c.is_measuring() && kv_norm_w != nullptr) {
             RmsNorm<Bf16, float>{kv_norm_w, rms_eps}.forward(c, kv_lat, kv_lat);
         }
@@ -158,17 +167,9 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         const int prev_comp = cache.compress_len;
         const int new_comp = (pos_base + tokens) / ratio - pos_base / ratio;
         if (use_mat_comp) {
-            Linear lin_ckv{.w = compress_kv_w,
-                           .facts = &f,
-                           .paths = &p,
-                           .blas_workspace_bytes = blas_workspace_bytes};
-            lin_ckv.forward(c, x, comp_kv_in);
+            make_linear(compress_kv_w).forward(c, x, comp_kv_in);
             if (ratio == 2 && compress_gate_w_mat.data != nullptr) {
-                Linear lin_cg{.w = compress_gate_w_mat,
-                              .facts = &f,
-                              .paths = &p,
-                              .blas_workspace_bytes = blas_workspace_bytes};
-                lin_cg.forward(c, x, comp_sc_in);
+                make_linear(compress_gate_w_mat).forward(c, x, comp_sc_in);
             }
         }
         if (!c.is_measuring()) {
@@ -198,11 +199,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
                 kernels::attn::mla::compress_pool_slots(csa, c.stream);
 
                 if (indexer_wk.data != nullptr && cache.indexer_k != nullptr) {
-                    Linear lin_ik{.w = indexer_wk,
-                                  .facts = &f,
-                                  .paths = &p,
-                                  .blas_workspace_bytes = blas_workspace_bytes};
-                    lin_ik.forward(c, comp_lat, idx_k_unrot);
+                    make_linear(indexer_wk).forward(c, comp_lat, idx_k_unrot);
                     if (indexer_k_norm_w != nullptr) {
                         if (indexer_k_norm_b != nullptr) {
                             kernels::norm::layer_norm(detail::as_bf16(idx_k_unrot.data),
@@ -269,12 +266,9 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
                 }
                 if (new_comp > 0) {
                     if (indexer_wk.data != nullptr && cache.indexer_k != nullptr) {
-                        Linear lin_ik{.w = indexer_wk,
-                                      .facts = &f,
-                                      .paths = &p,
-                                      .blas_workspace_bytes = blas_workspace_bytes};
-                        lin_ik.forward(c, comp_lat.slice(0, new_comp),
-                                       idx_k_unrot.slice(0, new_comp));
+                        make_linear(indexer_wk)
+                            .forward(c, comp_lat.slice(0, new_comp),
+                                     idx_k_unrot.slice(0, new_comp));
                         if (indexer_k_norm_w != nullptr) {
                             if (indexer_k_norm_b != nullptr) {
                                 kernels::norm::layer_norm(detail::as_bf16(idx_k_unrot.data),
@@ -344,17 +338,12 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
                 }
             }
         } else if (indexer_wk.data != nullptr) {
-            Linear lin_ik{.w = indexer_wk,
-                          .facts = &f,
-                          .paths = &p,
-                          .blas_workspace_bytes = blas_workspace_bytes};
-            lin_ik.forward(c, comp_lat, idx_k_unrot);
+            make_linear(indexer_wk).forward(c, comp_lat, idx_k_unrot);
         }
     }
 
     if (run_indexer && indexer_wq.data != nullptr && indexer_w_proj.data != nullptr) {
-        Linear lin_iq{.w = indexer_wq, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
-        lin_iq.forward(c, q_low, iq_buf);
+        make_linear(indexer_wq).forward(c, q_low, iq_buf);
         if (indexer_w_proj.format == weights::QuantFormat::bf16) {
             if (tokens >= 1 && kernels::dense::supports_gemv(indexer_w_proj, tokens)) {
                 if (!c.is_measuring()) {
@@ -374,11 +363,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         } else {
             auto iw_scope = c.scope();
             auto iw_bf16 = c.alloc<Bf16>(tokens, indexer_heads);
-            Linear lin_iw{.w = indexer_w_proj,
-                          .facts = &f,
-                          .paths = &p,
-                          .blas_workspace_bytes = blas_workspace_bytes};
-            lin_iw.forward(c, x, iw_bf16);
+            make_linear(indexer_w_proj).forward(c, x, iw_bf16);
             if (!c.is_measuring()) {
                 kernels::norm::bf16_to_f32(detail::as_bf16(iw_bf16.data), iw_buf.data,
                                            iw_buf.numel(), c.stream);
@@ -586,7 +571,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
             } else {
                 wg.rows = o_lora_rank;
             }
-            Linear lin_g{.w = wg, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
+            const Linear lin_g = make_linear(wg);
             if (tokens == 1) {
                 Tensor<const Bf16> xg{o_attn.data + static_cast<std::size_t>(g) * group_in, 1,
                                       group_in};

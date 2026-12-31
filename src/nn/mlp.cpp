@@ -164,7 +164,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x,
                 !mlp.fc2.has_bias() && mlp.fc2.w.format == weights::QuantFormat::nvfp4 &&
                 mlp.fc2.w.act.scale > 0.0f && (hidden % 16) == 0 && n <= mlp.fc2.chunk_rows &&
                 supports_fused_quant_act(fc2_probe, n, weights::ActMode::nvfp4, fc2_facts,
-                                         fc2_paths, allow_nvfp4_lt);
+                                         fc2_paths, allow_nvfp4_lt, mlp.fc2.prefer_a16_decode);
             if (fuse_swiglu_nvfp4) {
                 const int m_pad = math::align_up(n, 16);
                 auto x_fp4 = c.alloc<uint8_t>(m_pad, hidden / 2);

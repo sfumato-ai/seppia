@@ -154,7 +154,6 @@ struct GqaLayerArgs {
     Q8Input q8_in = Q8Input::none;
     bool allow_direct_kv_store = true;
     bool want_post_q8 = false;
-    bool prefer_a16_decode = true;
 
     std::int64_t pos0 = 0;
     const std::int64_t* pos_dev = nullptr;

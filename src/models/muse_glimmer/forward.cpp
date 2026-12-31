@@ -218,7 +218,6 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
                                                         : nn::GqaTail::full),
                 .q8_in = nn::Q8Input::none,
                 .allow_direct_kv_store = true,
-                .prefer_a16_decode = !is_prefill,
                 .pos0 = pos0,
                 .pos_dev = pos_dev,
                 .kv_len = pos0 + active_rows,

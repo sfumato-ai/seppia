@@ -84,8 +84,10 @@ std::pair<const void*, std::size_t> next_layer_dense_prefetch(const Weights& wei
 }  // namespace
 
 void Model::run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const weights::Dense& w,
-                           nn::Tensor<__nv_bfloat16> out, bool x_q8_ready, int q8_slot) const {
-    nn::run_dense_proj(c, x, w, out, cfg_.facts, cfg_.profile.precision.paths, x_q8_ready, q8_slot);
+                           nn::Tensor<__nv_bfloat16> out, bool x_q8_ready, int q8_slot,
+                           bool prefer_a16_decode) const {
+    nn::run_dense_proj(c, x, w, out, cfg_.facts, cfg_.profile.precision.paths, x_q8_ready, q8_slot,
+                       prefer_a16_decode);
 }
 
 void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
