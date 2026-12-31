@@ -2625,6 +2625,80 @@ void test_solo_before_round_yield_concurrent_submitters_tsan() {
     SEPPIA_TEST_EQ(loop.max_zero_progress_streak(), uint64_t{0});
 }
 
+void test_graph_seal_notes_and_moe_tier_atomic_16t_tsan() {
+    constexpr int k_threads = 16;
+    constexpr int k_iters = 256;
+    perf::state().reset();
+
+    std::atomic<bool> remapped_flag{false};
+    std::barrier sync(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            sync.arrive_and_wait();
+            for (int iter = 0; iter < k_iters; ++iter) {
+                nn::StepKey key{};
+                key.bucket_rows = static_cast<std::uint16_t>(1 + ((t + iter) % 32));
+                key.bucket_slots = static_cast<std::uint16_t>(1 + (t % 8));
+                key.head_kind = static_cast<std::uint8_t>((t + iter) % 4);
+                key.step_kind = static_cast<std::uint8_t>((iter >> 2) % 5);
+                key.kv_format = static_cast<std::uint8_t>(kv::Format::k8v4);
+                key.flags = static_cast<std::uint8_t>(iter & 0x3Fu);
+                key.kv_generation = static_cast<std::uint32_t>(iter & 7);
+                key.direct_experts = ((t + iter) & 1) != 0;
+                key.family_bits = static_cast<std::uint64_t>(t) << 32 | static_cast<std::uint64_t>(iter);
+
+                const std::uint8_t part = nn::graph_key_partition(key);
+                if (part != (key.direct_experts ? std::uint8_t{1} : std::uint8_t{0})) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                char buf[256]{};
+                const std::size_t n = nn::format_graph_key(key, buf, sizeof(buf));
+                if (n == 0 || n >= sizeof(buf)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                perf::state().note("graph_live_capture_blocked", buf);
+
+                if ((t & 3) == 0) {
+                    remapped_flag.store(((iter & 1) == 0), std::memory_order_release);
+                } else {
+                    const bool v = remapped_flag.load(std::memory_order_acquire);
+                    (void)v;
+                }
+                if ((iter & 31) == 0) {
+                    const auto snap = perf::state().snapshot_notes();
+                    if (snap.empty()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const std::string line = perf::state().format_warnings();
+                    if (line.empty()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    join_all(workers);
+
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    const auto notes = perf::state().snapshot_notes();
+    bool saw_blocked = false;
+    for (const auto& [tag, count] : notes) {
+        if (tag == "graph_live_capture_blocked" && count >= static_cast<std::uint64_t>(k_threads)) {
+            saw_blocked = true;
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(saw_blocked);
+    const std::string warnings = perf::state().format_warnings();
+    SEPPIA_TEST_CHECK(warnings.find("rows=") != std::string::npos);
+    SEPPIA_TEST_CHECK(warnings.find("direct=") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -2657,5 +2731,6 @@ int main() {
         test_issue_684_async_checkpoint_park_restore_evict_tsan();
         test_ram_bg_park_oversize_falls_back_to_sync_park_without_note();
         test_solo_before_round_yield_concurrent_submitters_tsan();
+        test_graph_seal_notes_and_moe_tier_atomic_16t_tsan();
     });
 }
