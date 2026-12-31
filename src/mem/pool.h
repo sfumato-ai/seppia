@@ -83,6 +83,8 @@ struct PoolLimits {
     bool use_multi_slot_spec = false;
     bool use_drafter_placement_neural_cap = false;
     bool checkpoint_slots_explicit = false;
+    int max_decode_m = 0;
+    int min_verify_rows = 0;
 
     constexpr bool operator==(const PoolLimits&) const noexcept = default;
 };

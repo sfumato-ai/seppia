@@ -146,14 +146,14 @@ std::optional<kv::Format> resolve_kv_format(const ModelFootprint& footprint,
     const auto format_index = [](kv::Format format) noexcept {
         return static_cast<std::size_t>(format);
     };
-    if (!request.is_kv_format_explicit && footprint.prefer_default_kv_format &&
-        is_kv_supported(footprint.kv_by_format[format_index(footprint.default_kv_format)])) {
-        return footprint.default_kv_format;
-    }
-    if (is_kv_supported(footprint.kv_by_format[format_index(request.kv_format)])) {
-        return request.kv_format;
-    }
+    const auto is_auto_ok = [&](kv::Format format) noexcept {
+        return kv::is_auto_eligible(format) &&
+               is_kv_supported(footprint.kv_by_format[format_index(format)]);
+    };
     if (request.is_kv_format_explicit) {
+        if (is_kv_supported(footprint.kv_by_format[format_index(request.kv_format)])) {
+            return request.kv_format;
+        }
         std::string supported;
         for (std::size_t idx = 0; idx < kv::k_format_count; ++idx) {
             if (!is_kv_supported(footprint.kv_by_format[idx])) continue;
@@ -165,18 +165,25 @@ std::optional<kv::Format> resolve_kv_format(const ModelFootprint& footprint,
                     (supported.empty() ? std::string("none") : supported) + ")";
         return std::nullopt;
     }
+    if (footprint.prefer_default_kv_format && is_auto_ok(footprint.default_kv_format)) {
+        return footprint.default_kv_format;
+    }
+    if (is_auto_ok(request.kv_format)) {
+        return request.kv_format;
+    }
     const kv::Format fallback = footprint.kv_fallback[format_index(request.kv_format)];
-    if (format_index(fallback) < kv::k_format_count &&
-        is_kv_supported(footprint.kv_by_format[format_index(fallback)])) {
+    if (kv::is_supported_format(fallback) && is_auto_ok(fallback)) {
         return fallback;
     }
-    if (is_kv_supported(footprint.kv_by_format[format_index(footprint.default_kv_format)])) {
+    if (is_auto_ok(footprint.default_kv_format)) {
         return footprint.default_kv_format;
     }
     for (std::size_t idx = 0; idx < kv::k_format_count; ++idx) {
-        if (is_kv_supported(footprint.kv_by_format[idx])) return static_cast<kv::Format>(idx);
+        const auto fmt = static_cast<kv::Format>(idx);
+        if (is_auto_ok(fmt)) return fmt;
     }
-    error_out = "model footprint declares no supported KV format";
+    error_out = "model footprint declares no auto-eligible KV format "
+                "(bf16, fp8, int8, seal4); specify --quant kv=<format>";
     return std::nullopt;
 }
 
@@ -438,8 +445,11 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
     const auto fit_verify_rows = [&](int cap) {
-        const int effective_cap = needed_verify_rows_cap(
+        const int raw_cap = needed_verify_rows_cap(
             cap, max_neural_slots, max_suffix_slots, limits.use_multi_slot_spec, pool.max_slots);
+        const int effective_cap = cap_verify_rows(
+            limits.use_multi_slot_spec ? pool.max_slots : 1, limits.max_decode_m, raw_cap,
+            limits.min_verify_rows);
         if (effective_cap > 1) maximize(&PoolConfig::max_spec_verify_rows, effective_cap);
     };
 
@@ -451,17 +461,13 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                                        : max_verify_rows;
     if (limits.auto_expand_slots) {
         if (spec_verify_target && !limits.checkpoint_slots_explicit) {
-            fit_verify_rows(initial_verify_cap);
-            if (protect_checkpoint) {
-                maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-            }
-        } else {
-            if (protect_checkpoint) {
-                maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
-            }
-            fit_verify_rows(initial_verify_cap);
+            fit_verify_rows(std::min(initial_verify_cap, 2));
+        }
+        if (protect_checkpoint) {
+            maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
         }
         maximize(&PoolConfig::max_slots, active_cap);
+        fit_verify_rows(initial_verify_cap);
     } else {
         maximize(&PoolConfig::max_slots, active_cap);
         if (protect_checkpoint) {
@@ -836,6 +842,24 @@ struct Planner {
             total_moe_experts > 0 && inventory.capacity.resident_experts == total_moe_experts;
         bool allow_dual_dispatch = can_dual_dispatch;
 
+        const std::optional<PoolLimits> effective_pool_limits = [&]() -> std::optional<PoolLimits> {
+            if (!request.pool_limits) return std::nullopt;
+            PoolLimits lim = *request.pool_limits;
+            if (!fmt_has_checkpoints) {
+                lim.checkpoint_slots = 0;
+                lim.target_checkpoint_slots = 0;
+            }
+            if (lim.max_decode_m <= 0) {
+                lim.max_decode_m = footprint.warm_graphs.max_decode_m > 0
+                                       ? footprint.warm_graphs.max_decode_m
+                                       : (request.has_drafter ? request.max_decode_m : 0);
+            }
+            if (lim.min_verify_rows <= 0) {
+                lim.min_verify_rows = footprint.min_verify_rows;
+            }
+            return lim;
+        }();
+
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             if (uses_kv_resident &&
                 resident_pages <
@@ -844,19 +868,25 @@ struct Planner {
             }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
             const bool auto_expand =
-                request.pool_limits && request.pool_limits->auto_expand_slots;
+                effective_pool_limits && effective_pool_limits->auto_expand_slots;
             const bool spec_verify_target = has_spec_verify_target(
                 request.has_drafter,
-                request.pool_limits ? request.pool_limits->max_spec_verify_rows : 0,
-                request.pool_limits ? request.pool_limits->max_neural_slots : 0,
-                request.pool_limits ? request.pool_limits->max_suffix_slots : 0);
-            const int protected_verify_rows =
-                auto_expand
-                    ? std::min(pool_candidate.max_spec_verify_rows,
-                               k_initial_auto_expand_verify_rows)
-                    : pool_candidate.max_spec_verify_rows;
+                effective_pool_limits ? effective_pool_limits->max_spec_verify_rows : 0,
+                effective_pool_limits ? effective_pool_limits->max_neural_slots : 0,
+                effective_pool_limits ? effective_pool_limits->max_suffix_slots : 0);
+            const int protected_verify_rows = [&] {
+                if (!effective_pool_limits) return pool_candidate.max_spec_verify_rows;
+                const PoolLimits& lim = *effective_pool_limits;
+                const int raw_cap =
+                    lim.auto_expand_slots
+                        ? std::min(pool_candidate.max_spec_verify_rows,
+                                   k_initial_auto_expand_verify_rows)
+                        : pool_candidate.max_spec_verify_rows;
+                return cap_verify_rows(lim.use_multi_slot_spec ? protected_slots : 1,
+                                       lim.max_decode_m, raw_cap, lim.min_verify_rows);
+            }();
             const bool checkpoint_slots_explicit =
-                !request.pool_limits || request.pool_limits->checkpoint_slots_explicit;
+                !effective_pool_limits || effective_pool_limits->checkpoint_slots_explicit;
             const bool protect_checkpoint =
                 checkpoint_slots_explicit || pool_candidate.max_slots > 1;
             const int has_checkpoint =
@@ -1058,12 +1088,8 @@ struct Planner {
                 pool = *fixed_pool;
                 return score_pool(pool, false) ? std::optional<PoolConfig>(pool) : std::nullopt;
             }
-            if (request.pool_limits) {
-                PoolLimits eff_limits = *request.pool_limits;
-                if (!fmt_has_checkpoints) {
-                    eff_limits.checkpoint_slots = 0;
-                    eff_limits.target_checkpoint_slots = 0;
-                }
+            if (effective_pool_limits) {
+                const PoolLimits& eff_limits = *effective_pool_limits;
                 const bool suppress_auto_expand =
                     eff_limits.auto_expand_slots &&
                     (!inventory.capacity.is_fully_resident ||
@@ -1090,9 +1116,9 @@ struct Planner {
         };
 
         auto is_protected_pool_squeezed = [&](const PoolConfig& pool) -> bool {
-            if (minimum_only || !request.pool_limits || fixed_pool != nullptr) return false;
+            if (minimum_only || !effective_pool_limits || fixed_pool != nullptr) return false;
             if (pool.kv.reserved_pages <= pool.kv.initial_mapped_pages) return false;
-            const PoolLimits& lim = *request.pool_limits;
+            const PoolLimits& lim = *effective_pool_limits;
             const int protected_slots_target =
                 std::min({lim.max_slots, lim.target_active_slots, active_target});
             const bool protect_ckpt = lim.checkpoint_slots_explicit || protected_slots_target > 1;
@@ -1113,8 +1139,11 @@ struct Planner {
             const int raw_verify_cap = needed_verify_rows_cap(
                 initial_verify_cap, max_neural, max_suffix, lim.use_multi_slot_spec,
                 protected_slots_target);
+            const int capped_verify = cap_verify_rows(
+                lim.use_multi_slot_spec ? protected_slots_target : 1, lim.max_decode_m,
+                raw_verify_cap, lim.min_verify_rows);
             const int target_verify_rows =
-                raw_verify_cap > 1 ? floor_verify_bucket_rows(raw_verify_cap) : 0;
+                capped_verify > 1 ? floor_verify_bucket_rows(capped_verify) : 0;
             const int slot_cap = target_verify_rows > 0 ? protected_slots_target : 1;
             const int target_neural = std::min(max_neural, slot_cap);
             const int target_suffix = std::min(max_suffix, slot_cap);
@@ -1340,7 +1369,8 @@ struct Planner {
         for (std::size_t format_rank = 0; format_rank < formats.size(); ++format_rank) {
             const kv::Format format = formats[format_rank];
             int& format_max_ctx = max_ctx_by_fmt[static_cast<std::size_t>(format)];
-            const bool is_permitted = format_rank == 0 || !request.is_kv_format_explicit;
+            const bool is_permitted =
+                format_rank == 0 || (!request.is_kv_format_explicit && kv::is_auto_eligible(format));
             const std::size_t profile_order =
                 add(mul(format_rank, variant.profile_order_stride), variant.profile_order);
             const auto check_competitive = [&](int cap_tokens) {

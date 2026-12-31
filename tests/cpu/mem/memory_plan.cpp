@@ -3747,7 +3747,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         };
         const mem::MemoryPlan full_plan = mem::plan(dev24, host, fp, expand_req);
         SEPPIA_TEST_EQ(full_plan.pool.max_slots, 8);
-        SEPPIA_TEST_EQ(full_plan.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(full_plan.pool.max_spec_verify_rows, mem::cap_verify_rows(8, 1, 128));
         const auto& c_full = full_plan.cards[0];
         const std::size_t full_used =
             c_full.static_weights_bytes + c_full.kv_reserved_bytes + c_full.scratch_and_graph_bytes;
@@ -3756,7 +3756,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
         assert_plan_conservation(tight_expand, dev24, fp);
         SEPPIA_TEST_EQ(tight_expand.pool.max_slots, 8);
         SEPPIA_TEST_EQ(tight_expand.pool.neural_slots, 8);
-        SEPPIA_TEST_CHECK(tight_expand.pool.max_spec_verify_rows >= 48);
+        SEPPIA_TEST_CHECK(tight_expand.pool.max_spec_verify_rows >= mem::cap_verify_rows(2, 1, 48));
     }
 }
 
@@ -4240,6 +4240,7 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
     auto_lim.max_neural_slots = 32;
     auto_lim.auto_expand_slots = true;
     auto_lim.use_multi_slot_spec = true;
+    auto_lim.max_decode_m = 64;
 
     const mem::PoolConfig prep_auto =
         mem::pick_pool(auto_lim, dummy_plan, 1024, accept_all, true);
@@ -7387,7 +7388,7 @@ void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
         SEPPIA_TEST_CHECK(!roomy.has_spilled_experts);
         SEPPIA_TEST_CHECK(!roomy.expert_layers.empty() && roomy.expert_layers[0].is_elastic);
         SEPPIA_TEST_CHECK(roomy.allow_dual_dispatch);
-        SEPPIA_TEST_EQ(roomy.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(roomy.pool.max_spec_verify_rows, mem::cap_verify_rows(4, 8, 128));
 
         const std::size_t dual_g = mem::prepare_graph_bytes(
             sq_fp.num_layers, true, true, roomy.pool, sq_fp.warm_graphs,
@@ -7409,7 +7410,7 @@ void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
         SEPPIA_TEST_CHECK(!tight.has_spilled_experts);
         SEPPIA_TEST_CHECK(!tight.allow_dual_dispatch);
         SEPPIA_TEST_EQ(tight.pool.max_slots, 4);
-        SEPPIA_TEST_EQ(tight.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(tight.pool.max_spec_verify_rows, mem::cap_verify_rows(4, 8, 128));
         SEPPIA_TEST_EQ(tight.pool.neural_slots, 4);
     }
 
@@ -7636,8 +7637,10 @@ void test_m5_verify_rows_never_one_and_auto_expand_order() {
         };
         const mem::PoolConfig auto_pool =
             mem::pick_pool(auto_lim, dummy_plan, 2048, tight_accepts, false);
-        SEPPIA_TEST_EQ(auto_pool.max_spec_verify_rows, 48);
-        SEPPIA_TEST_EQ(auto_pool.max_slots, 1);
+        SEPPIA_TEST_EQ(auto_pool.max_slots, 2);
+        SEPPIA_TEST_EQ(auto_pool.checkpoint_slots, 1);
+        SEPPIA_TEST_CHECK(auto_pool.max_spec_verify_rows >= 2);
+        SEPPIA_TEST_CHECK(auto_pool.max_spec_verify_rows < 48);
 
         mem::PoolLimits explicit_lim = auto_lim;
         explicit_lim.auto_expand_slots = false;
@@ -7734,7 +7737,10 @@ void test_m5_verify_rows_never_one_and_auto_expand_order() {
                         mem::count_warm_graphs(fp.warm_graphs, zero_verify, true, gflags));
                 }
                 if (p.pool.max_slots >= 2 && p.pool.max_spec_verify_rows > 0) {
-                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 48);
+                    SEPPIA_TEST_CHECK(p.pool.checkpoint_slots >= 1);
+                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 2);
+                    SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows <=
+                                      mem::cap_verify_rows(p.pool.max_slots, 8, 128));
                 }
             }
         }
@@ -8017,7 +8023,7 @@ void test_direct_dispatch_ranking_and_no_squeeze_auto_expand() {
             SEPPIA_TEST_CHECK(!p.uses_kv_resident());
             SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, 1048576);
             SEPPIA_TEST_EQ(p.pool.max_slots, 4);
-            SEPPIA_TEST_EQ(p.pool.max_spec_verify_rows, 128);
+            SEPPIA_TEST_EQ(p.pool.max_spec_verify_rows, mem::cap_verify_rows(4, 8, 128));
         }
     }
 }
@@ -8172,6 +8178,8 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
     });
 
     int prev_verify_rows = 0;
+    int prev_ckpt = 0;
+    int prev_slots = 0;
     bool have_prev = false;
     bool prev_spilled = true;
     bool prev_kv_res = true;
@@ -8196,14 +8204,17 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
         if (!p.is_feasible) continue;
         SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows != 1);
         if (budget_gib >= 18) {
-            SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 16);
+            SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= 2);
+            if (p.pool.max_slots >= 2) SEPPIA_TEST_CHECK(p.pool.checkpoint_slots >= 1);
             if (have_prev) {
                 if (!prev_kv_res) SEPPIA_TEST_CHECK(!p.uses_kv_resident());
                 if (!prev_spilled) SEPPIA_TEST_CHECK(!p.has_spilled_experts);
-                const bool upgraded_residency =
+                const bool upgraded_tier =
                     (prev_kv_res && !p.uses_kv_resident()) ||
-                    (prev_spilled && !p.has_spilled_experts);
-                if (!upgraded_residency) {
+                    (prev_spilled && !p.has_spilled_experts) ||
+                    p.pool.checkpoint_slots > prev_ckpt ||
+                    p.pool.max_slots > prev_slots;
+                if (!upgraded_tier) {
                     SEPPIA_TEST_CHECK(p.pool.max_spec_verify_rows >= prev_verify_rows);
                 }
             }
@@ -8211,12 +8222,14 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
             prev_spilled = p.has_spilled_experts;
             prev_kv_res = p.uses_kv_resident();
             prev_verify_rows = p.pool.max_spec_verify_rows;
+            prev_ckpt = p.pool.checkpoint_slots;
+            prev_slots = p.pool.max_slots;
         }
         if (budget_gib == 18) verify_at_18g = p.pool.max_spec_verify_rows;
         if (budget_gib == 20) verify_at_20g = p.pool.max_spec_verify_rows;
         if (budget_gib >= 20) SEPPIA_TEST_CHECK(!p.uses_kv_resident());
     }
-    SEPPIA_TEST_CHECK(verify_at_18g >= 16);
+    SEPPIA_TEST_CHECK(verify_at_18g >= 2);
     SEPPIA_TEST_CHECK(verify_at_20g >= 16);
 
     {
@@ -8379,7 +8392,7 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
         SEPPIA_TEST_CHECK(!p96.uses_kv_resident());
         SEPPIA_TEST_CHECK(!p96.has_spilled_experts);
         SEPPIA_TEST_EQ(p96.pool.max_slots, 8);
-        SEPPIA_TEST_EQ(p96.pool.max_spec_verify_rows, 128);
+        SEPPIA_TEST_EQ(p96.pool.max_spec_verify_rows, mem::cap_verify_rows(8, 8, 128));
         SEPPIA_TEST_EQ(p96.pool.checkpoint_slots, 1);
     }
 }

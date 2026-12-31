@@ -101,19 +101,12 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
         if (slots == 1 && warm_second && plan.max_slots > 1) {
             for_each_decode_graph({.slots = 1, .first_slot = 1, .flags = base_flags}, emit);
         }
-        const int max_per_slot =
-            plan.max_decode_m > 0
-                ? (warm_suffix_burst
-                       ? std::max(plan.max_decode_m, 1 + k_batch_suffix_burst_tokens)
-                       : plan.max_decode_m)
-                : 0;
-        const int max_rows_for_slots =
-            max_per_slot > 0 ? pick_verify_bucket_rows(slots * max_per_slot) : 0;
+        const int max_rows_for_slots = cap_verify_rows(
+            slots, plan.max_decode_m, plan.max_verify_rows, 0, warm_suffix_burst);
         for (int rows : verify_row_buckets) {
-            if (rows < slots || (rows == slots && slots < 4) || rows > plan.max_verify_rows) {
+            if (rows < slots || (rows == slots && slots < 4) || rows > max_rows_for_slots) {
                 continue;
             }
-            if (max_rows_for_slots > 0 && rows > max_rows_for_slots) continue;
             const bool force_verify = (rows == slots);
             const bool suffix_burst_only =
                 plan.max_decode_m > 0 && rows > slots * plan.max_decode_m;

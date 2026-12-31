@@ -16,6 +16,20 @@ namespace seppia::mem {
 inline constexpr int k_initial_auto_expand_verify_rows = 48;
 inline constexpr int k_max_batch_tree_slots = 32;
 inline constexpr int k_batch_suffix_burst_tokens = 12;
+
+constexpr int cap_verify_rows(int active_slots, int max_decode_m, int raw_cap_rows,
+                              int min_verify_rows = 0,
+                              bool allow_suffix_burst = true) noexcept {
+    if (raw_cap_rows <= 1) return 0;
+    if (max_decode_m <= 0) return raw_cap_rows;
+    const int eff_slots = active_slots > 1 ? active_slots : 1;
+    const int burst_per_slot = allow_suffix_burst ? (1 + k_batch_suffix_burst_tokens) : 0;
+    const int per_slot = max_decode_m > burst_per_slot ? max_decode_m : burst_per_slot;
+    const int by_slots = pick_verify_bucket_rows(eff_slots * per_slot);
+    const int floor_rows = min_verify_rows > 1 ? pick_verify_bucket_rows(min_verify_rows) : 0;
+    const int reachable = by_slots > floor_rows ? by_slots : floor_rows;
+    return raw_cap_rows < reachable ? raw_cap_rows : reachable;
+}
 inline constexpr int k_max_pruned_batch_rows = 32;
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
 inline constexpr std::size_t k_prepare_graph_per_layer_per_graph_bytes = std::size_t{144} << 10;
