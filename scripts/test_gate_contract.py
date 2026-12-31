@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -318,10 +320,44 @@ class GateContractTest(unittest.TestCase):
         self.assertRegex(wf_text, r"(?m)^  build:\s*\n(?:    [^\n]+\n)*?    needs:\s*preflight\b")
         self.assertIn("scripts/gate_contract.py --check-version --tag", wf_text)
         self.assertIn("./stage/bin/seppia --version", wf_text)
-        self.assertIn('d["version"] == sys.argv[1]', wf_text)
+        self.assertIn('got = d.get("version"); assert got == sys.argv[1]', wf_text)
         self.assertIn(r".\stage\bin\seppia.exe --version", wf_text)
         self.assertIn("ConvertFrom-Json", wf_text)
         self.assertIn("needs.preflight.outputs.version", wf_text)
+
+    def test_workflow_inline_python_is_py310_compatible(self) -> None:
+        def check_py310(snippet: str, label: str) -> None:
+            tree = ast.parse(snippet, filename=label, feature_version=(3, 10))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    raw = ast.get_source_segment(snippet, node) or ""
+                    m_q = re.match(r"^[rRbBuUfF]*('''|\"\"\"|'|\")", raw)
+                    quote = m_q.group(1) if m_q else ""
+                    for val in node.values:
+                        if isinstance(val, ast.FormattedValue):
+                            expr = ast.get_source_segment(snippet, val) or ""
+                            if "\\" in expr:
+                                raise SyntaxError(f"{label}: backslash in f-string expr: {expr}")
+                            if quote and quote in expr:
+                                raise SyntaxError(f"{label}: outer quote {quote!r} in f-string expr: {expr}")
+
+        for bad in (
+            r'f"got {d.get(\"version\")!r}"',
+            'f"got {d.get("version")!r}"',
+            r"""f"{'\n'.join(xs)}" """,
+        ):
+            with self.assertRaises(SyntaxError, msg=f"expected rejection for {bad!r}"):
+                check_py310(bad.strip(), "regression-sample")
+
+        checked = 0
+        for wf in sorted((gc.ROOT / ".github" / "workflows").glob("*.yml")):
+            for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                for m in re.finditer(r"\bpython3?\s+-c\s+", line):
+                    lex = shlex.shlex(line[m.end() :], posix=True)
+                    lex.whitespace_split = True
+                    check_py310(next(lex), f"{wf.name}:{lineno}")
+                    checked += 1
+        self.assertGreaterEqual(checked, 3)
 
     def test_cuda_compile_warms_release_sccache_matrix(self) -> None:
         rel_text = (gc.ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

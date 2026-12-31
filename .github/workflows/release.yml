@@ -261,7 +261,7 @@ jobs:
             echo "ERROR: seppia doctor --json failed unexpectedly (exit ${doctor_rc})" >&2
             exit 1
           fi
-          python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["version"] == sys.argv[1], f"expected version {sys.argv[1]!r}, got {d.get(\"version\")!r}"' "${{ needs.preflight.outputs.version }}" <<< "$doctor_json"
+          python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); got = d.get("version"); assert got == sys.argv[1], f"expected version {sys.argv[1]!r}, got {got!r}"' "${{ needs.preflight.outputs.version }}" <<< "$doctor_json"
           if ! grep -q '"cuda_toolkit": "${{ matrix.cuda_ver }}"' <<< "$doctor_json"; then
             echo "ERROR: expected cuda_toolkit=${{ matrix.cuda_ver }} in seppia doctor --json" >&2
             exit 1
