@@ -1106,6 +1106,19 @@ std::vector<int32_t> make_aliased_sealed_block_table(int max_pages, int phys_tok
 }
 
 bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool fast) {
+    // Driver MMU page tables (~2 MiB/GiB) scale with VRAM and stay cached across large cudaFree,
+    // so hold the pressure balloon outside VramScope with proportional headroom (< 1 GiB need_1h).
+    cuda::DeviceBuffer vram_pressure;
+    if (!fast) {
+        std::size_t free_vram_bytes = 0;
+        std::size_t total_vram_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_vram_bytes, &total_vram_bytes));
+        const std::size_t leave_bytes = (std::size_t{256} << 20) + (total_vram_bytes / 256);
+        if (const auto avail = cuda::try_available_vram_above_floor(0, leave_bytes);
+            avail && *avail > (std::size_t{64} << 20)) {
+            vram_pressure = cuda::DeviceBuffer(*avail);
+        }
+    }
     VramScope vram;
     bool ok = true;
     {
@@ -1206,15 +1219,6 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
             pf.block_table = d_bt.get();
             pf.max_pages = max_pages;
 
-            cuda::DeviceBuffer vram_pressure;
-            if (!fast) {
-                constexpr std::size_t k_leave_bytes = std::size_t{128} << 20;
-                if (const auto avail = cuda::try_available_vram_above_floor(0, k_leave_bytes);
-                    avail && *avail > (std::size_t{64} << 20)) {
-                    vram_pressure = cuda::DeviceBuffer(*avail);
-                }
-            }
-
             auto run_planned = [&](std::size_t scratch_b, uint16_t* out_ptr) {
                 perf::RequestScope req_scope;
                 pf.scratch = d_ws.get();
@@ -1236,7 +1240,6 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
             const std::size_t tight_bytes = std::min(ws_bytes, k_path_b_bytes);
             run_planned(tight_bytes, d_out_tight.get());
 
-            vram_pressure.reset();
             {
                 perf::RequestScope inline_scope;
                 pf.scratch = nullptr;
