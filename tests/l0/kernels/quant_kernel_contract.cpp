@@ -1104,7 +1104,7 @@ void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         int assertions = 0;
         const bool full_kv_ms =
             (fmt == kv::Format::bf16 || fmt == kv::Format::fp8 || fmt == kv::Format::int8 ||
-             fmt == kv::Format::k8v4 || fmt == kv::Format::seal4);
+             fmt == kv::Format::seal4);
         for (int m : {1, 2, 4, 8}) {
             if (!full_kv_ms && (m == 2 || m == 8)) continue;
             std::vector<float> proj(sz(m, k_r));

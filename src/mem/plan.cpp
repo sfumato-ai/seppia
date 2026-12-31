@@ -57,8 +57,8 @@ std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexce
 std::string validate_inputs(std::span<const DeviceSnapshot> devices,
                             const ModelFootprint& footprint, const PlanRequest& request) {
     if (devices.empty()) return "no CUDA devices provided";
-    if (static_cast<std::size_t>(request.kv_format) >= kv::k_format_count ||
-        static_cast<std::size_t>(footprint.default_kv_format) >= kv::k_format_count) {
+    if (!kv::is_supported_format(request.kv_format) ||
+        !kv::is_supported_format(footprint.default_kv_format)) {
         return "invalid KV format";
     }
     if (footprint.drafter.max_neural_slots < 0 ||

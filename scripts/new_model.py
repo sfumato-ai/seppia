@@ -212,7 +212,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "        fp,\n"
         "        FamilyFootprintSpec{\n"
         "            .kv_layout = KvLayoutKind::gqa_qsa,\n"
-        "            .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),\n"
+        "            .supported_kv_mask = k_gqa_kv_mask,\n"
         "            .prefer_default_kv = true,\n"
         "        },\n"
         "        eff);\n"

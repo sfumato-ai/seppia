@@ -138,7 +138,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 |---|---|---|---|
 | `common/{arch.cuh,attr_cache.h,convert.cuh,dispatch.cuh,exl3_device.cuh,fp8x.cuh,l2.cuh,mma.cuh,pdl.cuh,quant_blocks.cuh,s8tc_moe_layout.h,topk.cuh,tree_spec.h}` | `seppia_kernels_common` | `seppia::kernels` | L2 cache helpers (`l2.cuh`), unified PDL (`pdl_wait_fenced`), MMA (`m16n8k16`/`ldmatrix`/`movmatrix`), BF16/INT8 converts, per-arch FP8, `16x256` `s8tc` MoE super-tile layout (`s8tc_moe_layout.h`), EXL3 & GGUF K-quant block decoders |
 | `blas/{blas.h,blas.cpp}` | `seppia_kernels_blas` [CUDA `.cpp`] | `seppia::kernels::blas` | ONE cached cuBLASLt `Plan` cache + `gemm()` + `check()` (`CUDA::cublasLt` linked here only) |
-| `attn/{attn.h,gqa_qsa.h,common.cuh,kv_codec.cuh,seal_codec.cuh,gqa_common.cuh,decode_*.cu,prefill*.cu,gqa_*.cu,qsa_indexer.cu,seal_pack.cu,dispatch.cpp}` | `seppia_kernels_attn` | `seppia::kernels::attn` | Seam 2: BF16/FP8, low-bit (`int8`/`k8v4`/`int4`/`fp4`/`tq4`/`tq3`), SealKV (`seal4`/`seal42`/`seal3`/`seal2`), and Qwen4 GQA + QSA sparse attention |
+| `attn/{attn.h,gqa_qsa.h,common.cuh,kv_codec.cuh,seal_codec.cuh,gqa_common.cuh,decode_*.cu,prefill*.cu,gqa_*.cu,qsa_indexer.cu,seal_pack.cu,dispatch.cpp}` | `seppia_kernels_attn` | `seppia::kernels::attn` | Seam 2: BF16/FP8, low-bit (`int8`), SealKV (`seal4`/`seal42`/`seal3`/`seal2`), and Qwen4 GQA + QSA sparse attention |
 | `dense/{dense.h,small_gemm.h,weight_tile.cuh,gate_common.cuh,reduce.cuh,gemv.cu,dequant.cu,exl3_dense.cu,mix.cu,gates.cu,router.cu,rows.cu,s8tc.cu,s8tc_tiles.cuh,small_gemm.cu}` | `seppia_kernels_dense` | `seppia::kernels::dense` | Seam 5: `WeightTile<Fmt>` decode GEMV/proj/head, EXL3 dense, `s8tc` INT8 TC GEMM, `dequant_rows()`, `mix` (fused ablation+steer), `gates`, `router`, `embed`, prefill row ops |
 | `moe/{moe.h,cache.h,moe_device.cuh,up.cu,down.cu,exl3_moe.cu,lora.cu,repack.cu,route.cu,s8tc.cu,wgemm.cu,cache.cu}` (+ optional `{up,down}_120a.cu`) | `seppia_kernels_moe` | `seppia::kernels::moe` | Seam 5: decode `up`/`down` (`fp8_block` native HF block-128 FP8, NVFP4, MXFP8, K-quants, IQ4_XS), zero-VRAM `16x256` coalesced `s8tc` super-tiles (`repack.cu`, `s8tc.cu`), EXL3 MoE, fused MoE LoRA, prefill `route`, grouped `wgemm`, and on-device GPU per-expert LRU slot cache (`cache.cu`) |
 | `gdn/{gdn.h,gdn_device.cuh,conv1d.cu,norm_gated.cu,prefill.cu,recurrent.cu}` | `seppia_kernels_gdn` | `seppia::kernels::gdn` | Gated DeltaNet recurrent/prefill, causal conv1d, and sigmoid-gated RMSNorm for Qwen4 |
@@ -176,7 +176,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 
 Tiny helper-only library `seppia_test_support` (assertion macros + timing + shared fixtures in `tests/common/`, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs; `scripts/check_cuda_sanitizers.py` auto-discovers all `-L l0` tests via CTest for `memcheck`/`synccheck`/`racecheck`/`initcheck`.
 
-- **`tests/common/`**: shared test fixtures and harnesses (`test_support.h`, `gpu_support.h`, `l0_harness.h`, `gpu_profiles.h`, `matrix_ledger.h`, `contract_runtime.{h,cpp}`, `family_laws.{h,cpp}`, `family_laws_cpu.{h,cpp}`, `synthetic/*`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `tq_tables.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
+- **`tests/common/`**: shared test fixtures and harnesses (`test_support.h`, `gpu_support.h`, `l0_harness.h`, `gpu_profiles.h`, `matrix_ledger.h`, `contract_runtime.{h,cpp}`, `family_laws.{h,cpp}`, `family_laws_cpu.{h,cpp}`, `synthetic/*`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
 - **`tests/cpu/<domain>/` & `tests/fuzz/`** (`ctest -L cpu`, 0-skip + `-L mt` true multi-threaded suites): mirrors `src/` 1:1 (`cli/`, `core/`, `cuda/`, `engine/`, `lora/`, `mem/`, `models/`, `nn/`, `serve/`, `spec/`, `text/`, `tier/`, `vision/`, `weights/`, plus `tests/fuzz/fuzz_corpus_replay.cpp`), anchored by universal contract pillars (`family_cpu_contract`, `quant_contract`, `serve_route_contract`, `cli_flag_contract`, `seppia_vopr`, `seppia_vopr_mt`, `soak_7day_virtual_clock`, `fuzz_corpus_replay`).
 - **`tests/l0/`** (`ctest -L l0`, GPU synthetic + FP64 oracles + 2-run bit-identity in `quant_kernel_contract` + 6-family **U1–U9** `family_contract` + `dma_stream_hazard_contract` + `check_cuda_sanitizers.py`).
 - **`tests/l1/`** (`ctest -L l1`, GPU + real model weights):
@@ -191,7 +191,7 @@ Tiny helper-only library `seppia_test_support` (assertion macros + timing + shar
 ```bash
 # 512K context + vision tower + DSpark drafter + pinned-RAM/NVMe KV parking on 24 GB GPUs
 seppia serve /path/to/Inkling-2-Mini \
-  --quant dense=int8,kv=k8v4,vision=int8 \
+  --quant dense=int8,kv=seal4,vision=int8 \
   --ctx auto --vision --spec \
   --kv-host-budget auto --kv-disk /mnt/stash4t/seppia-kv --kv-disk-budget 64G
 ```

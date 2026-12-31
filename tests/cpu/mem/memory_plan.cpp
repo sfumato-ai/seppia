@@ -109,9 +109,9 @@ mem::ModelFootprint make_dense_footprint() {
     fp.lm_head_bytes = 256 * k_mib;
     fp.decode_scratch_bytes = 128 * k_mib;
     fp.prefill = mem::WorkingSet{256 * k_mib};
-    fp.default_kv_format = kv::Format::k8v4;
+    fp.default_kv_format = kv::Format::int8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        fp.kv_fallback[i] = kv::Format::k8v4;
+        fp.kv_fallback[i] = kv::Format::int8;
     }
     models::fill_gqa_kv_footprints(ModelConfig::inkling2_mini(), fp);
     return fp;
@@ -442,7 +442,7 @@ void test_mutation_proof_and_conservation_invariants() {
         const auto d_warm = make_dev(0, 24, 20, false, false, true);
         const auto d_cold = make_dev(0, 24, 20, false, false, false);
         mem::PlanRequest dreq{};
-        dreq.kv_format = kv::Format::k8v4;
+        dreq.kv_format = kv::Format::int8;
         dreq.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
         dreq.kv_grow = true;
         const std::array<mem::DeviceSnapshot, 1> w{d_warm};
@@ -489,7 +489,7 @@ void test_mutation_proof_and_conservation_invariants() {
         const auto dev = make_dev(0, 24, 20, false, false, true);
         const auto h128 = make_host(128, 110, false);
         mem::PlanRequest r_auto{};
-        r_auto.kv_format = kv::Format::k8v4;
+        r_auto.kv_format = kv::Format::int8;
         r_auto.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
         r_auto.kv_host_mode = tier::HostMode::auto_size;
         const std::array<mem::DeviceSnapshot, 1> devs{dev};
@@ -531,7 +531,7 @@ void test_mutation_proof_and_conservation_invariants() {
         const auto dev = make_dev(0, 24, 20, false, false, true);
         const std::array<mem::DeviceSnapshot, 1> devs{dev};
         mem::PlanRequest r_fb = req;
-        r_fb.kv_format = kv::Format::k8v4;
+        r_fb.kv_format = kv::Format::int8;
         r_fb.is_kv_format_explicit = false;
         const auto p_fb = mem::plan(devs, host, fp, r_fb);
         SEPPIA_TEST_CHECK(p_fb.is_feasible);
@@ -598,7 +598,7 @@ void test_recommended_max_slots_oracle() {
     const auto host = make_host(64, 48, false);
     const std::array<mem::DeviceSnapshot, 1> devs{d24};
     mem::PlanRequest req{};
-    req.kv_format = kv::Format::k8v4;
+    req.kv_format = kv::Format::int8;
     req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
     req.max_batch_slots = 32;
     const auto p_dense = mem::plan(devs, host, dense, req);
@@ -701,7 +701,7 @@ void test_probe_footprint_and_cli_plan() {
     SEPPIA_TEST_EQ(fp_q4.moe_layers[0].layer, 0);
     SEPPIA_TEST_EQ(fp_q4.moe_layers[1].layer, 2);
     SEPPIA_TEST_CHECK(fp_q4.embed_bytes > 0 && fp_q4.lm_head_bytes > 0);
-    SEPPIA_TEST_CHECK(fp_q4.default_kv_format == kv::Format::int8);
+    SEPPIA_TEST_CHECK(fp_q4.default_kv_format == kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp_q4.prefer_default_kv_format);
     for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
                            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
@@ -715,12 +715,6 @@ void test_probe_footprint_and_cli_plan() {
                                      det_q4.config.kv_heads * (32 - 8));
     SEPPIA_TEST_EQ(fp8_b, static_cast<std::size_t>(det_q4.config.effective_full_visits()) *
                               (16 * det_q4.config.kv_heads * (det_q4.config.head_dim * 2 + 8) + 4 * 128));
-    for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
-                           kv::Format::tq3}) {
-        SEPPIA_TEST_EQ(fp_q4.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page(),
-                       std::size_t{0});
-        SEPPIA_TEST_CHECK(fp_q4.kv_fallback[static_cast<std::size_t>(fmt)] == kv::Format::int8);
-    }
     SEPPIA_TEST_CHECK(fp_q4.static_dense_bytes > 0);
 
     {
@@ -729,14 +723,14 @@ void test_probe_footprint_and_cli_plan() {
         const std::array<mem::DeviceSnapshot, 1> dev5090{make_dev(0, 32, 30, false, false, true)};
         const mem::HostSnapshot host = make_host(64, 48);
         for (const auto& devs : {dev3090, dev4090, dev5090}) {
-            for (kv::Format auto_req : {kv::Format::k8v4, kv::Format::fp8, kv::Format::int8}) {
+            for (kv::Format auto_req : {kv::Format::fp8, kv::Format::int8}) {
                 mem::PlanRequest r{};
                 r.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
                 r.kv_format = auto_req;
                 r.is_kv_format_explicit = false;
                 const auto p = mem::plan(devs, host, fp_q4, r);
                 SEPPIA_TEST_CHECK(p.is_feasible);
-                SEPPIA_TEST_CHECK(p.resolved_kv_format == kv::Format::int8);
+                SEPPIA_TEST_CHECK(p.resolved_kv_format == kv::Format::fp8);
             }
         }
         for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
@@ -750,15 +744,14 @@ void test_probe_footprint_and_cli_plan() {
             SEPPIA_TEST_CHECK(p.is_feasible);
             SEPPIA_TEST_CHECK(p.resolved_kv_format == fmt);
         }
-        for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
-                               kv::Format::tq4, kv::Format::tq3}) {
+        {
             mem::PlanRequest r{};
             r.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
-            r.kv_format = fmt;
+            r.kv_format = static_cast<kv::Format>(kv::k_format_count);
             r.is_kv_format_explicit = true;
             const auto p = mem::plan(dev4090, host, fp_q4, r);
             SEPPIA_TEST_CHECK(!p.is_feasible);
-            SEPPIA_TEST_CHECK(p.reject_reason.find("unsupported") != std::string::npos);
+            SEPPIA_TEST_CHECK(p.reject_reason.find("invalid KV format") != std::string::npos);
         }
     }
 
@@ -781,7 +774,7 @@ void test_probe_footprint_and_cli_plan() {
     SEPPIA_TEST_THROWS(models::probe_footprint(unregistered, in_ink), std::runtime_error);
     const mem::ModelFootprint fp_ink = models::probe_footprint(det_ink, in_ink);
     SEPPIA_TEST_CHECK(fp_ink.moe_layers.empty());
-    SEPPIA_TEST_CHECK(fp_ink.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page() > 0);
+    SEPPIA_TEST_CHECK(fp_ink.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page() > 0);
     models::FootprintProbeInput std_in{};
     std_in.model_path = ink_dir;
     std_in.config = det_ink.config;
@@ -1041,8 +1034,7 @@ void test_zero_silent_kv_downgrade_contract() {
     ink_cfg.head_dim = 256;
     ink_cfg.vocab_size = 65536;
     check_family(models::ArchFamily::inkling2, ink_cfg,
-                 {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::k8v4,
-                  kv::Format::int4, kv::Format::fp4, kv::Format::tq4, kv::Format::tq3,
+                 {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
                   kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2},
                  false);
 
@@ -1234,7 +1226,7 @@ void test_ple_io_modes_planning() {
     const mem::HostSnapshot host_tight = make_host(8, 6, false);
 
     mem::PlanRequest req{};
-    req.kv_format = kv::Format::k8v4;
+    req.kv_format = kv::Format::int8;
     req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
 
     {
@@ -3626,7 +3618,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     auto plan_for = [&](int slots, bool use_graphs, bool has_drafter) {
         mem::PlanRequest req{};
         req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
-        req.kv_format = kv::Format::k8v4;
+        req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.use_cuda_graphs = use_graphs;
@@ -3677,7 +3669,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
                          std::optional<std::size_t> budget = std::nullopt) {
         mem::PlanRequest req{};
         req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
-        req.kv_format = kv::Format::k8v4;
+        req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.use_cuda_graphs = use_graphs;
@@ -3735,7 +3727,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
     {
         mem::PlanRequest expand_req{};
         expand_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
-        expand_req.kv_format = kv::Format::k8v4;
+        expand_req.kv_format = kv::Format::int8;
         expand_req.is_kv_format_explicit = true;
         expand_req.kv_grow = true;
         expand_req.use_cuda_graphs = true;
@@ -4272,15 +4264,15 @@ void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
     fp.bytes_per_slot_state = 24 * k_mib;
     fp.bytes_per_checkpoint = 16 * k_mib;
     fp.has_slot_checkpoints = true;
-    fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 128 * k_kib, 0};
-    fp.default_kv_format = kv::Format::k8v4;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 128 * k_kib, 0};
+    fp.default_kv_format = kv::Format::int8;
 
     const std::array<mem::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
     const mem::HostSnapshot host = make_host(64, 48, false);
 
     mem::PlanRequest req{};
     req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
-    req.kv_format = kv::Format::k8v4;
+    req.kv_format = kv::Format::int8;
     req.is_kv_format_explicit = true;
     req.kv_grow = true;
     req.use_cuda_graphs = true;
@@ -5411,15 +5403,15 @@ void test_dual_dispatch_graph_bytes_for_full_resident_elastic_only() {
     capped_fp.static_dense_bytes = 6 * k_gib;
     capped_fp.prefill = {256 * k_mib, 512 * k_mib};
     capped_fp.decode_scratch_bytes = 128 * k_mib;
-    capped_fp.default_kv_format = kv::Format::k8v4;
+    capped_fp.default_kv_format = kv::Format::int8;
     capped_fp.max_position_embeddings = 65536;
     capped_fp.num_layers = 24;
     capped_fp.max_prefill_chunk_tokens = 3072;
-    capped_fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 64 * k_kib, 0};
+    capped_fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 64 * k_kib, 0};
 
     mem::PlanRequest cap_req{};
     cap_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 16384};
-    cap_req.kv_format = kv::Format::k8v4;
+    cap_req.kv_format = kv::Format::int8;
     cap_req.is_kv_format_explicit = true;
     const mem::MemoryPlan cap_plan = mem::plan(dev96, host, capped_fp, cap_req);
     SEPPIA_TEST_CHECK(cap_plan.is_feasible);
@@ -6481,8 +6473,8 @@ void test_systemic_class_law3_four_tier_utilization_floors() {
         fp.bytes_per_slot_state = 63 * k_mib;
         fp.bytes_per_checkpoint = 63 * k_mib;
         fp.bytes_per_verify_row = 4 * k_mib;
-        fp.default_kv_format = kv::Format::k8v4;
-        fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = {16, 128 * k_kib, 2 * k_mib};
+        fp.default_kv_format = kv::Format::int8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 128 * k_kib, 2 * k_mib};
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 2 * k_mib};
         fp.drafter.max_neural_slots = 8;
         fp.drafter.neural_slot_bytes = 16 * k_mib;
@@ -6524,7 +6516,7 @@ void test_systemic_class_law3_four_tier_utilization_floors() {
                        std::optional<std::size_t> budget = std::nullopt) {
         mem::PlanRequest req{};
         req.ctx = mem::CtxLimit{mem::CtxMode::fixed, ctx_tokens};
-        req.kv_format = kv::Format::k8v4;
+        req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.has_drafter = true;
@@ -7280,8 +7272,8 @@ void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
         fp.bytes_per_slot_state = 24 * k_mib;
         fp.bytes_per_checkpoint = 24 * k_mib;
         fp.bytes_per_verify_row = 4 * k_mib;
-        fp.default_kv_format = kv::Format::k8v4;
-        fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] =
+        fp.default_kv_format = kv::Format::int8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
             mem::KvFormatFootprint::layered(16, 10, 8 * k_kib, 4 * k_kib, 1 * k_kib, 512);
         fp.warm_graphs = models::qwen4::warm_graph_profile({
             .has_drafter = true,
@@ -7320,7 +7312,7 @@ void test_m7_kv_resident_ranking_dual_dispatch_squeeze_and_fill_headroom() {
 
     mem::PlanRequest m7_req{};
     m7_req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 1048576};
-    m7_req.kv_format = kv::Format::k8v4;
+    m7_req.kv_format = kv::Format::int8;
     m7_req.is_kv_format_explicit = true;
     m7_req.kv_grow = true;
     m7_req.has_drafter = true;

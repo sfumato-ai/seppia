@@ -875,12 +875,6 @@ inline void dispatch_gqa_format(kv::Format fmt, Fn&& fn) {
         case kv::Format::seal42: fn(GqaFmtTag<GqaKvKind::seal, 4, 2>{}); return;
         case kv::Format::seal3:  fn(GqaFmtTag<GqaKvKind::seal, 3, 3>{}); return;
         case kv::Format::seal2:  fn(GqaFmtTag<GqaKvKind::seal, 2, 2>{}); return;
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            SEPPIA_CHECK(false, "gqa: unsupported KV format");
     }
     SEPPIA_CHECK(false, "gqa: unsupported KV format");
 }

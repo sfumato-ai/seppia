@@ -79,7 +79,8 @@ struct DispatchQuery {
 static_assert(std::is_trivially_copyable_v<DispatchQuery>);
 
 constexpr inline DecodePath pick_decode_path(const DispatchQuery& q) noexcept {
-    if ((q.window != 0 && q.window != k_window) || q.tokens < 1 || q.tokens > k_max_decode_m ||
+    if (!kv::is_supported_format(q.format) ||
+        (q.window != 0 && q.window != k_window) || q.tokens < 1 || q.tokens > k_max_decode_m ||
         q.shape.q_heads != 24 || q.shape.kv_heads != 8 || q.shape.head_dim != 128 ||
         (q.facts.cc_major > 0 && q.facts.cc_major < 8)) {
         return DecodePath::none;
@@ -94,7 +95,8 @@ constexpr inline DecodePath pick_decode_path(const DispatchQuery& q) noexcept {
 }
 
 constexpr inline PrefillPath pick_prefill_path(const DispatchQuery& q) noexcept {
-    if (q.tokens <= 0 || q.window < 0 || q.shape.q_heads != 24 || q.shape.kv_heads != 8 ||
+    if (!kv::is_supported_format(q.format) ||
+        q.tokens <= 0 || q.window < 0 || q.shape.q_heads != 24 || q.shape.kv_heads != 8 ||
         q.shape.head_dim != 128 || (q.facts.cc_major > 0 && q.facts.cc_major < 8)) {
         return PrefillPath::none;
     }
@@ -437,11 +439,6 @@ enum class DecodePagedKernel : uint8_t {
     seal3,
     seal2,
     lb_int8,
-    lb_k8v4,
-    lb_int4,
-    lb_fp4,
-    lb_tq4,
-    lb_tq3,
 };
 
 struct DecodePagedPath {
@@ -455,7 +452,8 @@ static_assert(std::is_trivially_copyable_v<DecodePagedPath>);
 constexpr DecodePagedPath pick_decode_paged_path(
     kv::Format fmt, int bucket_slots, int max_rows, int window, bool has_scratch,
     const gpu::Facts& facts, const gpu::Paths& paths, const Shape& shape = {}) noexcept {
-    if (!shape.is_supported_geom() || (facts.cc_major > 0 && facts.cc_major < 8) || window < 0) {
+    if (!kv::is_supported_format(fmt) || !shape.is_supported_geom() ||
+        (facts.cc_major > 0 && facts.cc_major < 8) || window < 0) {
         return {};
     }
     if (window > 0) {
@@ -476,11 +474,6 @@ constexpr DecodePagedPath pick_decode_paged_path(
         case kv::Format::seal3:  kernel = DecodePagedKernel::seal3; break;
         case kv::Format::seal2:  kernel = DecodePagedKernel::seal2; break;
         case kv::Format::int8:   kernel = DecodePagedKernel::lb_int8; break;
-        case kv::Format::k8v4:   kernel = DecodePagedKernel::lb_k8v4; break;
-        case kv::Format::int4:   kernel = DecodePagedKernel::lb_int4; break;
-        case kv::Format::fp4:    kernel = DecodePagedKernel::lb_fp4; break;
-        case kv::Format::tq4:    kernel = DecodePagedKernel::lb_tq4; break;
-        case kv::Format::tq3:    kernel = DecodePagedKernel::lb_tq3; break;
     }
     return DecodePagedPath{
         .kernel = kernel,

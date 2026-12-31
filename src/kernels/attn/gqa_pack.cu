@@ -797,13 +797,8 @@ void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stre
             case kv::Format::bf16:
                 gqa_compact_kv_kernel<uint16_t, 0, kHd><<<grid, 256, 0, s>>>(args, commit_dev);
                 break;
-            case kv::Format::k8v4:
-            case kv::Format::int4:
-            case kv::Format::fp4:
-            case kv::Format::tq4:
-            case kv::Format::tq3:
-                SEPPIA_CHECK(false, "gqa_compact_kv: unsupported format");
         }
+        SEPPIA_CHECK(kv::is_supported_format(args.format), "gqa_compact_kv: unsupported format");
     });
     CUDA_CHECK(cudaGetLastError());
 }

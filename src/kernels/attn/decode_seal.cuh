@@ -116,7 +116,7 @@ seal_decode_kernel(const SealDecodeParams p) {
                    tau_of(row / k_gqa), true);
         }
         rotate_seal(x, lane);
-        (void)store_f16_row(x, qh + row * L::k_qhs, lane);
+        store_f16_row(x, qh + row * L::k_qhs, lane);
     }
     for (int idx = tid; idx < k_nrp * k_rel_dim; idx += k_nt) {
         const int row = idx / k_rel_dim;

@@ -143,7 +143,7 @@ void test_registered_model_family_contracts() {
             (void)models::deepseek::validate_runtime_contract(kv::Format::int8, empty_edit),
             std::invalid_argument);
         SEPPIA_TEST_THROWS(
-            (void)models::deepseek::validate_runtime_contract(kv::Format::k8v4, empty_edit),
+            (void)models::deepseek::validate_runtime_contract(kv::Format::seal4, empty_edit),
             std::invalid_argument);
         weights::edit::Plan ablate_edit{};
         ablate_edit.kind = weights::edit::Kind::ablation;

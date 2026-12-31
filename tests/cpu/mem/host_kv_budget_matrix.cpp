@@ -80,7 +80,7 @@ mem::ModelFootprint make_spilled_moe_footprint() {
     fp.bytes_per_slot_state = 16 * k_mib;
     fp.bytes_per_checkpoint = 16 * k_mib;
     fp.has_slot_checkpoints = true;
-    fp.default_kv_format = kv::Format::k8v4;
+    fp.default_kv_format = kv::Format::int8;
     fp.moe_layers.resize(40);
     for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
         mem::LayerExpertFootprint& layer = fp.moe_layers[i];
@@ -106,7 +106,7 @@ mem::ModelFootprint make_dense_footprint() {
     fp.bytes_per_slot_state = 8 * k_mib;
     fp.bytes_per_checkpoint = 8 * k_mib;
     fp.has_slot_checkpoints = true;
-    fp.default_kv_format = kv::Format::k8v4;
+    fp.default_kv_format = kv::Format::int8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         fp.kv_by_format[i] = {16, 128 * k_kib, 4 * k_mib};
     }
@@ -164,7 +164,7 @@ void verify_matrix_pass(const mem::ModelFootprint& moe_fp, const mem::ModelFootp
 
         mem::PlanRequest req{};
         req.ctx = mem::CtxLimit{mem::CtxMode::fixed, row.ctx_tokens};
-        req.kv_format = kv::Format::k8v4;
+        req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.kv_host_mode = row.kv_host_mode;
@@ -302,7 +302,7 @@ void test_host_kv_budget_matrix() {
         win_commit_tight.mem.commit_available_bytes = 4 * k_gib;
         mem::PlanRequest req{};
         req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
-        req.kv_format = kv::Format::k8v4;
+        req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.kv_host_mode = tier::HostMode::auto_size;

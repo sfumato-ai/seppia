@@ -10,8 +10,8 @@
 GPU: `<e.g. RTX 4090 24 GB / RTX 3090 24 GB / RTX 5090 32 GB>`
 
 ```bash
-seppia bench /path/to/MODEL --quant dense=int8,kv=k8v4 --ctx auto --spec --suite smoke
-seppia validate /path/to/MODEL --quant dense=int8,kv=k8v4 --compare-logits
+seppia bench /path/to/MODEL --quant dense=int8,kv=seal4 --ctx auto --spec --suite smoke
+seppia validate /path/to/MODEL --quant dense=int8,kv=seal4 --compare-logits
 ```
 
 ## Before vs After Proof / Benchmarks

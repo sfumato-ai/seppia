@@ -418,10 +418,10 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "description": "Qwen4 IQ4_XS kv=seal4 & kv=seal42 64K 2-turn reuse",
     },
     {
-        "id": "A5_kv_k8v4_tq4",
+        "id": "A5_kv_int8_seal4",
         "tiers": ("pr", "release"),
         "required_slots": ("inkling2_q4km",),
-        "description": "Inkling2-Mini kv=k8v4 & kv=tq4 32K 2-turn reuse",
+        "description": "Inkling2-Mini kv=int8 & kv=seal4 32K 2-turn reuse",
     },
     {
         "id": "A6_deepseek_golden",
@@ -1958,7 +1958,7 @@ WORKLOAD_KEYS = (
 )
 PERFORMANCE_CASES = frozenset({
     "A1_kv_8bit_reuse", "A2_kv_fp8_reuse", "A3_kv_seal2_1m", "A4_kv_seal4_seal42",
-    "A5_kv_k8v4_tq4", "A8_muse_glimmer_reuse", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
+    "A5_kv_int8_seal4", "A8_muse_glimmer_reuse", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
     "B3_tight_12g_mistral5", "L1_long_ctx_kv_grow", "Z1_zero_flag_defaults",
     "V1_vision_serve_matrix", "M2_wsl2_sim_ple_verify",
 })
@@ -4758,14 +4758,14 @@ def _run_case(
         )
         return _merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", r4, "seal42", r42)
 
-    if cid == "A5_kv_k8v4_tq4":
+    if cid == "A5_kv_int8_seal4":
         rk = _run_reuse(
-            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=k8v4", "--ctx", "32768", "--strict-fastpath"], port, "k8v4", "inkling2_q4km"
+            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=int8", "--ctx", "32768", "--strict-fastpath"], port, "int8", "inkling2_q4km"
         )
         rt = _run_reuse(
-            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=tq4", "--ctx", "32768", "--strict-fastpath"], port, "tq4", "inkling2_q4km"
+            seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=seal4", "--ctx", "32768", "--strict-fastpath"], port, "seal4", "inkling2_q4km"
         )
-        return _merge_two_turn_pair("inkling2_q4km", "k8v4+tq4", "k8v4", rk, "tq4", rt)
+        return _merge_two_turn_pair("inkling2_q4km", "int8+seal4", "int8", rk, "seal4", rt)
 
     if cid in ("A6_deepseek_golden", "A7_muse_glimmer_golden"):
         family = "deepseek" if cid == "A6_deepseek_golden" else "muse_glimmer"

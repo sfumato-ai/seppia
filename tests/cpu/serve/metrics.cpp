@@ -467,7 +467,7 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
         SEPPIA_TEST_CHECK(warns.find("worker_fallback_test(x2: worker thread slow path)") !=
                           std::string::npos);
         const perf::Summary clamped_sum{
-            .kv_format = "k8v4",
+            .kv_format = "seal4",
             .reuse_mode = "extend",
             .prompt_tokens = 32,
             .reused_tokens = 99,

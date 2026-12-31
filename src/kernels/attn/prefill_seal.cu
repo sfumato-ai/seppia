@@ -96,7 +96,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 x);
         }
         rotate_seal(x, lane);
-        (void)store_f16_row(x, qh + r * L::k_qhs, lane);
+        store_f16_row(x, qh + r * L::k_qhs, lane);
     }
     if constexpr (FusedRel) cp_async_wait<0>();
     __syncthreads();
@@ -190,8 +190,8 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 float xk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (pos < cta_kv_lim) load_kv_row(pos, xk, xv);
-                (void)store_f16_row(xk, dec_bf[bb].k[slot], lane);
-                (void)store_f16_row(xv, dec_bf[bb].v[slot], lane);
+                store_f16_row(xk, dec_bf[bb].k[slot], lane);
+                store_f16_row(xv, dec_bf[bb].v[slot], lane);
             }
             __syncthreads();
 

@@ -39,7 +39,7 @@ void test_graph_cache_partition_seal_and_adl_note(const GpuContext& ctx) {
         .bucket_slots = 1,
         .head_kind = static_cast<std::uint8_t>(nn::HeadSamplePath::pruned_argmax),
         .step_kind = static_cast<std::uint8_t>(nn::StepKind::solo_verify_only),
-        .kv_format = static_cast<std::uint8_t>(kv::Format::k8v4),
+        .kv_format = static_cast<std::uint8_t>(kv::Format::seal4),
         .flags = 0x3u,
         .kv_generation = 2u,
         .family_bits = 0x11ull,

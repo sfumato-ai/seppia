@@ -110,8 +110,8 @@ void test_convert() {
 
 void test_parse() {
     SEPPIA_TEST_EQ(parse::ascii_lower("HeLLo-42_G"), std::string("hello-42_g"));
-    SEPPIA_TEST_EQ(parse::named("kv", "k8v4", kv::k_format_names), kv::Format::k8v4);
-    SEPPIA_TEST_EQ(parse::name_of(kv::k_format_names, kv::Format::fp4), std::string_view("fp4"));
+    SEPPIA_TEST_EQ(parse::named("kv", "seal4", kv::k_format_names), kv::Format::seal4);
+    SEPPIA_TEST_EQ(parse::name_of(kv::k_format_names, kv::Format::seal2), std::string_view("seal2"));
     SEPPIA_TEST_THROWS(parse::named("kv", "bogus", kv::k_format_names), std::invalid_argument);
     SEPPIA_TEST_THROWS(parse::fail("opt", "bad", "reason"), std::invalid_argument);
 

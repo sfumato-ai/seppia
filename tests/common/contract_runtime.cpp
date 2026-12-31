@@ -18,7 +18,7 @@ LiveStats init_contract_stats(const ContractConfig& cfg) {
     if (st.vram_total_bytes == 0) st.vram_total_bytes = std::size_t{24} << 30;
     if (st.vram_used_bytes == 0) st.vram_used_bytes = std::size_t{12} << 30;
     if (st.ready_s <= 0.0) st.ready_s = 0.05;
-    if (st.precision_name.empty()) st.precision_name = "int8+nvfp4+k8v4";
+    if (st.precision_name.empty()) st.precision_name = "int8+nvfp4+int8";
     if (st.dense_summary.empty()) st.dense_summary = "int8";
     if (st.kv_bytes == 0) {
         st.kv_bytes = kv::total_bytes(st.kv_format, cfg.max_ctx_tokens, ModelConfig::inkling2_mini());
@@ -58,7 +58,7 @@ ContractRuntime::ContractRuntime(const ContractConfig& cfg) : opt_(cfg) {
     info_.vocab_size = cfg_.vocab_size;
     info_.logits_row_stride = cfg_.vocab_size;
     info_.max_ctx_tokens = opt_.max_ctx_tokens;
-    info_.kv_format = kv::Format::k8v4;
+    info_.kv_format = kv::Format::int8;
     info_.has_vision = opt_.has_vision;
     info_.vision_grid = opt_.vision_grid;
     info_.supports_sliced_vision = opt_.supports_sliced_vision;

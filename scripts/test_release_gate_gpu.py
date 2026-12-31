@@ -693,7 +693,7 @@ while True:
         merged_r = gate._merge_two_turn_pair("m", "a+b", "a", good, "b", bad_reuse)
         self.assertEqual(merged_r["reuse_mode"], "none")
         self.assertEqual(merged_r["reused_pct"], 0.0)
-        self.assertTrue(any("reuse_mode" in f for f in gate.evaluate_case_floors("A5_kv_k8v4_tq4", merged_r)))
+        self.assertTrue(any("reuse_mode" in f for f in gate.evaluate_case_floors("A5_kv_int8_seal4", merged_r)))
 
     def test_release_fail_closed_vs_quick_allow_missing_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_test_gate_") as tmp_s:
@@ -5832,7 +5832,7 @@ while True:
         # Muse-Glimmer is in PERFORMANCE_CASES and --tier pr / release
         self.assertIn("A8_muse_glimmer_reuse", gate.PERFORMANCE_CASES)
         pr_ids = {s["id"] for s in gate.select_cases("pr")}
-        self.assertTrue({"A2_kv_fp8_reuse", "A5_kv_k8v4_tq4", "A8_muse_glimmer_reuse", "C2_batch_matrix_nemochonk", "C3_batch_matrix_qwen"} <= pr_ids)
+        self.assertTrue({"A2_kv_fp8_reuse", "A5_kv_int8_seal4", "A8_muse_glimmer_reuse", "C2_batch_matrix_nemochonk", "C3_batch_matrix_qwen"} <= pr_ids)
 
         # C3 executes optional_slots (Qwen3.6, Muse-Glimmer, Inkling-2) when present in manifest
         c3_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C3_batch_matrix_qwen")

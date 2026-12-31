@@ -195,6 +195,17 @@ PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, boo
     return PathWithScale{os::path_from_utf8(part), 1.0f, false};
 }
 
+kv::Format parse_kv_format(std::string_view key, std::string_view raw, std::string_view value) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(value));
+    if (const std::string_view hint = kv::removed_format_hint(lower); !hint.empty()) {
+        parse::fail(key, raw,
+                    "KV format '" + lower + "' was removed; use '" + std::string(hint) +
+                        "' (supported: " + std::string(kv::k_supported_format_list) + ")");
+    }
+    if (const auto parsed = kv::parse(lower); parsed.has_value()) return *parsed;
+    return parse::named(key, raw, kv::k_format_names, lower);
+}
+
 void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides& overrides) {
     for (const std::string_view item : parse::split(raw, ',')) {
         const std::string_view part = parse::trim_ascii(item);
@@ -230,10 +241,7 @@ void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides
         } else if (comp == "drafter" || comp == "draft") {
             overrides.draft = parse::named(key, raw, k_drafter_quant_names, fmt);
         } else if (comp == "kv") {
-            const auto parsed_kv = kv::parse(fmt);
-            overrides.kv = parsed_kv.has_value()
-                               ? *parsed_kv
-                               : parse::named(key, raw, kv::k_format_names, fmt);
+            overrides.kv = parse_kv_format(key, raw, fmt);
         } else if (comp == "vision") {
             const auto parsed_vision = mem::parse_vision(fmt);
             if (!parsed_vision.has_value()) {
@@ -514,7 +522,9 @@ Options options_from_env(Options base) {
     apply_env_named("SEPPIA_EXL3_DENSE", base.overrides.exl3_dense, weights::k_exl3_dense_names);
     apply_env_named("SEPPIA_DRAFT_QUANT", base.overrides.draft, k_drafter_quant_names);
     apply_env_named("SEPPIA_DRAFTER_QUANT", base.overrides.draft, k_drafter_quant_names);
-    apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
+    if (const std::string v = env::str("SEPPIA_KV"); !v.empty()) {
+        base.overrides.kv = parse_kv_format("SEPPIA_KV", v, v);
+    }
     if (const std::string v = env::str("SEPPIA_VISION_QUANT"); !v.empty()) {
         const auto parsed = mem::parse_vision(parse::ascii_lower(parse::trim_ascii(v)));
         if (!parsed.has_value()) {
@@ -796,6 +806,10 @@ void validate_options(const Options& options) {
         if (!reclaim_seen.insert(card).second) {
             throw std::invalid_argument("--plan-reclaim contains duplicate card index");
         }
+    }
+    if (options.overrides.kv.has_value() && !kv::is_supported_format(*options.overrides.kv)) {
+        throw std::invalid_argument("unsupported KV format (supported: " +
+                                    std::string(kv::k_supported_format_list) + ")");
     }
     if (options.kv_resident_mode == gpu::KvResidentMode::fixed) {
         if (options.kv_resident_tokens <= 0) {

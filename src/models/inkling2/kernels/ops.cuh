@@ -85,11 +85,6 @@ __device__ __forceinline__ std::size_t dev_kv_block_bytes(kv::Format fmt, bool i
         case kv::Format::bf16: return 2u * d;
         case kv::Format::fp8: return d;
         case kv::Format::int8: return 16u * d + 32u;
-        case kv::Format::k8v4: return is_v ? (8u * d) : (16u * d + 32u);
-        case kv::Format::fp4: return 9u * d;
-        case kv::Format::int4:
-        case kv::Format::tq4: return is_v ? (8u * d) : (8u * d + 32u);
-        case kv::Format::tq3: return 6u * d + 32u;
         case kv::Format::seal4: return 8u * d + 32u * h;
         case kv::Format::seal42: return (is_v ? 4u * d : 8u * d) + 32u * h;
         case kv::Format::seal3: return 6u * d + 32u * h;
@@ -102,10 +97,6 @@ __device__ __forceinline__ int kv_quant_bits(kv::Format fmt, bool is_v, int head
     const std::size_t blk_b = dev_kv_block_bytes(fmt, is_v, head_dim);
     const std::size_t need4 = std::size_t{16} * (static_cast<std::size_t>(head_dim) / 2u + 2u);
     return blk_b >= need4 ? 4 : 2;
-}
-
-__device__ __forceinline__ std::size_t kv_block_bytes_for(kv::Format fmt, bool is_v, int head_dim) {
-    return dev_kv_block_bytes(fmt, is_v, head_dim);
 }
 
 __device__ __forceinline__ int dev_kv_dim(const ArchParams& arch) {
@@ -141,7 +132,7 @@ __device__ __forceinline__ uint8_t* kv_block_ptr(void* cache, int64_t pos, int g
                                                  int64_t page_stride_bytes) {
     const int64_t page = pos >> 4;
     const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
-    const std::size_t blk_b = kv_block_bytes_for(fmt, is_v, head_dim);
+    const std::size_t blk_b = dev_kv_block_bytes(fmt, is_v, head_dim);
     const int64_t stride = page_stride_bytes > 0
                                ? page_stride_bytes
                                : static_cast<int64_t>(static_cast<std::size_t>(kv_heads) * blk_b);

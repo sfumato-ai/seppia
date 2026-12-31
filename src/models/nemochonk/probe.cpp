@@ -318,12 +318,6 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
-    constexpr std::uint32_t k_supported_kv_mask =
-        kv_format_bit(kv::Format::bf16) | kv_format_bit(kv::Format::fp8) |
-        kv_format_bit(kv::Format::int8) | kv_format_bit(kv::Format::seal4) |
-        kv_format_bit(kv::Format::seal42) | kv_format_bit(kv::Format::seal3) |
-        kv_format_bit(kv::Format::seal2);
-
     const std::size_t dsa_layers = static_cast<std::size_t>(arch.schedule.num_dsa);
     if (arch.schedule.num_dsa > 0) {
         const int idx_ratio =
@@ -354,7 +348,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         fp,
         FamilyFootprintSpec{
             .kv_layout = KvLayoutKind::gqa_qsa,
-            .supported_kv_mask = k_supported_kv_mask,
+            .supported_kv_mask = k_gqa_kv_mask,
             .prefer_default_kv = true,
             .full_layers = static_cast<int>(dsa_layers),
             .page_tokens = seppia::kernels::attn::k_kv_page_tokens,

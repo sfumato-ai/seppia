@@ -51,19 +51,8 @@ constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     return std::max(floor_chunk, chunk / 2);
 }
 
-constexpr std::uint32_t kv_format_bit(kv::Format fmt) noexcept {
-    return std::uint32_t{1} << static_cast<unsigned>(fmt);
-}
-
-inline constexpr std::uint32_t k_all_kv_formats_mask =
-    (std::uint32_t{1} << kv::k_format_count) - 1u;
-
-inline constexpr std::uint32_t k_high_bit_kv_formats_mask =
-    kv_format_bit(kv::Format::bf16) | kv_format_bit(kv::Format::fp8) |
-    kv_format_bit(kv::Format::int8);
-
 kv::Format resolve_default_kv_format(const gpu::Facts& facts, const mem::Profile& profile,
-                                     std::uint32_t supported_kv_mask = k_all_kv_formats_mask) noexcept;
+                                     std::uint64_t supported_kv_mask = kv::k_all_format_mask) noexcept;
 
 constexpr std::size_t seal_slot_state_bytes(const ModelConfig& cfg,
                                             std::size_t full_layers) noexcept {
@@ -76,7 +65,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0,
-                                   std::uint32_t supported_kv_mask = k_all_kv_formats_mask,
+                                   std::uint64_t supported_kv_mask = kv::k_all_format_mask,
                                    int full_layers_override = -1,
                                    int page_tokens_override = kernels::attn::k_kv_page_tokens,
                                    std::size_t extra_bytes_per_page = 0,
@@ -95,7 +84,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
-        if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
+        if ((supported_kv_mask & kv::format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
             fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
@@ -138,7 +127,7 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0,
-                                   std::uint32_t supported_kv_mask = k_all_kv_formats_mask,
+                                   std::uint64_t supported_kv_mask = kv::k_all_format_mask,
                                    int full_layers_override = -1) noexcept {
     fp.default_kv_format = default_fmt;
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
@@ -154,7 +143,7 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim > 0 ? cfg.head_dim : 128);
-        if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
+        if ((supported_kv_mask & kv::format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
             fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
@@ -181,7 +170,7 @@ enum class KvLayoutKind : std::uint8_t { gqa_qsa, gqa_spec, mla };
 
 struct FamilyFootprintSpec {
     KvLayoutKind kv_layout = KvLayoutKind::gqa_qsa;
-    std::uint32_t supported_kv_mask = k_all_kv_formats_mask;
+    std::uint64_t supported_kv_mask = k_gqa_kv_mask;
     std::optional<kv::Format> force_default_kv = std::nullopt;
     bool prefer_default_kv = true;
     int full_layers = -1;

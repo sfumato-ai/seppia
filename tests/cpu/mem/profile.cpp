@@ -101,7 +101,7 @@ int main() {
         const Profile p = pick(f3090, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::QuantFormat::int8);
-        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
+        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::int8);
         SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
@@ -117,7 +117,7 @@ int main() {
         const Profile p = pick(f4090, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::QuantFormat::int8);
-        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
+        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
@@ -288,15 +288,15 @@ int main() {
             return pages == cap_pages ? cap : pages * kvf.page_tokens;
         };
         const ModelConfig ink_cfg = ModelConfig::inkling2_mini();
-        const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16, ink_cfg);
-        const mem::KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4, ink_cfg)};
-        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 512000), 160);
-        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 159), 159);
-        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 161), 160);
-        SEPPIA_TEST_EQ(max_ctx(0, ink_k8v4, 512000), 0);
-        const int fitted = max_ctx((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
+        const std::size_t one_block = kv::total_bytes(kv::Format::int8, 16, ink_cfg);
+        const mem::KvFormatFootprint ink_i8{16, one_block, kv::fixed_bytes(kv::Format::int8, ink_cfg)};
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_i8, 512000), 160);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_i8, 159), 159);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_i8, 161), 160);
+        SEPPIA_TEST_EQ(max_ctx(0, ink_i8, 512000), 0);
+        const int fitted = max_ctx((6ULL << 30) - (512ULL << 20), ink_i8, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
-        SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted, ink_cfg) <=
+        SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::int8, fitted, ink_cfg) <=
                           (6ULL << 30) - (512ULL << 20));
 
         ModelConfig llama32{};
@@ -304,11 +304,11 @@ int main() {
         llama32.q_heads = 32;
         llama32.kv_heads = 8;
         llama32.head_dim = 128;
-        const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
+        const std::size_t llama_block = kv::total_bytes(kv::Format::int8, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
-        const mem::KvFormatFootprint llama_k8v4{16, llama_block,
-                                           kv::fixed_bytes(kv::Format::k8v4, llama32)};
-        SEPPIA_TEST_EQ(max_ctx(llama_block * 5, llama_k8v4, 512000), 80);
+        const mem::KvFormatFootprint llama_i8{16, llama_block,
+                                              kv::fixed_bytes(kv::Format::int8, llama32)};
+        SEPPIA_TEST_EQ(max_ctx(llama_block * 5, llama_i8, 512000), 80);
     }
 
     {
@@ -317,10 +317,10 @@ int main() {
         pr.dense = weights::QuantFormat::q4_k;
         pr.w13_expert = weights::QuantFormat::q4_k;
         pr.w2_expert = weights::QuantFormat::q6_k;
-        pr.kv = kv::Format::k8v4;
+        pr.kv = kv::Format::seal4;
         const std::string desc = describe(pr);
         SEPPIA_TEST_CHECK(desc.find("expert=q4_k/q6_k") != std::string::npos);
-        SEPPIA_TEST_CHECK(desc.find("kv=k8v4") != std::string::npos);
+        SEPPIA_TEST_CHECK(desc.find("kv=seal4") != std::string::npos);
     }
 
     {
@@ -378,10 +378,10 @@ int main() {
         poisoned_dense.dense = weights::QuantFormat::q5_k;
         poisoned_dense.w13_expert = weights::QuantFormat::exl3;
         poisoned_dense.w2_expert = weights::QuantFormat::nvfp4;
-        poisoned_dense.kv = kv::Format::k8v4;
+        poisoned_dense.kv = kv::Format::seal4;
         poisoned_dense.paths.moe_mma = MoeMmaPath::block_scaled_120a;
         const std::string poisoned_desc = describe(poisoned_dense);
-        SEPPIA_TEST_EQ(poisoned_desc, std::string("dense=q5_k kv=k8v4"));
+        SEPPIA_TEST_EQ(poisoned_desc, std::string("dense=q5_k kv=seal4"));
 
         ModelConfig nemochonk{};
         nemochonk.num_layers = 40;
@@ -414,10 +414,10 @@ int main() {
         moe_exl3.dense = weights::QuantFormat::int8;
         moe_exl3.w13_expert = weights::QuantFormat::exl3;
         moe_exl3.w2_expert = weights::QuantFormat::exl3;
-        moe_exl3.kv = kv::Format::k8v4;
+        moe_exl3.kv = kv::Format::seal4;
         moe_exl3.paths.moe_mma = MoeMmaPath::bf16_dequant;
         SEPPIA_TEST_EQ(describe(moe_exl3),
-                       std::string("dense=int8 expert=exl3 kv=k8v4 exl3_dense=native"));
+                       std::string("dense=int8 expert=exl3 kv=seal4 exl3_dense=native"));
 
         Precision moe_asym_120a{};
         moe_asym_120a.is_moe = true;

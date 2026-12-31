@@ -17,11 +17,6 @@ enum class Format : uint8_t {
     bf16,
     fp8,
     int8,
-    k8v4,
-    int4,
-    fp4,
-    tq4,
-    tq3,
     seal4,
     seal42,
     seal3,
@@ -32,11 +27,6 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"bf16", Format::bf16},
     {"fp8", Format::fp8},
     {"int8", Format::int8},
-    {"k8v4", Format::k8v4},
-    {"int4", Format::int4},
-    {"fp4", Format::fp4},
-    {"tq4", Format::tq4},
-    {"tq3", Format::tq3},
     {"seal4", Format::seal4},
     {"seal42", Format::seal42},
     {"seal3", Format::seal3},
@@ -44,8 +34,32 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
 });
 
 inline constexpr std::size_t k_format_count = k_format_names.size();
-static_assert(k_format_count == 12);
+static_assert(k_format_count == 7);
 static_assert(static_cast<std::size_t>(Format::seal2) + 1 == k_format_count);
+
+inline constexpr std::uint64_t k_all_format_mask =
+    (std::uint64_t{1} << k_format_count) - std::uint64_t{1};
+
+constexpr bool is_supported_format(Format fmt) noexcept {
+    return static_cast<std::size_t>(fmt) < k_format_count;
+}
+
+constexpr std::uint64_t format_bit(Format fmt) noexcept {
+    return is_supported_format(fmt) ? (std::uint64_t{1} << static_cast<unsigned>(fmt))
+                                    : std::uint64_t{0};
+}
+
+constexpr bool is_auto_eligible(Format fmt) noexcept {
+    return fmt == Format::bf16 || fmt == Format::fp8 || fmt == Format::int8 ||
+           fmt == Format::seal4;
+}
+
+constexpr std::string_view removed_format_hint(std::string_view name) noexcept {
+    if (name == "k8v4") return "fp8, int8, or seal4";
+    if (name == "int4" || name == "fp4" || name == "tq4") return "seal4";
+    if (name == "tq3") return "seal3";
+    return {};
+}
 
 static_assert([]() constexpr noexcept {
     for (std::size_t i = 0; i < k_format_count; ++i) {
@@ -116,22 +130,17 @@ constexpr MlaSpec mla_spec(Format fmt, const ModelConfig& cfg) noexcept {
             const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
             return MlaSpec{fmt, page_tok, lat, comp, idx_b};
         }
-        case Format::int8:
-        case Format::k8v4: {
+        case Format::int8: {
             const std::size_t lat = rank + rope + ceil_div(rank, 32);
             const std::size_t idx_b = idx > 0 ? (idx + ceil_div(idx, 32)) : 0;
             return MlaSpec{fmt, page_tok, lat, 0, idx_b};
         }
-        case Format::int4:
-        case Format::fp4:
-        case Format::tq4:
         case Format::seal4:
         case Format::seal42: {
             const std::size_t lat = ceil_div(rank, 2) + rope + ceil_div(rank, 32);
             const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
             return MlaSpec{fmt, page_tok, lat, 0, idx_b};
         }
-        case Format::tq3:
         case Format::seal3: {
             const std::size_t lat = ceil_div(rank * 3, 8) + rope + ceil_div(rank, 32);
             const std::size_t idx_b = idx > 0 ? (ceil_div(idx, 2) + ceil_div(idx, 32)) : 0;
@@ -153,11 +162,6 @@ constexpr Spec spec(Format fmt, int head_dim = 128) noexcept {
         case Format::bf16:   return {fmt, false, false, false, 1,  2 * d,           2 * d,           0};
         case Format::fp8:    return {fmt, false, false, false, 1,  d,               d,               0};
         case Format::int8:   return {fmt, true,  true,  false, 16, 16 * d + 32,     16 * d + 32,     0};
-        case Format::k8v4:   return {fmt, true,  true,  false, 16, 16 * d + 32,     8 * d,           0};
-        case Format::fp4:    return {fmt, true,  true,  false, 16, 9 * d,           9 * d,           0};
-        case Format::int4:   return {fmt, true,  true,  false, 16, 8 * d + 32,      8 * d,           0};
-        case Format::tq4:    return {fmt, true,  true,  false, 16, 8 * d + 32,      8 * d,           0};
-        case Format::tq3:    return {fmt, true,  true,  false, 16, 6 * d + 32,      6 * d,           0};
         case Format::seal4:  return {fmt, true,  true,  false, 16, 8 * d + 32 * h,  8 * d + 32 * h,  144 * h};
         case Format::seal42: return {fmt, true,  true,  false, 16, 8 * d + 32 * h,  4 * d + 32 * h,  144 * h};
         case Format::seal3:  return {fmt, true,  true,  false, 16, 6 * d + 32 * h,  6 * d + 32 * h,  144 * h};
@@ -329,30 +333,6 @@ constexpr std::optional<Format> parse(std::string_view s) noexcept {
 
 inline constexpr std::string_view k_supported_format_list =
     "bf16, fp8, int8, seal4, seal42, seal3, seal2";
-
-constexpr bool is_supported_format(Format fmt) noexcept {
-    switch (fmt) {
-        case Format::bf16:
-        case Format::fp8:
-        case Format::int8:
-        case Format::seal4:
-        case Format::seal42:
-        case Format::seal3:
-        case Format::seal2:
-            return true;
-        case Format::k8v4:
-        case Format::int4:
-        case Format::fp4:
-        case Format::tq4:
-        case Format::tq3:
-            return false;
-    }
-    return false;
-}
-
-constexpr std::optional<Format> match_format(Format requested) noexcept {
-    return is_supported_format(requested) ? std::optional<Format>(requested) : std::nullopt;
-}
 
 inline Format require_format(Format requested, std::string_view tag) {
     if (is_supported_format(requested)) return requested;

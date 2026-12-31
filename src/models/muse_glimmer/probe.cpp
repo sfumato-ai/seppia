@@ -136,7 +136,7 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
     const FamilyFootprintSpec spec{
         .kv_layout = KvLayoutKind::gqa_qsa,
-        .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
+        .supported_kv_mask = k_gqa_kv_mask,
         .prefer_default_kv = true,
         .full_layers = arch.num_full_layers(),
         .page_tokens = seppia::kernels::attn::k_kv_page_tokens,

@@ -194,7 +194,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         fp,
         models::FamilyFootprintSpec{
             .kv_layout = models::KvLayoutKind::gqa_qsa,
-            .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
+            .supported_kv_mask = k_gqa_kv_mask,
             .prefer_default_kv = true,
             .full_layers = full_layers,
             .page_tokens = kernels::attn::k_kv_page_tokens,

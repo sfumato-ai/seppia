@@ -1,7 +1,7 @@
 # RTX 4090 (`sm_89`) Silicon Ceilings & Inkling-2-Mini First-Principles Bounds
 
 > [!NOTE]
-> **Historical baseline:** This roofline study captures the pre-SealKV **Inkling-2-Mini** baseline on RTX 4090 (`k8v4` / `fp8` / `bf16` KV). For current `v0.7.0` SealKV 2–4 bit KV compression (`1M+` context on 24 GiB GPUs) and Qwen4-35B-A3B numbers, see [docs/sealkv.md](sealkv.md) and [README.md](../README.md#benchmarks).
+> **Historical baseline:** This roofline study captures the pre-SealKV **Inkling-2-Mini** baseline on RTX 4090 (historical `k8v4` [removed in `v0.9.0`; replaced by `fp8`/`int8`/`seal4`] / `fp8` / `bf16` KV). For current SealKV 2–4 bit KV compression (`1M+` context on 24 GiB GPUs) and Qwen4-35B-A3B numbers, see [docs/sealkv.md](sealkv.md) and [README.md](../README.md#benchmarks).
 
 > **Author:** `S0-01` (The Roofline Physicist) · **Machine:** `workstation-4090-remote` (NVIDIA GeForce RTX 4090 **only**)  
 > **Ground-Truth Model Sources:** `~/inkling-lab/Inkling-2-Mini/{config.json,hf_quant_config.json,model-00001-of-00001.safetensors,mtp.safetensors}` + `include/seppia/{model_config.h,kv.h,weights.h}` + `src/models/inkling2/{arch.h,state.cpp,load.cpp,dspark.cpp}`.  

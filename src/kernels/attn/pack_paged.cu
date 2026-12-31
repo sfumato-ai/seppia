@@ -591,14 +591,14 @@ void pack_kv_paged_impl(const PackKvPaged& args, Stream stream) {
         return;
     }
     if (!kv::is_sealed(args.format)) {
-        dispatch_lb_format(args.format, [&](auto codec) {
-            using Codec = decltype(codec);
-            pack_kv_paged_lb_kernel<Codec><<<blocks, 256, 0, cu_stream>>>(
-                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), ks, vs);
-            CUDA_CHECK(cudaGetLastError());
-        });
+        SEPPIA_CHECK(args.format == kv::Format::int8,
+                     "attn::pack_kv_paged: expected int8 KV format");
+        using Codec = KvCodec<kv::Format::int8>;
+        pack_kv_paged_lb_kernel<Codec><<<blocks, 256, 0, cu_stream>>>(
+            static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+            args.tokens, args.pos0, args.block_table, args.max_pages,
+            static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), ks, vs);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     SEPPIA_CHECK(args.aux_cache && args.k_sink && args.v_sink && args.k_win && args.v_win,
@@ -769,11 +769,11 @@ void commit_full_kv_slots_impl(const CommitFullKvSlots& args, Stream stream) {
                               use_pdl, a, 0u));
         return;
     }
-    dispatch_lb_format(a.format, [&](auto codec) {
-        using Codec = decltype(codec);
-        CUDA_CHECK(pdl_launch(commit_full_lb_slots_kernel<Codec>, grid, dim3(32), 0, cu_stream,
-                              use_pdl, a, 0u));
-    });
+    SEPPIA_CHECK(a.format == kv::Format::int8,
+                 "attn::commit_full_kv_slots: expected int8 KV format");
+    using Codec = KvCodec<kv::Format::int8>;
+    CUDA_CHECK(pdl_launch(commit_full_lb_slots_kernel<Codec>, grid, dim3(32), 0, cu_stream,
+                          use_pdl, a, 0u));
 }
 
 }  // namespace seppia::kernels::attn::detail

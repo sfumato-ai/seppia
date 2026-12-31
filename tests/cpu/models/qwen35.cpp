@@ -171,29 +171,22 @@ void test_hf_config_probe() {
     fp_in.facts.has_fp8 = false;
     const mem::ModelFootprint fp_sm86 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm86.default_kv_format, kv::Format::int8);
-    SEPPIA_TEST_EQ(fp_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
-                   kv::Format::int8);
 
     fp_in.facts.cc_major = 8;
     fp_in.facts.cc_minor = 9;
     fp_in.facts.has_fp8 = true;
     const mem::ModelFootprint fp_sm89 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm89.default_kv_format, kv::Format::fp8);
-    SEPPIA_TEST_EQ(fp_sm89.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
-                   kv::Format::fp8);
 
     fp_in.facts.cc_major = 12;
     fp_in.facts.cc_minor = 0;
     fp_in.facts.has_fp8 = true;
     const mem::ModelFootprint fp_sm120 = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_EQ(fp_sm120.default_kv_format, kv::Format::fp8);
-    SEPPIA_TEST_EQ(fp_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
-                   kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint >= det.config.gdn_state_bytes());
     SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page() > 0);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
-                   std::size_t{0});
+    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].bytes_per_page() > 0);
 }
 
 void test_gguf_probe() {
@@ -259,7 +252,7 @@ void test_layer_layout_and_kv_sizing() {
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::int8));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal4));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal2));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq4));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(static_cast<kv::Format>(kv::k_format_count)));
 
     const text::ChatDialect& dialect = q35::chat_dialect();
     SEPPIA_TEST_CHECK(!dialect.probe_token.empty());

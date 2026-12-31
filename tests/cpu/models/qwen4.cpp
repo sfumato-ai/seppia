@@ -252,17 +252,13 @@ void test_memory_math_and_profiles() {
     for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
                            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
         SEPPIA_TEST_CHECK(kv::is_supported_format(fmt));
-        SEPPIA_TEST_CHECK(kv::match_format(fmt) == fmt);
         SEPPIA_TEST_CHECK(kv::require_format(fmt, "qwen4") == fmt);
         SEPPIA_TEST_CHECK(q4::kv_cache_bytes(fmt, 4096, cfg) > 0);
     }
-    for (kv::Format fmt : {kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4,
-                           kv::Format::tq3}) {
-        SEPPIA_TEST_CHECK(!kv::is_supported_format(fmt));
-        SEPPIA_TEST_CHECK(!kv::match_format(fmt).has_value());
-        SEPPIA_TEST_THROWS((void)kv::require_format(fmt, "qwen4"), std::invalid_argument);
-        SEPPIA_TEST_EQ(q4::kv_cache_bytes(fmt, 4096, cfg), std::size_t{0});
-    }
+    const auto bad_fmt = static_cast<kv::Format>(kv::k_format_count);
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(bad_fmt));
+    SEPPIA_TEST_THROWS((void)kv::require_format(bad_fmt, "qwen4"), std::invalid_argument);
+    SEPPIA_TEST_EQ(q4::kv_cache_bytes(bad_fmt, 4096, cfg), std::size_t{0});
 
     const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
     SEPPIA_TEST_EQ(qsa_b, std::size_t{10} * (4 * 128 * sizeof(float) + 16384 * 128));
@@ -299,8 +295,6 @@ void test_memory_math_and_profiles() {
     q4_fp_in.profile = p3090;
     const mem::ModelFootprint fp_q4_sm86 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm86.default_kv_format, kv::Format::int8);
-    SEPPIA_TEST_EQ(fp_q4_sm86.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
-                   kv::Format::int8);
 
     gpu::Facts f5090 = f3090;
     f5090.cc_major = 12;
@@ -312,8 +306,6 @@ void test_memory_math_and_profiles() {
     q4_fp_in.profile = mem::pick(f5090, mem::Preset::auto_pick, {}, cfg);
     const mem::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm120.default_kv_format, kv::Format::fp8);
-    SEPPIA_TEST_EQ(fp_q4_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
-                   kv::Format::fp8);
 
     gpu::Facts f4090 = f3090;
     f4090.cc_major = 8;

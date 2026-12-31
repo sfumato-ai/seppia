@@ -58,7 +58,7 @@ void exercise_hot_stack_paths() {
             "--profile",
             "auto",
             "--quant",
-            "dense=int8,kv=k8v4",
+            "dense=int8,kv=seal4",
             "--ctx",
             "auto:65536",
             "--drafter",

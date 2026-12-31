@@ -177,11 +177,7 @@ void test_arch_defaults_and_validation() {
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal42));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal3));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal2));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::k8v4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::int4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::fp4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq3));
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(static_cast<kv::Format>(kv::k_format_count)));
 
     auto expect_invalid = [](auto mutate) {
         mg::ArchParams bad = mg::default_arch_params();
@@ -324,10 +320,8 @@ void test_json_and_gguf_probe() {
         std::size_t{13} *
         kernels::attn::gqa_visit_bytes(kv::Format::fp8, kernels::attn::k_kv_page_tokens, 2, 128);
     SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page(), expected_fp8_page);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page(),
-                   std::size_t{0});
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
-                   std::size_t{0});
+    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page() > 0u);
+    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].bytes_per_page() > 0u);
 
     fpin.profile.precision.kv = kv::Format::seal4;
     const mem::ModelFootprint fp_seal = models::probe_footprint(det_hf, fpin);

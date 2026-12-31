@@ -328,8 +328,8 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
         {"SEPPIA_PROFILE", "4090", {"--profile", "5090"},
          [](const Options& o) { return o.preset == mem::Preset::rtx_4090; },
          [](const Options& o) { return o.preset == mem::Preset::rtx_5090; }},
-        {"SEPPIA_QUANT", "kv=k8v4", {"--quant", "kv=bf16"},
-         [](const Options& o) { return o.overrides.kv == kv::Format::k8v4; },
+        {"SEPPIA_QUANT", "kv=seal4", {"--quant", "kv=bf16"},
+         [](const Options& o) { return o.overrides.kv == kv::Format::seal4; },
          [](const Options& o) { return o.overrides.kv == kv::Format::bf16; }},
         {"SEPPIA_CTX", "4096", {"--ctx", "8192"},
          [](const Options& o) {

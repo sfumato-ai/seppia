@@ -13,22 +13,19 @@ struct PfLbSmem {
     static constexpr int k_pf_nt = Nt;
     static constexpr int k_pf_nw = k_pf_nt / 32;
     static constexpr int k_pf_rows = k_pf_nw * 16;
-    static constexpr int k_stage =
-        (k_pf_nt == 384)
-            ? ((SEPPIA_L2_HINTS == 0 && FusedRel && Codec::k_val_offset != 0.0f) ? 2 : 3)
-            : ((k_pf_nt == 320) ? 2 : 4);
+    static constexpr int k_stage = (k_pf_nt == 384) ? 3 : ((k_pf_nt == 320) ? 2 : 4);
     static constexpr int k_stg_pipe = (k_pf_nt >= 320) ? 3 : 2;
     static constexpr int k_blkb =
         static_cast<int>(Codec::k_key_block_bytes + Codec::k_val_block_bytes);
     static constexpr int k_qhs = k_d + 8;
     static constexpr int k_qh = 0;
-    static constexpr int k_qsum = 2 * k_pf_nw * 16 * k_qhs;
+    static constexpr int k_qh_end = 2 * k_pf_nw * 16 * k_qhs;
     static constexpr int k_stg = 0;
     static constexpr int k_dec = ((k_stg_pipe * k_stage * k_blkb) + 15) & ~15;
     static constexpr int k_dks = k_dec + 2 * k_stage * k_nfrag * 32 * 16;
     static constexpr int k_ob = 0;
     static constexpr int k_union_end = (std::max({
-        k_qsum + 4 * k_pf_nw * 16,
+        k_qh_end,
         k_dks + 2 * k_stage * 32 * 8,
         4 * k_pf_nw * 8 * k_d,
     }) + 15) & ~15;
@@ -88,7 +85,6 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
     }
 
     auto* const qh = reinterpret_cast<__half*>(smc + L::k_qh) + warp * 16 * L::k_qhs;
-    auto* const qsm = reinterpret_cast<float*>(smc + L::k_qsum) + warp * 16;
     for (int r = 0; r < 16; ++r) {
         const int row_idx = rw + r;
         float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -100,8 +96,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                 x);
         }
         rotate_row(x, lane);
-        const float qs = store_f16_row(x, qh + r * L::k_qhs, lane);
-        if (lane == 0) qsm[r] = qs;
+        store_f16_row(x, qh + r * L::k_qhs, lane);
     }
     __syncwarp();
 
@@ -116,7 +111,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                     qh + (8 * nn + gid) * L::k_qhs + 16 * ks + 2 * t4 + 8 * h);
             }
     LbSoft<2> st{};
-    st.init([&](int row) { return koff_of<Codec>(qsm[row]); }, lane);
+    st.init();
     if constexpr (FusedRel) cp_async_wait<0>();
     __syncthreads();
 
@@ -288,9 +283,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
             for (int nn = 0; nn < 2; ++nn)
 #pragma unroll
                 for (int v = 0; v < 4; ++v) {
-                    float sc = s[bb][nn][v];
-                    if constexpr (Codec::k_key_offset != 0.0f) sc += st.qsum[nn][v & 1];
-                    s[bb][nn][v] = sc * ((v >> 1) ? ks.y : ks.x);
+                    s[bb][nn][v] *= (v >> 1) ? ks.y : ks.x;
                 }
             if (!(real_rows && kbase <= far_lim)) {
 #pragma unroll
@@ -378,8 +371,8 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
             const float inv = 1.0f / den;
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
-                ob[r * k_d + 16 * dt + gid] = voff_add<Codec>(st.acc[dt][nn][h], l) * inv;
-                ob[r * k_d + 16 * dt + gid + 8] = voff_add<Codec>(st.acc[dt][nn][h + 2], l) * inv;
+                ob[r * k_d + 16 * dt + gid] = st.acc[dt][nn][h] * inv;
+                ob[r * k_d + 16 * dt + gid + 8] = st.acc[dt][nn][h + 2] * inv;
             }
         }
         __syncwarp();
@@ -416,22 +409,17 @@ void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
 void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths,
                 Stream stream) {
     (void)paths;
-    dispatch_lb_format(args.format, [&](auto codec_tag) {
-        using Codec = decltype(codec_tag);
-        if (args.rel_proj != nullptr) {
-            if constexpr (Codec::k_key_block_bytes == kvf::i8::k_bytes) {
-                if (facts.sms > 0 && facts.sms < 100 && args.tokens >= 512) {
-                    launch_prefill_lb<Codec, true, 320>(args, stream);
-                    return;
-                }
-                launch_prefill_lb<Codec, true, 384>(args, stream);
-            } else {
-                launch_prefill_lb<Codec, true, 256>(args, stream);
-            }
-        } else {
-            launch_prefill_lb<Codec, false, 256>(args, stream);
+    SEPPIA_CHECK(args.format == kv::Format::int8, "attn::prefill_lb: expected int8 KV format");
+    using Codec = KvCodec<kv::Format::int8>;
+    if (args.rel_proj != nullptr) {
+        if (facts.sms > 0 && facts.sms < 100 && args.tokens >= 512) {
+            launch_prefill_lb<Codec, true, 320>(args, stream);
+            return;
         }
-    });
+        launch_prefill_lb<Codec, true, 384>(args, stream);
+    } else {
+        launch_prefill_lb<Codec, false, 256>(args, stream);
+    }
 }
 
 }  // namespace seppia::kernels::attn::detail

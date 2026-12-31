@@ -30,7 +30,7 @@ using namespace seppia;
 
 void exercise_state(std::size_t granule_bytes, Stream stream) {
     models::inkling2::State state;
-    state.kv.format = kv::Format::k8v4;
+    state.kv.format = kv::Format::int8;
     state.slots.max_slots = 2;
     state.slots.checkpoint_slots = 1;
     state.reallocate_fixed(state.slots.max_slots + state.slots.checkpoint_slots, stream);

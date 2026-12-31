@@ -518,7 +518,6 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
     char* const s_kimg = smc;
     char* const s_vimg = s_kimg + static_cast<std::size_t>(n_own_cap_blks) * k_kb_stride;
     __shared__ alignas(16) __half s_qh[8][k_d + 8];
-    __shared__ alignas(16) float s_qsum[8];
     __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
     __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
@@ -618,10 +617,9 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
             float x[4];
             q_post(x, qa, qs, tau, p.log_scaling);
             rotate_row(x, lane);
-            const float qsum = store_f16_row(x, &s_qh[i][0], lane);
-            if (lane == 0) {
-                s_qsum[i] = koff_of<Codec>(qsum);
-                if constexpr (!SplitK) {
+            store_f16_row(x, &s_qh[i][0], lane);
+            if constexpr (!SplitK) {
+                if (lane == 0) {
                     s_sink[i] = pdl_load_gpu_relaxed_f32(proj_row + k_off_sink + g * k_gqa + i);
                 }
             }
@@ -634,7 +632,6 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
         } else {
             for (int r = k_gqa; r < 8; ++r) {
                 reinterpret_cast<uint2*>(&s_qh[r][0])[lane] = make_uint2(0u, 0u);
-                if (lane == 0) s_qsum[r] = 0.0f;
             }
         }
         __syncthreads();
@@ -648,7 +645,7 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
         }
 
         LbSoft<1> st;
-        st.init([](int) { return 0.0f; }, lane);
+        st.init();
 
         if (!SplitK || sp == 0) {
             const int n_own_blks = (d >> 4) + 1;
@@ -677,7 +674,7 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
                         }
                         return sc;
                     },
-                    st, lane, s_qsum);
+                    st, lane);
             }
         }
 
@@ -712,7 +709,7 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
                     }
                     return sc;
                 },
-                st, lane, s_qsum);
+                st, lane);
         }
 
 #pragma unroll
@@ -727,12 +724,12 @@ decode_paged_lb_kernel(DecodePaged p, float* __restrict__ partials,
             const int r0 = 2 * t4;
             const int r1 = 2 * t4 + 1;
             if (r0 < k_gqa) {
-                s_red_o[warp][r0][dt * 16 + gid] = voff_add<Codec>(st.acc[dt][0][0], st.l[0][0]);
-                s_red_o[warp][r0][dt * 16 + gid + 8] = voff_add<Codec>(st.acc[dt][0][2], st.l[0][0]);
+                s_red_o[warp][r0][dt * 16 + gid] = st.acc[dt][0][0];
+                s_red_o[warp][r0][dt * 16 + gid + 8] = st.acc[dt][0][2];
             }
             if (r1 < k_gqa) {
-                s_red_o[warp][r1][dt * 16 + gid] = voff_add<Codec>(st.acc[dt][0][1], st.l[0][1]);
-                s_red_o[warp][r1][dt * 16 + gid + 8] = voff_add<Codec>(st.acc[dt][0][3], st.l[0][1]);
+                s_red_o[warp][r1][dt * 16 + gid] = st.acc[dt][0][1];
+                s_red_o[warp][r1][dt * 16 + gid + 8] = st.acc[dt][0][3];
             }
         }
         if (gid == 0) {
@@ -1556,26 +1553,6 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts& facts, const g
         case DecodePagedKernel::lb_int8:
             require_full();
             l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::int8>>{ctx});
-            return;
-        case DecodePagedKernel::lb_k8v4:
-            require_full();
-            l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::k8v4>>{ctx});
-            return;
-        case DecodePagedKernel::lb_int4:
-            require_full();
-            l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::int4>>{ctx});
-            return;
-        case DecodePagedKernel::lb_fp4:
-            require_full();
-            l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::fp4>>{ctx});
-            return;
-        case DecodePagedKernel::lb_tq4:
-            require_full();
-            l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::tq4>>{ctx});
-            return;
-        case DecodePagedKernel::lb_tq3:
-            require_full();
-            l2::dispatch_evict(path.l2_evict_first, LaunchLb<KvCodec<kv::Format::tq3>>{ctx});
             return;
     }
 }

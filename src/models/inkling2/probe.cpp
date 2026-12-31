@@ -317,9 +317,9 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(16u) * k_num_taps * static_cast<std::size_t>(hidden) *
             sizeof(uint16_t);
     const kv::Format probe_kv_fmt =
-        ((k_all_kv_formats_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
+        ((k_gqa_kv_mask & kv::format_bit(in.profile.precision.kv)) != 0u)
             ? in.profile.precision.kv
-            : kv::Format::k8v4;
+            : resolve_default_kv_format(in.facts, in.profile, k_gqa_kv_mask);
     const int gather_ctx =
         (in.profile.ctx.mode == mem::CtxMode::fixed && in.profile.ctx.tokens > 0)
             ? in.profile.ctx.tokens
@@ -355,8 +355,7 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
 
     const FamilyFootprintSpec spec{
         .kv_layout = KvLayoutKind::gqa_spec,
-        .supported_kv_mask = k_all_kv_formats_mask,
-        .force_default_kv = kv::Format::k8v4,
+        .supported_kv_mask = k_gqa_kv_mask,
         .prefer_default_kv = true,
         .full_layers = full_visits,
         .page_tokens = k_page_tokens,
@@ -425,7 +424,7 @@ const Family& family() noexcept {
                 .supports_logprobs = false,
                 .default_drafter = spec::Kind::dspark,
                 .default_drafter_requires_mtp = true,
-                .supported_kv_mask = k_all_kv_mask,
+                .supported_kv_mask = k_gqa_kv_mask,
                 .supported_drafter_mask =
                     drafter_mask(spec::Kind::none, spec::Kind::dspark, spec::Kind::dflash2,
                                  spec::Kind::suffix, spec::Kind::hybrid),

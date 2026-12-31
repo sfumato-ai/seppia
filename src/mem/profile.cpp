@@ -116,11 +116,11 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
     p.precision.is_moe = model.experts > 0;
     p.precision.w13_expert = weights::QuantFormat::nvfp4;
     p.precision.w2_expert = weights::QuantFormat::nvfp4;
+    p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
     p.precision.vision = std::nullopt;
 
     if (preset == Preset::none) {
         p.precision.dense = weights::QuantFormat::bf16;
-        p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
         p.precision.paths.gates_router = gpu::GatesRouterPath::non_coop;
         p.precision.paths.l2_evict_first = facts.has_l2_evict_first;
         p.ctx = CtxLimit{CtxMode::fixed, 65536};
@@ -137,7 +137,6 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
     switch (preset) {
         case Preset::rtx_3090:
             p.precision.dense = weights::QuantFormat::int8;
-            p.precision.kv = kv::Format::k8v4;
             p.precision.paths.moe_down = gpu::MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
@@ -150,7 +149,6 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
 
         case Preset::rtx_4090:
             p.precision.dense = weights::QuantFormat::int8;
-            p.precision.kv = kv::Format::k8v4;
             p.precision.paths.moe_down = gpu::MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = gpu::SlidingPrefillPath::split_1024_l2;
@@ -163,7 +161,6 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
 
         case Preset::rtx_5090:
             p.precision.dense = weights::QuantFormat::fp8;
-            p.precision.kv = kv::Format::fp8;
             p.precision.paths.moe_down = gpu::MoeDownPath::fused_persistent;
             p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill =
@@ -183,7 +180,6 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
             if (facts.vram_bytes >= 30 * k_gib) {
                 p.precision.dense =
                     facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::bf16;
-                p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = default_prefill_chunk(facts, eff_vram_bytes, model);
                 p.drafter = spec::Kind::dspark;
@@ -193,7 +189,6 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
                 p.precision.dense = (facts.cc() >= 120 && facts.has_fp8)
                                         ? weights::QuantFormat::fp8
                                         : weights::QuantFormat::int8;
-                p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
                 p.drafter = spec::Kind::dspark;

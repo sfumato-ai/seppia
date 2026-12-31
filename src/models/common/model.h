@@ -96,11 +96,6 @@ constexpr std::string_view name_of(ArchFamily family) noexcept {
 static_assert(kv::k_format_count < 64u);
 static_assert(spec::k_kind_names.size() < 64u);
 
-constexpr uint64_t kv_mask_bit(kv::Format fmt) noexcept {
-    const auto idx = static_cast<unsigned>(fmt);
-    return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
-}
-
 constexpr uint64_t drafter_mask_bit(spec::Kind kind) noexcept {
     const auto idx = static_cast<unsigned>(kind);
     return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
@@ -108,7 +103,7 @@ constexpr uint64_t drafter_mask_bit(spec::Kind kind) noexcept {
 
 template <class... Formats>
 constexpr uint64_t kv_mask(Formats... fmts) noexcept {
-    return (uint64_t{0} | ... | kv_mask_bit(fmts));
+    return (uint64_t{0} | ... | kv::format_bit(fmts));
 }
 
 template <class... Kinds>
@@ -116,11 +111,7 @@ constexpr uint64_t drafter_mask(Kinds... kinds) noexcept {
     return (uint64_t{0} | ... | drafter_mask_bit(kinds));
 }
 
-inline constexpr uint64_t k_all_kv_mask = (uint64_t{1} << kv::k_format_count) - uint64_t{1};
-
-inline constexpr uint64_t k_gqa_kv_mask =
-    kv_mask(kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
-            kv::Format::seal42, kv::Format::seal3, kv::Format::seal2);
+inline constexpr uint64_t k_gqa_kv_mask = kv::k_all_format_mask;
 
 inline constexpr uint64_t k_sealkv_mask =
     kv_mask(kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2);
@@ -146,7 +137,7 @@ struct FamilyCaps {
     nn::BatchSpec batch{};
 
     constexpr bool supports_kv(kv::Format fmt) const noexcept {
-        return (supported_kv_mask & kv_mask_bit(fmt)) != 0;
+        return (supported_kv_mask & kv::format_bit(fmt)) != 0;
     }
 
     constexpr bool supports_drafter(spec::Kind kind) const noexcept {

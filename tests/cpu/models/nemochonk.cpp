@@ -110,9 +110,9 @@ void test_arch_validation_and_helpers() {
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::fp8));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::int8));
     SEPPIA_TEST_CHECK(kv::is_supported_format(kv::Format::seal4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::k8v4));
-    SEPPIA_TEST_CHECK(!kv::is_supported_format(kv::Format::tq4));
-    SEPPIA_TEST_THROWS(kv::require_format(kv::Format::k8v4, "nemochonk"), std::invalid_argument);
+    SEPPIA_TEST_CHECK(!kv::is_supported_format(static_cast<kv::Format>(kv::k_format_count)));
+    SEPPIA_TEST_THROWS(kv::require_format(static_cast<kv::Format>(kv::k_format_count), "nemochonk"),
+                       std::invalid_argument);
 
     SEPPIA_TEST_EQ(nc::adaptive_mtp_depth(3, 65536, false), 3);
     SEPPIA_TEST_EQ(nc::adaptive_mtp_depth(3, 131072, false), 2);

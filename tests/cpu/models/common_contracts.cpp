@@ -110,7 +110,7 @@ void test_footprint_finalizer_and_kv_mask() {
     SEPPIA_TEST_CHECK(models::resolve_default_kv_format(amp, prof) == kv::Format::int8);
     SEPPIA_TEST_CHECK(models::resolve_default_kv_format(ada, prof) == kv::Format::fp8);
 
-    const std::uint32_t only_bf16 = models::kv_format_bit(kv::Format::bf16);
+    const std::uint64_t only_bf16 = kv::format_bit(kv::Format::bf16);
     SEPPIA_TEST_CHECK(models::resolve_default_kv_format(ada, prof, only_bf16) == kv::Format::bf16);
 
     models::FootprintProbeInput in{};
@@ -127,9 +127,9 @@ void test_footprint_finalizer_and_kv_mask() {
     in.config.vocab_size = 32768;
 
     mem::ModelFootprint fp{};
-    const std::uint32_t mask = models::kv_format_bit(kv::Format::fp8) |
-                               models::kv_format_bit(kv::Format::seal4) |
-                               models::kv_format_bit(kv::Format::bf16);
+    const std::uint64_t mask = kv::format_bit(kv::Format::fp8) |
+                               kv::format_bit(kv::Format::seal4) |
+                               kv::format_bit(kv::Format::bf16);
     const models::FamilyFootprintSpec spec{
         .kv_layout = models::KvLayoutKind::gqa_qsa,
         .supported_kv_mask = mask,
@@ -151,7 +151,7 @@ void test_footprint_finalizer_and_kv_mask() {
     SEPPIA_TEST_CHECK(fp.default_kv_format == kv::Format::fp8);
     SEPPIA_TEST_EQ(fp.min_prefill_chunk_tokens, 256);
     SEPPIA_TEST_EQ(fp.min_verify_rows, 16);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int4)].page_tokens, 0);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].page_tokens, 0);
     const auto& fp8_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     const auto& seal_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)];
     SEPPIA_TEST_EQ(fp8_kv.page_tokens, kernels::attn::k_kv_page_tokens);

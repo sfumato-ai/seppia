@@ -82,7 +82,7 @@ LiveStats make_pro6000_resident_stats() {
     s.dense_summary = "mxfp4";
     s.resident_layers = 40;
     s.total_layers = 40;
-    s.kv_format = kv::Format::k8v4;
+    s.kv_format = kv::Format::seal4;
     s.max_ctx_tokens = 131072;
     s.drafter = spec::Kind::hybrid;
     s.drafter_is_auto = true;
@@ -105,7 +105,7 @@ LiveStats make_4090_spilled_stats() {
     s.resident_layers = 14;
     s.total_layers = 40;
     s.spill.is_active = true;
-    s.kv_format = kv::Format::k8v4;
+    s.kv_format = kv::Format::seal4;
     s.max_ctx_tokens = 65536;
     s.drafter = spec::Kind::hybrid;
     s.drafter_is_auto = true;
@@ -134,7 +134,7 @@ void test_resident_pro6000_banner() {
     SEPPIA_TEST_EQ(
         tty_lines[1],
         "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
-        "model      NemoChonk-95B \xc2\xb7 MXFP4 \xc2\xb7 kv k8v4 \xc2\xb7 resident (40/40)");
+        "model      NemoChonk-95B \xc2\xb7 MXFP4 \xc2\xb7 kv seal4 \xc2\xb7 resident (40/40)");
     SEPPIA_TEST_EQ(
         tty_lines[2],
         "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
@@ -159,7 +159,7 @@ void test_resident_pro6000_banner() {
                    "  . : = +###   sfumato - seppia v" + ver + "  ready in 3.4 s");
     SEPPIA_TEST_EQ(
         ascii_lines[1],
-        "   : = +####   model      NemoChonk-95B | MXFP4 | kv k8v4 | resident (40/40)");
+        "   : = +####   model      NemoChonk-95B | MXFP4 | kv seal4 | resident (40/40)");
     SEPPIA_TEST_EQ(
         ascii_lines[2],
         "  . : = +###   gpu        RTX PRO 6000 (sm_120a, 96.0 GB | 1.8 TB/s) | 131,072 tok");
@@ -186,7 +186,7 @@ void test_spilled_4090_banner() {
     SEPPIA_TEST_EQ(
         tty_lines[1],
         "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
-        "model      NemoChonk-95B \xc2\xb7 UD-Q4_K_XL \xc2\xb7 kv k8v4 \xc2\xb7 spilled (14/40 VRAM)");
+        "model      NemoChonk-95B \xc2\xb7 UD-Q4_K_XL \xc2\xb7 kv seal4 \xc2\xb7 spilled (14/40 VRAM)");
     SEPPIA_TEST_EQ(
         tty_lines[2],
         "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "

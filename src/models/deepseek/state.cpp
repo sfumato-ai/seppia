@@ -22,7 +22,7 @@ namespace {
 
 seppia::kernels::attn::mla::LatentKvFormat resolve_kv_fmt(kv::Format req, bool& noted) {
     if (req == kv::Format::bf16) return seppia::kernels::attn::mla::LatentKvFormat::fp16;
-    if (req != kv::Format::fp8 && req != kv::Format::fp4 && !noted) {
+    if (req != kv::Format::fp8 && !noted) {
         perf::state().note("kv_format_fallback", "unsupported KV preset clamped to fp8_fp4");
         noted = true;
     }

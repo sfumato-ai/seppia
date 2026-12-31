@@ -8,9 +8,6 @@ On Inkling-2-Mini, only the 8 global full-attention visits use SealKV. The 40 sl
 
 | Format | Key / Val Bits | Bytes / Tok / Head | Bits / Val | KiB / Tok | KV @ 512K | KV @ 1 Mi |
 |---|---:|---:|---:|---:|---:|---:|
-| `k8v4` | 8 / 4 | 194.0 | 6.0625 | 12.125 | 6,062.5 MiB | 12,416.0 MiB |
-| `tq4` | 4 / 4 | 130.0 | 4.0625 | 8.125 | 4,062.5 MiB | 8,320.0 MiB |
-| `tq3` | 3 / 3 | 98.0 | 3.0625 | 6.125 | 3,062.5 MiB | 6,272.0 MiB |
 | `seal4` | 4 / 4 | 141.0 | 4.40625 | 8.8125 | 4,417.2 MiB | 9,034.9 MiB |
 | `seal42` | 4 / 2 | 109.0 | 3.40625 | 6.8125 | 3,417.4 MiB | 6,987.2 MiB |
 | `seal3` | 3 / 3 | 109.0 | 3.40625 | 6.8125 | 3,417.4 MiB | 6,987.2 MiB |
@@ -49,9 +46,6 @@ Measured on RTX 4090 against unquantized BF16 with `dense=int8`. Short-suite and
 
 | Format | Bits / Val | Short Mean KL | 4K Mean KL | 4K Max KL | 4K Top-1 | 4K RMSE | 4K Cosine | Spec Width-1 Violations | 32K Needle |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| `k8v4` | 6.06 | - | 0.003474 | 0.06344 | 94.12% | 0.4335 | 0.999715 | - | - |
-| `tq4` | 4.06 | 0.00278 | 0.002057 | 0.01961 | 97.06% | 0.4455 | 0.999671 | 1 | ok |
-| `tq3` | 3.06 | 0.01205 | 0.011500 | 0.13740 | 97.06% | 0.6728 | 0.999338 | 2 | ok |
 | `seal4` | 4.41 | 0.00150 | 0.001062 | 0.01254 | 100.00% | 0.3719 | 0.999797 | 0 | ok |
 | `seal42` | 3.41 | 0.00150 | 0.003492 | 0.03230 | 100.00% | 0.4415 | 0.999761 | 0 | ok |
 | `seal3` | 3.41 | 0.00150 | 0.002047 | 0.02561 | 97.06% | 0.3394 | 0.999836 | 0 | ok |
@@ -63,9 +57,6 @@ Measured apples-to-apples on RTX 4090 with `Inkling-2-Mini`, `dense=int8`, `--dr
 
 | Format | Peak VRAM | 4K Prefill | 4K Decode | 32K Prefill | 32K Decode | 224K Prefill | 224K Decode | 500K Prefill | 500K Decode |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `k8v4` | 23,587 MiB | 13,531.9 tok/s | 201.6 tok/s | 12,778.2 tok/s | 188.7 tok/s | 8,432.4 tok/s | 127.0 tok/s | 5,658.0 tok/s | 87.7 tok/s |
-| `tq4` | 21,587 MiB | 13,569.7 tok/s | 201.9 tok/s | 12,598.2 tok/s | 193.2 tok/s | 7,867.7 tok/s | 137.3 tok/s | 5,130.3 tok/s | 108.2 tok/s |
-| `tq3` | 20,595 MiB | 13,625.0 tok/s | 201.9 tok/s | 12,671.4 tok/s | 195.2 tok/s | 8,150.6 tok/s | 155.8 tok/s | 4,980.8 tok/s | 122.3 tok/s |
 | `seal4` | 21,963 MiB | 12,858.9 tok/s | 196.9 tok/s | 10,938.9 tok/s | 185.8 tok/s | 5,434.9 tok/s | 135.6 tok/s | 3,129.4 tok/s | 99.1 tok/s |
 | `seal42` | 20,971 MiB | 12,726.2 tok/s | 196.3 tok/s | 10,831.9 tok/s | 184.9 tok/s | 5,404.9 tok/s | 139.1 tok/s | 3,184.2 tok/s | 105.8 tok/s |
 | `seal3` | 20,971 MiB | 12,651.4 tok/s | 196.3 tok/s | 10,676.8 tok/s | 185.7 tok/s | 5,256.3 tok/s | 135.8 tok/s | 3,077.5 tok/s | 100.1 tok/s |

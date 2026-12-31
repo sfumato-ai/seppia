@@ -1123,8 +1123,8 @@ bool test_inkling2_decode_paged_multirow_and_lb_parity(GpuContext& ctx, Rng& rng
     const DeviceArray<kernels::SlotInput> d_slots_r1(h_slots_r1), d_slots_r2(h_slots_r2);
 
     bool ok = true;
-    const std::array<kv::Format, 4> fmts = {
-        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::k8v4};
+    const std::array<kv::Format, 3> fmts = {
+        kv::Format::bf16, kv::Format::fp8, kv::Format::int8};
     for (kv::Format fmt : fmts) {
         const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
         const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
@@ -1800,8 +1800,8 @@ bool test_gqa_paged_fail_closed_unsupported(GpuContext& ctx) {
     DeviceArray<uint8_t> d_ws(attn::gqa_decode_paged_scratch_bytes(1, shape));
 
     bool ok = true;
-    const std::array<kv::Format, 5> unsupported = {
-        kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4, kv::Format::tq3};
+    const std::array<kv::Format, 2> unsupported = {
+        static_cast<kv::Format>(kv::k_format_count), static_cast<kv::Format>(255)};
     for (kv::Format bad : unsupported) {
         auto expect_throw = [&](auto&& fn) {
             bool threw = false;
@@ -3058,7 +3058,7 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     const std::vector<kv::Format> full_fmts =
         fast ? std::vector<kv::Format>{kv::Format::bf16, kv::Format::int8, kv::Format::seal4}
              : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                                       kv::Format::k8v4, kv::Format::seal4};
+                                       kv::Format::seal4};
     for (kv::Format fmt : full_fmts) {
         const ModelConfig kv_cfg = ModelConfig::inkling2_mini();
         const std::size_t k_page_b = kv::k_bytes(fmt, k_page_tokens, kv_cfg);
@@ -4894,9 +4894,8 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             under_san
                 ? std::vector<kv::Format>{kv::Format::fp8, kv::Format::int8, kv::Format::seal4}
                 : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                                          kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
-                                          kv::Format::tq4, kv::Format::tq3, kv::Format::seal4,
-                                          kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
+                                          kv::Format::seal4, kv::Format::seal42, kv::Format::seal3,
+                                          kv::Format::seal2};
 
         const std::vector<int> b1_full = {0,   1,   15,  16,  17,  63,  64,  127,
                                           128, 129, 366, 367, 368, 512, 517, 4096};
@@ -4912,7 +4911,7 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             }
             if (!under_san &&
                 (fmt == kv::Format::bf16 || fmt == kv::Format::fp8 || fmt == kv::Format::int8 ||
-                 fmt == kv::Format::k8v4 || fmt == kv::Format::seal4)) {
+                 fmt == kv::Format::seal4)) {
                 const std::vector<SlotInput> s_long = {
                     {.slot_id = 0, .seq_tokens = 25800, .draft_tokens = 0, .offset_rows = 0}};
                 ok &= run_case(fmt, 1, 1, s_long, false, ctx.paths, "b1_25800");
@@ -5012,7 +5011,7 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
 
         const std::vector<kv::Format> ro_fmts =
             under_san ? std::vector<kv::Format>{kv::Format::fp8, kv::Format::seal4}
-                      : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::k8v4,
+                      : std::vector<kv::Format>{kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
                                                 kv::Format::seal4};
         for (kv::Format fmt : ro_fmts) {
             const int ro_hi = under_san ? 144 : 517;
@@ -5120,7 +5119,7 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
 
         const std::vector<kv::Format> graph_fmts =
             under_san ? std::vector<kv::Format>{kv::Format::bf16}
-                      : std::vector<kv::Format>{kv::Format::bf16, kv::Format::k8v4,
+                      : std::vector<kv::Format>{kv::Format::bf16, kv::Format::int8,
                                                 kv::Format::seal4};
         for (kv::Format fmt : graph_fmts) {
             constexpr int k_gb = 2;

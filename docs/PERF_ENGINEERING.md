@@ -16,7 +16,7 @@
 Every generation request writes one structured summary line to `stderr`:
 
 ```text
-[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
+[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=seal4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
 ```
 
 ### Fields
@@ -25,7 +25,7 @@ Every generation request writes one structured summary line to `stderr`:
 |---|---|
 | `decode_graph`, `spec_graph`, `mega_graph`, `wide_suffix`, `batch_tree` | CUDA Graph / speculative fast-path gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
 | `l2_hints`, `l2_persist`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Hardware fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
-| `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
+| `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |

@@ -5,20 +5,20 @@
 namespace seppia::models {
 
 kv::Format resolve_default_kv_format(const gpu::Facts& facts, const mem::Profile& profile,
-                                     std::uint32_t supported_kv_mask) noexcept {
+                                     std::uint64_t supported_kv_mask) noexcept {
     const bool has_fp8 = facts.cc_major > 0
                              ? facts.has_fp8
                              : (profile.precision.kv == kv::Format::fp8 ||
                                 profile.precision.dense == weights::QuantFormat::fp8 ||
                                 profile.precision.dense == weights::QuantFormat::mxfp8);
-    if (has_fp8 && (supported_kv_mask & kv_format_bit(kv::Format::fp8)) != 0u) {
+    if (has_fp8 && (supported_kv_mask & kv::format_bit(kv::Format::fp8)) != 0u) {
         return kv::Format::fp8;
     }
-    if ((supported_kv_mask & kv_format_bit(kv::Format::int8)) != 0u) return kv::Format::int8;
-    if ((supported_kv_mask & kv_format_bit(kv::Format::bf16)) != 0u) return kv::Format::bf16;
+    if ((supported_kv_mask & kv::format_bit(kv::Format::int8)) != 0u) return kv::Format::int8;
+    if ((supported_kv_mask & kv::format_bit(kv::Format::bf16)) != 0u) return kv::Format::bf16;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
-        if ((supported_kv_mask & kv_format_bit(fmt)) != 0u) return fmt;
+        if ((supported_kv_mask & kv::format_bit(fmt)) != 0u) return fmt;
     }
     return kv::Format::fp8;
 }
@@ -58,7 +58,7 @@ void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpe
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_kv;
-        if ((spec.supported_kv_mask & kv_format_bit(fmt)) == 0u) {
+        if ((spec.supported_kv_mask & kv::format_bit(fmt)) == 0u) {
             fp.kv_by_format[i] = mem::KvFormatFootprint{};
             continue;
         }
@@ -83,7 +83,7 @@ void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpe
     }
 
     const kv::Format probe_kv_fmt =
-        ((spec.supported_kv_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
+        ((spec.supported_kv_mask & kv::format_bit(in.profile.precision.kv)) != 0u)
             ? in.profile.precision.kv
             : default_kv;
     const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];

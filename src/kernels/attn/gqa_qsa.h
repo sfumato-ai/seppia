@@ -115,12 +115,6 @@ constexpr std::size_t gqa_k_bytes(kv::Format fmt, int tokens, int kv_heads,
         case kv::Format::seal2:
             return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
                    gqa_seal_k_block_bytes(fmt, head_dim);
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return 0;
     }
     return 0;
 }
@@ -142,12 +136,6 @@ constexpr std::size_t gqa_v_bytes(kv::Format fmt, int tokens, int kv_heads,
         case kv::Format::seal2:
             return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
                    gqa_seal_v_block_bytes(fmt, head_dim);
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return 0;
     }
     return 0;
 }
@@ -170,12 +158,6 @@ constexpr std::size_t gqa_aux_bytes(kv::Format fmt, int tokens, int kv_heads,
         case kv::Format::seal2:
             return kv::blocks(fmt, tokens) * static_cast<std::size_t>(kv_heads) *
                    gqa_seal_aux_block_bytes(head_dim);
-        case kv::Format::k8v4:
-        case kv::Format::int4:
-        case kv::Format::fp4:
-        case kv::Format::tq4:
-        case kv::Format::tq3:
-            return 0;
     }
     return 0;
 }

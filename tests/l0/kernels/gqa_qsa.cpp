@@ -1572,8 +1572,8 @@ void test_gqa_int8_compact_append_and_fail_closed(const GpuContext& gpu, uint64_
     DeviceArray<uint16_t> d_q1(k_hq * k_d), d_o1(k_hq * k_d);
     const std::size_t sb = attn::gqa_decode_scratch_bytes(1, k_shape);
     DeviceArray<uint8_t> d_sc(sb);
-    const std::array<kv::Format, 5> unsupported = {
-        kv::Format::k8v4, kv::Format::int4, kv::Format::fp4, kv::Format::tq4, kv::Format::tq3};
+    const std::array<kv::Format, 2> unsupported = {
+        static_cast<kv::Format>(kv::k_format_count), static_cast<kv::Format>(255)};
     for (kv::Format bad : unsupported) {
         auto expect_throw = [&](auto&& fn) {
             bool threw = false;

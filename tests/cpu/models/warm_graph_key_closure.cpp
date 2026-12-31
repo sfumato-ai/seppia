@@ -102,7 +102,7 @@ void test_step_key_adl_and_dual_dispatch_contracts() {
     k.bucket_slots = 2;
     k.head_kind = static_cast<std::uint8_t>(nn::HeadSamplePath::pruned_topk);
     k.step_kind = static_cast<std::uint8_t>(nn::StepKind::batch_verify);
-    k.kv_format = static_cast<std::uint8_t>(kv::Format::k8v4);
+    k.kv_format = static_cast<std::uint8_t>(kv::Format::int8);
     k.flags = 0x5u;
     k.kv_generation = 7u;
     k.direct_experts = false;
@@ -166,7 +166,7 @@ void verify_muse_glimmer_closure() {
                     .max_decode_m = mg::k_max_decode_m,
                 };
                 const mg::StepKeyContext ctx{
-                    .kv_format = kv::Format::k8v4,
+                    .kv_format = kv::Format::int8,
                     .kv_generation = 1u,
                 };
 
@@ -368,7 +368,7 @@ void verify_qwen4_closure() {
                         std::vector<nn::StepKey> live;
                         for (const bool direct : {false, true}) {
                             const q4::StepKeyContext ctx{
-                                .kv_format = kv::Format::k8v4,
+                                .kv_format = kv::Format::int8,
                                 .kv_generation = 1u,
                                 .direct_experts = direct,
                             };
@@ -600,7 +600,7 @@ void verify_qwen35_closure() {
                 std::vector<nn::StepKey> live;
                 for (const bool direct : {false, true}) {
                     const q35::StepKeyContext ctx{
-                        .kv_format = kv::Format::k8v4,
+                        .kv_format = kv::Format::int8,
                         .kv_generation = 1u,
                         .has_taps = record_taps,
                         .direct_experts = direct,
@@ -869,7 +869,7 @@ void verify_inkling2_closure() {
                 };
                 const ik::StepKeyContext ctx{
                     .pruned_ready = fast_head,
-                    .kv_format = kv::Format::k8v4,
+                    .kv_format = kv::Format::int8,
                     .kv_generation = 1u,
                     .max_ctx_tokens = 4096,
                 };

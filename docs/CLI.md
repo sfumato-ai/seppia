@@ -95,7 +95,7 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in co
 | `dense` | `auto`, `native`, `bf16`, `fp8`, `mxfp8`, `int8`, `int4` *(parser also accepts GGUF/EXL3 storage names: `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4`, `exl3`; `mxfp8` uses native `sm_120` cuBLASLt `VEC32_UE8M0` block-scaled FP8 dense prefill and keeps `lm_head` in `fp8`)* | `SEPPIA_QUANT`, `SEPPIA_DENSE` |
 | `exl3-dense` *(alias: `exl3_dense`)* | `native`, `q8_0` | `SEPPIA_QUANT`, `SEPPIA_EXL3_DENSE` |
 | `drafter` *(alias: `draft`)* | `int4`, `int8`, `bf16` | `SEPPIA_QUANT`, `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` |
-| `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_QUANT`, `SEPPIA_KV` |
+| `kv` | `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_QUANT`, `SEPPIA_KV` |
 | `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_QUANT`, `SEPPIA_VISION_QUANT` |
 
 *Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8`, `--quant dense=mxfp8` (Blackwell `sm_120`), or `--quant dense=bf16` to select dense projection precision.*
@@ -198,14 +198,14 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 
 | Profile | `dense` | `kv` | `ctx` | `prefill_chunk` | `drafter` | `embed_host` | `vision` | Notable Kernel Paths |
 |---|---|---|---|---:|---|---|---|---|
-| `3090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
-| `4090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
+| `3090` | `int8` | `int8` | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
+| `4090` | `int8` | `fp8` | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
 | `5090` | `fp8` | `fp8` | `auto` (`<= 512K`) | `8192` | `dspark` | `off` | `resident` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
 | `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `auto` (`<= 512K` / `524K` on `>= 64 GiB`) | `2048` (`30–47 GiB`) / `4096` (`>= 48 GiB`) / `8192` (`sm_120+`) | `dspark` | `off` | `resident` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
-| `auto` (`< 30 GiB`) | `int8` *(or `fp8` on `sm_120+`)* | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | Auto-selected from GPU `Facts` |
+| `auto` (`< 30 GiB`) | `int8` *(or `fp8` on `sm_120+`)* | `fp8` *(or `int8` on `sm_86`)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | Auto-selected from GPU `Facts` |
 | `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `resident` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
 
-> **Per-model KV support:** `k8v4`, `int4`, `fp4`, `tq4`, and `tq3` are Inkling-2-Mini only. Qwen4, Qwen3.6, NemoChonk, and Muse-Glimmer-1.5-30B support `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2` (defaulting to `int8` on `3090`/`4090` for Qwen4/NemoChonk, or `fp8` on `sm_89+` / `int8` on `sm_86` for Muse-Glimmer-1.5-30B when `--quant kv=...` is omitted).
+> **Per-model KV support & auto-KV floor:** All GQA families (Inkling-2-Mini, Qwen4, Qwen3.6, NemoChonk, Muse-Glimmer-1.5-30B) support the 7 KV formats `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2`; MLA models (DeepSeek) support `bf16` and `fp8`. Automatic KV selection defaults to `fp8` (`sm_89+`) or `int8` (`sm_86`) and never auto-drops below `seal4` (pass `--quant kv=seal42|seal3|seal2` explicitly for ultra-long contexts). Legacy formats (`k8v4`, `int4`, `fp4`, `tq4`, `tq3`) were removed.
 
 ### Warmup Prefix Presets (`seppia warmup --preset`)
 
@@ -313,14 +313,14 @@ temperature = 0.2
 top-p = 0.5
 repeat-penalty = 1.05
 
-; Inkling-2-Mini exposed as "writer": context sized from free VRAM, k8v4 KV (Inkling only).
+; Inkling-2-Mini exposed as "writer": context sized from free VRAM, seal4 KV.
 ; Its default DSpark drafter (= spec) needs BF16 embeddings, which GGUF quants lack.
 [inkling-2-mini]
 model = /models/Inkling-2-Mini-UD-IQ4_XS.gguf
 alias = writer
 ctx = auto
 drafter = none
-quant = kv=k8v4
+quant = kv=seal4
 temperature = 1.1
 top-k = 40
 min-p = 0.05
@@ -481,7 +481,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `mxfp8`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
 | `SEPPIA_EXL3_DENSE` | `--quant exl3-dense=...` | Profile default | EXL3 dense weight mode: `native`, `q8_0` |
 | `SEPPIA_DRAFTER_QUANT`, `SEPPIA_DRAFT_QUANT` | `--quant drafter=...` | Profile default | Drafter dense weight format: `int4`, `int8`, `bf16` |
-| `SEPPIA_KV` | `--quant kv=...` | Profile default | KV cache format: `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` |
+| `SEPPIA_KV` | `--quant kv=...` | Profile default | KV cache format: `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, `seal2` |
 | `SEPPIA_VISION_QUANT` | `--quant vision=...` | `auto` | Vision tower quantization: `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` |
 | `SEPPIA_CTX` | `--ctx` | Profile default | Fixed token count (`>= 16`), `auto` (up to `512000`), or `auto:CAP` |
 | `SEPPIA_PREFILL_CHUNK` | `--prefill-chunk` | Profile default | Prompt tokens per prefill chunk (`> 0`) |

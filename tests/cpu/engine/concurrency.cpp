@@ -2645,7 +2645,7 @@ void test_graph_seal_notes_and_moe_tier_atomic_16t_tsan() {
                 key.bucket_slots = static_cast<std::uint16_t>(1 + (t % 8));
                 key.head_kind = static_cast<std::uint8_t>((t + iter) % 4);
                 key.step_kind = static_cast<std::uint8_t>((iter >> 2) % 5);
-                key.kv_format = static_cast<std::uint8_t>(kv::Format::k8v4);
+                key.kv_format = static_cast<std::uint8_t>(kv::Format::seal4);
                 key.flags = static_cast<std::uint8_t>(iter & 0x3Fu);
                 key.kv_generation = static_cast<std::uint32_t>(iter & 7);
                 key.direct_experts = ((t + iter) & 1) != 0;

@@ -124,11 +124,6 @@ constexpr int kv_expected_block_tokens(kv::Format fmt) noexcept {
         case F::fp8:
             return 1;
         case F::int8:
-        case F::k8v4:
-        case F::int4:
-        case F::fp4:
-        case F::tq4:
-        case F::tq3:
         case F::seal4:
         case F::seal42:
         case F::seal3:

@@ -77,7 +77,7 @@ constexpr const char* unsupported_path_reason(const Paths& paths, const Facts& f
 }
 
 constexpr bool is_supported(kv::Format fmt, const Facts& facts) noexcept {
-    return !kv::spec(fmt).is_hw_fp8_required || facts.has_fp8;
+    return kv::is_supported_format(fmt) && (!kv::spec(fmt).is_hw_fp8_required || facts.has_fp8);
 }
 
 constexpr bool is_supported(weights::QuantFormat fmt, weights::Role role,

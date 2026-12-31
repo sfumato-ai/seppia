@@ -303,7 +303,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         fp,
         FamilyFootprintSpec{
             .kv_layout = KvLayoutKind::gqa_qsa,
-            .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
+            .supported_kv_mask = k_gqa_kv_mask,
             .prefer_default_kv = true,
             .full_layers = num_full_layers(cfg),
             .page_tokens = seppia::kernels::attn::k_kv_page_tokens,

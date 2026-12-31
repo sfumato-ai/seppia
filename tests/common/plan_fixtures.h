@@ -306,7 +306,7 @@ inline ModelFixture make_inkling2_mini() {
     ModelFixture f{};
     f.name = "Inkling2-Mini";
     f.cfg = ModelConfig::inkling2_mini();
-    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::k8v4, true);
+    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
     f.fp.static_dense_bytes = 3200 * k_mib;
     f.fp.embed_bytes = 480 * k_mib;
     f.fp.lm_head_bytes = 480 * k_mib;

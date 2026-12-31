@@ -1095,13 +1095,9 @@ void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream) {
                 CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::seal, kHd>, grid,
                                       dim3(128), 0, cu_stream, use_pdl, a, 0u));
                 break;
-            case kv::Format::k8v4:
-            case kv::Format::int4:
-            case kv::Format::fp4:
-            case kv::Format::tq4:
-            case kv::Format::tq3:
-                SEPPIA_CHECK(false, "attn::gqa_pack_kv_slots: unsupported format");
         }
+        SEPPIA_CHECK(kv::is_supported_format(a.format),
+                     "attn::gqa_pack_kv_slots: unsupported format");
     });
 }
 
@@ -1172,13 +1168,9 @@ void gqa_compact_kv_slots(const GqaCompactKvSlots& args, Stream stream) {
             case kv::Format::seal3:
             case kv::Format::seal2:
                 break;
-            case kv::Format::k8v4:
-            case kv::Format::int4:
-            case kv::Format::fp4:
-            case kv::Format::tq4:
-            case kv::Format::tq3:
-                SEPPIA_CHECK(false, "attn::gqa_compact_kv_slots: unsupported format");
         }
+        SEPPIA_CHECK(kv::is_supported_format(a.format),
+                     "attn::gqa_compact_kv_slots: unsupported format");
     });
 }
 

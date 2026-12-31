@@ -274,8 +274,7 @@ void test_arch_detection_and_kv_math() {
             static_cast<std::size_t>(k_prefill_chunk_tokens) * std::size_t{512000} * sizeof(float);
         SEPPIA_TEST_CHECK(fp_512k.prefill.minimum_bytes < unbounded_score_scratch);
     }
-    for (kv::Format fmt : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
-                           kv::Format::tq4, kv::Format::tq3, kv::Format::seal4, kv::Format::seal42,
+    for (kv::Format fmt : {kv::Format::int8, kv::Format::seal4, kv::Format::seal42,
                            kv::Format::seal3, kv::Format::seal2}) {
         SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page(),
                        std::size_t{0});

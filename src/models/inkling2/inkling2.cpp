@@ -53,6 +53,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     if (cfg_.max_ctx_tokens < 16 || cfg_.max_ctx_tokens > cfg_.cap_ctx_tokens) {
         throw std::invalid_argument("inkling2::Model: max_ctx_tokens out of range");
     }
+    (void)kv::require_format(cfg_.profile.precision.kv, "inkling2");
     if (cfg_.model.hidden == 0) cfg_.model = ModelConfig::inkling2_mini();
 
     stream_ = cuda::OwnedStream::create();

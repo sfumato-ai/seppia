@@ -704,9 +704,7 @@ int main(int argc, char** argv) {
         }
         const std::vector<int> tree_p0s =
             fast ? std::vector<int>{3013} : std::vector<int>{0, 3013, 9005};
-        for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                               kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
-                               kv::Format::tq4, kv::Format::tq3}) {
+        for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8}) {
             for (int p0 : tree_p0s) {
                 ok &= run_tree_case(ctx, rng,
                                     std::string("tree full ") + std::string(kv::name_of(fmt)) +

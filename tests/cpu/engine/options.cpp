@@ -127,7 +127,7 @@ void test_env_parsing() {
     test::ScopedEnv e_dev("SEPPIA_DEVICE", "1");
     test::ScopedEnv e_prof("SEPPIA_PROFILE", "4090");
     test::ScopedEnv e_dense("SEPPIA_DENSE", "int8");
-    test::ScopedEnv e_kv("SEPPIA_KV", "k8v4");
+    test::ScopedEnv e_kv("SEPPIA_KV", "seal4");
     test::ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
     test::ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
     test::ScopedEnv e_checkpoint("SEPPIA_CHECKPOINT_SLOTS", "3");
@@ -156,7 +156,7 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.device_index, 1);
     SEPPIA_TEST_CHECK(opt.preset == mem::Preset::rtx_4090);
     SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::int8);
-    SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::k8v4);
+    SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::seal4);
     SEPPIA_TEST_CHECK(opt.overrides.ctx.has_value() && opt.overrides.ctx->mode == mem::CtxMode::auto_fit);
     SEPPIA_TEST_EQ(opt.overrides.ctx->tokens, 262144);
     SEPPIA_TEST_EQ(opt.overrides.prefill_chunk_tokens.value_or(0), 1024);
@@ -240,9 +240,9 @@ void test_validation_and_resolve() {
 void test_cli_quant_flags() {
     {
         const Options opt = parse_engine_args(
-            {"seppia", "model", "--quant", "dense=int8", "--quant", "kv=k8v4", "--quant", "vision=fp8"});
+            {"seppia", "model", "--quant", "dense=int8", "--quant", "kv=seal4", "--quant", "vision=fp8"});
         SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::int8 &&
-                          opt.overrides.kv == kv::Format::k8v4 &&
+                          opt.overrides.kv == kv::Format::seal4 &&
                           opt.overrides.vision == weights::QuantFormat::fp8);
     }
     {
@@ -292,15 +292,21 @@ void test_cli_quant_flags() {
                           mem::DenseRepackMode::auto_pick);
     }
     {
-        SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq4"}).overrides.kv == kv::Format::tq4);
-        SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq3"}).overrides.kv == kv::Format::tq3);
+        SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--quant", "kv=tq4"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--quant", "kv=tq3"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--quant", "kv=k8v4"}),
+                           std::invalid_argument);
         SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=q8_0"}).overrides.kv == kv::Format::int8);
         SEPPIA_TEST_CHECK(kv::parse("q8_0") == kv::Format::int8);
         cli::ArgParser ap("seppia", "test");
         cli::EngineFlags flags{};
         cli::add_engine_flags(ap, flags);
         const std::string h = ap.help();
-        SEPPIA_TEST_CHECK(h.find("tq4") != std::string::npos && h.find("tq3") != std::string::npos);
+        SEPPIA_TEST_CHECK(h.find("seal4") != std::string::npos && h.find("seal2") != std::string::npos);
+        SEPPIA_TEST_CHECK(h.find("k8v4") == std::string::npos && h.find("tq4") == std::string::npos &&
+                          h.find("tq3") == std::string::npos);
     }
     {
         const gpu::Facts f3090 = make_3090_facts();
@@ -910,7 +916,7 @@ void test_perf_state_and_graph_stats() {
     ps.sliding_l2_split().reset();
     ps.sliding_l2_split().hit(false, long_reason, false);
     perf::Summary sum{};
-    sum.kv_format = "k8v4"; sum.reuse_mode = "extend"; sum.prompt_tokens = 128; sum.reused_tokens = 64;
+    sum.kv_format = "seal4"; sum.reuse_mode = "extend"; sum.prompt_tokens = 128; sum.reused_tokens = 64;
     sum.generated_tokens = 32; sum.prefill_s = 0.05; sum.decode_s = 0.25; sum.ttft_s = 0.05;
     sum.vram_used_bytes = std::size_t{12} << 30; sum.vram_total_bytes = std::size_t{24} << 30;
     const std::string line = ps.format_summary(sum);
@@ -1494,10 +1500,10 @@ void test_tela_cli_ux_and_safety() {
         SEPPIA_TEST_CHECK(bad_dq.find("--quant") != std::string::npos &&
                           bad_dq.find("overrides.draft") == std::string::npos);
 
-        test::ScopedEnv e_q("SEPPIA_QUANT", "dense=int8,kv=k8v4,drafter=int4,exl3-dense=q8_0");
+        test::ScopedEnv e_q("SEPPIA_QUANT", "dense=int8,kv=seal4,drafter=int4,exl3-dense=q8_0");
         const Options eq = options_from_env();
         SEPPIA_TEST_CHECK(eq.overrides.dense == weights::QuantFormat::int8 &&
-                          eq.overrides.kv == kv::Format::k8v4 &&
+                          eq.overrides.kv == kv::Format::seal4 &&
                           eq.overrides.draft == weights::QuantFormat::int4 &&
                           eq.overrides.exl3_dense == weights::Exl3DenseMode::q8_0);
 
@@ -1694,7 +1700,7 @@ void test_models_preset() {
         "; comment\n"
         "[*]\n"
         "ctx = 8192\n"
-        "quant = kv=k8v4\n"
+        "quant = kv=seal4\n"
         "temperature = 0.3\n"
         "load-on-startup = big-model\n"
         "cache-isolation = tenant\n"
@@ -1737,7 +1743,7 @@ void test_models_preset() {
     SEPPIA_TEST_EQ(m[1].id, std::string("big-model"));
     SEPPIA_TEST_CHECK(has(m[0], "--ctx=4096") && !has(m[0], "--ctx=8192"));
     SEPPIA_TEST_CHECK(has(m[1], "--ctx=8192"));
-    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=k8v4") && has(m[0], "--spec"));
+    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=seal4") && has(m[0], "--spec"));
     SEPPIA_TEST_CHECK(has(m[1], "--drafter=none") && has(m[1], "--cuda-graphs=off"));
     SEPPIA_TEST_CHECK(has(m[1], "--ple-path=/m/ngram") && has(m[1], "--draft-tokens=5"));
     SEPPIA_TEST_EQ(m[0].cards, (std::vector<int>{1}));
@@ -1754,7 +1760,7 @@ void test_models_preset() {
     SEPPIA_TEST_CHECK(!has(m[1], "--drafter=none") && !has(m[0], "--spec"));
 
     m = resolve({"--quant", "dense=q4"}).models;
-    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=k8v4") && has(m[1], "--quant=kv=k8v4"));
+    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=seal4") && has(m[1], "--quant=kv=seal4"));
     SEPPIA_TEST_CHECK(has(m[0], "--ctx=4096"));
 
     m = resolve({"--ple", "/cli/ngram"}).models;
