@@ -894,6 +894,8 @@ def test_multifamily_classification_rounds_and_blackwell_fallbacks() -> None:
     assert cnb.classify_kernel("nvfp4_gemv_kernel") == "dense"
     assert cnb.classify_kernel("mxfp4_gemm_kernel") == "dense"
     assert cnb.classify_kernel("exl3_gemv_kernel") == "dense"
+    assert cnb.classify_kernel("wgemm_nvfp4_120a_kernel") == "moe_up"
+    assert cnb.classify_kernel("wgemm_fp8_kernel") == "moe_up"
     assert cnb.classify_kernel("mtp_draft_step_kernel") == "dflash2"
 
     with tempfile.TemporaryDirectory(prefix="nsys_multi_") as td:

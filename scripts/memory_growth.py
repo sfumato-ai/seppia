@@ -196,28 +196,29 @@ def build_growth_cases(
     cases: list[tuple[int, int]] = [(short, 0)]
     if short < chunk_tokens < max_tokens:
         for length, salt in ((chunk_tokens - 1, 1), (chunk_tokens, 2), (chunk_tokens + 1, 3)):
-            if 0 < length < max_tokens:
+            if short < length < max_tokens:
                 cases.append((length, salt))
     if grow < max_tokens:
         for length, salt in ((grow - 1, 4), (grow, 5), (grow + 1, 6)):
-            if 0 < length < max_tokens:
+            if short < length < max_tokens:
                 cases.append((length, salt))
-        if grow + page_tokens + 1 < max_tokens:
+        if short < grow + page_tokens + 1 < max_tokens:
             cases.append((grow + page_tokens + 1, 6))
             cases.append((grow + page_tokens + 1, 6))
     for length, salt in ((2 * grow - 1, 7), (2 * grow, 8), (2 * grow + 1, 9)):
-        if grow < length < max_tokens:
+        if max(short, grow) < length < max_tokens:
             cases.append((length, salt))
-    if grow < 4 * grow + 1 < max_tokens:
+    if max(short, grow) < 4 * grow + 1 < max_tokens:
         cases.append((4 * grow + 1, 10))
     if max_tokens - 32 > short:
         cases.append((max_tokens - 32, 11))
-    cases.append((max_tokens - 1, 12))
+    if max_tokens - 1 > short:
+        cases.append((max_tokens - 1, 12))
     cases.append((max_tokens, 13))
     cases.append((short, 0))
-    if grow + 1 < max_tokens:
+    if max(short, grow) < grow + 1 < max_tokens:
         cases.append((grow + 1, 6))
-    if 2 * grow + 1 < max_tokens:
+    if max(short, grow) < 2 * grow + 1 < max_tokens:
         cases.append((2 * grow + 1, 9))
     cases.append((short, 0))
     return tuple(cases)
@@ -273,7 +274,13 @@ def exercise(
         raise ValueError("invalid initial page backing")
 
     track_moe = _has_elastic_moe_cache(initial) if require_moe_loan is None else bool(require_moe_loan)
-    resident = int(initial["moe_cache"]["live_slots"]) if track_moe else None
+    resident: int | None = None
+    if track_moe:
+        moe0 = initial.get("moe_cache")
+        raw_live = moe0.get("live_slots") if isinstance(moe0, dict) else None
+        if type(raw_live) is not int or raw_live <= 0:
+            raise ValueError("missing initial moe_cache stats")
+        resident = raw_live
     cases = build_growth_cases(
         max_tokens=kv_max,
         page_tokens=eff_page,
@@ -358,7 +365,12 @@ def exercise(
             moe_unrestored = track_moe and (slots is None or resident is None or slots < resident)
             if (not grew or pages != init_pages or moe_unrestored or
                     kv["vmm_committed_bytes"] != original["vmm_committed_bytes"]):
-                raise ValueError(f"did not restore {init_pages} pages and {resident} expert slots at turn {i + 1}")
+                target_desc = (
+                    f"{init_pages} pages and {resident} expert slots"
+                    if track_moe
+                    else f"{init_pages} pages"
+                )
+                raise ValueError(f"did not restore {target_desc} at turn {i + 1}")
             recovered += 1
             grew = False
     if track_moe and resident is not None and lowest_slots is not None and lowest_slots >= resident:

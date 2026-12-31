@@ -1816,11 +1816,41 @@ def test_generalized_think_markers_vision_cap_and_live_kv_floor() -> None:
         srv.shutdown()
         srv.server_close()
 
-    # 3. Live /v1/stats KV floor derivation (mapped_pages * page_tokens)
+    # 3. Live /v1/stats KV floor derivation (mapped_pages * page_tokens) + fully pre-mapped KV (mapped == reserved)
     assert csi._kv_reuse_floor_from_stats(None) == (2048, None)
     assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 64, "page_tokens": 16, "max_tokens": 8192}}) == (1024, 8192)
     assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 128, "reserved_pages": 512, "max_tokens": 32768}}) == (8192, 32768)
     assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 256, "reserved_pages": 2048, "max_tokens": 32768}}) == (4096, 32768)
+    assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 2048, "reserved_pages": 2048, "max_tokens": 32768}}) == (0, 32768)
+    assert csi._kv_reuse_floor_from_stats({"kv": {"mapped_pages": 256, "page_tokens": 16, "max_tokens": 4096}}) == (0, 4096)
+
+    srv_pre, url_pre, _ = _start_mock("clean")
+    orig_stats = csi.fetch_server_stats
+    try:
+        csi.fetch_server_stats = lambda *_a, **_kw: {
+            "kv": {"mapped_pages": 256, "reserved_pages": 256, "page_tokens": 16, "max_tokens": 4096},
+            "last_request": {"reuse": "extend"},
+        }
+        checks_pre: dict[str, str] = {}
+        fails_pre: list[str] = []
+        res_pre = csi._run_kv_reuse_checks(
+            url_pre,
+            "mock-model",
+            target_tokens=3072,
+            max_tokens=48,
+            seed=42,
+            api_key="",
+            timeout_s=30.0,
+            checks=checks_pre,
+            failures=fails_pre,
+        )
+        assert res_pre["passed"] and not fails_pre, (res_pre, fails_pre)
+        assert res_pre["kv_floor_tokens"] == 0
+        assert res_pre["target_tokens"] < 4096
+    finally:
+        csi.fetch_server_stats = orig_stats
+        srv_pre.shutdown()
+        srv_pre.server_close()
 
 
 def main() -> int:

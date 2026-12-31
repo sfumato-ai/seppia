@@ -298,6 +298,17 @@ class LiveGrowthTests(unittest.TestCase):
         self.assertEqual(seal_res["growth_min_expert_slots"], 62)
         self.assertEqual(seal_res["growth_recoveries"], 2)
 
+        # 3. Non-recovery probes in build_growth_cases never collide with short_tokens even when chunk_tokens == short + 1
+        edge_cases = growth.build_growth_cases(
+            max_tokens=4096, page_tokens=16, mapped_pages=32, chunk_tokens=129, short_tokens=128
+        )
+        short_indices = [idx for idx, (length, _salt) in enumerate(edge_cases) if length == 128]
+        self.assertEqual(short_indices, [0, len(edge_cases) - 4, len(edge_cases) - 1])
+
+        # 4. Forcing require_moe_loan=True on a dense model raises ValueError cleanly (no raw KeyError)
+        with self.assertRaisesRegex(ValueError, "missing initial moe_cache stats"):
+            growth.exercise("http://test", muse_init, muse_http, require_moe_loan=True)
+
 
 class AutoMaxCtxRecords:
     def __init__(self, max_tokens: int = 4096, mutate=lambda *_: None):

@@ -1274,9 +1274,11 @@ def _kv_reuse_floor_from_stats(stats: dict[str, Any] | None) -> tuple[int, int |
     mapped = kv.get("mapped_pages")
     if type(mapped) is not int or mapped <= 0:
         return default_floor, max_ctx
+    res_pages = kv.get("reserved_pages")
+    if type(res_pages) is int and res_pages > 0 and mapped >= res_pages:
+        return 0, max_ctx
     page_toks = kv.get("page_tokens")
     if type(page_toks) is not int or page_toks <= 0:
-        res_pages = kv.get("reserved_pages")
         if (
             max_ctx is not None
             and type(res_pages) is int
@@ -1286,7 +1288,10 @@ def _kv_reuse_floor_from_stats(stats: dict[str, Any] | None) -> tuple[int, int |
             page_toks = max_ctx // res_pages
         else:
             page_toks = 16
-    return mapped * page_toks, max_ctx
+    floor_tokens = mapped * page_toks
+    if max_ctx is not None and floor_tokens >= max_ctx:
+        return 0, max_ctx
+    return floor_tokens, max_ctx
 
 
 def _run_kv_reuse_checks(
@@ -1304,11 +1309,17 @@ def _run_kv_reuse_checks(
     init_stats = fetch_server_stats(base_url, api_key, timeout_s)
     kv_floor_tokens, kv_max_ctx = _kv_reuse_floor_from_stats(init_stats)
     gen_tokens = min(max(16, max_tokens), 48)
-    eff_tokens = max(kv_floor_tokens + 512, int(target_tokens))
+    eff_tokens = (
+        max(kv_floor_tokens + 512, int(target_tokens))
+        if kv_floor_tokens > 0
+        else max(2560, int(target_tokens))
+    )
     if kv_max_ctx is not None:
-        headroom_cap = max(kv_floor_tokens + 64, kv_max_ctx - gen_tokens - 64)
-        if headroom_cap < eff_tokens:
-            eff_tokens = headroom_cap
+        safe_s1_cap = max(128, kv_max_ctx - (2 * gen_tokens) - 256)
+        if safe_s1_cap < eff_tokens:
+            eff_tokens = safe_s1_cap
+        if kv_floor_tokens > 0 and safe_s1_cap <= kv_floor_tokens:
+            kv_floor_tokens = 0
 
     def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
         out = _complete_messages(
@@ -1331,10 +1342,13 @@ def _run_kv_reuse_checks(
         reuse = str(next_turn.get("reuse") or "")
         min_cached = max(1, base_prompt // 2)
         ok = True
-        if base_prompt <= kv_floor_tokens:
+        if kv_floor_tokens > 0 and base_prompt <= kv_floor_tokens:
             failures.append(
                 f"{label}: base prompt_tokens={base_prompt} <= {kv_floor_tokens} (must exceed elastic VMM initial floor)"
             )
+            ok = False
+        elif base_prompt <= 0:
+            failures.append(f"{label}: base prompt_tokens={base_prompt} <= 0")
             ok = False
         if cached < min_cached:
             failures.append(

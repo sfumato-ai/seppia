@@ -49,7 +49,7 @@ DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
 _CAT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("dflash2", ("seppia::dflash2::",), ("dflash2", "block_attention_", "int4_g32_gemv", "int4_gemv_swiglu", "grouped_conv", "q4_topk_mma", "q4_topk", "q6k_topk", "q4_hot_tail", "selector_tree", "selector_walk", "topk_stage2", "fused_qkv_norm_rope", "fused_kv_norm_rope_store", "gather_pred_rows", "override_draft_tokens", "set_params_kernel", "set_commit_pos_kernel", "mtp_gather_slot_hc", "mtp_gather_step", "mtp_scatter_draft", "mtp_sample_batch", "mtp_")),
     ("dspark", ("dspark::",), ("dspark", "markov_pre_", "markov_decode_", "markov_adjust_", "copy_markov_", "fill_block_tokens", "eval_conf_pre_norm", "sample_sparse_gumbel", "tree_graft_", "tree_verify_", "tree_branch_", "tree_greedy_accept", "tree_publish_", "gemv_int4_g64", "dequant_int4_g64", "quantize_int4_g64", "fold_w_", "fold_b_", "topk_hist_", "topk_collect_", "topk_gather_", "copy_tap_rows_", "copy_ring_to_linear", "add_main_hidden", "remap_expert_indices")),
-    ("moe_up", (), ("moe_up", "wgemm_q8", "router_softmax", "router_", "route_smem", "topk_generic", "moe_ring", "moe_route", "moe_gate", "moe_prepare", "moe_scatter")),
+    ("moe_up", (), ("moe_up", "wgemm_", "router_softmax", "router_", "route_smem", "topk_generic", "moe_ring", "moe_route", "moe_gate", "moe_prepare", "moe_scatter")),
     ("moe_down", (), ("moe_down", "combine_vec_", "moe_merge", "moe_combine", "moe_reduce")),
     ("lm_head", ("seppia::kernels::head::",), ("s8tc_q6k_argmax", "s8tc_q6k_topk", "s8tc_argmax_merge", "quantize_x_q8_topk_s8tc", "pruned_head", "pruned_unembed", "argmax_fast", "sample_slots", "apply_bitmask", "greedy_accept", "verify_accept", "verify_coupled", "softcap_", "logit_softcap", "lm_head", "unembed")),
     ("gdn", ("seppia::kernels::gdn::",), ("gdn_", "conv1d_", "recurrent_step_", "prefill_scan_wy", "prefill_prep_wy", "prefill_chunk32", "commit_rec_", "commit_conv_", "rms_norm_gated_sigmoid")),
@@ -636,11 +636,7 @@ def _count_window_step_nvtx(con: sqlite3.Connection, w0: int, w1: int) -> int:
     nvtx_ranges, _, _ = _read_nvtx_ranges(con)
     if not nvtx_ranges:
         return 0
-    return sum(
-        1
-        for ns, ne, lbl, _ in nvtx_ranges
-        if ns >= w0 and ns <= w1 and ne >= w0 and _STEP_NVTX_RE.match(lbl)
-    )
+    return sum(1 for ns, _ne, lbl, _ in nvtx_ranges if w0 <= ns <= w1 and _STEP_NVTX_RE.match(lbl))
 
 
 def analyze_sqlite(sqlite_path: Path, *, layers: int | None = None, gdn_layers: int | None = None, plan_json: Path | None = None, arch: str | None = None, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, max_host_register_ms: float | None = None, max_vmm_handles: int | None = None, max_load_and_capture_ms: float | None = None, strict_startup: bool = False, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None, forbid_nvtx_sync: list[str] | None = None, max_vmm_sync_per_remap: float | None = None, forbid_live_graph_inst_on_admit: bool = False) -> dict[str, Any]:
@@ -783,9 +779,6 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int | None = None, gdn_layers: 
     elif api["graph_launch"] > 0:
         rounds = float(api["graph_launch"])
         rounds_source = "cuda_graph_launch"
-    elif moe_up_cnt > 0:
-        rounds = moe_up_cnt / float(layers if layers is not None else 40)
-        rounds_source = "moe_up_fallback"
     else:
         rounds = 0.0
         rounds_source = "none"
