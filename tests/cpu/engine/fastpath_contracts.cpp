@@ -21,6 +21,8 @@
 #include <atomic>
 #include <barrier>
 #include <cstdint>
+#include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -772,6 +774,394 @@ void test_loop_solo_spec_blocked_when_verify_rows_below_two() {
     }
 }
 
+void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly() {
+    class TrackingDrafter final : public spec::Drafter {
+      public:
+        explicit TrackingDrafter(int suffix_slots = 4, int neural_slots = 4)
+            : suffix_slots_(suffix_slots), neural_slots_(neural_slots) {}
+
+        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+        bool has_taps() const noexcept override { return false; }
+        bool supports_tree_mode() const noexcept override { return true; }
+        int max_tokens() const noexcept override { return 4; }
+        spec::SlotCaps slot_caps() const noexcept override {
+            return spec::SlotCaps{neural_slots_, suffix_slots_};
+        }
+        uint64_t fingerprint_hash() const noexcept override { return 7; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void reset_slot(int32_t slot_id, Stream) override {
+            std::lock_guard lk(mu_);
+            reset_slots_.push_back(slot_id);
+        }
+        void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                          const uint16_t*, Stream) override {
+            std::lock_guard lk(mu_);
+            observed_.push_back(ObservedCall{
+                .slot_id = slot_id,
+                .start_pos = start_pos,
+                .tokens = std::vector<int32_t>(tokens.begin(), tokens.end()),
+            });
+        }
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               float, uint64_t, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+        struct ObservedCall {
+            int32_t slot_id = -1;
+            int start_pos = 0;
+            std::vector<int32_t> tokens;
+        };
+
+        std::vector<int32_t> reset_slots() const {
+            std::lock_guard lk(mu_);
+            return reset_slots_;
+        }
+        std::vector<ObservedCall> observed_calls() const {
+            std::lock_guard lk(mu_);
+            return observed_;
+        }
+
+      private:
+        int suffix_slots_ = 4;
+        int neural_slots_ = 4;
+        mutable std::mutex mu_;
+        std::vector<int32_t> reset_slots_;
+        std::vector<ObservedCall> observed_;
+    };
+
+    class CollectStream final : public TokenStream {
+      public:
+        bool on_tokens(std::span<const int32_t> toks) override {
+            std::lock_guard lk(mu_);
+            tokens_.insert(tokens_.end(), toks.begin(), toks.end());
+            return true;
+        }
+        std::vector<int32_t> tokens() const {
+            std::lock_guard lk(mu_);
+            return tokens_;
+        }
+
+      private:
+        mutable std::mutex mu_;
+        std::vector<int32_t> tokens_;
+    };
+
+    {
+        class FastpathSeamRuntime final : public seppia::test::ContractRuntime {
+          public:
+            FastpathSeamRuntime(const seppia::test::ContractConfig& config, int caps_verify_rows,
+                                int batch_verify_rows, bool allow_solo_fastpath)
+                : seppia::test::ContractRuntime(config),
+                  allow_solo_fastpath_(allow_solo_fastpath) {
+                info_.caps.batch.max_spec_verify_rows = caps_verify_rows;
+                info_.batch_spec.max_spec_verify_rows = batch_verify_rows;
+                info_.supports_paged_solo_spec = true;
+            }
+
+            bool supports_solo_fastpath(const spec::Drafter&, const Sampling&) const noexcept override {
+                return allow_solo_fastpath_;
+            }
+
+            nn::BatchOut step_batch(const nn::BatchRequest& req) override {
+                batch_calls_.fetch_add(1, std::memory_order_relaxed);
+                int cur = max_batch_seen_.load(std::memory_order_relaxed);
+                while (req.active_slots > cur &&
+                       !max_batch_seen_.compare_exchange_weak(cur, req.active_slots,
+                                                              std::memory_order_relaxed)) {
+                }
+                return seppia::test::ContractRuntime::step_batch(req);
+            }
+
+            spec::Stats run_spec_decode(const models::SpecRequest& req,
+                                        FunctionRef<bool(std::span<const int32_t>)> emit) override {
+                solo_calls_.fetch_add(1, std::memory_order_relaxed);
+                spec::Stats st{};
+                st.rounds = 1;
+                const int n = std::max(0, req.max_new_tokens);
+                for (int i = 0; i < n; ++i) {
+                    const int32_t tok = 19;
+                    if (emit && !emit(std::span<const int32_t>(&tok, 1))) break;
+                    ++st.generated_tokens;
+                }
+                return st;
+            }
+
+            int solo_calls() const noexcept { return solo_calls_.load(std::memory_order_relaxed); }
+            int batch_calls() const noexcept { return batch_calls_.load(std::memory_order_relaxed); }
+
+          private:
+            bool allow_solo_fastpath_ = true;
+            std::atomic<int> solo_calls_{0};
+            std::atomic<int> batch_calls_{0};
+            std::atomic<int> max_batch_seen_{0};
+        };
+
+        struct SeamCase {
+            int caps_verify_rows;
+            int batch_verify_rows;
+            bool allow_fastpath;
+            int expect_solo;
+            bool expect_batch;
+        };
+        const std::array<SeamCase, 3> seam_cases = {{
+            {128, 16, false, 0, true},
+            {128, 16, true, 1, false},
+            {0, 0, true, 1, false},
+        }};
+        for (const SeamCase& sc : seam_cases) {
+            seppia::test::ContractConfig cfg{};
+            cfg.max_ctx_tokens = 256;
+            cfg.max_batch_slots = 2;
+            cfg.max_batch = 2;
+            FastpathSeamRuntime runtime(cfg, sc.caps_verify_rows, sc.batch_verify_rows,
+                                        sc.allow_fastpath);
+            TrackingDrafter drafter;
+            engine::LoopConfig lcfg{};
+            lcfg.prefill_chunk_tokens = 64;
+            lcfg.idle_vmm_reclaim_ms = 0;
+            lcfg.allow_solo_spec = true;
+            engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+            const std::array<int32_t, 4> ids{1, 2, 3, 4};
+            Prompt prompt{};
+            prompt.ids = ids;
+            Sampling sampling{};
+            sampling.temperature = 0.0f;
+            NullTokenStream sink;
+            const GenerateStats gs = loop.generate(prompt, 4, sampling, {}, sink);
+            SEPPIA_TEST_EQ(gs.generated_tokens, 4);
+            SEPPIA_TEST_EQ(runtime.solo_calls(), sc.expect_solo);
+            SEPPIA_TEST_EQ(runtime.batch_calls() > 0, sc.expect_batch);
+            SEPPIA_TEST_EQ(loop.max_zero_progress_streak(), uint64_t{0});
+        }
+    }
+
+    {
+        class YieldProbeRuntime final : public seppia::test::ContractRuntime {
+          public:
+            YieldProbeRuntime(const seppia::test::ContractConfig& config,
+                              std::promise<void>& entered_solo, bool stop_before_yield)
+                : seppia::test::ContractRuntime(config),
+                  entered_solo_(entered_solo),
+                  stop_before_yield_(stop_before_yield) {
+                info_.caps.batch.max_spec_verify_rows = 128;
+                info_.batch_spec.max_spec_verify_rows = 16;
+                info_.batch_spec.page_tokens = 16;
+                info_.batch_spec.min_prefix_align_tokens = 16;
+                info_.supports_paged_solo_spec = true;
+            }
+
+            void update_kv_pages(const models::KvPageOp& op) override {
+                if (op.kind == models::KvPageOpKind::set_slot && op.slot_id == 0) {
+                    slot0_page_count_.store(static_cast<int>(op.pages.size()),
+                                            std::memory_order_release);
+                    set_slot0_calls_.fetch_add(1, std::memory_order_relaxed);
+                }
+                seppia::test::ContractRuntime::update_kv_pages(op);
+            }
+
+            nn::BatchOut step_batch(const nn::BatchRequest& req) override {
+                batch_calls_.fetch_add(1, std::memory_order_relaxed);
+                int cur = max_observed_batch_.load(std::memory_order_relaxed);
+                while (req.active_slots > cur &&
+                       !max_observed_batch_.compare_exchange_weak(cur, req.active_slots,
+                                                                  std::memory_order_relaxed)) {
+                }
+                return seppia::test::ContractRuntime::step_batch(req);
+            }
+
+            spec::Stats run_spec_decode(const models::SpecRequest& req,
+                                        FunctionRef<bool(std::span<const int32_t>)> emit) override {
+                const int call_idx = solo_calls_.fetch_add(1, std::memory_order_relaxed);
+                spec::Stats st{};
+                if (call_idx > 0) {
+                    const int n = std::max(0, req.max_new_tokens);
+                    for (int i = 0; i < n; ++i) {
+                        const int32_t tok = 77;
+                        if (emit && !emit(std::span<const int32_t>(&tok, 1))) break;
+                        ++st.generated_tokens;
+                    }
+                    st.rounds = 1;
+                    st.drafter_synced = true;
+                    st.finish = FinishReason::length;
+                    return st;
+                }
+                const int32_t anchor = 42;
+                if (emit) (void)emit(std::span<const int32_t>(&anchor, 1));
+                st.generated_tokens = 1;
+                if (!signalled_.exchange(true, std::memory_order_acq_rel)) {
+                    entered_solo_.set_value();
+                }
+                if (stop_before_yield_) {
+                    while (!req.cancel.is_requested()) {
+                        std::this_thread::yield();
+                    }
+                } else {
+                    while (req.sink != nullptr && req.sink->before_round(0, 1)) {
+                        std::this_thread::yield();
+                    }
+                }
+                const int pages_before = slot0_page_count_.load(std::memory_order_acquire);
+                const int sets_before = set_slot0_calls_.load(std::memory_order_acquire);
+                const bool cont = req.sink != nullptr && req.sink->before_round(req.start_pos, 16);
+                before_round_returned_false_.store(!cont, std::memory_order_release);
+                const int pages_after = slot0_page_count_.load(std::memory_order_acquire);
+                const int sets_after = set_slot0_calls_.load(std::memory_order_acquire);
+                extra_pages_allocated_.store((pages_after - pages_before) + (sets_after - sets_before),
+                                             std::memory_order_release);
+                st.drafter_synced = false;
+                st.finish = FinishReason::cancelled;
+                return st;
+            }
+
+            int solo_calls() const noexcept { return solo_calls_.load(std::memory_order_acquire); }
+            int batch_calls() const noexcept { return batch_calls_.load(std::memory_order_acquire); }
+            int max_observed_batch() const noexcept {
+                return max_observed_batch_.load(std::memory_order_acquire);
+            }
+            bool before_round_returned_false() const noexcept {
+                return before_round_returned_false_.load(std::memory_order_acquire);
+            }
+            int extra_pages_allocated() const noexcept {
+                return extra_pages_allocated_.load(std::memory_order_acquire);
+            }
+
+          private:
+            std::promise<void>& entered_solo_;
+            bool stop_before_yield_ = false;
+            std::atomic<bool> signalled_{false};
+            std::atomic<int> solo_calls_{0};
+            std::atomic<int> batch_calls_{0};
+            std::atomic<int> max_observed_batch_{0};
+            std::atomic<int> slot0_page_count_{0};
+            std::atomic<int> set_slot0_calls_{0};
+            std::atomic<bool> before_round_returned_false_{false};
+            std::atomic<int> extra_pages_allocated_{-1};
+        };
+
+        for (int max_slots : {2, 1}) {
+            std::promise<void> entered_solo;
+            std::future<void> entered_solo_fut = entered_solo.get_future();
+
+            seppia::test::ContractConfig cfg{};
+            cfg.max_ctx_tokens = 256;
+            cfg.max_batch_slots = max_slots;
+            cfg.max_batch = max_slots;
+            cfg.default_tokens = {77};
+            YieldProbeRuntime runtime(cfg, entered_solo, false);
+            TrackingDrafter drafter;
+
+            engine::LoopConfig lcfg{};
+            lcfg.prefill_chunk_tokens = 64;
+            lcfg.idle_vmm_reclaim_ms = 0;
+            lcfg.allow_solo_spec = true;
+            engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+
+            std::vector<int32_t> prompt1(16);
+            std::vector<int32_t> prompt2(16);
+            for (int i = 0; i < 16; ++i) {
+                prompt1[static_cast<std::size_t>(i)] = 10 + i;
+                prompt2[static_cast<std::size_t>(i)] = 200 + i;
+            }
+            Sampling sampling{};
+            sampling.temperature = 0.0f;
+
+            CollectStream stream1;
+            CollectStream stream2;
+            GenerateStats stats1{};
+            GenerateStats stats2{};
+
+            std::thread t1([&] {
+                Prompt p{};
+                p.ids = prompt1;
+                stats1 = loop.generate(p, 6, sampling, {}, stream1);
+            });
+            entered_solo_fut.wait();
+            std::thread t2([&] {
+                Prompt p{};
+                p.ids = prompt2;
+                stats2 = loop.generate(p, 6, sampling, {}, stream2);
+            });
+
+            t1.join();
+            t2.join();
+
+            SEPPIA_TEST_CHECK(runtime.before_round_returned_false());
+            SEPPIA_TEST_EQ(runtime.extra_pages_allocated(), 0);
+            SEPPIA_TEST_EQ(stats1.generated_tokens, 6);
+            SEPPIA_TEST_EQ(stats2.generated_tokens, 6);
+            const std::vector<int32_t> toks1 = stream1.tokens();
+            SEPPIA_TEST_EQ(toks1.size(), std::size_t{6});
+            SEPPIA_TEST_EQ(toks1[0], 42);
+            for (std::size_t i = 1; i < toks1.size(); ++i) SEPPIA_TEST_EQ(toks1[i], 77);
+            SEPPIA_TEST_EQ(loop.max_zero_progress_streak(), uint64_t{0});
+
+            if (max_slots == 2) {
+                SEPPIA_TEST_EQ(runtime.max_observed_batch(), 2);
+                const std::vector<int32_t> resets = drafter.reset_slots();
+                SEPPIA_TEST_CHECK(std::ranges::count(resets, int32_t{0}) >= 2);
+                const auto observed = drafter.observed_calls();
+                const bool synced_anchor = std::ranges::any_of(observed, [&](const auto& c) {
+                    return c.slot_id == 0 && c.start_pos == 0 && c.tokens.size() == 17 &&
+                           c.tokens.back() == 42;
+                });
+                SEPPIA_TEST_CHECK(synced_anchor);
+            } else {
+                SEPPIA_TEST_EQ(runtime.max_observed_batch(), 1);
+            }
+        }
+
+        {
+            std::promise<void> entered_solo;
+            std::future<void> entered_solo_fut = entered_solo.get_future();
+
+            seppia::test::ContractConfig cfg{};
+            cfg.max_ctx_tokens = 256;
+            cfg.max_batch_slots = 2;
+            cfg.max_batch = 2;
+            YieldProbeRuntime runtime(cfg, entered_solo, true);
+            TrackingDrafter drafter;
+
+            engine::LoopConfig lcfg{};
+            lcfg.prefill_chunk_tokens = 64;
+            lcfg.idle_vmm_reclaim_ms = 0;
+            lcfg.allow_solo_spec = true;
+            engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+
+            std::vector<int32_t> prompt1(16, 11);
+            Sampling sampling{};
+            sampling.temperature = 0.0f;
+            CollectStream stream1;
+            GenerateStats stats1{};
+
+            std::thread t1([&] {
+                Prompt p{};
+                p.ids = prompt1;
+                stats1 = loop.generate(p, 8, sampling, {}, stream1);
+            });
+            entered_solo_fut.wait();
+            loop.stop();
+            t1.join();
+
+            SEPPIA_TEST_CHECK(runtime.before_round_returned_false());
+            SEPPIA_TEST_EQ(runtime.extra_pages_allocated(), 0);
+            SEPPIA_TEST_EQ(runtime.batch_calls(), 0);
+            SEPPIA_TEST_EQ(stats1.finish, FinishReason::cancelled);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -782,5 +1172,6 @@ int main() {
     test_perf_gates_multithreaded_tsan();
     test_loop_startup_exposes_moe_cache_stats_before_first_step();
     test_loop_solo_spec_blocked_when_verify_rows_below_two();
+    test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly();
     return 0;
 }

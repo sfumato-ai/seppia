@@ -2467,6 +2467,164 @@ void test_ram_bg_park_oversize_falls_back_to_sync_park_without_note() {
     SEPPIA_TEST_EQ(test::perf_note_count("tier_bg_park_oversize"), std::size_t{0});
 }
 
+void test_solo_before_round_yield_concurrent_submitters_tsan() {
+    class ConcurrentDrafter final : public spec::Drafter {
+      public:
+        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+        bool has_taps() const noexcept override { return false; }
+        bool supports_tree_mode() const noexcept override { return true; }
+        int max_tokens() const noexcept override { return 4; }
+        spec::SlotCaps slot_caps() const noexcept override { return spec::SlotCaps{4, 4}; }
+        uint64_t fingerprint_hash() const noexcept override { return 11; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void reset_slot(int32_t, Stream) override {}
+        void observe_slot(int32_t, int, std::span<const int32_t>, const uint16_t*, Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               float, uint64_t, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    };
+
+    class SoloYieldRuntime final : public test::ContractRuntime {
+      public:
+        explicit SoloYieldRuntime(const test::ContractConfig& config)
+            : test::ContractRuntime(config) {
+            info_.caps.batch.max_spec_verify_rows = 128;
+            info_.batch_spec.max_spec_verify_rows = 16;
+            info_.batch_spec.page_tokens = 16;
+            info_.batch_spec.min_prefix_align_tokens = 16;
+            info_.supports_paged_solo_spec = true;
+        }
+
+        spec::Stats run_spec_decode(const models::SpecRequest& req,
+                                    FunctionRef<bool(std::span<const int32_t>)> emit) override {
+            spec::Stats st{};
+            int pos = req.start_pos;
+            const int32_t anchor = 31;
+            if (emit && !emit(std::span<const int32_t>(&anchor, 1))) {
+                st.finish = FinishReason::cancelled;
+                return st;
+            }
+            st.generated_tokens = 1;
+            ++pos;
+            while (st.generated_tokens < req.max_new_tokens) {
+                if (req.cancel.is_requested()) {
+                    st.drafter_synced = false;
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+                if (req.sink != nullptr && !req.sink->before_round(pos, 8)) {
+                    st.drafter_synced = false;
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+                const int32_t tok = 32;
+                if (emit && !emit(std::span<const int32_t>(&tok, 1))) {
+                    st.drafter_synced = false;
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+                ++st.generated_tokens;
+                ++st.rounds;
+                ++pos;
+                if (req.sink != nullptr &&
+                    !req.sink->after_round(pos, std::span<const int32_t>(&tok, 1))) {
+                    st.drafter_synced = false;
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+            }
+            st.drafter_synced = true;
+            st.finish = FinishReason::length;
+            return st;
+        }
+    };
+
+    test::ContractConfig rcfg{};
+    rcfg.max_ctx_tokens = 512;
+    rcfg.max_batch_slots = 4;
+    rcfg.max_batch = 4;
+    rcfg.default_tokens = {33};
+    SoloYieldRuntime rt(rcfg);
+    ConcurrentDrafter drafter;
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 64;
+    lcfg.idle_vmm_reclaim_ms = 0;
+    lcfg.allow_solo_spec = true;
+    engine::Loop loop(rt, &drafter, nullptr, lcfg);
+
+    constexpr int k_threads = 8;
+    constexpr int k_rounds_per_thread = 6;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                for (int r = 0; r < k_rounds_per_thread; ++r) {
+                    std::vector<int32_t> ids(16);
+                    for (int i = 0; i < 16; ++i) {
+                        ids[static_cast<std::size_t>(i)] = 100 + t * 64 + r * 4 + i;
+                    }
+                    Prompt p{};
+                    p.ids = ids;
+                    Sampling sampling{};
+                    sampling.temperature = 0.0f;
+
+                    const bool abort_after_first = ((t + r) % 4 == 0);
+                    auto cancel_flag = std::make_shared<std::atomic<uint8_t>>(0);
+                    CancelToken cancel{cancel_flag.get()};
+                    struct StreamCounter final : TokenStream {
+                        bool abort_on_first = false;
+                        std::atomic<uint8_t>* flag = nullptr;
+                        int count = 0;
+                        bool on_tokens(std::span<const int32_t> toks) override {
+                            count += static_cast<int>(toks.size());
+                            if (abort_on_first && count >= 1 && flag != nullptr) {
+                                CancelToken::request(*flag, CancelReason::client_disconnect);
+                                return false;
+                            }
+                            return true;
+                        }
+                    } stream;
+                    stream.abort_on_first = abort_after_first;
+                    stream.flag = cancel_flag.get();
+
+                    const GenerateStats gs = loop.generate(p, 8, sampling, {}, stream, cancel);
+                    if (abort_after_first) {
+                        if (gs.finish != FinishReason::cancelled && gs.generated_tokens < 1) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (gs.generated_tokens != 8 || stream.count != 8) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    loop.stop();
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(loop.max_zero_progress_streak(), uint64_t{0});
+}
+
 }  // namespace
 
 int main() {
@@ -2498,5 +2656,6 @@ int main() {
         test_nvfp4_separate_gate_up_concurrent_tsan();
         test_issue_684_async_checkpoint_park_restore_evict_tsan();
         test_ram_bg_park_oversize_falls_back_to_sync_park_without_note();
+        test_solo_before_round_yield_concurrent_submitters_tsan();
     });
 }

@@ -182,6 +182,10 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
 
         bool before_round(int pos_tokens, int max_verify_tokens) override {
             if (loop.is_stopping_requested()) return false;
+            if (loop.waiting_count_.load(std::memory_order_acquire) > 0) {
+                handoff_ref = true;
+                return false;
+            }
             if (pos_tokens < 0 || pos_tokens >= limit_tokens || max_verify_tokens < 1) {
                 throw std::logic_error("invalid solo verification range");
             }
@@ -253,13 +257,17 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
            last_sealed_pages, handoff_to_batch, hit_oom_ctx, spec_round_t0);
 
     auto on_tokens_chunk = [&](std::span<const int32_t> chunk) -> bool {
-        if (!chunk.empty() && !active_req.req->saw_first_token) {
-            const auto first_token_at = now();
-            active_req.req->stats.ttft_s =
-                std::chrono::duration<double>(first_token_at - active_req.req->submitted_at).count();
-            active_req.req->stats.prefill_s = active_req.req->stats.ttft_s;
-            active_req.req->decode_t0 = first_token_at;
-            active_req.req->saw_first_token = true;
+        if (!chunk.empty()) {
+            ++tick_progress_events_;
+            if (!active_req.req->saw_first_token) {
+                const auto first_token_at = now();
+                active_req.req->stats.ttft_s =
+                    std::chrono::duration<double>(first_token_at - active_req.req->submitted_at)
+                        .count();
+                active_req.req->stats.prefill_s = active_req.req->stats.ttft_s;
+                active_req.req->decode_t0 = first_token_at;
+                active_req.req->saw_first_token = true;
+            }
         }
         active_req.req->committed_gen.insert(active_req.req->committed_gen.end(), chunk.begin(),
                                              chunk.end());
@@ -323,6 +331,26 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
         reason = FinishReason::cancelled;
     } else if (handoff_to_batch && reason != FinishReason::stop &&
                reason != FinishReason::ctx_limit) {
+        if (drafter_ != nullptr) {
+            const spec::SlotCaps dcaps = drafter_->slot_caps();
+            if (!spec_stats.drafter_synced) {
+                drafter_->reset_slot(active_req.slot_id, runtime_.stream());
+                active_req.neural_synced_pos = -1;
+                active_req.suffix_synced_pos = 0;
+            }
+            if (active_req.slot_id < dcaps.max_suffix_slots &&
+                active_req.suffix_synced_pos < active_req.seq_tokens) {
+                const int sync_from = std::max(0, active_req.suffix_synced_pos);
+                const std::span<const int32_t> missing(
+                    active_req.all_tokens.data() + sync_from,
+                    static_cast<std::size_t>(active_req.seq_tokens - sync_from));
+                if (!missing.empty()) {
+                    drafter_->observe_slot(active_req.slot_id, sync_from, missing, nullptr,
+                                           runtime_.stream());
+                }
+                active_req.suffix_synced_pos = active_req.seq_tokens;
+            }
+        }
         const std::vector<int32_t> penalty_history = resume_penalties(
             active_req.req->prompt_ids, active_req.req->committed_gen,
             active_req.req->sampling.repeat_last_n);
