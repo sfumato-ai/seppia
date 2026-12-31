@@ -234,7 +234,8 @@ GenerateStats Loop::Impl::generate(const Prompt& prompt, int max_new_tokens,
     req->checkpoint_splits = prompt.checkpoint_splits;
     req->checkpoint_split_count =
         req->cache_prompt ? std::clamp(prompt.checkpoint_split_count, 0, 4) : 0;
-    req->tenant_ns = prompt.tenant_ns;
+    req->lora = prompt.lora.value_or(cfg_.default_lora);
+    req->tenant_ns = tier::lora_tenant_ns(prompt.tenant_ns, lora_key(req->lora));
     req->cache_parkable = prompt.cache_parkable;
     req->max_new_tokens = max_new_tokens;
     req->sampling = sampling;
@@ -281,6 +282,10 @@ GenerateStats Loop::Impl::generate(const Prompt& prompt, int max_new_tokens,
     return req->stats;
 }
 
+uint64_t Loop::Impl::lora_key(int32_t lora) const {
+    return lora == k_no_lora ? 0 : cfg_.lora_keys.at(static_cast<std::size_t>(lora));
+}
+
 WarmStats Loop::Impl::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns,
                                   CancelToken cancel) {
     if (prefix.empty()) throw std::invalid_argument("engine::Loop::warm_prefix: prefix is empty");
@@ -289,7 +294,8 @@ WarmStats Loop::Impl::warm_prefix(std::span<const int32_t> prefix, uint64_t tena
     }
     auto req = std::make_shared<Request>();
     req->prompt_ids.assign(prefix.begin(), prefix.end());
-    req->tenant_ns = tenant_ns;
+    req->lora = cfg_.default_lora;
+    req->tenant_ns = tier::lora_tenant_ns(tenant_ns, lora_key(req->lora));
     req->max_new_tokens = 0;
     req->cancel = cancel;
     req->resolved_seed = resolve_seed(std::nullopt);
@@ -1246,6 +1252,7 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
         const std::vector<int32_t> pen_hist =
             resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(slot_id, req->sampling, pen_hist);
+        runtime_.set_slot_lora(slot_id, req->lora);
 
         auto ar = std::make_unique<ActiveReq>();
         ar->req = req;

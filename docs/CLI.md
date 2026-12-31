@@ -181,12 +181,32 @@ All adapter and activation editing flags are advanced engine options (`--help-al
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--lora PATH[:SCALE]` *(advanced)* | — | — | GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load time (repeatable; default `SCALE` is `1.0`) |
+| `--lora [NAME=]PATH[:SCALE]` *(advanced)* | — | — | GGUF or Safetensors/PEFT LoRA adapter, applied as `--lora-mode` says (repeatable; default `SCALE` is `1.0`; write `./r=16.gguf` for a file with `=` in its name) |
+| `--lora-mode {folded,dynamic}` *(advanced)* | — | `folded` | `folded` merges `--lora` into the weights of the model; `dynamic` serves every adapter as a model of its own over the unchanged base (see below) |
 | `--ablate PATH` *(advanced)* | `SEPPIA_ABLATE` | — | Orthogonal ablation Safetensors file path |
 | `--steer PATH` *(advanced)* | `SEPPIA_STEER` | — | Activation steering vector path (`.safetensors` or `.gguf`) |
 | `--steer-scale F` *(advanced)* | `SEPPIA_STEER_SCALE` | `1.0` | Scalar multiplier applied to steering vector alphas |
 | `--control-vector PATH[:SCALE][,...]`, `--control-vector-scaled` *(advanced)* | `SEPPIA_CONTROL_VECTOR` | — | GGUF control vector(s) added per layer (repeatable and comma-separated; default `SCALE` is `1.0`; `--control-vector-scaled` is an alias). Passing `--control-vector` replaces any `SEPPIA_CONTROL_VECTOR` list |
 | `--control-vector-layer-range START:END` *(advanced)* | `SEPPIA_CONTROL_VECTOR_LAYER_RANGE` | `1:n_layer-1` | Inclusive layer index range (`START <= END`) for control vectors |
+
+With `dynamic` an adapter is a model of its own, called `NAME`, the file name without extension, the name of a PEFT directory, or the `adapter_id` of `/admin/lora/load`. Requests for the base and for adapters share one batch:
+
+```bash
+seppia serve /models/qwen4.gguf --model-id base --lora /adapters/poet.gguf --lora coder=/adapters/coder-r16.gguf:0.8 --lora-mode dynamic
+curl localhost:8003/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "poet", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+- `GET /v1/models` lists adapters with `"parent": "base"`. An unknown `model` is always a 404 in this mode. The built-in chat page talks to the base.
+- The base keeps its quantized weights, and every adapter has its own prefix cache.
+- An adapter list changed through `/admin/lora/*` reloads the model.
+- `validate`, `ppl`, `bench` and `warmup` have no `model` to choose by: they run every prompt through the adapter and take exactly one.
+- `warmup` parks the prefix of the adapter; run it without `--lora` and `--lora-mode` for the base.
+- A step with an adapter row computes all loaded adapters and scales them per row; a step without one runs as if no adapter was loaded. Base rows that share a step with adapter rows get a zero delta, but on FP8 and INT8 formats they leave the fused kernels and may round differently.
+- Startup warms a second set of step graphs for adapter rows and plans its VRAM. With one adapter on Qwen4-35B-A3B it takes about 0.6 GiB with 1 slot, 1.5 GiB with 4 and 1.7 GiB with 8. If experts no longer fit in VRAM, lower `--max-batch`, `--prefill-chunk` or `--ctx`.
+- `--lora` applies to every `--model`; with several models set `lora` in a section of `--models-preset`.
+- Up to 4 adapters, plain LoRA on the attention projections, converted to GGUF: a GGUF base orders the value heads of the linear attention differently than a PEFT adapter, so PEFT names of these layers are rejected.
+- Base models: Qwen4 GGUFs with `attn_qkv_gate`, and with `attn_qkv` or `attn_q`, `attn_k` and `attn_v` in one quantized type.
 
 ---
 
@@ -262,13 +282,13 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--drain-timeout-s S` | — | `30` | Graceful shutdown drain timeout in seconds (`>= 0`) |
 | `--max-connections N` *(advanced)* | — | `1024` | Maximum concurrent TCP connections (`>= 1`) |
 | `--cors-origin ORIGIN` | `SEPPIA_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
-| `--model-id NAME` | — | Checkpoint name | Model ID reported by `/v1/models` and API responses |
+| `--model-id NAME` | — | Checkpoint name | Model ID reported by `/v1/models` and API responses (dynamic adapters report their own) |
 | `--chat-template PATH\|builtin` | — | *(auto)* | Override the chat template: `builtin` forces the family's built-in template (ignoring broken embedded GGUF/sidecar templates); a file path loads a verbatim Jinja template (`<= 1 MiB`); also supported as `chat-template = ...` in `--models-preset` INI and `"chat_template"` in `--models-config` JSON |
 | `--max-model-len N` *(advanced)* | — | Engine `--ctx` | Override context length reported/enforced by the API (`>= 0`; `0` uses engine context) |
 | `--max-queue N` *(advanced)* | — | `64` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
 | `--zdr` | — | `false` | Zero data retention: disable request logging, KV disk cache, and cross-request cache reuse |
 | `--stats-history N` | — | `240` | Rolling telemetry history samples in `[0, 4096]` |
-| `--lora-dir DIR` | — | — | Jailed base directory for dynamic `/admin/lora/load` adapters |
+| `--lora-dir DIR` | — | — | Jailed base directory for `/admin/lora/load` adapters |
 | `--log-format {text,json}` | — | `text` | Stderr log format |
 | `--lang LOCALE` | `SEPPIA_LANG` | `en` | UI/HUD locale: `auto`, `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` |
 | `--rpm-limit N` | — | `0` (off) | Global requests-per-minute cap (`>= 0`) |

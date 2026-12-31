@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace seppia::kernels::dense {
@@ -21,6 +22,7 @@ constexpr int k_conv_rows = 64;
 constexpr int k_row_t = k_h / 4;
 constexpr int k_row_t8 = k_h / 8;
 constexpr int k_row_w8 = k_row_t8 / 32;
+constexpr int k_low_rank_cols = 256;
 
 __device__ __forceinline__ float4 ld_f4_stream_first(const void* ptr, uint64_t pol) {
     const uint4 u = l2::ld_stream<l2::Evict::first>(ptr, pol);
@@ -750,6 +752,56 @@ swizzle_nvfp4_scales_128x4_kernel(const uint8_t* __restrict__ scales_flat, int r
     scales_swz[fp8x::sf_128x4_swizzle_idx(r, kb, k_sf_tiles)] = val;
 }
 
+__global__ void __launch_bounds__(256)
+low_rank_up_kernel(const uint16_t* __restrict__ up, int out_rows, int rank, int first_col, int cols,
+                   const uint16_t* __restrict__ z, const float* __restrict__ row_scales, int m,
+                   uint16_t* __restrict__ y) {
+    __shared__ float z_rows[k_max_decode_m][k_low_rank_cols];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int first_row = static_cast<int>(blockIdx.y) * k_max_decode_m;
+    const int rows = min(k_max_decode_m, m - first_row);
+    float scales[k_max_decode_m];
+    bool is_used = false;
+#pragma unroll
+    for (int r = 0; r < k_max_decode_m; ++r) {
+        scales[r] = r >= rows ? 0.0f : row_scales != nullptr ? row_scales[first_row + r] : 1.0f;
+        is_used = is_used || scales[r] != 0.0f;
+    }
+    if (!is_used) return;
+    for (int i = tid; i < k_max_decode_m * cols; i += static_cast<int>(blockDim.x)) {
+        const int r = i / cols;
+        const int k = i % cols;
+        z_rows[r][k] =
+            r < rows ? bf16_bits_to_f32(z[static_cast<std::size_t>(first_row + r) *
+                                              static_cast<std::size_t>(rank) +
+                                          static_cast<std::size_t>(first_col + k)])
+                     : 0.0f;
+    }
+    __syncthreads();
+
+    const int out = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
+    if (out >= out_rows) return;
+    float acc[k_max_decode_m] = {};
+    const uint16_t* const w = up + static_cast<std::size_t>(out) * static_cast<std::size_t>(rank) +
+                              static_cast<std::size_t>(first_col);
+    for (int k = 0; k < cols; k += 8) {
+        float v[8];
+        unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(w + k)), v);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#pragma unroll
+            for (int r = 0; r < k_max_decode_m; ++r) acc[r] = fmaf(v[i], z_rows[r][k + i], acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < k_max_decode_m; ++r) {
+        if (scales[r] == 0.0f) continue;
+        uint16_t& dst = y[static_cast<std::size_t>(first_row + r) * static_cast<std::size_t>(out_rows) +
+                          static_cast<std::size_t>(out)];
+        dst = f32_to_bf16_bits(fmaf(acc[r], scales[r], bf16_bits_to_f32(dst)));
+    }
+}
+
 }  // namespace
 
 void rms_norm(const float* x, const float* norm_w, int rows, int cols, void* out_bf16,
@@ -1010,6 +1062,22 @@ void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const 
     SEPPIA_CHECK(rows >= 0 && cols >= 0 && (cols % 8 == 0) && (ldy % 8 == 0) && ldy >= cols,
                  "dense::scale_bf16_rows_cols: invalid shape");
     scale_bf16_unpad(y_bf16, ldy, y_bf16, ldy, row_scales, col_scales, rows, cols, stream);
+}
+
+void add_low_rank_up(const void* z_bf16, int m, const weights::Dense& up, const float* row_scales,
+                     void* y_bf16, Stream stream) {
+    SEPPIA_CHECK(supports_low_rank_up(up, m) && z_bf16 && y_bf16 && up.data &&
+                     (reinterpret_cast<std::uintptr_t>(up.data) & 15u) == 0u,
+                 "dense::add_low_rank_up: invalid argument");
+    const dim3 grid(static_cast<unsigned>((up.rows + 255) / 256),
+                    static_cast<unsigned>((m + k_max_decode_m - 1) / k_max_decode_m));
+    for (int first_col = 0; first_col < up.cols; first_col += k_low_rank_cols) {
+        low_rank_up_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(up.data), up.rows, up.cols, first_col,
+            std::min(k_low_rank_cols, up.cols - first_col), static_cast<const uint16_t*>(z_bf16),
+            row_scales, m, static_cast<uint16_t*>(y_bf16));
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,

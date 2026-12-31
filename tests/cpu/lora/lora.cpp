@@ -273,6 +273,46 @@ void test_gguf_rank1_1d_and_stacking() {
     lora::AliasTable bad_arch = aliases;
     bad_arch.expected_arch = "other_arch";
     SEPPIA_TEST_THROWS((void)lora::open(files, linears, &bad_arch), std::runtime_error);
+
+    const lora::Stack dynamic = lora::open(files, linears, &aliases, true);
+    std::size_t factor_values = 0;
+    for (const std::size_t file : {std::size_t{0}, std::size_t{1}}) {
+        const auto low = lora::read_low_rank(dynamic, file, "blk.0.attn_qkv_gate.weight", 9);
+        SEPPIA_TEST_EQ(low.down.size(), static_cast<std::size_t>(low.rank * 8));
+        SEPPIA_TEST_EQ(low.up.size(), static_cast<std::size_t>(9 * low.rank));
+        factor_values += static_cast<std::size_t>(low.rank) * (8 + 8);
+        for (int row = 0; row < 9; ++row) {
+            float delta = 0.0f;
+            for (int r = 0; r < low.rank; ++r) {
+                delta += low.up[static_cast<std::size_t>(row * low.rank + r)] *
+                         low.down[static_cast<std::size_t>(r * 8)];
+            }
+            const float want = file == 0 ? (row < 4 ? 1.0f : 0.0f)
+                                         : (row >= 4 && row < 8 ? -0.1875f : 0.0f);
+            SEPPIA_TEST_NEAR(delta, want, 1e-6f);
+        }
+    }
+    SEPPIA_TEST_EQ(lora::factor_layout(dynamic).resident_bytes,
+                   factor_values * sizeof(uint16_t));
+    SEPPIA_TEST_THROWS((void)lora::read_low_rank(dynamic, 1, "blk.0.attn_qkv_gate.weight", 7),
+                       std::runtime_error);
+
+    lora::AliasTable exact_rows = aliases;
+    exact_rows.exact_aliases["blk.0.attn_gate.weight"] = {"blk.0.attn_qkv_gate.weight", 4, false, 3};
+    SEPPIA_TEST_THROWS((void)lora::open(std::span(files).last(1), linears, &exact_rows, true),
+                       std::runtime_error);
+    const auto full = tmp.child("full.gguf");
+    write_gguf_lora(full, "test_arch", 0.0f,
+                    {
+                        {"blk.0.attn_gate.weight.lora_a", {8, 2}, 0, to_bytes(a2)},
+                        {"blk.0.attn_gate.weight.lora_b", {2, 4}, 0, to_bytes(b2)},
+                        {"blk.0.attn_qkv_gate.weight", {8, 8}, 0, to_bytes(std::vector<float>(64))},
+                    });
+    for (const bool is_dynamic : {false, true}) {
+        const lora::File file{full, 1.0f};
+        SEPPIA_TEST_EQ(lora::open({&file, 1}, linears, &aliases, is_dynamic).stats[0].skipped_tensors,
+                       std::size_t{is_dynamic});
+    }
 }
 
 void test_invalid_inputs_rejected() {
@@ -505,6 +545,7 @@ void test_zero_delta_lora_noop() {
                    std::size_t{0});
     SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.0.self_attn.o_proj.weight") != nullptr);
     SEPPIA_TEST_CHECK(lora::active_linear(st, "layers.1.self_attn.qkv_proj.weight") != nullptr);
+    SEPPIA_TEST_THROWS((void)lora::open(files, linears, &aliases, true), std::runtime_error);
 
     const lora::HostFactors qkv_hf =
         lora::read_host(st, "layers.1.self_attn.qkv_proj.weight");

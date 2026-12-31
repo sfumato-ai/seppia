@@ -68,6 +68,8 @@ struct LoopConfig {
     bool sync_bg_park = false;
     bool is_wddm = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
+    int32_t default_lora = k_no_lora;
+    std::vector<uint64_t> lora_keys;
     spec::SpecGateConfig spec_policy{};
     mem::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;

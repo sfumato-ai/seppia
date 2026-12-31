@@ -276,7 +276,8 @@ int cmd_bench(int argc, char** argv) {
     try {
         const bench::SuiteMask mask = bench::parse_suite(f.suite_spec);
         const std::vector<bench::WindowSpec> windows = bench::parse_lengths(f.lengths_spec);
-        const Options options = build_engine_options(ap, f.engine);
+        Options options = build_engine_options(ap, f.engine);
+        use_offline_lora(options);
         if (options.model_path.empty()) {
             std::cerr << ap.usage() << "seppia bench: error: MODEL path is required\n";
             return 2;
@@ -327,7 +328,7 @@ int cmd_bench(int argc, char** argv) {
         cfg.windows = windows;
 
         bench::SuiteReport report;
-        report.model_id = std::string(engine->model_id());
+        report.model_id = served_model_name(options, *engine);
         report.gpu_name = live.gpu_name;
         report.max_ctx_tokens = engine->max_ctx_tokens();
         report.bench_dir = resolved_dir;

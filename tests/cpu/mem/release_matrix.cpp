@@ -709,6 +709,8 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
         for (bool has_lora : {false, true}) {
             mem::HostSnapshot h = h128;
             h.supports_avx2 = has_avx2;
+            mem::ModelFootprint footprint = nc.footprint;
+            footprint.has_moe_lora = has_lora;
             for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
                 mem::PlanRequest req{};
                 req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
@@ -717,8 +719,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                 req.kv_grow = true;
                 req.max_decode_m = 8;
                 req.spill_mode = sm;
-                req.has_dynamic_moe_lora = has_lora;
-                const auto p = mem::plan(d24, h, nc.footprint, req);
+                const auto p = mem::plan(d24, h, footprint, req);
                 const bool hybrid_allowed = has_avx2 && !has_lora;
                 if (sm == SpillMode::hybrid && !hybrid_allowed) {
                     log.check(!p.is_feasible, "inv1_spill_gate",
@@ -726,7 +727,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                 } else {
                     log.check(p.is_feasible, "inv1_spill_gate",
                               "nc_mxfp4 spill case unexpectedly failed: " + p.reject_reason);
-                    check_memory_conservation(log, "nc_mxfp4/spill_gate", p, d24, nc.footprint, req);
+                    check_memory_conservation(log, "nc_mxfp4/spill_gate", p, d24, footprint, req);
                     if (sm == SpillMode::auto_pick) {
                         log.check(p.resolved_spill_mode ==
                                       (hybrid_allowed ? SpillMode::hybrid : SpillMode::gpu),

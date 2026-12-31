@@ -89,6 +89,9 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }
+    for (int slot = 0; slot < batch_max_slots_; ++slot) {
+        runtime_->set_slot_lora(slot, options.default_lora);
+    }
     kv_resident_active_ = plan.uses_kv_resident();
     selection.sources.revalidate();
 }

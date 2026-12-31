@@ -335,8 +335,8 @@ bool pick_target_model(const ModelRouter& router, const Json& body, bool allow_f
         err_out = "'model' is required when serving multiple models";
         return false;
     }
-    if (!router.has_model(target_out)) {
-        if (allow_fallback_single && router.catalog_size() == 1) {
+    if (!router.serves(target_out)) {
+        if (allow_fallback_single && router.has_single_name()) {
             target_out = router.default_model_id();
         } else {
             status_out = 404;
@@ -656,6 +656,7 @@ void Chat::record_completed(const engine::Job& job, std::string_view model_id, A
         metrics_.observe_tpot(stats.decode_s / static_cast<double>(output_tokens - 1));
     }
     const int input_tokens = static_cast<int>(job.prompt_ids.size());
+    metrics_.register_model(job.model_id);
     metrics_.record_tokens(model_id, input_tokens, stats.reused_tokens, output_tokens, stats.reuse,
                            stats.reuse_location);
     metrics_.record_request(model_id, protocol, stats.finish);
@@ -786,16 +787,26 @@ Json Chat::model_card(const ModelSnapshot& snapshot) const {
     };
 }
 
+Json Chat::lora_card(const ModelSnapshot& base, std::string_view lora) const {
+    Json card = model_card(base);
+    card["id"] = lora;
+    card["parent"] = base.id;
+    return card;
+}
+
 Json Chat::models_list_json() const {
     Json list = Json::array();
-    for (const ModelSnapshot& snapshot : router_.list()) list.push_back(model_card(snapshot));
+    for (const ModelSnapshot& snapshot : router_.list()) {
+        list.push_back(model_card(snapshot));
+        for (const std::string& lora : snapshot.loras) list.push_back(lora_card(snapshot, lora));
+    }
     return Json{{"object", "list"}, {"data", std::move(list)}};
 }
 
 std::optional<Json> Chat::model_card_by_id(std::string_view id) const {
     const auto snapshot = router_.find(id);
     if (!snapshot.has_value()) return std::nullopt;
-    return model_card(*snapshot);
+    return snapshot->id == id ? model_card(*snapshot) : lora_card(*snapshot, id);
 }
 
 Json Chat::health_json(bool is_ready, bool is_draining) const {
@@ -1178,6 +1189,14 @@ void Chat::run_request(PendingCall call, ModelPin pre_acquired_pin,
             return;
         }
         if (check_cancelled()) return;
+        const std::optional<int32_t> lora = pin.lora_of(call.target_model);
+        if (!lora.has_value()) {
+            reject(call.handle, call.protocol, 404, RejectReason::unknown_model,
+                   "model not found: " + call.target_model, std::move(call.base_headers), "model");
+            return;
+        }
+        parsed.model = call.target_model;
+        parsed.lora = *lora;
         if (call.count_tokens_only) {
             call.handle.send(make_json_response(
                 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}},
@@ -1210,7 +1229,7 @@ void Chat::run_request(PendingCall call, ModelPin pre_acquired_pin,
         if (check_cancelled()) return;
 
         const std::string prefix_hash = compute_prefix_hash_hex(
-            pin->model_id, tenant.ns, parsed.prompt_ids, pin->model_hash, pin->edit_hash);
+            parsed.model, tenant.ns, parsed.prompt_ids, pin->model_hash, pin->edit_hash);
         call.base_headers.emplace_back("X-Seppia-Prefix-Hash", prefix_hash);
         start_session(std::move(pin), std::move(parsed), call.protocol, call.handle,
                       std::move(call.request_id), call.trace, prefix_hash, tenant,
@@ -1280,7 +1299,7 @@ struct Chat::JobSession final : SseStream {
         : mode(m),
           keepalive(std::move(keepalive_in)),
           chat(chat_in),
-          model_id(keepalive && keepalive->pin ? keepalive->pin->model_id : std::string{}),
+          model_id(j->model_id),
           protocol(p),
           job(std::move(j)),
           parser(std::move(tp)),
@@ -1718,8 +1737,9 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
         .prefix_hash_hex = std::move(prefix_hash),
         .trace_id = trace_id_hex(trace),
         .span_id = span_id_hex(trace),
-        .model_id = pin->model_id,
+        .model_id = std::move(request.model),
         .cache_prompt = caches_.allow_prompt_cache(request.cache_prompt),
+        .lora = request.lora,
     };
     auto job = std::make_shared<engine::Job>(std::move(spec));
 
@@ -1747,7 +1767,7 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
     if (mode == JobSession::DeliveryMode::sse) {
         session->writer.emplace(
             protocol, session->initial_frames, session->job->id,
-            static_cast<int64_t>(std::time(nullptr)), keepalive->pin->model_id,
+            static_cast<int64_t>(std::time(nullptr)), session->model_id,
             static_cast<int>(session->job->prompt_ids.size()), request.include_usage,
             session->want_logprobs ? &keepalive->pin->fmt.tokenizer() : nullptr,
             session->echo_prefix, session->suffix);
@@ -1777,8 +1797,8 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
         return;
     }
     const engine::SchedulerStats queue_stats = scheduler->stats();
-    metrics_.set_running(session->model_id, queue_stats.running);
-    metrics_.set_waiting(session->model_id, queue_stats.waiting);
+    metrics_.set_running(keepalive->pin->model_id, queue_stats.running);
+    metrics_.set_waiting(keepalive->pin->model_id, queue_stats.waiting);
 
     try {
         if (mode == JobSession::DeliveryMode::sse) {

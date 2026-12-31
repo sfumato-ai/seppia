@@ -60,6 +60,17 @@ void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
 
 void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
                         std::size_t vram_floor_bytes) {
+    std::ranges::fill(state_->slot_loras, k_no_lora);
+    warm_step_graphs(slot_buckets, verify_row_buckets, vram_floor_bytes);
+    if (weights_->loras.count == 0) return;
+    std::ranges::fill(state_->slot_loras, 0);
+    warm_step_graphs(slot_buckets, verify_row_buckets, vram_floor_bytes);
+    std::ranges::fill(state_->slot_loras, k_no_lora);
+}
+
+void Model::warm_step_graphs(std::span<const int> slot_buckets,
+                             std::span<const int> verify_row_buckets,
+                             std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
     const bool fast = state_->pruned_head.ready ||
                       seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);

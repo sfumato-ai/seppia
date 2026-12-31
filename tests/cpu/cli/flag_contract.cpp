@@ -725,12 +725,13 @@ void assert_options_aggregate_arity() {
     Options probe{};
     const auto& [f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, f15, f16,
                  f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31, f32,
-                 f33, f34, f35, f36, f37, f38, f39] = probe;
+                 f33, f34, f35, f36, f37, f38, f39, f40, f41] = probe;
     (void)f01; (void)f02; (void)f03; (void)f04; (void)f05; (void)f06; (void)f07; (void)f08;
     (void)f09; (void)f10; (void)f11; (void)f12; (void)f13; (void)f14; (void)f15; (void)f16;
     (void)f17; (void)f18; (void)f19; (void)f20; (void)f21; (void)f22; (void)f23; (void)f24;
     (void)f25; (void)f26; (void)f27; (void)f28; (void)f29; (void)f30; (void)f31; (void)f32;
-    (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39;
+    (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39; (void)f40;
+    (void)f41;
 }
 
 void test_options_completeness_ratchet(MatrixLedger& ledger) {
@@ -773,15 +774,17 @@ void test_options_completeness_ratchet(MatrixLedger& ledger) {
         {"checkpoint_slots", "--checkpoint-slots", "SEPPIA_CHECKPOINT_SLOTS"},
     }};
 
-    static constexpr std::array<InternalOption, 5> k_internal_options{{
-        {"loras", "repeatable CLI-only --lora PATH[:SCALE] adapter list"},
+    static constexpr std::array<InternalOption, 7> k_internal_options{{
+        {"loras", "repeatable CLI-only --lora [NAME=]PATH[:SCALE] adapter list"},
+        {"lora_mode", "CLI-only --lora-mode, meaningless without --lora"},
+        {"default_lora", "set by offline commands for --lora-mode dynamic"},
         {"use_pruned_unembed", "expert-only SEPPIA_PRUNED_UNEMBED env toggle"},
         {"plan_reclaim_bytes", "repeatable dry-run CLI-only --plan-reclaim CARD:SIZE"},
         {"extra_weights", "repeatable CLI-only --extra-weights PATH overlay list"},
         {"prefer_vision_resident", "expert-only SEPPIA_VISION_RESIDENT env toggle"},
     }};
 
-    static_assert(k_option_bindings.size() + k_internal_options.size() == 39);
+    static_assert(k_option_bindings.size() + k_internal_options.size() == 41);
 
     const cli::CommandSchema serve = fresh_schema(cli::CommandId::serve);
     std::unordered_set<std::string_view> seen;
@@ -803,7 +806,7 @@ void test_options_completeness_ratchet(MatrixLedger& ledger) {
         ledger.record_positive("M3", "option:" + std::string(io.field_name), "options_ratchet",
                                "state_conservation", 1);
     }
-    SEPPIA_TEST_EQ(seen.size(), std::size_t{39});
+    SEPPIA_TEST_EQ(seen.size(), std::size_t{41});
 }
 
 }  // namespace

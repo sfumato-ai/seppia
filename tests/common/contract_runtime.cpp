@@ -36,6 +36,7 @@ engine::LoopConfig make_loop_cfg(const ContractConfig& cfg) {
     lc.prefill_chunk_tokens =
         cfg.initial_stats.prefill_chunk_tokens > 0 ? cfg.initial_stats.prefill_chunk_tokens : 2048;
     lc.idle_vmm_reclaim_ms = 0;
+    lc.lora_keys = {1, 2, 3, 4};
     return lc;
 }
 
@@ -69,6 +70,7 @@ ContractRuntime::ContractRuntime(const ContractConfig& cfg) : opt_(cfg) {
     info_.batch_spec.max_kv_pages = max_pages;
     info_.batch_spec.mapped_kv_pages = max_pages;
     info_.batch_spec.checkpoint_slots = 4;
+    slot_loras_.assign(static_cast<std::size_t>(info_.batch_spec.max_slots), k_no_lora);
 }
 
 ContractRuntime::CancelScope::CancelScope(ContractRuntime& rt, CancelToken c)
@@ -157,6 +159,10 @@ void ContractRuntime::prefill(std::span<const models::PrefillRequest> reqs,
     struct ClearGuard { std::atomic<bool>& f; ~ClearGuard() noexcept { f.store(false, std::memory_order_release); } } g{in_prefill_};
     for (std::size_t i = 0; i < reqs.size(); ++i) {
         if (opt_.on_prefill_start) opt_.on_prefill_start();
+        if (opt_.on_slot_run) {
+            opt_.on_slot_run(slot_loras_.at(static_cast<std::size_t>(reqs[i].slot_id)),
+                             reqs[i].tokens.back());
+        }
         const bool ok = wait_cancellable(opt_.prefill_delay_s, reqs[i].cancel);
         out[i] = models::PrefillOut{&dummy_logit_, ok ? static_cast<int>(reqs[i].tokens.size()) : 0, !ok};
     }
@@ -195,6 +201,11 @@ nn::BatchOut ContractRuntime::step_batch(const nn::BatchRequest& req) {
     batch_tokens_.clear();
     batch_errors_.clear();
     batch_logprobs_.clear();
+    if (opt_.on_slot_run) {
+        for (const auto& slot : req.slots.first(static_cast<std::size_t>(req.active_slots))) {
+            opt_.on_slot_run(slot_loras_.at(static_cast<std::size_t>(slot.slot_id)), slot.token_id);
+        }
+    }
     bool any_lp = false;
     for (std::size_t i = 0; i < req.slots.size(); ++i) {
         const nn::SlotSampling sp = i < req.sampling.size() ? req.sampling[i] : nn::SlotSampling{};
@@ -294,7 +305,8 @@ GenerateStats ContractEngine::generate(const Prompt& prompt, int max_new_tokens,
         calls_.push_back(Call{std::vector<int32_t>(prompt.ids.begin(), prompt.ids.end()), max_new_tokens,
                               sampling, static_cast<int>(prompt.images.size()), img_tokens,
                               prompt.checkpoint_splits, prompt.checkpoint_split_count, prompt.tenant_ns,
-                              prompt.cache_parkable, 0, FinishReason::stop, false, false, prompt.cache_prompt});
+                              prompt.cache_parkable, 0, FinishReason::stop, false, false, prompt.cache_prompt,
+                              prompt.lora.value_or(k_no_lora)});
     }
     std::vector<int32_t> scripted =
         !sampling.forced.empty() ? std::vector<int32_t>(sampling.forced.begin(), sampling.forced.end())

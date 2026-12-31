@@ -2625,6 +2625,57 @@ void test_solo_before_round_yield_concurrent_submitters_tsan() {
     SEPPIA_TEST_EQ(loop.max_zero_progress_streak(), uint64_t{0});
 }
 
+void test_loop_dynamic_lora() {
+    for (const uint64_t tenant : {uint64_t{0}, uint64_t{2}, ~uint64_t{0}}) {
+        SEPPIA_TEST_EQ(tier::lora_tenant_ns(tenant, 0), tenant);
+        SEPPIA_TEST_CHECK(tier::lora_tenant_ns(tenant, 11) != tenant);
+        SEPPIA_TEST_CHECK(tier::lora_tenant_ns(tenant, 11) != tier::lora_tenant_ns(tenant, 22));
+        SEPPIA_TEST_CHECK(tier::lora_tenant_ns(tenant, 11) != tier::lora_tenant_ns(tenant + 3, 11));
+    }
+    std::atomic<int> wrong_binding{0};
+    test::ContractConfig cfg{};
+    cfg.max_ctx_tokens = 400;
+    cfg.max_batch_slots = 3;
+    cfg.max_batch = 3;
+    cfg.token_delay_s = 0.001;
+    cfg.on_slot_run = [&](int32_t lora, int32_t token) { wrong_binding += token != 100 + lora; };
+    test::ContractRuntime runtime(cfg);
+    engine::Loop loop(runtime, nullptr, nullptr,
+                      engine::LoopConfig{
+                          .prefill_chunk_tokens = 64, .default_lora = 1, .lora_keys = {11, 22}});
+    const auto run = [&](std::optional<int32_t> lora, const std::vector<int32_t>& ids, int max_new) {
+        const std::vector<int32_t> forced(static_cast<std::size_t>(max_new), 100 + lora.value_or(1));
+        Sampling sampling{};
+        sampling.forced = forced;
+        struct Sink final : TokenStream {
+            bool on_tokens(std::span<const int32_t>) override { return true; }
+        } sink{};
+        return loop.generate(Prompt{.ids = ids, .lora = lora}, max_new, sampling, {}, sink);
+    };
+
+    std::barrier start(3);
+    std::vector<std::thread> clients;
+    for (const int32_t lora : {-1, 0, 1}) {
+        clients.emplace_back([&, lora] {
+            start.arrive_and_wait();
+            const std::vector<int32_t> ids(40, 100 + lora);
+            SEPPIA_TEST_EQ(run(lora, ids, 200).generated_tokens, 200);
+        });
+    }
+    for (std::thread& client : clients) client.join();
+    SEPPIA_TEST_CHECK(loop.stats().preemptions > 0);
+    SEPPIA_TEST_EQ(wrong_binding.load(), 0);
+
+    loop.clear_caches();
+    std::vector<int32_t> shared(64, 7);
+    (void)loop.warm_prefix(shared);
+    for (const int32_t lora : {0, -1}) SEPPIA_TEST_EQ(run(lora, shared, 2).reused_tokens, 0);
+    shared.push_back(8);
+    for (const auto lora : {std::optional<int32_t>{}, std::optional{-1}, std::optional{0}}) {
+        SEPPIA_TEST_CHECK(run(lora, shared, 2).reused_tokens >= 48);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2657,5 +2708,6 @@ int main() {
         test_issue_684_async_checkpoint_park_restore_evict_tsan();
         test_ram_bg_park_oversize_falls_back_to_sync_park_without_note();
         test_solo_before_round_yield_concurrent_submitters_tsan();
+        test_loop_dynamic_lora();
     });
 }

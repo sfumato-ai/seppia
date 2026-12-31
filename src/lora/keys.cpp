@@ -302,8 +302,8 @@ std::optional<Alias> AliasTable::resolve(std::string_view raw_key) const {
             !r.fused_name.empty() && ((is_gguf && r.fuse_on_gguf) || (!is_gguf && r.fuse_on_hf));
         if (try_fuse && bundle != nullptr) {
             const std::string fused_full = (is_gguf ? gp : hp) + r.fused_name;
-            if (weights::has_weight_stem(*bundle, fused_full)) {
-                return Alias{fused_full, r.fused_row_offset, false};
+            if (always_fuse || weights::has_weight_stem(*bundle, fused_full)) {
+                return Alias{fused_full, r.fused_row_offset, false, always_fuse ? r.fused_rows : 0};
             }
         }
         const bool use_gguf = is_gguf || r.force_gguf_prefix;

@@ -40,6 +40,7 @@ struct AliasPairSpec {
     std::string_view fused_gguf = {};
     int fused_row_offset = 0;
     std::uint32_t layer_mask_bit = 0;
+    int fused_rows = 0;
 };
 
 struct ExpertAliasSpec {

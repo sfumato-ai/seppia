@@ -47,6 +47,7 @@ struct FootprintProbeInput {
     DraftFootprintProbeFn probe_draft_footprint = nullptr;
     std::vector<std::filesystem::path> extra_weights;
     std::vector<lora::File> loras;
+    bool use_dynamic_lora = false;
     ModelConfig config{};
     mem::Profile profile{};
     bool has_drafter = false;

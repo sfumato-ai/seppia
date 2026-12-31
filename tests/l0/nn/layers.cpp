@@ -13,6 +13,7 @@
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/low_rank.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
@@ -599,6 +600,66 @@ void test_dense_quant_and_scale_prefill_shapes(Rng& rng, const GpuContext& gpu) 
         }
         SEPPIA_TEST_CHECK(max_abs(got_y, ref_y) < 3e-2);
     }
+}
+
+void test_add_low_rank_up(Rng& rng, const GpuContext& gpu) {
+    for (const auto& [m, rank, out] : {std::array{1, 8, 40}, {8, 32, 2048}, {33, 32, 300}, {128, 256, 512}, {9, 384, 264}}) {
+        const auto up = rand_bf16(rng, std::size_t(out) * rank, 0.25);
+        const auto z = rand_bf16(rng, std::size_t(m) * rank, 0.25);
+        const auto y = rand_bf16(rng, std::size_t(m) * out, 0.25);
+        auto scales = rand_f32(rng, m, 0.5);
+        for (int r = 1; r < m; r += 3) scales[r] = 0.0f;
+        for (const bool scaled : {true, false}) {
+            DeviceArray<__nv_bfloat16> d_up(up), d_z(z), d_y(y);
+            DeviceArray<float> d_scales(scales);
+            const weights::Dense w{.data = d_up.get(), .rows = out, .cols = rank};
+            SEPPIA_TEST_CHECK(kernels::dense::supports_low_rank_up(w, m));
+            kernels::dense::add_low_rank_up(d_z.get(), m, w, scaled ? d_scales.get() : nullptr,
+                                            d_y.get(), gpu.stream.get());
+            gpu.sync();
+            const auto got = d_y.download();
+            for (int r = 0; r < m; ++r) {
+                for (int o = 0; o < out; ++o) {
+                    const std::size_t at = std::size_t(r) * out + o;
+                    const double scale = scaled ? scales[r] : 1.0f;
+                    double ref = to_f64(y[at]);
+                    double rounded = 1e-3;
+                    for (int k = 0; k < rank; ++k) {
+                        ref += scale * to_f64(up[std::size_t(o) * rank + k]) *
+                               to_f64(z[std::size_t(r) * rank + k]);
+                        if ((k + 1) % 256 == 0 || k + 1 == rank) rounded += std::fabs(ref);
+                    }
+                    SEPPIA_TEST_CHECK(std::fabs(to_f64(got[at]) - ref) <= rounded / 256.0);
+                    if (scaled && scales[r] == 0.0f) SEPPIA_TEST_CHECK(to_f64(got[at]) == to_f64(y[at]));
+                }
+            }
+        }
+    }
+}
+
+void test_add_low_rank_ignores_batch_width(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_rows = 33, k_in = 512, k_rank = 32, k_out = 300;
+    DeviceArray<__nv_bfloat16> d_x(rand_bf16(rng, std::size_t(k_rows) * k_in, 0.35)),
+        d_down(rand_bf16(rng, std::size_t(k_rank) * k_in, 0.25)),
+        d_up(rand_bf16(rng, std::size_t(k_out) * k_rank, 0.25));
+    const nn::LowRank adapter{.down = {.data = d_down.get(), .rows = k_rank, .cols = k_in},
+                              .up = {.data = d_up.get(), .rows = k_out, .cols = k_rank}};
+    const auto y = rand_bf16(rng, std::size_t(k_rows) * k_out, 0.25);
+    const auto run = [&](int rows_per_step) {
+        DeviceArray<__nv_bfloat16> d_y(y), scratch(std::size_t(k_rows) * k_rank * 2);
+        for (int row = 0; row < k_rows; row += rows_per_step) {
+            const int rows = std::min(rows_per_step, k_rows - row);
+            const nn::LowRankRows part{0, 0, rows};
+            nn::Ctx c = nn::Ctx::over(scratch.get(), scratch.bytes(), gpu.stream.get());
+            nn::add_low_rank(c, {&adapter, 1}, {&part, 1}, {d_x.get() + row * k_in, rows, k_in},
+                             {d_y.get() + row * k_out, rows, k_out}, gpu.facts, gpu.paths);
+        }
+        gpu.sync();
+        return d_y.download();
+    };
+    const auto solo = run(1);
+    const auto batched = run(k_rows);
+    SEPPIA_TEST_CHECK(std::memcmp(solo.data(), batched.data(), solo.size() * sizeof(solo[0])) == 0);
 }
 
 void test_mlp(Rng& rng, const GpuContext& gpu, weights::Q8WorkspaceView q8_ws) {
@@ -2131,6 +2192,8 @@ int main() {
         test_native_wide_linear(rng, gpu, q8_ws.view());
         test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu, q8_ws.view());
         test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(gpu);
+        test_add_low_rank_up(rng, gpu);
+        test_add_low_rank_ignores_batch_width(rng, gpu);
         test_mlp(rng, gpu, q8_ws.view());
         test_nemochonk_squared_relu_tanh_and_nongated_moe(rng, gpu, q8_ws.view());
         test_embedding(rng, gpu, q8_ws.view());

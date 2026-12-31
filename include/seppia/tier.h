@@ -71,6 +71,10 @@ constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) 
     return mode == CacheIsolation::off ? 0ULL : tenant_ns;
 }
 
+constexpr uint64_t lora_tenant_ns(uint64_t tenant_ns, uint64_t lora_key) noexcept {
+    return lora_key == 0 ? tenant_ns : (tenant_ns * 0x9E3779B97F4A7C15ULL) ^ lora_key;
+}
+
 enum class RecurrentStateDtype : uint8_t {
     fp32 = 0,
     fp16 = 1,

@@ -757,7 +757,8 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
         (state_->kv.resident.is_active() ? k_step_flag_kv_resident : uint8_t{0}));
 
-    auto probe = [&](const nn::StepKey& key) {
+    auto probe = [&](nn::StepKey key) {
+        if (weights_->loras.count > 0) key.family_bits |= k_step_family_loras;
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, nullptr);
         decode_bytes = std::max(decode_bytes, m.total_bytes());
@@ -848,13 +849,15 @@ std::size_t Model::measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(m_chunk, 1);
         (void)mp.alloc<__nv_bfloat16>(m_chunk, model_.hidden);
     }
+    std::vector<nn::LowRankRows> lora_rows;
+    for (std::size_t i = 0; i < weights_->loras.count; ++i) lora_rows.push_back({i, 0, m_chunk});
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
                   false, nullptr, nullptr, nullptr, 0, nullptr, {}, nullptr, hc_cache_ptr,
-                  next_layer_hc(il, model_.num_layers));
+                  next_layer_hc(il, model_.num_layers), lora_rows);
     }
     {
         bool dummy_q8 = false;

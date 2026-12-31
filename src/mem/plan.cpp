@@ -202,7 +202,7 @@ SpillModeDecision resolve_pre_spill_mode(const DeviceSnapshot& primary, const Ho
     } else if (host.usable_physical_cores < 4) {
         ineligible = "host has fewer than 4 usable physical CPU cores (" +
                      std::to_string(host.usable_physical_cores) + ")";
-    } else if (request.has_dynamic_moe_lora || footprint.has_moe_lora) {
+    } else if (footprint.has_moe_lora) {
         ineligible = "dynamic MoE LoRA is active";
     }
     if (ineligible.empty()) {

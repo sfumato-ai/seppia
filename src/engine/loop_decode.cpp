@@ -2061,6 +2061,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         const std::vector<int32_t> penalty_history =
             resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
+        runtime_.set_slot_lora(new_slot_id, req->lora);
 
         target->slot_id = new_slot_id;
         slot_scope.commit();
