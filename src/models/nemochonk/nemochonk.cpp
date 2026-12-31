@@ -123,7 +123,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     info_.supports_sliced_vision = true;
     info_.has_native_mtp = weights_->has_embedded_mtp;
-    info_.verify_widths = verify_widths_;
+    info_.verify_widths = k_verify_widths;
     info_.shared_weights = spec::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,

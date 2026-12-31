@@ -85,19 +85,14 @@ inline constexpr int k_default_checkpoint_slots = 16;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_max_step_rows = 128;
 
+inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
+    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
+
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
-    if (rows <= 1) return 1;
-    if (rows <= 2) return 2;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 12) return 12;
-    if (rows <= 16) return 16;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    if (rows <= 64) return 64;
-    if (rows <= 96) return 96;
-    return 128;
+    for (std::uint8_t bucket : k_step_row_buckets) {
+        if (rows <= static_cast<int>(bucket)) return bucket;
+    }
+    return k_step_row_buckets.back();
 }
 
 struct StepInDev {
@@ -473,8 +468,6 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
     return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
 }
 
-inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
-    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
 inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
 inline constexpr std::array<int, 3> k_solo_tree_widths{8, 12, 16};
 

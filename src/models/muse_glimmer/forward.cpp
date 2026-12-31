@@ -862,14 +862,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
         drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
-    models::WarmFlags warm_flags = k_base_warm_flags;
-    if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
-    if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
-    if (fast) warm_flags |= models::k_warm_fast_head;
-    if (taps) warm_flags |= models::k_warm_record_taps;
     const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
-    if (trees) warm_flags |= models::k_warm_trees;
-    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -891,11 +884,16 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         step_graphs_.set_max_entries(need_entries);
     }
 
+    models::WarmFlags warm_flags = profile.flags;
+    if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
+    if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
+    if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
+
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
         .max_verify_rows = batch_logits_rows_,
-        .max_decode_m = k_max_decode_m,
+        .max_decode_m = profile.max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
 

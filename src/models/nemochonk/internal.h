@@ -553,7 +553,8 @@ class Model final : public models::Model {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
-    std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
+    static constexpr std::array<int, 8> k_verify_widths{1, 2, 3, 4, 5, 6, 7, 8};
+    static_assert(k_verify_widths.back() == k_max_decode_m);
     models::MoeTier moe_tier_{};
     cuda::GraphCache<nn::StepKey> step_graphs_{2 * k_step_graph_cache_cap};
 };
