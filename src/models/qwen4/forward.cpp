@@ -1297,6 +1297,25 @@ void Model::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
         }
         return;
     }
+    const int strip_m = seppia::kernels::dense::k_max_batch_decode_m;
+    if (!is_prefill && !in_q8_ready && in.rows > strip_m &&
+        seppia::kernels::dense::can_prepare_q8_1(w, strip_m)) {
+        if (c.is_measuring()) return;
+        const bool needs_sum = seppia::kernels::dense::q8_1_needs_sum(w.format);
+        for (int r0 = 0; r0 < in.rows; r0 += strip_m) {
+            const int cm = std::min(strip_m, in.rows - r0);
+            const __nv_bfloat16* const x_strip =
+                in.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(w.cols);
+            __nv_bfloat16* const y_strip =
+                out.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(w.rows);
+            seppia::kernels::dense::prepare_q8_1(x_strip, cm, w.cols, needs_sum, c.q8_ws, c.stream,
+                                                 0);
+            seppia::kernels::dense::gemv_bf16_prepared(x_strip, cm, w.cols, w, y_strip, cfg_.facts,
+                                                       cfg_.profile.precision.paths, c.stream, 0,
+                                                       c.q8_ws);
+        }
+        return;
+    }
     run_linear_bf16_prepared(c, w, in, out, in_q8_ready, prefill_act, 0, is_prefill);
 }
 
@@ -1569,6 +1588,72 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
         }
         xn = xn_buf;
     } else {
+        const int hc_decode_strip = seppia::kernels::dense::k_max_batch_decode_m;
+        const bool strip_decode_hc =
+            !is_prefill && tokens > hc_decode_strip && merged_or_no_inj &&
+            seppia::kernels::dense::can_gemv_silu_q8(down_w, hc_decode_strip, hc_lowrank,
+                                                     tail_rows) &&
+            seppia::kernels::dense::can_gemv_gated_mix(hc.up, hc_decode_strip, hc_count, hidden);
+        if (strip_decode_hc) {
+            const bool want_strip_lo_q8 =
+                seppia::kernels::dense::can_prepare_q8_1(hc.up, hc_decode_strip);
+            const bool emit_lo_q8 =
+                want_strip_lo_q8 && !seppia::kernels::dense::is_native_format(down_w.format) &&
+                down_w.format != weights::QuantFormat::fp8;
+            auto strip_xn = c.alloc<__nv_bfloat16>(hc_decode_strip, hc_dim);
+            auto strip_lo =
+                emit_lo_q8 ? nn::Tensor<__nv_bfloat16>{}
+                           : c.alloc<__nv_bfloat16>(hc_decode_strip, hc_lowrank);
+            if (!c.is_measuring()) {
+                const seppia::kernels::dense::SiluQ8Spec silu_spec{
+                    .silu_rows = hc_lowrank,
+                    .tail_rows = tail_rows,
+                    .pre_scale = 1.0f / static_cast<float>(hc_count),
+                    .tail_scale = 2.0f,
+                    .q8_in_slot = 0,
+                    .q8_out_slot = 1};
+                for (int r0 = 0; r0 < tokens; r0 += hc_decode_strip) {
+                    const int cm = std::min(hc_decode_strip, tokens - r0);
+                    const __nv_bfloat16* const state_strip =
+                        hc_state.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_dim);
+                    __nv_bfloat16* const mixed_strip =
+                        mixed.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
+                    float* const tail_strip =
+                        tail_rows > 0 ? (inject_out + static_cast<std::size_t>(r0) *
+                                                          static_cast<std::size_t>(hc_count))
+                                      : nullptr;
+                    uint16_t* const tap_strip =
+                        tap_ptr != nullptr
+                            ? (tap_ptr + static_cast<std::size_t>(r0) *
+                                             static_cast<std::size_t>(tap_row_elems))
+                            : nullptr;
+                    const auto q8_xn_buf = q8_scratch_if(c, hc_down_is_dp4a(hc, cm), 0);
+                    const bool q8_xn_chunk = kernels::grouped_rms_norm_bf16(
+                        state_strip, hc.norm, strip_xn.data, cm, hc_count, hidden,
+                        model_.rms_norm_eps, c.stream, q8_xn_buf.qs, q8_xn_buf.ds);
+                    seppia::kernels::dense::gemv_silu_q8(
+                        strip_xn.data, cm, hc_dim, down_w, silu_spec, q8_xn_chunk,
+                        emit_lo_q8 ? nullptr : strip_lo.data, tail_strip, cfg_.facts,
+                        cfg_.profile.precision.paths, c.stream, c.q8_ws);
+                    seppia::kernels::dense::gemv_gated_mix(
+                        emit_lo_q8 ? nullptr : strip_lo.data, strip_xn.data, cm, hc_lowrank, hc.up,
+                        {.groups = hc_count,
+                         .group_dim = hidden,
+                         .q8_in_slot = 1,
+                         .q8_out_slot = 0,
+                         .emit_q8 = false,
+                         .tap_out = tap_strip,
+                         .tap_row_elems = tap_row_elems,
+                         .tap_col_offset = tap_col_off},
+                        emit_lo_q8, mixed_strip, cfg_.facts, cfg_.profile.precision.paths, c.stream,
+                        c.q8_ws);
+                }
+            }
+            return mixed;
+        }
+
         if (pre_normed.rows == 0) {
             auto xn_buf = c.alloc<__nv_bfloat16>(tokens, hc_dim);
             if (!c.is_measuring()) {
@@ -1593,66 +1678,6 @@ nn::Tensor<__nv_bfloat16> Model::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                     cfg_.facts, cfg_.profile.precision.paths, c.stream, emit_mix_q8 ? 0 : -1,
                     c.q8_ws);
                 x_q8_ready = emit_mix_q8;
-            }
-            return mixed;
-        }
-
-        const int hc_decode_strip = seppia::kernels::dense::k_max_batch_decode_m;
-        const bool strip_decode_hc =
-            !is_prefill && tokens > hc_decode_strip && merged_or_no_inj &&
-            seppia::kernels::dense::can_gemv_silu_q8(down_w, hc_decode_strip, hc_lowrank,
-                                                     tail_rows) &&
-            seppia::kernels::dense::can_gemv_gated_mix(hc.up, hc_decode_strip, hc_count, hidden);
-        if (strip_decode_hc) {
-            const bool want_strip_lo_q8 =
-                seppia::kernels::dense::can_prepare_q8_1(hc.up, hc_decode_strip);
-            const bool emit_lo_q8 =
-                want_strip_lo_q8 && !seppia::kernels::dense::is_native_format(down_w.format) &&
-                down_w.format != weights::QuantFormat::fp8;
-            auto strip_lo =
-                emit_lo_q8 ? nn::Tensor<__nv_bfloat16>{}
-                           : c.alloc<__nv_bfloat16>(hc_decode_strip, hc_lowrank);
-            if (!c.is_measuring()) {
-                const seppia::kernels::dense::SiluQ8Spec silu_spec{
-                    .silu_rows = hc_lowrank,
-                    .tail_rows = tail_rows,
-                    .pre_scale = 1.0f / static_cast<float>(hc_count),
-                    .tail_scale = 2.0f,
-                    .q8_in_slot = 0,
-                    .q8_out_slot = 1};
-                for (int r0 = 0; r0 < tokens; r0 += hc_decode_strip) {
-                    const int cm = std::min(hc_decode_strip, tokens - r0);
-                    const __nv_bfloat16* const xn_strip =
-                        xn.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_dim);
-                    __nv_bfloat16* const mixed_strip =
-                        mixed.data +
-                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden);
-                    float* const tail_strip =
-                        tail_rows > 0 ? (inject_out + static_cast<std::size_t>(r0) *
-                                                          static_cast<std::size_t>(hc_count))
-                                      : nullptr;
-                    uint16_t* const tap_strip =
-                        tap_ptr != nullptr
-                            ? (tap_ptr + static_cast<std::size_t>(r0) *
-                                             static_cast<std::size_t>(tap_row_elems))
-                            : nullptr;
-                    seppia::kernels::dense::gemv_silu_q8(
-                        xn_strip, cm, hc_dim, down_w, silu_spec, false,
-                        emit_lo_q8 ? nullptr : strip_lo.data, tail_strip, cfg_.facts,
-                        cfg_.profile.precision.paths, c.stream, c.q8_ws);
-                    seppia::kernels::dense::gemv_gated_mix(
-                        emit_lo_q8 ? nullptr : strip_lo.data, xn_strip, cm, hc_lowrank, hc.up,
-                        {.groups = hc_count,
-                         .group_dim = hidden,
-                         .q8_in_slot = 1,
-                         .q8_out_slot = 0,
-                         .emit_q8 = false,
-                         .tap_out = tap_strip,
-                         .tap_row_elems = tap_row_elems,
-                         .tap_col_offset = tap_col_off},
-                        emit_lo_q8, mixed_strip, cfg_.facts, cfg_.profile.precision.paths, c.stream,
-                        c.q8_ws);
-                }
             }
             return mixed;
         }
@@ -2671,6 +2696,60 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     cfg_.facts, cfg_.profile.precision.paths, sc.stream, 0,
                     gate_q8_ready ? gate_q8_slot : -1, sc.q8_ws);
             }
+        } else if (!is_prefill && tokens > seppia::kernels::dense::k_max_batch_decode_m &&
+                   (seppia::kernels::dense::can_prepare_q8_1(
+                        lw.moe.shared_gate, seppia::kernels::dense::k_max_batch_decode_m) ||
+                    seppia::kernels::dense::is_native_format(lw.moe.shared_gate.format)) &&
+                   seppia::kernels::dense::supports_gemv_swiglu(
+                       lw.moe.shared_gate, lw.moe.shared_up,
+                       seppia::kernels::dense::k_max_batch_decode_m) &&
+                   seppia::kernels::dense::can_prepare_q8_1(
+                       lw.moe.shared_down, seppia::kernels::dense::k_max_batch_decode_m)) {
+            const int sh_strip = seppia::kernels::dense::k_max_batch_decode_m;
+            const bool need_x_q8 =
+                !seppia::kernels::dense::is_native_format(lw.moe.shared_gate.format) &&
+                seppia::kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, sh_strip);
+            const bool x_needs_sum =
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_gate.format) ||
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_up.format);
+            const bool strip_gate_q8 =
+                seppia::kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
+                                                           sh_strip);
+            const bool down_needs_sum =
+                seppia::kernels::dense::q8_1_needs_sum(lw.moe.shared_down.format);
+            auto strip_gate_buf =
+                strip_gate_q8 ? nn::Tensor<__nv_bfloat16>{}
+                              : sc.alloc<__nv_bfloat16>(sh_strip, lw.moe.shared_gate.rows);
+            if (!sc.is_measuring()) {
+                for (int r0 = 0; r0 < tokens; r0 += sh_strip) {
+                    const int cm = std::min(sh_strip, tokens - r0);
+                    const __nv_bfloat16* const x_strip =
+                        x.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(x.cols);
+                    __nv_bfloat16* const out_strip =
+                        shared_out.data +
+                        static_cast<std::size_t>(r0) *
+                            static_cast<std::size_t>(lw.moe.shared_down.rows);
+                    if (need_x_q8) {
+                        seppia::kernels::dense::prepare_q8_1(x_strip, cm, x.cols, x_needs_sum,
+                                                             sc.q8_ws, sc.stream, 0);
+                    }
+                    (void)seppia::kernels::dense::gemv_swiglu_bf16_prepared(
+                        x_strip, cm, x.cols, lw.moe.shared_gate, lw.moe.shared_up,
+                        strip_gate_q8 ? nullptr : strip_gate_buf.data, cfg_.facts,
+                        cfg_.profile.precision.paths, sc.stream, 0,
+                        strip_gate_q8 ? gate_q8_slot : -1, sc.q8_ws);
+                    if (!strip_gate_q8) {
+                        seppia::kernels::dense::prepare_q8_1(
+                            strip_gate_buf.data, cm, lw.moe.shared_down.cols, down_needs_sum,
+                            sc.q8_ws, sc.stream, gate_q8_slot);
+                    }
+                    seppia::kernels::dense::gemv_bf16_prepared(
+                        strip_gate_q8 ? nullptr : strip_gate_buf.data, cm, lw.moe.shared_down.cols,
+                        lw.moe.shared_down, out_strip, cfg_.facts, cfg_.profile.precision.paths,
+                        sc.stream, gate_q8_slot, sc.q8_ws);
+                }
+            }
+            return;
         } else {
             const nn::QuantAct qx_sh =
                 (tokens > seppia::kernels::dense::k_max_decode_m &&
