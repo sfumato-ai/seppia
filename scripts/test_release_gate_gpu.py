@@ -6002,6 +6002,204 @@ while True:
                 rc = gate.main(["--bin", str(fake_bin), "--manifest", str(mpath), "--tier", "quick", "--cases", "A1_kv_8bit_reuse"])
             self.assertEqual(rc, 2)
 
+    def test_audit_parity_resident_moe_hybrid_min_vram_v1_c3_m5_m6_and_gpu_tags(self) -> None:
+        gib = 1024 ** 3
+
+        # 1) 100% static-resident MoE (Inkling2 / Qwen3.6 / Qwen4 on 32-96 GiB): live moe_cache=0 MUST NOT false-positive
+        resident_moe_plan = {
+            "is_feasible": True,
+            "resolved_kv_format": "k8v4",
+            "recommended_max_slots": 16,
+            "has_spilled_experts": False,
+            "elastic_layers": 0,
+            "total_layers": 32,
+            "spec": {"kind": "dspark"},
+            "cards": [{
+                "device_id": 0,
+                "static_weights_bytes": 1 * gib,
+                "expert_vram_bytes": int(1.5 * gib),
+                "kv_initial_mapped_bytes": int(0.25 * gib),
+                "kv_reserved_bytes": 2 * gib,
+                "scratch_and_graph_bytes": int(0.25 * gib),
+                "expert_slots_total": 128 * 32,
+            }],
+            "expert_layers": [
+                {"layer": i, "primary_vram_slots": 128, "ram_slots": 0, "nvme_slots": 0, "is_elastic": False}
+                for i in range(32)
+            ],
+        }
+        # Small model + 1.0 GiB CUDA context in NVML process_vram_bytes + KV growth -> zero false positives
+        resident_moe_stats = {
+            "kv": {"format": "k8v4", "vmm_committed_bytes": int(1.0 * gib)},
+            "batch": {"current": 0, "max": 16},
+            "drafter": {"kind": "dspark"},
+            "gpu": {"process_vram_bytes": int(4.75 * gib), "vram_used_bytes": int(18.0 * gib)},
+            "moe_cache": {"live_slots": 0, "max_slots": 0},
+            "spill": {"active": False, "elastic_layers": 0, "min_layer_live_slots": 0},
+            "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+        }
+        self.assertEqual(gate.check_plan_vs_stats_parity(resident_moe_plan, resident_moe_stats), [])
+
+        # Whole-GPU vram_used_bytes (other processes) MUST NOT cause false positive when process_vram_bytes is None
+        shared_gpu_stats = copy.deepcopy(resident_moe_stats)
+        shared_gpu_stats["gpu"] = {"process_vram_bytes": None, "vram_used_bytes": 23 * gib}
+        resident_moe_plan_budget = copy.deepcopy(resident_moe_plan)
+        resident_moe_plan_budget["layout_v1"] = {"shape": {"vram_budget_bytes": 12 * gib}}
+        self.assertEqual(gate.check_plan_vs_stats_parity(resident_moe_plan_budget, shared_gpu_stats), [])
+
+        # 2) Hybrid spill mode: moe_cache.live_slots is SUM across layers (400 >= 158),
+        #    while spill.min_layer_live_slots is per-layer MIN (10 < 158) -> MUST catch collapse!
+        hybrid_plan = {
+            "is_feasible": True,
+            "resolved_kv_format": "fp8",
+            "recommended_max_slots": 8,
+            "has_spilled_experts": True,
+            "spec": {"kind": "mtp"},
+            "expert_layers": [
+                {"layer": i, "primary_vram_slots": 158, "ram_slots": 98, "nvme_slots": 0, "is_elastic": False}
+                for i in range(40)
+            ],
+        }
+        hybrid_collapsed = {
+            "kv": {"format": "fp8"},
+            "batch": {"max": 8},
+            "drafter": {"kind": "mtp"},
+            "moe_cache": {"live_slots": 400, "max_slots": 6320},
+            "spill": {"active": True, "min_layer_live_slots": 10},
+            "perf_gates": {"decode_graph": "ON(replays=32)", "fallback_notes": []},
+        }
+        errs_hyb = gate.check_plan_vs_stats_parity(hybrid_plan, hybrid_collapsed)
+        self.assertTrue(any("MoE live_slots collapsed" in e and "158" in e and "10" in e for e in errs_hyb), errs_hyb)
+
+        # 3) Missing kv.format or drafter.kind when planned MUST fail closed (no silent skip)
+        missing_kv = copy.deepcopy(resident_moe_stats)
+        missing_kv["kv"] = {}
+        self.assertTrue(any("kv.format missing" in e for e in gate.check_plan_vs_stats_parity(resident_moe_plan, missing_kv)))
+        missing_dk = copy.deepcopy(resident_moe_stats)
+        missing_dk["drafter"] = {}
+        self.assertTrue(any("drafter.kind missing" in e for e in gate.check_plan_vs_stats_parity(resident_moe_plan, missing_dk)))
+
+        # 4) V1 probes optional models via seppia plan --json and skips vision_mode="off" without crashing
+        v1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "V1_vision_serve_matrix")
+        with tempfile.TemporaryDirectory(prefix="seppia_v1_opt_") as td:
+            root = Path(td)
+            q4 = root / "q4.gguf"
+            q4.write_bytes(b"GGUF")
+            ink = root / "ink.gguf"
+            ink.write_bytes(b"GGUF")
+            log_p = root / "v1.log"
+            v1_perf = SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8")
+            log_p.write_text(v1_perf + "\n" + v1_perf + "\n" + v1_perf + "\n", encoding="utf-8")
+            booted: list[Path] = []
+
+            @contextlib.contextmanager
+            def fake_v1_srv(_bin, mpath, _args, _port, **_kw):
+                booted.append(mpath)
+                yield "http://127.0.0.1:18080", log_p
+
+            def fake_v1_http(url, payload=None, **_kw):
+                if payload is None:
+                    return {
+                        "has_vision": True,
+                        "kv": {"format": "fp8", "max_tokens": 8192},
+                        "drafter": {"kind": "none"},
+                        "last_request": {"generated_tokens": 64, "spec_rounds": 15, "decode_s": 0.3752},
+                    }
+                return {"choices": [{"message": {"content": "Red."}}]}
+
+            with (
+                mock.patch.object(gate, "run_seppia_plan_json", return_value={"is_feasible": True, "vision_mode": "off"}),
+                mock.patch.object(gate, "managed_server", fake_v1_srv),
+                mock.patch.object(gate, "_http_json", side_effect=fake_v1_http),
+            ):
+                v1_res = gate._run_case(
+                    v1_spec, seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": q4, "inkling2_q4km": ink},
+                    port=18080, with_nsys=False,
+                )
+            self.assertEqual(booted, [q4])
+            self.assertNotIn("sub_cases", v1_res)
+            self.assertTrue(v1_res["vision_repeat_exact"])
+
+        # 5) C3 evaluate_case_floors MUST catch failures inside optional sub_cases (never swallow)
+        c3_bad = {
+            "model_id": "qwen4_iq4xs",
+            "requested_slots": 4,
+            "actual_slots": 4,
+            "concurrency_levels": [2, 3, 4],
+            "serve_identity_pass": True,
+            "serve_identity_checks": {
+                "repeat": "PASS", "post_batch_solo": "PASS", "long_prompt": "PASS",
+                "tools": "PASS", "long_determinism": "PASS", "long_ctx_math": "PASS",
+                "strict_perf": "PASS", "batch_c2": "PASS", "batch_c3": "PASS", "batch_c4": "PASS",
+            },
+            "decode_graph": "ON(replays=32)",
+            "spec_graph": "ON(replays=16)",
+            "require_spec_graph": True,
+            "c2_accept_rate": 1.8,
+            "post_c4_c2_accept_rate": 1.8,
+            "plan_stats_parity_errors": [],
+            "perf_warns": [],
+            "sub_cases": {
+                "inkling2_q4km": {
+                    "requested_slots": 4,
+                    "actual_slots": 2,
+                    "serve_identity_pass": True,
+                    "decode_graph": "ON(replays=32)",
+                    "spec_graph": "OFF(broken)",
+                    "require_spec_graph": True,
+                    "c2_accept_rate": 1.0,
+                    "post_c4_c2_accept_rate": 1.0,
+                    "plan_stats_parity_errors": [],
+                }
+            },
+        }
+        c3_fails = gate.evaluate_case_floors("C3_batch_matrix_qwen", c3_bad)
+        self.assertTrue(any("inkling2_q4km" in f and "actual_slots=2 != requested_slots=4" in f for f in c3_fails), c3_fails)
+        self.assertTrue(any("inkling2_q4km" in f and "spec_graph" in f for f in c3_fails), c3_fails)
+        self.assertTrue(any("inkling2_q4km" in f and "c2_accept_rate" in f for f in c3_fails), c3_fails)
+
+        # 6) M5 high-VRAM static-resident rungs pass monotonic ladder; regressing back to spilled fails
+        rung_spilled = {
+            "budget_gb": 24.0, "budget_bytes": 24 * gib, "nvml_process_vram_bytes": 22 * gib,
+            "kv_format": "fp8", "fitted_ctx_tokens": 65536, "live_moe_slots": 180,
+            "decode_tok_s": 120.0, "max_batch_slots": 4, "decode_graph": "ON(replays=32)",
+            "floor_collapsed": False, "perf_warns": [],
+        }
+        rung_static = {
+            "budget_gb": 48.0, "budget_bytes": 48 * gib, "nvml_process_vram_bytes": 24 * gib,
+            "kv_format": "fp8", "fitted_ctx_tokens": 131072, "live_moe_slots": 0,
+            "static_resident": True,
+            "decode_tok_s": 160.0, "max_batch_slots": 8, "decode_graph": "ON(replays=32)",
+            "floor_collapsed": False, "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_spilled, rung_static]), [])
+        rung_regressed = {**rung_spilled, "budget_gb": 72.0, "budget_bytes": 72 * gib, "fitted_ctx_tokens": 131072, "decode_tok_s": 160.0, "max_batch_slots": 8}
+        self.assertTrue(
+            any("static_resident" in f for f in gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_static, rung_regressed]))
+        )
+
+        # 7) M6 static-resident (96 GiB) passes with 0==0 when elastic_moe_active=False, fails on drift
+        m6_static = {
+            "near_1m_http_200": True, "fitted_ctx_tokens": 1000000, "elastic_moe_active": False,
+            "baseline_live_slots": 0, "post_live_slots": 0,
+            "baseline_direct_experts": 0, "post_direct_experts": 0,
+            "baseline_decode_tok_s": 180.0, "post_decode_tok_s": 180.0,
+            "baseline_vram_mib": 24000.0, "post_vram_mib": 24000.0,
+            "vram_leak_mb": 0.0, "live_graph_inst_count": 0,
+            "decode_graph": "ON(replays=32)", "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", m6_static), [])
+        self.assertTrue(
+            gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", {**m6_static, "post_live_slots": 4})
+        )
+
+        # 8) Non-aliasing GPU tags: RTX 6000 Ada and RTX 4090 Laptop must NOT collide with pro6000 / 4090
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA RTX 6000 Ada Generation", "cc": "sm_89"}), "rtx6000ada")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU", "cc": "sm_89"}), "rtx4090laptop")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090 D", "cc": "sm_89"}), "rtx4090d")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}), "4090")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

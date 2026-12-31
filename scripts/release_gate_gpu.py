@@ -1467,7 +1467,7 @@ def run_seppia_plan_json(
     return doc
 
 
-def _planned_vram_bytes(plan_doc: dict[str, Any]) -> int | None:
+def _planned_vram_bytes(plan_doc: dict[str, Any], stats_doc: dict[str, Any] | None = None) -> int | None:
     explicit = plan_doc.get("planned_vram_bytes")
     if type(explicit) is int and explicit > 0:
         return explicit
@@ -1485,45 +1485,81 @@ def _planned_vram_bytes(plan_doc: dict[str, Any]) -> int | None:
         ]
         vals = [p for p in parts if type(p) is int and p >= 0]
         if vals and sum(vals) > 0:
-            return sum(vals)
+            total = sum(vals)
+            kv_init = c0.get("kv_initial_mapped_bytes")
+            kv_res = c0.get("kv_reserved_bytes")
+            kv_live = stats_doc.get("kv") if isinstance(stats_doc, dict) else None
+            kv_committed = kv_live.get("vmm_committed_bytes") if isinstance(kv_live, dict) else None
+            if (
+                type(kv_init) is int
+                and kv_init >= 0
+                and type(kv_committed) is int
+                and kv_committed > kv_init
+            ):
+                cap_kv = kv_res if (type(kv_res) is int and kv_res >= kv_init) else kv_committed
+                total += min(kv_committed, cap_kv) - kv_init
+            return total
     return None
 
 
-def _live_vram_bytes(stats_doc: dict[str, Any]) -> int | None:
+def _live_vram_bytes(stats_doc: dict[str, Any]) -> tuple[int | None, bool]:
+    """Return (process_vram_bytes, is_exact_owned) from strictly process-scoped telemetry."""
     gpu = stats_doc.get("gpu") if isinstance(stats_doc.get("gpu"), dict) else {}
-    for cand in (
-        stats_doc.get("observed_owned_bytes"),
-        gpu.get("observed_owned_bytes"),
-        gpu.get("process_vram_bytes"),
-        gpu.get("vram_used_bytes"),
-    ):
+    for cand in (stats_doc.get("observed_owned_bytes"), gpu.get("observed_owned_bytes")):
         if type(cand) is int and cand > 0:
-            return cand
-    return None
+            return cand, True
+    proc_vram = gpu.get("process_vram_bytes")
+    if type(proc_vram) is int and proc_vram > 0:
+        return proc_vram, False
+    return None, False
 
 
 def _planned_moe_live_slots(plan_doc: dict[str, Any]) -> tuple[int | None, bool]:
-    """Return (planned_min_layer_live_slots, is_explicitly_dense_plan)."""
+    """Return (planned_min_cache_live_slots, is_explicitly_dense_plan).
+
+    In seppia's runtime, `moe_cache` / `spill_moe` is instantiated ONLY for host-backed or elastic
+    MoE layers (`is_elastic == True`, `ram_slots > 0`, or `nvme_slots > 0`). Fully static-resident
+    MoE layers live directly in VRAM and legitimately report `moe_cache.live_slots == 0` and
+    `spill.min_layer_live_slots == 0`.
+    """
+    has_spilled = plan_doc.get("has_spilled_experts") is True
+    el_count = plan_doc.get("elastic_layers")
+    has_elastic = type(el_count) is int and el_count > 0
+
     exp_layers = plan_doc.get("expert_layers")
     if isinstance(exp_layers, list):
         if not exp_layers:
             return (None, True)
-        slots = [
-            layer["primary_vram_slots"]
-            for layer in exp_layers
-            if isinstance(layer, dict)
-            and type(layer.get("primary_vram_slots")) is int
-            and layer["primary_vram_slots"] > 0
-        ]
-        if slots:
-            return (min(slots), False)
+        cached_slots: list[int] = []
+        any_layer_metadata = False
+        for layer in exp_layers:
+            if not isinstance(layer, dict):
+                continue
+            p_slots = layer.get("primary_vram_slots")
+            if type(p_slots) is not int or p_slots <= 0:
+                continue
+            has_meta = any(k in layer for k in ("is_elastic", "ram_slots", "nvme_slots"))
+            any_layer_metadata = any_layer_metadata or has_meta
+            is_host_backed = (
+                layer.get("is_elastic") is True
+                or (type(layer.get("ram_slots")) is int and layer["ram_slots"] > 0)
+                or (type(layer.get("nvme_slots")) is int and layer["nvme_slots"] > 0)
+            )
+            if is_host_backed or (not has_meta and (has_spilled or has_elastic)):
+                cached_slots.append(p_slots)
+        if cached_slots:
+            return (min(cached_slots), False)
+        if any_layer_metadata or not (has_spilled or has_elastic):
+            return (None, False)
+
     shape = (plan_doc.get("layout_v1") or {}).get("shape")
     if isinstance(shape, dict) and isinstance(shape.get("expert_slots"), list):
-        eslots = [s for s in shape["expert_slots"] if type(s) is int and s > 0]
-        if eslots:
-            return (min(eslots), False)
         if len(shape["expert_slots"]) == 0:
             return (None, True)
+        if has_spilled or has_elastic:
+            eslots = [s for s in shape["expert_slots"] if type(s) is int and s > 0]
+            if eslots:
+                return (min(eslots), False)
     explicit = plan_doc.get("moe_live_slots")
     if type(explicit) is int and explicit > 0:
         return (explicit, False)
@@ -1540,7 +1576,7 @@ def check_plan_vs_stats_parity(
     *,
     expected_slots: int | None = None,
     vram_tol_pct: float = 0.15,
-    vram_tol_min_bytes: int = 512 * 1024 * 1024,
+    vram_tol_min_bytes: int | None = None,
 ) -> list[str]:
     """Validate strict bidirectional contract parity between `seppia plan --json` and live `/v1/stats`."""
     if not isinstance(plan_doc, dict):
@@ -1555,8 +1591,11 @@ def check_plan_vs_stats_parity(
     kv = stats_doc.get("kv") if isinstance(stats_doc.get("kv"), dict) else {}
     plan_kv = str(plan_doc.get("resolved_kv_format") or "").strip().lower()
     stats_kv = str(kv.get("format") or "").strip().lower()
-    if plan_kv and stats_kv and plan_kv != stats_kv:
-        mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
+    if plan_kv:
+        if not stats_kv:
+            mismatches.append(f"kv.format missing in stats (plan={plan_kv!r})")
+        elif plan_kv != stats_kv:
+            mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
 
     batch = stats_doc.get("batch") if isinstance(stats_doc.get("batch"), dict) else {}
     rec_slots = plan_doc.get("recommended_max_slots")
@@ -1580,8 +1619,11 @@ def check_plan_vs_stats_parity(
     drafter = stats_doc.get("drafter") if isinstance(stats_doc.get("drafter"), dict) else {}
     plan_dk = str(spec.get("kind") or "").strip().lower()
     stats_dk = str(drafter.get("kind") or "").strip().lower()
-    if plan_dk and stats_dk and plan_dk != stats_dk:
-        mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
+    if plan_dk:
+        if not stats_dk:
+            mismatches.append(f"drafter.kind missing in stats (plan={plan_dk!r})")
+        elif plan_dk != stats_dk:
+            mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
 
     plan_dfmt = str(spec.get("drafter_format") or "").strip().lower()
     stats_dfmt = str(drafter.get("format") or "").strip().lower()
@@ -1618,10 +1660,15 @@ def check_plan_vs_stats_parity(
     if plan_vrows is not None and live_vrows is not None and live_vrows != plan_vrows:
         mismatches.append(f"verify_rows mismatch: plan={plan_vrows} vs stats={live_vrows}")
 
-    planned_vram = _planned_vram_bytes(plan_doc)
-    live_vram = _live_vram_bytes(stats_doc)
+    planned_vram = _planned_vram_bytes(plan_doc, stats_doc)
+    live_vram, is_exact_owned = _live_vram_bytes(stats_doc)
     if planned_vram is not None and live_vram is not None:
-        vram_tol = max(int(planned_vram * vram_tol_pct), int(vram_tol_min_bytes))
+        eff_min_tol = (
+            int(vram_tol_min_bytes)
+            if vram_tol_min_bytes is not None
+            else (512 * 1024 * 1024 if is_exact_owned else 1536 * 1024 * 1024)
+        )
+        vram_tol = max(int(planned_vram * vram_tol_pct), eff_min_tol)
         delta_vram = live_vram - planned_vram
         if abs(delta_vram) > vram_tol:
             mismatches.append(
@@ -1638,26 +1685,32 @@ def check_plan_vs_stats_parity(
     spill = stats_doc.get("spill") if isinstance(stats_doc.get("spill"), dict) else {}
     moe_cache = stats_doc.get("moe_cache") if isinstance(stats_doc.get("moe_cache"), dict) else {}
     planned_moe_slots, is_dense_plan = _planned_moe_live_slots(plan_doc)
-    raw_live_moe = moe_cache.get("live_slots")
-    if type(raw_live_moe) is not int or raw_live_moe <= 0:
-        spill_live = spill.get("min_layer_live_slots")
-        if type(spill_live) is int and spill_live > 0:
-            raw_live_moe = spill_live
+    # Prefer spill.min_layer_live_slots (per-layer min in BOTH GPU moe_cache and hybrid spill_moe);
+    # moe_cache.live_slots is the sum across layers in hybrid spill mode.
+    raw_spill_min = spill.get("min_layer_live_slots")
+    raw_cache_live = moe_cache.get("live_slots")
+    if "min_layer_live_slots" in spill and type(raw_spill_min) is int:
+        raw_live_moe: Any = raw_spill_min
+    else:
+        raw_live_moe = raw_cache_live
     if planned_moe_slots is not None:
-        if moe_cache or spill or raw_live_moe is not None:
-            if type(raw_live_moe) is not int or raw_live_moe <= 0:
-                mismatches.append(
-                    f"MoE live_slots collapsed/missing: plan={planned_moe_slots} vs live={raw_live_moe!r}"
-                )
-            elif raw_live_moe < planned_moe_slots:
-                mismatches.append(
-                    f"MoE live_slots collapsed: plan={planned_moe_slots} vs live={raw_live_moe}"
-                )
-    elif is_dense_plan:
-        if type(raw_live_moe) is int and raw_live_moe > 0:
+        if type(raw_live_moe) is not int or raw_live_moe <= 0:
             mismatches.append(
-                f"dense model reported unexpected MoE live_slots={raw_live_moe}"
+                f"MoE live_slots collapsed/missing: plan={planned_moe_slots} vs live={raw_live_moe!r}"
             )
+        elif raw_live_moe < planned_moe_slots:
+            mismatches.append(
+                f"MoE live_slots collapsed: plan={planned_moe_slots} vs live={raw_live_moe}"
+            )
+    elif is_dense_plan:
+        for field_name, val in (
+            ("moe_cache.live_slots", raw_cache_live),
+            ("spill.min_layer_live_slots", raw_spill_min),
+        ):
+            if type(val) is int and val > 0:
+                mismatches.append(
+                    f"dense model reported unexpected MoE live_slots ({field_name}={val})"
+                )
 
     gates = stats_doc.get("perf_gates") if isinstance(stats_doc.get("perf_gates"), dict) else {}
     for scope_name, container in (("perf_gates", gates), ("stats", stats_doc)):
@@ -2185,6 +2238,52 @@ def evaluate_case_floors(
                                 failures.append(
                                     f"{case_id}: serve_identity_checks[{key!r}]={checks.get(key)!r} (expected 'PASS')"
                                 )
+    if case_id in BATCH_MATRIX_CASE_IDS and isinstance(metrics.get("sub_cases"), dict):
+        for sub_k, sub_row in metrics["sub_cases"].items():
+            if not isinstance(sub_row, dict):
+                failures.append(f"{case_id}/{sub_k}: invalid sub_case entry")
+                continue
+            sub_req = sub_row.get("requested_slots")
+            sub_act = sub_row.get("actual_slots")
+            if type(sub_req) is int and int(sub_act or 0) != sub_req:
+                failures.append(f"{case_id}/{sub_k}: actual_slots={sub_act} != requested_slots={sub_req}")
+            if "serve_identity_pass" in sub_row and not bool(sub_row["serve_identity_pass"]):
+                failures.append(f"{case_id}/{sub_k}: check_serve_identity.py failed")
+            if "decode_graph" in sub_row:
+                spec_ok = _is_graph_ok(sub_row.get("spec_graph"), required=True)
+                _check_graph_gate(
+                    "decode_graph", sub_row["decode_graph"], failures, f"{case_id}/{sub_k}", required=not spec_ok
+                )
+            if "spec_graph" in sub_row:
+                _check_graph_gate(
+                    "spec_graph",
+                    sub_row["spec_graph"],
+                    failures,
+                    f"{case_id}/{sub_k}",
+                    required=bool(sub_row.get("require_spec_graph", False)),
+                )
+            for acc_key in ("c2_accept_rate", "post_c4_c2_accept_rate"):
+                if acc_key in sub_row and float(sub_row[acc_key] or 0.0) <= 1.0:
+                    failures.append(f"{case_id}/{sub_k}: {acc_key}={float(sub_row[acc_key] or 0.0):.2f} <= 1.0")
+            sub_levels = sub_row.get("concurrency_levels")
+            sub_checks = sub_row.get("serve_identity_checks")
+            if isinstance(sub_levels, (list, tuple)) and isinstance(sub_checks, dict):
+                spec = next((s for s in CASE_SPECS if s["id"] == case_id), {})
+                exp_k = ["repeat", "post_batch_solo"]
+                for flag in spec.get("serve_identity_flags", ()):
+                    mapped = _SERVE_IDENTITY_FLAG_TO_CHECK_KEY.get(flag)
+                    if mapped:
+                        exp_k.append(mapped)
+                for c in sub_levels:
+                    exp_k.append(f"batch_c{c}")
+                for key in exp_k:
+                    if sub_checks.get(key) != "PASS":
+                        failures.append(
+                            f"{case_id}/{sub_k}: serve_identity_checks[{key!r}]={sub_checks.get(key)!r} (expected 'PASS')"
+                        )
+            sub_parity = sub_row.get("plan_stats_parity_errors")
+            if isinstance(sub_parity, list) and sub_parity:
+                failures.append(f"{case_id}/{sub_k}: plan --json != /v1/stats parity: {sub_parity}")
     if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
         bad_arches = [
             arch
@@ -2281,10 +2380,16 @@ def evaluate_case_floors(
                 f"{case_id}: invalid VRAM measurement (baseline_vram_mib={metrics.get('baseline_vram_mib')!r}, "
                 f"post_vram_mib={metrics.get('post_vram_mib')!r})"
             )
+    elastic_moe_active = bool(metrics.get("elastic_moe_active", True))
     if "baseline_live_slots" in metrics and "post_live_slots" in metrics:
         b_slots = metrics["baseline_live_slots"]
         p_slots = metrics["post_live_slots"]
-        if type(b_slots) is not int or b_slots <= 0 or type(p_slots) is not int:
+        if (
+            type(b_slots) is not int
+            or type(p_slots) is not int
+            or b_slots < 0
+            or (elastic_moe_active and b_slots <= 0)
+        ):
             failures.append(
                 f"{case_id}: invalid live_slots (baseline={b_slots!r}, post={p_slots!r}; expected > 0)"
             )
@@ -2295,7 +2400,12 @@ def evaluate_case_floors(
     if "baseline_direct_experts" in metrics and "post_direct_experts" in metrics:
         b_dir = metrics["baseline_direct_experts"]
         p_dir = metrics["post_direct_experts"]
-        if type(b_dir) is not int or b_dir <= 0 or type(p_dir) is not int:
+        if (
+            type(b_dir) is not int
+            or type(p_dir) is not int
+            or b_dir < 0
+            or (elastic_moe_active and b_dir <= 0)
+        ):
             failures.append(
                 f"{case_id}: invalid direct_experts (baseline={b_dir!r}, post={p_dir!r}; expected > 0)"
             )
@@ -2404,11 +2514,13 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
             )
         ctx = rung.get("fitted_ctx_tokens")
         slots = rung.get("live_moe_slots")
+        static_res = bool(rung.get("static_resident", False))
         dec = _finite_num(rung.get("decode_tok_s"))
         batch = rung.get("max_batch_slots")
         if (
             type(ctx) is not int or ctx <= 0
-            or type(slots) is not int or slots <= 0
+            or (not static_res and (type(slots) is not int or slots <= 0))
+            or (static_res and (type(slots) is not int or slots < 0))
             or dec is None or dec <= 0.0
             or type(batch) is not int or batch < 1
             or bool(rung.get("floor_collapsed", False))
@@ -2432,7 +2544,12 @@ def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
                     failures.append(
                         f"{case_id}: non-monotonic fitted_ctx_tokens ({prev['budget_gb']}GB={prev['fitted_ctx_tokens']} -> {b_gb}GB={ctx})"
                     )
-                if slots < int(prev["live_moe_slots"]):
+                prev_static = bool(prev.get("static_resident", False))
+                if prev_static and not static_res:
+                    failures.append(
+                        f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB=static_resident -> {b_gb}GB={slots})"
+                    )
+                elif not static_res and not prev_static and slots < int(prev["live_moe_slots"]):
                     failures.append(
                         f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
                     )
@@ -2720,9 +2837,10 @@ def _compare_row(
 
 
 _GPU_NAME_NOISE_TOKENS: frozenset[str] = frozenset({
-    "nvidia", "geforce", "corporation", "corp", "blackwell", "ada", "ampere",
-    "hopper", "workstation", "edition", "gpu", "pcie", "generation",
+    "nvidia", "geforce", "corporation", "corp",
+    "workstation", "edition", "gpu", "pcie", "generation",
 })
+_GPU_SKU_VARIANT_RE = re.compile(r"\b(?:laptop|mobile|ti|super|d)\b")
 
 
 def _slugify_gpu_name(name: str) -> str:
@@ -2745,12 +2863,13 @@ def detect_gpu_tag(hardware: dict[str, Any] | None) -> str:
             return "pro6000"
         if "rtx 6000" in name and "ada" not in name:
             return "pro6000"
-        if re.search(r"\b5090\b", name):
-            return "5090"
-        if re.search(r"\b4090\b", name):
-            return "4090"
-        if re.search(r"\b3090\b", name):
-            return "3090"
+        if not _GPU_SKU_VARIANT_RE.search(name):
+            if re.search(r"\b5090\b", name):
+                return "5090"
+            if re.search(r"\b4090\b", name):
+                return "4090"
+            if re.search(r"\b3090\b", name):
+                return "3090"
         slug = _slugify_gpu_name(name)
         if slug:
             return slug
@@ -4084,6 +4203,7 @@ def _run_batch_matrix_case(
                 and type(floor_doc.get("recommended_max_slots")) is int
                 and floor_doc["recommended_max_slots"] >= min_floor
             ):
+                plan_doc = floor_doc
                 admissible_slots = floor_doc["recommended_max_slots"]
     levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
     requested_slots = max(levels)
@@ -4151,7 +4271,11 @@ def _run_batch_matrix_case(
         sstats = parse_server_stats(stats_raw)
 
     spec_kind = str((plan_doc.get("spec") or {}).get("kind") or "").strip().lower()
-    has_drafter = spec_kind != "none"
+    live_drafter_kind = str(sstats.get("drafter_kind") or "").strip().lower()
+    any_spec_log = any(rec.get("spec_graph", "N/A") != "N/A" for rec in (*c2_recs, *post_c2_recs))
+    has_drafter = spec_kind != "none" and not (
+        spec_kind == "" and live_drafter_kind == "none" and not any_spec_log
+    )
     spec_graph = sstats["spec_graph"]
     for rec in (*c2_recs, *post_c2_recs):
         spec_graph = _worst_graph(spec_graph, rec.get("spec_graph", "N/A"), required=has_drafter)
@@ -5214,7 +5338,7 @@ def _run_case(
         if len(recs) < 2:
             raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
         turn1, turn2 = recs[-2], recs[-1]
-        parity_errors = check_plan_vs_stats_parity(plan_doc, stats_raw)
+        q4_parity_errors = check_plan_vs_stats_parity(plan_doc, stats_raw)
         extra_parity_map, extra_parity_errs, extra_parity_warns = _verify_shipped_models_plan_parity(
             seppia_bin,
             manifest,
@@ -5224,7 +5348,7 @@ def _run_case(
             skip_families=frozenset({"qwen4"}),
             check_exists=True,
         )
-        parity_errors = [*parity_errors, *extra_parity_errs]
+        parity_errors = [*q4_parity_errors, *extra_parity_errs]
         require_l2_hints = True
         try:
             doc_p = subprocess.run(
@@ -5268,7 +5392,7 @@ def _run_case(
                     "actual_slots": sstats["actual_slots"],
                     "recommended_max_slots": plan_doc.get("recommended_max_slots"),
                     "min_layer_live_slots": sstats.get("min_layer_live_slots"),
-                    "plan_stats_parity_errors": check_plan_vs_stats_parity(plan_doc, stats_raw),
+                    "plan_stats_parity_errors": q4_parity_errors,
                 },
                 **extra_parity_map,
             }
@@ -5325,9 +5449,6 @@ def _run_case(
         import base64
 
         model_path = manifest["qwen4_iq4xs"]
-        extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
-        if manifest.get("qwen4_mmproj"):
-            extra_args.extend(["--vision-path", str(manifest["qwen4_mmproj"])])
         fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
         if not fixture_path.exists():
             raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
@@ -5377,16 +5498,21 @@ def _run_case(
             return str((choices[0].get("message") or {}).get("content") or "")
 
         def _run_vision_for_model(m_path: Path, m_id: str, mmproj_path: Path | None) -> dict[str, Any] | None:
-            v_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
-            if mmproj_path is not None and mmproj_path.exists():
-                v_args.extend(["--vision-path", str(mmproj_path)])
+            mm_args = ["--vision-path", str(mmproj_path)] if (mmproj_path is not None and mmproj_path.exists()) else []
+            if m_id != "qwen4_iq4xs":
+                probe_plan = run_seppia_plan_json(
+                    seppia_bin, m_path, ["--ctx", "8192", "--kv-grow", *mm_args], label=f"V1[{m_id}]"
+                )
+                if str(probe_plan.get("vision_mode") or "").strip().lower() == "off":
+                    return None
+            v_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow", *mm_args]
             with managed_server(seppia_bin, m_path, v_args, port, startup_timeout_s=180.0) as (
                 url,
                 log_path,
             ):
                 init_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-                if m_id != "qwen4_iq4xs" and init_stats.get("has_vision") is False:
-                    return None
+                if init_stats.get("has_vision") is False:
+                    raise RuntimeError(f"V1[{m_id}]: server started with has_vision=False despite --vision dynamic")
                 r1a = _vision_chat(url, turn1_messages)
                 r1b = _vision_chat(url, turn1_messages)
                 _vision_chat(url, turn2_messages)
@@ -5432,7 +5558,6 @@ def _run_case(
             primary_v1["sub_cases"] = {"qwen4_iq4xs": dict(primary_v1), **v1_subs}
             primary_v1["vision_repeat_exact"] = all(bool(r["vision_repeat_exact"]) for r in all_rows)
             primary_v1["vision_reuse_ok"] = all(bool(r["vision_reuse_ok"]) for r in all_rows)
-            primary_v1["decode_graph"] = primary_v1["decode_graph"]
             for r in v1_subs.values():
                 primary_v1["decode_graph"] = _worst_graph(primary_v1["decode_graph"], r["decode_graph"], required=True)
             primary_v1["perf_warns"] = sorted(set(w for r in all_rows for w in r.get("perf_warns", [])))
@@ -5640,10 +5765,18 @@ def _run_case(
                 kv_d = stats_raw.get("kv") or {}
                 adm_d = stats_raw.get("admission") or {}
                 fitted_ctx = int(kv_d.get("max_tokens") or 0)
+                spill_d = stats_raw.get("spill") if isinstance(stats_raw.get("spill"), dict) else {}
+                moe_d = stats_raw.get("moe_cache") if isinstance(stats_raw.get("moe_cache"), dict) else {}
                 live_slots = int(
                     sstats.get("min_layer_live_slots")
-                    or (stats_raw.get("moe_cache") or {}).get("live_slots")
+                    or moe_d.get("live_slots")
                     or 0
+                )
+                static_resident = (
+                    live_slots == 0
+                    and spill_d.get("active") is False
+                    and int(spill_d.get("spilled_layers") or 0) == 0
+                    and int(moe_d.get("max_slots") or 0) == 0
                 )
                 timed_recs = recs[-3:] if len(recs) >= 3 else recs
                 timed_speeds = sorted(float(r["decode_tok_s"]) for r in timed_recs)
@@ -5664,12 +5797,12 @@ def _run_case(
                     or adm_d.get("floor_collapsed")
                     or stats_raw.get("floor_collapsed")
                     or fitted_ctx <= 0
-                    or live_slots <= 0
+                    or (not static_resident and live_slots <= 0)
                     or decode_tok_s <= 0.0
                     or batch_slots < 1
                     or any("floor_collapse" in w or "kv_grow_oom_clamped" in w for w in warns)
                 )
-                rungs.append({
+                rung_entry: dict[str, Any] = {
                     "budget_gb": float(b_gb),
                     "budget_bytes": int(round(b_gb * (1024 ** 3))),
                     "nvml_process_vram_bytes": nvml_bytes,
@@ -5681,7 +5814,10 @@ def _run_case(
                     "decode_graph": rung_dg,
                     "floor_collapsed": floor_collapsed,
                     "perf_warns": warns,
-                })
+                }
+                if static_resident:
+                    rung_entry["static_resident"] = True
+                rungs.append(rung_entry)
         finally:
             gpu_mon.close()
         return {
@@ -5797,6 +5933,12 @@ def _run_case(
             and fitted_ctx >= M6_MIN_FITTED_CTX_TOKENS,
             "fitted_ctx_tokens": fitted_ctx,
             "min_fitted_ctx_tokens": M6_MIN_FITTED_CTX_TOKENS,
+            "elastic_moe_active": bool(
+                s_base.get("spill_active")
+                or (s_base.get("spill_elastic_layers") or 0) > 0
+                or base_live > 0
+                or base_direct_raw > 0
+            ),
             "baseline_live_slots": base_live,
             "post_live_slots": post_live,
             "baseline_direct_experts": base_direct_raw,
@@ -5900,16 +6042,9 @@ def _run_case(
             "--kv-grow", "on",
             "--spill-mode", "auto",
         ]
-        plan_proc = subprocess.run(
-            [str(seppia_bin), "plan", str(manifest["qwen4_iq4xs"]), *extra_args, "--json"],
-            cwd=ROOT,
-            env=run_env,
-            capture_output=True,
-            text=True,
+        plan_doc = run_seppia_plan_json(
+            seppia_bin, manifest["qwen4_iq4xs"], extra_args, env=run_env, label="M8"
         )
-        if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
-            raise RuntimeError(f"M8 seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-300:]}")
-        plan_doc = json.loads(plan_proc.stdout)
         with managed_server(
             seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, env=run_env
         ) as (url, log_path):
