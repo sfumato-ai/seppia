@@ -3342,12 +3342,15 @@ def managed_server(
     pid_out: list[int] | None = None,
 ) -> Any:
     env_floor = float(os.environ.get("SEPPIA_GATE_STARTUP_TIMEOUT_S", "0") or 0)
-    nfs_floor = (
+    slow_tier_floor = (
         600.0
-        if (model_path.exists() and detect_backing_tier(model_path).get("tier") == "nfs_mmap")
+        if (
+            model_path.exists()
+            and detect_backing_tier(model_path).get("tier") in ("nvme_mmap", "nfs_mmap")
+        )
         else 0.0
     )
-    startup_timeout_s = max(startup_timeout_s, env_floor, nfs_floor)
+    startup_timeout_s = max(startup_timeout_s, env_floor, slow_tier_floor)
     temporary = log_path is None
     if log_path is None:
         with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
@@ -4626,6 +4629,9 @@ def _run_case(
         id_allow_args = _allow_fallback_note_args(cid) if ds_tier == "nvme_mmap" else []
         if ds_tier == "nvme_mmap":
             id_allow_args = [*id_allow_args, "--max-overlap-ratio", "1.15"]
+        ds_req_timeout_s = 600.0 if ds_tier in ("nvme_mmap", "nfs_mmap") else 180.0
+        if ds_tier in ("nvme_mmap", "nfs_mmap"):
+            id_allow_args = [*id_allow_args, "--timeout-s", "600"]
         with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
             id_rc = subprocess.run(
                 [
@@ -4641,8 +4647,8 @@ def _run_case(
                 capture_output=True,
                 text=True,
             )
-            _chat_completion(url, prompt, max_tokens=64)
-            _chat_completion(url, followup, max_tokens=64)
+            _chat_completion(url, prompt, max_tokens=64, timeout_s=ds_req_timeout_s)
+            _chat_completion(url, followup, max_tokens=64, timeout_s=ds_req_timeout_s)
             stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
         perf = parse_perf_lines(log_text)
