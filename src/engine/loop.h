@@ -64,6 +64,7 @@ struct LoopConfig {
     int idle_vmm_reclaim_ms = 60000;
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
+    bool allow_solo_spec = true;
     bool sync_bg_park = false;
     bool is_wddm = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;

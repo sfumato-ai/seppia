@@ -2083,8 +2083,13 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
         return;
     }
 
-    if (allow_solo_spec && active_.size() == 1 && active_req.slot_id == 0 && drafter_ != nullptr &&
-        !active_req.req->sampling.logprobs && !runtime_.kv_resident_active() &&
+    const bool solo_verify_ready =
+        cfg_.allow_solo_spec && batch_spec_.max_spec_verify_rows != 1 &&
+        (runtime_.family_caps().batch.max_spec_verify_rows == 0 ||
+         mem::floor_verify_bucket_rows(batch_spec_.max_spec_verify_rows) > 1);
+    if (allow_solo_spec && solo_verify_ready && active_.size() == 1 && active_req.slot_id == 0 &&
+        drafter_ != nullptr && !active_req.req->sampling.logprobs &&
+        !runtime_.kv_resident_active() &&
         (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
         {

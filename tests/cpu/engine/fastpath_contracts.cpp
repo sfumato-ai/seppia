@@ -675,6 +675,103 @@ void test_loop_startup_exposes_moe_cache_stats_before_first_step() {
     SEPPIA_TEST_EQ(spill.off_gpu_expert_bytes, std::size_t{1} << 30);
 }
 
+void test_loop_solo_spec_blocked_when_verify_rows_below_two() {
+    class DummyDrafter final : public spec::Drafter {
+      public:
+        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+        bool has_taps() const noexcept override { return false; }
+        int max_tokens() const noexcept override { return 4; }
+        uint64_t fingerprint_hash() const noexcept override { return 1; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               float, uint64_t, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    };
+
+    class SoloSpecProbeRuntime final : public seppia::test::ContractRuntime {
+      public:
+        SoloSpecProbeRuntime(const seppia::test::ContractConfig& config, int caps_verify_rows,
+                             int batch_verify_rows)
+            : seppia::test::ContractRuntime(config) {
+            info_.caps.batch.max_spec_verify_rows = caps_verify_rows;
+            info_.batch_spec.max_spec_verify_rows = batch_verify_rows;
+            info_.supports_paged_solo_spec = true;
+        }
+
+        spec::Stats run_spec_decode(const models::SpecRequest& req,
+                                    FunctionRef<bool(std::span<const int32_t>)> emit) override {
+            solo_spec_calls_.fetch_add(1, std::memory_order_relaxed);
+            spec::Stats st{};
+            st.rounds = 1;
+            const int n = std::max(0, req.max_new_tokens);
+            for (int i = 0; i < n; ++i) {
+                const int32_t tok = 7;
+                if (emit && !emit(std::span<const int32_t>(&tok, 1))) break;
+                ++st.generated_tokens;
+            }
+            return st;
+        }
+
+        int solo_spec_calls() const noexcept {
+            return solo_spec_calls_.load(std::memory_order_relaxed);
+        }
+
+      private:
+        std::atomic<int> solo_spec_calls_{0};
+    };
+
+    struct Case {
+        int caps_verify_rows;
+        int batch_verify_rows;
+        bool cfg_allow_solo_spec;
+        int expected_calls;
+    };
+    const std::array<Case, 6> cases = {{
+        {128, 0, true, 0},
+        {128, 1, true, 0},
+        {0, 1, true, 0},
+        {128, 16, false, 0},
+        {128, 16, true, 1},
+        {0, 0, true, 1},
+    }};
+
+    for (const Case& tc : cases) {
+        seppia::test::ContractConfig config{};
+        config.max_ctx_tokens = 256;
+        config.max_batch_slots = 1;
+        SoloSpecProbeRuntime runtime(config, tc.caps_verify_rows, tc.batch_verify_rows);
+        DummyDrafter drafter;
+
+        engine::LoopConfig loop_config{};
+        loop_config.prefill_chunk_tokens = 64;
+        loop_config.idle_vmm_reclaim_ms = 0;
+        loop_config.allow_solo_spec = tc.cfg_allow_solo_spec;
+
+        engine::Loop loop(runtime, &drafter, nullptr, loop_config);
+        const std::array<int32_t, 4> prompt_ids{1, 2, 3, 4};
+        Prompt prompt{};
+        prompt.ids = prompt_ids;
+        Sampling sampling{};
+        sampling.temperature = 0.0f;
+        NullTokenStream sink;
+        const GenerateStats stats = loop.generate(prompt, 4, sampling, {}, sink);
+        SEPPIA_TEST_EQ(stats.generated_tokens, 4);
+        SEPPIA_TEST_EQ(runtime.solo_spec_calls(), tc.expected_calls);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -684,5 +781,6 @@ int main() {
     test_batch_spec_contract_invariants();
     test_perf_gates_multithreaded_tsan();
     test_loop_startup_exposes_moe_cache_stats_before_first_step();
+    test_loop_solo_spec_blocked_when_verify_rows_below_two();
     return 0;
 }

@@ -119,7 +119,7 @@ struct BatchSpec {
         return packed_prefill_cap_tokens > 0;
     }
     constexpr bool supports_spec_verify() const noexcept {  // dead-wiring-ok: test-hook
-        return max_spec_verify_rows > 0 && (max_neural_spec_slots > 0 || max_suffix_spec_slots > 0);
+        return max_spec_verify_rows > 1 && (max_neural_spec_slots > 0 || max_suffix_spec_slots > 0);
     }
 };
 static_assert(std::is_trivially_copyable_v<BatchSpec>);

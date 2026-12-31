@@ -403,7 +403,8 @@ struct Profile {
 };
 
 Profile pick(const gpu::Facts& facts, Preset preset, const Overrides& overrides = {},
-             const ModelConfig& model = {});
+             const ModelConfig& model = {},
+             std::optional<std::size_t> vram_budget_bytes = std::nullopt);
 std::string describe(const Precision& p);
 
 constexpr std::string_view name_of(Preset preset) noexcept {

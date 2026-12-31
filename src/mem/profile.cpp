@@ -42,9 +42,18 @@ constexpr bool is_static_hc_sparse_idx(const ModelConfig& model) noexcept {
     return model.hc_count > 1 && model.hc_lowrank == 0 && model.indexer_budget > 0;
 }
 
-constexpr int default_sub30g_prefill_chunk(const gpu::Facts& facts,
+constexpr std::size_t effective_vram_bytes(
+    const gpu::Facts& facts, std::optional<std::size_t> vram_budget_bytes) noexcept {
+    if (vram_budget_bytes.has_value() && *vram_budget_bytes > 0) {
+        return facts.vram_bytes > 0 ? std::min(facts.vram_bytes, *vram_budget_bytes)
+                                    : *vram_budget_bytes;
+    }
+    return facts.vram_bytes;
+}
+
+constexpr int default_sub30g_prefill_chunk(std::size_t vram_bytes,
                                            const ModelConfig& model) noexcept {
-    if (is_static_hc_sparse_idx(model) && facts.vram_bytes >= 20 * k_gib) {
+    if (is_static_hc_sparse_idx(model) && vram_bytes >= 20 * k_gib) {
         return k_sparse_idx_24g_prefill_chunk_tokens;
     }
     return model.hc_count > 1 ? k_hc_24g_prefill_chunk_tokens : k_default_prefill_chunk_tokens;
@@ -55,6 +64,15 @@ constexpr int default_120_prefill_chunk(const ModelConfig& model) noexcept {
         return k_sparse_idx_120_prefill_chunk_tokens;
     }
     return 8192;
+}
+
+constexpr int default_prefill_chunk(const gpu::Facts& facts, std::size_t vram_bytes,
+                                    const ModelConfig& model) noexcept {
+    if (vram_bytes < 30 * k_gib) {
+        return default_sub30g_prefill_chunk(vram_bytes, model);
+    }
+    if (facts.cc() >= 120) return default_120_prefill_chunk(model);
+    return vram_bytes >= 48 * k_gib ? 4096 : 2048;
 }
 
 constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
@@ -91,7 +109,8 @@ gpu::Paths default_paths(const gpu::Facts& facts, const ModelConfig& model) noex
 }
 
 Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
-                     const ModelConfig& model) noexcept {
+                     const ModelConfig& model,
+                     std::optional<std::size_t> vram_budget_bytes) noexcept {
     Profile p{};
     p.support = support;
     p.precision.w13_expert = weights::QuantFormat::nvfp4;
@@ -112,6 +131,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
     }
 
     p.precision.paths = default_paths(facts, model);
+    const std::size_t eff_vram_bytes = effective_vram_bytes(facts, vram_budget_bytes);
 
     switch (preset) {
         case Preset::rtx_3090:
@@ -121,7 +141,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
             p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit::auto_uncapped();
-            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
             p.drafter = spec::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = gpu::VisionMode::resident;
@@ -134,7 +154,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
             p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = gpu::SlidingPrefillPath::split_1024_l2;
             p.ctx = CtxLimit::auto_uncapped();
-            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
             p.drafter = spec::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = gpu::VisionMode::resident;
@@ -150,7 +170,9 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
                     ? gpu::SlidingPrefillPath::split_1024_l2
                     : gpu::SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit::auto_uncapped();
-            p.prefill_chunk_tokens = default_120_prefill_chunk(model);
+            p.prefill_chunk_tokens = (eff_vram_bytes < 30 * k_gib)
+                                         ? default_sub30g_prefill_chunk(eff_vram_bytes, model)
+                                         : default_120_prefill_chunk(model);
             p.drafter = spec::Kind::dspark;
             p.is_embed_host = false;
             p.vision_mode = gpu::VisionMode::resident;
@@ -162,9 +184,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
                     facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit::auto_uncapped();
-                p.prefill_chunk_tokens = (facts.cc() >= 120)
-                                             ? default_120_prefill_chunk(model)
-                                             : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
+                p.prefill_chunk_tokens = default_prefill_chunk(facts, eff_vram_bytes, model);
                 p.drafter = spec::Kind::dspark;
                 p.is_embed_host = false;
                 p.vision_mode = gpu::VisionMode::resident;
@@ -174,7 +194,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
                                         : weights::QuantFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit::auto_uncapped();
-                p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
+                p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
                 p.drafter = spec::Kind::dspark;
                 p.is_embed_host = true;
                 p.vision_mode = gpu::VisionMode::resident;
@@ -190,10 +210,10 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
 }  // namespace
 
 Profile pick(const gpu::Facts& facts, Preset preset, const Overrides& overrides,
-             const ModelConfig& model) {
+             const ModelConfig& model, std::optional<std::size_t> vram_budget_bytes) {
     const Support sup = (preset != Preset::none && is_tested_arch(facts)) ? Support::tested
                                                                           : Support::untested;
-    Profile p = build_preset(facts, preset, sup, model);
+    Profile p = build_preset(facts, preset, sup, model, vram_budget_bytes);
 
     if (overrides.dense) {
         if (!gpu::is_supported(*overrides.dense, weights::Role::dense, facts)) {

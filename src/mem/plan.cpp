@@ -389,7 +389,10 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     const int checkpoint_cap = std::min(limits.checkpoint_slots, limits.target_checkpoint_slots);
 
     const auto maximize = [&](int PoolConfig::*field, int cap) {
-        if (cap <= pool.*field) return;
+        const int min_count = (field == &PoolConfig::max_spec_verify_rows)
+                                  ? std::max(pool.*field + 1, 2)
+                                  : (pool.*field + 1);
+        if (cap < min_count) return;
         const auto build_candidate = [&](int count) {
             PoolConfig next = pool;
             next.*field = count;
@@ -398,22 +401,23 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                                                       grow_initial_with_tail);
                 if (next.kv.reserved_pages <= 0) throw std::overflow_error("KV tail overflow");
             } else if (field == &PoolConfig::max_spec_verify_rows) {
-                next.*field = floor_verify_bucket_rows(count);
-                if (next.*field > 0) {
+                const int bucketed = floor_verify_bucket_rows(count);
+                next.*field = bucketed >= 2 ? bucketed : 0;
+                if (next.*field >= 2) {
                     if (max_neural_slots > 0) next.neural_slots = std::max(next.neural_slots, 1);
                     else next.suffix_slots = std::max(next.suffix_slots, 1);
                 }
             }
             return next;
         };
-        const Interval span{pool.*field + 1, cap, true};
+        const Interval span{min_count, cap, true};
         const auto fits_cand = [&](int count) { return accepts(build_candidate(count)); };
         const auto best = largest_fitting({&span, 1}, fits_cand);
         if (best) pool = build_candidate(*best);
     };
 
     const auto fit_draft_slots = [&] {
-        const int slot_cap = pool.max_spec_verify_rows > 0 ? pool.max_slots : 1;
+        const int slot_cap = pool.max_spec_verify_rows >= 2 ? pool.max_slots : 1;
         maximize(&PoolConfig::neural_slots, std::min(max_neural_slots, slot_cap));
         maximize(&PoolConfig::suffix_slots, std::min(max_suffix_slots, slot_cap));
     };
@@ -426,21 +430,22 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     };
 
     const bool protect_checkpoint = limits.checkpoint_slots_explicit || active_cap > 1;
+    const int initial_verify_cap = limits.auto_expand_slots
+                                       ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
+                                       : max_verify_rows;
     if (limits.auto_expand_slots) {
         if (protect_checkpoint) {
             maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
         }
+        fit_verify_rows(initial_verify_cap);
         maximize(&PoolConfig::max_slots, active_cap);
     } else {
         maximize(&PoolConfig::max_slots, active_cap);
         if (protect_checkpoint) {
             maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
         }
+        fit_verify_rows(initial_verify_cap);
     }
-    const int initial_verify_cap = limits.auto_expand_slots
-                                       ? std::min(max_verify_rows, k_initial_auto_expand_verify_rows)
-                                       : max_verify_rows;
-    fit_verify_rows(initial_verify_cap);
     fit_draft_slots();
     if (mode == PoolFitMode::prepare_only) return pool;
     if (!protect_checkpoint) {
@@ -448,7 +453,7 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     }
     if (limits.auto_expand_slots && mode == PoolFitMode::full) {
         const int target_slots = std::min(max_slots, limits.recommended_max_slots);
-        const int draft_paired_slots = (pool.max_spec_verify_rows > 0 && max_neural_slots > 0)
+        const int draft_paired_slots = (pool.max_spec_verify_rows >= 2 && max_neural_slots > 0)
                                            ? std::min(target_slots, max_neural_slots)
                                            : 0;
         if (draft_paired_slots > pool.max_slots) {

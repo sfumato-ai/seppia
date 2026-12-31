@@ -124,6 +124,10 @@ void test_batch_contracts_and_defaults() {
     spec.max_slots = 64;
     spec.max_neural_spec_slots = 32;
     spec.max_suffix_spec_slots = 64;
+    spec.max_spec_verify_rows = 1;
+    SEPPIA_TEST_CHECK(!spec.supports_spec_verify());
+    spec.max_spec_verify_rows = 2;
+    SEPPIA_TEST_CHECK(spec.supports_spec_verify());
     spec.max_spec_verify_rows = 128;
     SEPPIA_TEST_CHECK(spec.supports_batching());
     SEPPIA_TEST_CHECK(spec.supports_spec_verify());

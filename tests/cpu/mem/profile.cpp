@@ -501,5 +501,41 @@ int main() {
         SEPPIA_TEST_EQ(p.precision.kv, kv::Format::int8);
     }
 
+    {
+        constexpr std::size_t k_gib = std::size_t{1} << 30;
+        Facts pro6000 = f5090;
+        pro6000.sms = 188;
+        pro6000.l2_bytes = 128ULL << 20;
+        pro6000.vram_bytes = 96ULL << 30;
+        pro6000.has_clusters = true;
+
+        for (const Facts& gpu_facts : {f5090, pro6000}) {
+            for (const Preset preset : {Preset::auto_pick, Preset::rtx_5090}) {
+                const Profile unbudgeted = pick(gpu_facts, preset);
+                SEPPIA_TEST_EQ(unbudgeted.prefill_chunk_tokens, 8192);
+                SEPPIA_TEST_EQ(unbudgeted.precision.dense, weights::QuantFormat::fp8);
+                SEPPIA_TEST_EQ(unbudgeted.precision.kv, kv::Format::fp8);
+                SEPPIA_TEST_CHECK(!unbudgeted.is_embed_host);
+
+                const Profile zero_budget = pick(gpu_facts, preset, {}, {}, std::size_t{0});
+                SEPPIA_TEST_EQ(zero_budget.prefill_chunk_tokens, 8192);
+
+                const Profile budget_30g = pick(gpu_facts, preset, {}, {}, 30 * k_gib);
+                SEPPIA_TEST_EQ(budget_30g.prefill_chunk_tokens, 8192);
+
+                const Profile budget_20g = pick(gpu_facts, preset, {}, {}, 20 * k_gib);
+                SEPPIA_TEST_EQ(budget_20g.prefill_chunk_tokens, 2048);
+                SEPPIA_TEST_EQ(budget_20g.precision.dense, unbudgeted.precision.dense);
+                SEPPIA_TEST_EQ(budget_20g.precision.kv, unbudgeted.precision.kv);
+                SEPPIA_TEST_EQ(budget_20g.is_embed_host, unbudgeted.is_embed_host);
+
+                Overrides explicit_chunk{};
+                explicit_chunk.prefill_chunk_tokens = 4096;
+                const Profile forced = pick(gpu_facts, preset, explicit_chunk, {}, 20 * k_gib);
+                SEPPIA_TEST_EQ(forced.prefill_chunk_tokens, 4096);
+            }
+        }
+    }
+
     });
 }

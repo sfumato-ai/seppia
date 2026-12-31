@@ -998,7 +998,11 @@ weights::Policy resolve_weight_policy(const Options& options, weights::QuantForm
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model) {
     validate_options(options);
-    const mem::Profile profile = mem::pick(facts, options.preset, options.overrides, model);
+    const std::optional<std::size_t> vram_budget =
+        options.vram_budget_bytes > 0 ? std::optional<std::size_t>(options.vram_budget_bytes)
+                                      : std::nullopt;
+    const mem::Profile profile =
+        mem::pick(facts, options.preset, options.overrides, model, vram_budget);
     if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == spec::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "

@@ -461,6 +461,9 @@ class LiveEngine final : public Engine {
             resolve_idle_vmm_reclaim_ms(resolved.options.kv_idle_reclaim_ms);
         loop_cfg.vram_floor_bytes = steady_vram_floor;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
+        const bool pooled_verify = fam != nullptr && fam->caps.batch.max_spec_verify_rows > 0;
+        loop_cfg.allow_solo_spec =
+            !pooled_verify || mem::floor_verify_bucket_rows(pool.max_spec_verify_rows) > 1;
         loop_cfg.is_wddm = selection.facts.is_wddm;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
         loop_cfg.kv_layout = plan.kv_layout;
