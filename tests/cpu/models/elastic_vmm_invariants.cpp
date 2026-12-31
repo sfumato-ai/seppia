@@ -285,6 +285,7 @@ class StrictVmmMockRuntime final : public models::Model {
         info_.batch_spec = spec_;
         moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
         moe_ = &moe_tier_;
+        sync_kv_stats_locked();
     }
 
     void enable_vision() noexcept {
@@ -313,6 +314,8 @@ class StrictVmmMockRuntime final : public models::Model {
         info_.batch_spec = spec_;
         info_.max_ctx_tokens = spec_.max_kv_pages * spec_.page_tokens;
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
+        reservoir_bytes_ = 0;
+        sync_kv_stats_locked();
     }
 
     int resize_kv(const models::KvResizeRequest& req) override {
@@ -324,6 +327,10 @@ class StrictVmmMockRuntime final : public models::Model {
             const int next =
                 std::clamp(req.target_pages, spec_.mapped_kv_pages, spec_.max_kv_pages);
             if (next > spec_.mapped_kv_pages) {
+                const std::size_t added_bytes =
+                    static_cast<std::size_t>(next - spec_.mapped_kv_pages) * spec_.kv_page_bytes;
+                reservoir_bytes_ =
+                    reservoir_bytes_ > added_bytes ? reservoir_bytes_ - added_bytes : 0;
                 const int extra = next - init_pages_;
                 const int drop = std::min(max_moe_slots_, extra / 2);
                 live_moe_slots_ = std::max(0, max_moe_slots_ - drop);
@@ -334,10 +341,19 @@ class StrictVmmMockRuntime final : public models::Model {
             if (incremental_restore_ && next == spec_.mapped_kv_pages) {
                 ++restore_calls_;
                 live_moe_slots_ = std::min(max_moe_slots_, live_moe_slots_ + 1);
+                if (req.release_to_driver) reservoir_bytes_ = 0;
                 moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
+                sync_kv_stats_locked();
                 return next;
             }
-            if (next < spec_.mapped_kv_pages) ++shrink_calls_;
+            if (next < spec_.mapped_kv_pages) {
+                ++shrink_calls_;
+                const std::size_t freed_bytes =
+                    static_cast<std::size_t>(spec_.mapped_kv_pages - next) * spec_.kv_page_bytes;
+                reservoir_bytes_ = req.release_to_driver ? 0 : reservoir_bytes_ + freed_bytes;
+            } else if (req.release_to_driver) {
+                reservoir_bytes_ = 0;
+            }
             spec_.mapped_kv_pages = next;
             const int extra = std::max(0, next - init_pages_);
             const int drop = std::min(max_moe_slots_, extra / 2);
@@ -345,6 +361,7 @@ class StrictVmmMockRuntime final : public models::Model {
         }
         info_.batch_spec = spec_;
         moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
+        sync_kv_stats_locked();
         return spec_.mapped_kv_pages;
     }
 
@@ -512,6 +529,14 @@ class StrictVmmMockRuntime final : public models::Model {
         std::vector<int32_t> pages;
     };
 
+    void sync_kv_stats_locked() noexcept {
+        set_kv_memory_stats(models::KvMemoryStats{
+            .committed_bytes = static_cast<std::size_t>(spec_.mapped_kv_pages) * spec_.kv_page_bytes,
+            .reserved_bytes = static_cast<std::size_t>(spec_.max_kv_pages) * spec_.kv_page_bytes,
+            .reservoir_bytes = reservoir_bytes_,
+        });
+    }
+
     void check_pages_locked(std::span<const int32_t> page_ids, const char* op,
                             bool allow_sentinel = false) {
         for (int32_t pid : page_ids) {
@@ -545,6 +570,7 @@ class StrictVmmMockRuntime final : public models::Model {
     bool incremental_restore_ = false;
     bool has_drafter_ = false;
     bool has_vision_ = false;
+    std::size_t reservoir_bytes_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<int32_t> sampled_out_;
     std::vector<int32_t> accepted_out_;
@@ -4468,6 +4494,108 @@ void test_dual_graph_retention_blocks_direct_when_second_set_exceeds_headroom() 
     SEPPIA_TEST_CHECK(roomy_plan.second_graph_est_bytes >= 600 * k_mib);
 }
 
+void test_kv_memory_stats_reservoir_observability() {
+    constexpr int k_init_pages = 32;
+    constexpr int k_reserved_pages = 512;
+    StrictVmmMockRuntime runtime(/*max_slots=*/4, /*reserved_pages=*/k_reserved_pages,
+                                 /*init_pages=*/k_init_pages, /*max_moe_slots=*/256);
+    const std::size_t page_bytes = runtime.batch_spec().kv_page_bytes;
+    const std::size_t init_committed = static_cast<std::size_t>(k_init_pages) * page_bytes;
+    const std::size_t reserved_total = static_cast<std::size_t>(k_reserved_pages) * page_bytes;
+
+    engine::LoopConfig loop_config{};
+    loop_config.prefill_chunk_tokens = 256;
+    {
+        engine::Loop loop(runtime, nullptr, nullptr, loop_config);
+
+        const models::KvMemoryStats initial_mem = runtime.kv_memory_stats();
+        SEPPIA_TEST_EQ(initial_mem.committed_bytes, init_committed);
+        SEPPIA_TEST_EQ(initial_mem.reserved_bytes, reserved_total);
+        SEPPIA_TEST_EQ(initial_mem.reservoir_bytes, std::size_t{0});
+
+        const engine::LoopStats initial_loop = loop.stats();
+        SEPPIA_TEST_EQ(initial_loop.kv_vmm_committed_bytes, init_committed);
+        SEPPIA_TEST_EQ(initial_loop.kv_vmm_reserved_bytes, reserved_total);
+        SEPPIA_TEST_EQ(initial_loop.kv_vmm_reservoir_bytes, std::size_t{0});
+
+        std::vector<int32_t> prompt_tokens(2048);
+        for (int i = 0; i < 2048; ++i) {
+            prompt_tokens[static_cast<std::size_t>(i)] = 10 + (i % 900);
+        }
+        const GenerateStats gen =
+            loop.generate(Prompt{prompt_tokens, {}}, 4, Sampling{}, {}, g_null_stream);
+        SEPPIA_TEST_EQ(gen.generated_tokens, 4);
+    }
+
+    const int grown_pages = runtime.mapped_pages();
+    SEPPIA_TEST_CHECK(grown_pages > k_init_pages);
+    const std::size_t grown_committed = static_cast<std::size_t>(grown_pages) * page_bytes;
+    const models::KvMemoryStats grown_mem = runtime.kv_memory_stats();
+    SEPPIA_TEST_EQ(grown_mem.committed_bytes, grown_committed);
+    SEPPIA_TEST_EQ(grown_mem.reservoir_bytes, std::size_t{0});
+
+    const int shrunk_pages = runtime.resize_kv(models::KvResizeRequest{
+        .mode = models::KvResizeMode::shrink,
+        .target_pages = k_init_pages,
+        .release_to_driver = false,
+    });
+    SEPPIA_TEST_EQ(shrunk_pages, k_init_pages);
+
+    const std::size_t expected_reservoir =
+        static_cast<std::size_t>(grown_pages - k_init_pages) * page_bytes;
+    SEPPIA_TEST_CHECK(expected_reservoir > 0);
+    const models::KvMemoryStats retained_mem = runtime.kv_memory_stats();
+    SEPPIA_TEST_EQ(retained_mem.committed_bytes, init_committed);
+    SEPPIA_TEST_EQ(retained_mem.reserved_bytes, reserved_total);
+    SEPPIA_TEST_EQ(retained_mem.reservoir_bytes, expected_reservoir);
+    SEPPIA_TEST_CHECK(retained_mem.committed_bytes <
+                      retained_mem.committed_bytes + retained_mem.reservoir_bytes);
+
+    engine::Loop observer_loop(runtime, nullptr, nullptr, loop_config);
+    const engine::LoopStats retained_loop = observer_loop.stats();
+    SEPPIA_TEST_EQ(retained_loop.kv_vmm_committed_bytes, init_committed);
+    SEPPIA_TEST_EQ(retained_loop.kv_vmm_reserved_bytes, reserved_total);
+    SEPPIA_TEST_EQ(retained_loop.kv_vmm_reservoir_bytes, expected_reservoir);
+
+    const models::ReclaimStep step_with_reservoir = models::next_reclaim_step(models::ReclaimState{
+        .free_vram_bytes = std::size_t{0},
+        .need_bytes = expected_reservoir,
+        .reservoir_bytes = retained_mem.reservoir_bytes,
+        .can_release_scratch = true,
+        .can_clear_caches = true,
+        .can_lend_moe = true,
+    });
+    SEPPIA_TEST_EQ(step_with_reservoir.action, models::ReclaimAction::clear_reservoir);
+
+    observer_loop.clear_caches();
+    const models::KvMemoryStats cleared_mem = runtime.kv_memory_stats();
+    SEPPIA_TEST_EQ(cleared_mem.committed_bytes, init_committed);
+    SEPPIA_TEST_EQ(cleared_mem.reserved_bytes, reserved_total);
+    SEPPIA_TEST_EQ(cleared_mem.reservoir_bytes, std::size_t{0});
+
+    const engine::LoopStats cleared_loop = observer_loop.stats();
+    SEPPIA_TEST_EQ(cleared_loop.kv_vmm_committed_bytes, init_committed);
+    SEPPIA_TEST_EQ(cleared_loop.kv_vmm_reserved_bytes, reserved_total);
+    SEPPIA_TEST_EQ(cleared_loop.kv_vmm_reservoir_bytes, std::size_t{0});
+
+    runtime.set_kv_reservoir_bytes(8 * k_mib);
+    SEPPIA_TEST_EQ(runtime.kv_memory_stats().committed_bytes, init_committed);
+    SEPPIA_TEST_EQ(runtime.kv_memory_stats().reservoir_bytes, 8 * k_mib);
+    runtime.set_kv_reservoir_bytes(0);
+    SEPPIA_TEST_EQ(runtime.kv_memory_stats().reservoir_bytes, std::size_t{0});
+
+    const models::ReclaimStep step_without_reservoir =
+        models::next_reclaim_step(models::ReclaimState{
+            .free_vram_bytes = std::size_t{0},
+            .need_bytes = expected_reservoir,
+            .reservoir_bytes = runtime.kv_memory_stats().reservoir_bytes,
+            .can_release_scratch = true,
+            .can_clear_caches = true,
+            .can_lend_moe = true,
+        });
+    SEPPIA_TEST_CHECK(step_without_reservoir.action != models::ReclaimAction::clear_reservoir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4510,6 +4638,7 @@ int main(int argc, char** argv) {
             test_issue523_idle_vmm_reclaim_disabled();
             test_strict_vmm_mock_500step_fuzz();
             test_vmm_concurrent_stats_tsan();
+            test_kv_memory_stats_reservoir_observability();
         }
     });
 }

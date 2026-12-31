@@ -4834,8 +4834,8 @@ def _run_case(
             ) as (url, log_path):
                 pid = pid_box[0] if pid_box else -1
                 warm_sparse = make_reuse_prompt(2560)
-                _chat_completion(url, warm_sparse, max_tokens=1)
-                _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=1)
+                _chat_completion(url, warm_sparse, max_tokens=8)
+                _chat_completion(url, warm_sparse + "\nConfirm.", max_tokens=8)
                 _chat_completion(url, short_prompt, max_tokens=64, cache_prompt=False)
                 base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
                 base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))

@@ -138,6 +138,7 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
 
             case ReclaimAction::clear_reservoir:
                 targets.reservoir->clear();
+                if (targets.model != nullptr) targets.model->set_kv_reservoir_bytes(0);
                 reservoir_cleared = true;
                 loan.did_reclaim_ = true;
                 break;
@@ -196,6 +197,9 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                     targets.reservoir->clear();
                     reservoir_cleared = true;
                     loan.did_reclaim_ = true;
+                }
+                if (targets.model != nullptr && targets.reservoir != nullptr) {
+                    targets.model->set_kv_reservoir_bytes(targets.reservoir->cached_bytes());
                 }
                 break;
             }

@@ -52,6 +52,7 @@ void test_throttle_mask_decode_and_stats_json_186() {
     st.used_ctx_tokens = 4096;
     st.kv_vmm_committed_bytes = std::size_t{2} << 30;
     st.kv_vmm_reserved_bytes = std::size_t{8} << 30;
+    st.kv_vmm_reservoir_bytes = std::size_t{128} << 20;
     st.drafter_workspace_bytes = std::size_t{64} << 20;
     st.perf_gates.decode_graph = "ON";
     st.perf_gates.spec_graph = "ON";
@@ -71,6 +72,14 @@ void test_throttle_mask_decode_and_stats_json_186() {
     const Json j = serve::stats_json(st, engine::SchedulerStats{1, 2}, &tel);
     SEPPIA_TEST_EQ(j.at("kv").at("vmm_committed_bytes").get<std::size_t>(), st.kv_vmm_committed_bytes);
     SEPPIA_TEST_EQ(j.at("kv").at("vmm_reserved_bytes").get<std::size_t>(), st.kv_vmm_reserved_bytes);
+    SEPPIA_TEST_EQ(j.at("kv").at("reservoir_bytes").get<std::size_t>(), st.kv_vmm_reservoir_bytes);
+
+    LiveStats cleared = st;
+    cleared.kv_vmm_reservoir_bytes = 0;
+    const Json j_cleared = serve::stats_json(cleared, engine::SchedulerStats{1, 2}, &tel);
+    SEPPIA_TEST_EQ(j_cleared.at("kv").at("vmm_committed_bytes").get<std::size_t>(),
+                   st.kv_vmm_committed_bytes);
+    SEPPIA_TEST_EQ(j_cleared.at("kv").at("reservoir_bytes").get<std::size_t>(), std::size_t{0});
     SEPPIA_TEST_EQ(j.at("drafter").at("workspace_bytes").get<std::size_t>(),
                    st.drafter_workspace_bytes);
     SEPPIA_TEST_EQ(j.at("perf_gates").at("decode_graph").get<std::string>(), std::string("ON"));

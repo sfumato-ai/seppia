@@ -412,7 +412,7 @@ KvMemoryStats PagedKv::kv_memory_stats(std::size_t extra_committed_bytes,
     accumulate(v_heaps);
     accumulate(aux_heaps);
     accumulate(index_heaps);
-    return KvMemoryStats{committed, reserved};
+    return KvMemoryStats{committed, reserved, reservoir.cached_bytes()};
 }
 
 void PagedKv::invalidate_kv_pages(std::span<const std::int32_t> page_ids, Stream stream) {

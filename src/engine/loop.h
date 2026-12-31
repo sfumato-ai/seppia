@@ -88,6 +88,7 @@ struct LoopStats {
     double live_decode_tok_s = 0.0;
     std::size_t kv_vmm_committed_bytes = 0;
     std::size_t kv_vmm_reserved_bytes = 0;
+    std::size_t kv_vmm_reservoir_bytes = 0;
 };
 
 class Loop {

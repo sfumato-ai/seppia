@@ -283,6 +283,7 @@ struct KvPageOp {
 struct KvMemoryStats {
     std::size_t committed_bytes = 0;
     std::size_t reserved_bytes = 0;
+    std::size_t reservoir_bytes = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<KvMemoryStats>);
@@ -579,7 +580,12 @@ class Model {
         return KvMemoryStats{
             kv_committed_bytes_.load(std::memory_order_acquire),
             kv_reserved_bytes_.load(std::memory_order_acquire),
+            kv_reservoir_bytes_.load(std::memory_order_acquire),
         };
+    }
+
+    void set_kv_reservoir_bytes(std::size_t bytes) noexcept {
+        kv_reservoir_bytes_.store(bytes, std::memory_order_release);
     }
 
     SpillStats spill_stats() const noexcept {
@@ -607,6 +613,7 @@ class Model {
     void set_kv_memory_stats(KvMemoryStats stats) noexcept {
         kv_committed_bytes_.store(stats.committed_bytes, std::memory_order_release);
         kv_reserved_bytes_.store(stats.reserved_bytes, std::memory_order_release);
+        kv_reservoir_bytes_.store(stats.reservoir_bytes, std::memory_order_release);
     }
 
     void set_effective_prefill_chunk_tokens(int tokens) noexcept {
@@ -628,6 +635,7 @@ class Model {
     std::atomic<int> effective_prefill_chunk_tokens_{0};
     std::atomic<std::size_t> kv_committed_bytes_{0};
     std::atomic<std::size_t> kv_reserved_bytes_{0};
+    std::atomic<std::size_t> kv_reservoir_bytes_{0};
     PagedKv* kv_pool_ = nullptr;
     KvResident* kv_resident_ = nullptr;
     MoeTier* moe_ = nullptr;

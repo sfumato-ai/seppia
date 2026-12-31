@@ -4602,12 +4602,18 @@ while True:
                     "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
                 },
             ])
+            chat_calls: list[tuple[str, int | None]] = []
+
+            def record_chat(_url: str, prompt: str, **kw: Any) -> str:
+                chat_calls.append((prompt, kw.get("max_tokens")))
+                return "ok"
+
             with (
                 mock.patch.object(gate, "collect_hardware_metadata", return_value={"vram_gib": 95.6}),
                 mock.patch.object(gate.profile_mem, "GpuMonitor", FakeMon),
                 mock.patch.object(gate, "managed_server", fake_m6),
                 mock.patch.object(gate, "make_reuse_prompt", return_value="short"),
-                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(gate, "_chat_completion", side_effect=record_chat),
                 mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(stats_seq)),
                 mock.patch.object(
                     gate.memory_growth,
@@ -4623,6 +4629,9 @@ while True:
                     with_nsys=False,
                     with_truetok=False,
                 )
+            self.assertGreaterEqual(len(chat_calls), 2)
+            self.assertEqual(chat_calls[0][1], 8)
+            self.assertEqual(chat_calls[1][1], 8)
             self.assertEqual(res["kv_vmm_committed_delta_mib"], 80.0)
             self.assertEqual(res["vram_leak_mb"], expected_leak)
 

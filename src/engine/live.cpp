@@ -1147,6 +1147,7 @@ class LiveEngine final : public Engine {
         const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();
         st.kv_vmm_committed_bytes = kv_mem.committed_bytes;
         st.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
+        st.kv_vmm_reservoir_bytes = kv_mem.reservoir_bytes;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
         st.pruned_unembed_active = runtime_->pruned_unembed_active();
@@ -1323,6 +1324,9 @@ class LiveEngine final : public Engine {
             dst.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
             dst.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
         }
+        if (ls.kv_vmm_reserved_bytes > 0 || ls.kv_vmm_reservoir_bytes > 0) {
+            dst.kv_vmm_reservoir_bytes = ls.kv_vmm_reservoir_bytes;
+        }
     }
 
     LiveStats live_stats() const override {
@@ -1332,6 +1336,14 @@ class LiveEngine final : public Engine {
             out = cached_stats_;
         }
         if (loop_) apply_loop_stats(out, loop_->stats(), kv_page_bytes_);
+        if (runtime_) {
+            const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();
+            if (kv_mem.reserved_bytes > 0) {
+                out.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+                out.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
+            }
+            out.kv_vmm_reservoir_bytes = kv_mem.reservoir_bytes;
+        }
         const int live_chunk = runtime_ ? runtime_->effective_prefill_chunk_tokens() : 0;
         if (live_chunk > 0) {
             out.prefill_chunk_tokens = live_chunk;
@@ -1548,10 +1560,13 @@ class LiveEngine final : public Engine {
             cached_stats_.vram_used_bytes =
                 total_bytes > reading->free_bytes ? total_bytes - reading->free_bytes : 0;
             cached_stats_.vram_total_bytes = total_bytes;
-            cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
-            cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
             cached_stats_.drafter_workspace_bytes = draft_ws;
             if (loop_) apply_loop_stats(cached_stats_, loop_->stats(), kv_page_bytes_);
+            if (runtime_) {
+                cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
+                cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
+                cached_stats_.kv_vmm_reservoir_bytes = kv_mem.reservoir_bytes;
+            }
             if (store_) cached_stats_.parking = store_->stats();
             if (runtime_) {
                 cached_stats_.spill = runtime_->spill_stats();

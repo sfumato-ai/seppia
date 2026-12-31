@@ -387,6 +387,7 @@ void Loop::Impl::publish_stats_snapshot() noexcept {
         active_slots > 0 ? live_decode_tok_s_ : 0.0,
         kv_memory_.committed_bytes,
         kv_memory_.reserved_bytes,
+        kv_memory_.reservoir_bytes,
     };
 }
 

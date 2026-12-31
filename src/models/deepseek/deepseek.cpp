@@ -1269,6 +1269,7 @@ void Model::clear_caches(bool graphs_only) {
 KvMemoryStats Model::compute_kv_memory_stats() const noexcept {
     std::size_t committed = 0;
     std::size_t reserved = 0;
+    std::size_t reservoir = 0;
     if (state_) {
         for (const auto& r : state_->window_rings) {
             committed += r.bytes();
@@ -1278,8 +1279,9 @@ KvMemoryStats Model::compute_kv_memory_stats() const noexcept {
             committed += s.compressed_kv_heap.mapped_bytes() + s.indexer_k_heap.mapped_bytes();
             reserved += s.compressed_kv_heap.reserved_bytes() + s.indexer_k_heap.reserved_bytes();
         }
+        reservoir = state_->kv_reservoir.cached_bytes();
     }
-    return KvMemoryStats{committed, reserved};
+    return KvMemoryStats{committed, reserved, reservoir};
 }
 
 void register_family() { register_factory(ArchFamily::deepseek, &make_runtime); }
