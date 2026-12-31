@@ -156,7 +156,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
     )
     (root / "src" / "serve" / "auth.h").write_text("inline bool keys_match() { return true; }\n", encoding="utf-8")
     (root / "src" / "serve" / "openapi.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
-    (root / "src" / "serve" / "reactor.cpp").write_text('#include "serve/routes.h"\n', encoding="utf-8")
+    (root / "src" / "serve" / "reactor.cpp").write_text('#include "serve/reactor.h"\n', encoding="utf-8")
     (root / "src" / "cli").mkdir(parents=True, exist_ok=True)
     (root / "src" / "cli" / "main.cpp").write_text(
         'constexpr std::array<std::pair<std::string_view, Command>, 1> k_commands{{{"serve", fn}}};\n',

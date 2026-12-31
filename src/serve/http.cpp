@@ -112,6 +112,20 @@ std::filesystem::path canonicalize_lora_dir(const std::filesystem::path& p) {
     return canon;
 }
 
+static_assert(static_cast<uint8_t>(CancelReason::client_disconnect) == 2);
+
+AsyncServerOptions with_reactor_error_logger(AsyncServerOptions options) noexcept {
+    if (options.on_error == nullptr) {
+        options.on_error = [](std::string_view message) noexcept {
+            try {
+                if (!log::is_zdr()) log::error(std::string(message));
+            } catch (...) {
+            }
+        };
+    }
+    return options;
+}
+
 }  // namespace
 
 struct Server::Impl {
@@ -130,6 +144,23 @@ struct Server::Impl {
         }
         void on_async(HttpRequest request, AsyncResponseHandle handle) override {
             owner->on_async(std::move(request), std::move(handle), is_admin);
+        }
+        std::string format_error_body(std::string_view path, int status,
+                                      std::string_view message) const override {
+            const std::string safe_message =
+                log::is_zdr()
+                    ? (status >= 500 ? std::string("internal error")
+                                     : log::sanitize_error_for_log(message))
+                    : std::string(message);
+            if (route_protocol_for_path(path) == ApiProtocol::anthropic_messages) {
+                const char* kind = status == 413   ? "request_too_large"
+                                   : status == 503 ? "overloaded_error"
+                                                   : "invalid_request_error";
+                return Json{{"type", "error"},
+                            {"error", {{"type", kind}, {"message", safe_message}}}}
+                    .dump();
+            }
+            return HttpRoutes::format_error_body(path, status, safe_message);
         }
         void on_reject(int status) noexcept override {
             owner->metrics.record_rejection(reject_reason_for_reactor_status(status));
@@ -186,7 +217,7 @@ struct Server::Impl {
           zdr(options.zdr),
           lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
-          http_opts(options.http),
+          http_opts(with_reactor_error_logger(options.http)),
           gate_owner(std::make_shared<ServerGate>(
               options.initially_ready ? ServerPhase::ready : ServerPhase::loading)),
           gate(*gate_owner),

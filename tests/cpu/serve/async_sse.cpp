@@ -1936,6 +1936,587 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
     }
 }
 
+void test_response_stream_fixed_length_backpressure_rst_truncation_and_chunked() {
+    static constexpr std::size_t k_payload_bytes = (std::size_t{2} << 20) + 317u;
+    static constexpr std::size_t k_block_bytes = std::size_t{64} << 10;
+    std::string expected_payload(k_payload_bytes, '\0');
+    for (std::size_t i = 0; i < k_payload_bytes; ++i) {
+        expected_payload[i] = static_cast<char>((i * 131u + 17u) & 0xFFu);
+    }
+
+    struct AsyncPrefetchStream final : serve::ResponseStream {
+        const std::string& source;
+        serve::TaskPool& io_pool;
+        serve::AsyncResponseHandle handle;
+        std::atomic<int>& close_count;
+        std::atomic<int>& wait_count;
+        std::mutex mu;
+        std::string ready_buf;
+        std::size_t ready_off = 0;
+        std::size_t next_source_off = 0;
+        bool in_flight = false;
+        bool closed = false;
+
+        AsyncPrefetchStream(const std::string& src, serve::TaskPool& pool,
+                            serve::AsyncResponseHandle h, std::atomic<int>& closes,
+                            std::atomic<int>& waits)
+            : source(src),
+              io_pool(pool),
+              handle(std::move(h)),
+              close_count(closes),
+              wait_count(waits) {}
+
+        void schedule_prefetch_locked(const std::shared_ptr<AsyncPrefetchStream>& self) {
+            if (in_flight || closed || next_source_off >= source.size()) return;
+            in_flight = true;
+            const std::size_t off = next_source_off;
+            const std::size_t len = std::min(k_block_bytes, source.size() - off);
+            next_source_off += len;
+            const bool ok = io_pool.submit([self, off, len] {
+                std::string block(self->source.data() + off, len);
+                bool should_wake = false;
+                {
+                    std::lock_guard lk(self->mu);
+                    self->in_flight = false;
+                    if (!self->closed) {
+                        self->ready_buf = std::move(block);
+                        self->ready_off = 0;
+                        should_wake = true;
+                    }
+                }
+                if (should_wake) self->handle.wake_stream();
+            });
+            if (!ok) in_flight = false;
+        }
+
+        std::weak_ptr<AsyncPrefetchStream> weak_self;
+
+        serve::PumpStatus pump(std::string& out, std::size_t max_bytes) override {
+            std::lock_guard lk(mu);
+            if (closed) return serve::PumpStatus::abort_close;
+            if (ready_off < ready_buf.size()) {
+                const std::size_t avail = ready_buf.size() - ready_off;
+                const std::size_t take = std::min(avail, max_bytes);
+                out.append(ready_buf.data() + ready_off, take);
+                ready_off += take;
+                if (ready_off == ready_buf.size()) {
+                    ready_buf.clear();
+                    ready_off = 0;
+                    if (next_source_off >= source.size() && !in_flight) {
+                        return serve::PumpStatus::eof_clean;
+                    }
+                    if (auto self = weak_self.lock()) schedule_prefetch_locked(self);
+                    return serve::PumpStatus::wait;
+                }
+                return serve::PumpStatus::more;
+            }
+            if (next_source_off >= source.size() && !in_flight) {
+                return serve::PumpStatus::eof_clean;
+            }
+            if (!in_flight) {
+                if (auto self = weak_self.lock()) schedule_prefetch_locked(self);
+            }
+            wait_count.fetch_add(1, std::memory_order_relaxed);
+            return serve::PumpStatus::wait;
+        }
+
+        void on_close() noexcept override {
+            {
+                std::lock_guard lk(mu);
+                closed = true;
+                ready_buf.clear();
+            }
+            close_count.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    struct WaitingRstStream final : serve::ResponseStream {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        std::atomic<int>& close_count;
+        bool sent_first = false;
+
+        WaitingRstStream(std::mutex& mu_in, std::condition_variable& cv_in,
+                         std::atomic<int>& closes_in)
+            : mu(mu_in), cv(cv_in), close_count(closes_in) {}
+
+        serve::PumpStatus pump(std::string& out, std::size_t max_bytes) override {
+            if (!sent_first) {
+                sent_first = true;
+                out.assign(std::min<std::size_t>(4096, max_bytes), 'R');
+                return serve::PumpStatus::wait;
+            }
+            return serve::PumpStatus::wait;
+        }
+
+        void on_close() noexcept override {
+            {
+                std::lock_guard lk(mu);
+                close_count.fetch_add(1, std::memory_order_acq_rel);
+            }
+            cv.notify_all();
+        }
+    };
+
+    struct TruncatedStream final : serve::ResponseStream {
+        std::atomic<int>& close_count;
+        bool sent = false;
+        explicit TruncatedStream(std::atomic<int>& closes_in) : close_count(closes_in) {}
+        serve::PumpStatus pump(std::string& out, std::size_t) override {
+            if (!sent) {
+                sent = true;
+                out.assign(1024, 'T');
+            }
+            return serve::PumpStatus::eof_clean;
+        }
+        void on_close() noexcept override { close_count.fetch_add(1, std::memory_order_acq_rel); }
+    };
+
+    struct OverflowStream final : serve::ResponseStream {
+        std::atomic<int>& close_count;
+        explicit OverflowStream(std::atomic<int>& closes_in) : close_count(closes_in) {}
+        serve::PumpStatus pump(std::string& out, std::size_t) override {
+            out.assign(2048, 'O');
+            return serve::PumpStatus::more;
+        }
+        void on_close() noexcept override { close_count.fetch_add(1, std::memory_order_acq_rel); }
+    };
+
+    struct EmptyFixedStream final : serve::ResponseStream {
+        std::atomic<int>& close_count;
+        explicit EmptyFixedStream(std::atomic<int>& closes_in) : close_count(closes_in) {}
+        serve::PumpStatus pump(std::string&, std::size_t) override {
+            return serve::PumpStatus::eof_clean;
+        }
+        void on_close() noexcept override { close_count.fetch_add(1, std::memory_order_acq_rel); }
+    };
+
+    struct ChunkedAsyncStream final : serve::ResponseStream {
+        serve::TaskPool& io_pool;
+        serve::AsyncResponseHandle handle;
+        std::atomic<int>& close_count;
+        std::weak_ptr<ChunkedAsyncStream> weak_self;
+        std::mutex mu;
+        std::deque<std::string> pending;
+        int produced = 0;
+        bool in_flight = false;
+        bool closed = false;
+
+        ChunkedAsyncStream(serve::TaskPool& pool, serve::AsyncResponseHandle h,
+                           std::atomic<int>& closes_in)
+            : io_pool(pool), handle(std::move(h)), close_count(closes_in) {}
+
+        void kick_locked() {
+            if (in_flight || closed || produced >= 8) return;
+            auto self = weak_self.lock();
+            if (!self) return;
+            in_flight = true;
+            const int idx = produced++;
+            const bool ok = io_pool.submit([self, idx] {
+                std::string part = "chunk-" + std::to_string(idx) + ";";
+                bool should_wake = false;
+                {
+                    std::lock_guard lk(self->mu);
+                    self->in_flight = false;
+                    if (!self->closed) {
+                        self->pending.push_back(std::move(part));
+                        should_wake = true;
+                    }
+                }
+                if (should_wake) self->handle.wake_stream();
+            });
+            if (!ok) in_flight = false;
+        }
+
+        serve::PumpStatus pump(std::string& out, std::size_t) override {
+            std::lock_guard lk(mu);
+            if (closed) return serve::PumpStatus::abort_close;
+            if (!pending.empty()) {
+                out += pending.front();
+                pending.pop_front();
+                if (produced >= 8 && pending.empty() && !in_flight) {
+                    return serve::PumpStatus::eof_clean;
+                }
+                kick_locked();
+                return serve::PumpStatus::wait;
+            }
+            if (produced >= 8 && !in_flight) return serve::PumpStatus::eof_clean;
+            kick_locked();
+            return serve::PumpStatus::wait;
+        }
+
+        void on_close() noexcept override {
+            {
+                std::lock_guard lk(mu);
+                closed = true;
+                pending.clear();
+            }
+            close_count.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    serve::TaskPool io_pool(2, "test_stream_io");
+    std::atomic<int> fixed_closes{0};
+    std::atomic<int> fixed_waits{0};
+    std::atomic<int> empty_closes{0};
+    std::atomic<int> trunc_closes{0};
+    std::atomic<int> overflow_closes{0};
+    std::atomic<int> chunked_closes{0};
+    std::mutex rst_mu;
+    std::condition_variable rst_cv;
+    std::atomic<int> rst_closes{0};
+
+    struct StreamRoutes final : serve::HttpRoutes {
+        const std::string& expected_payload;
+        serve::TaskPool& io_pool;
+        std::atomic<int>& fixed_closes;
+        std::atomic<int>& fixed_waits;
+        std::atomic<int>& empty_closes;
+        std::atomic<int>& trunc_closes;
+        std::atomic<int>& overflow_closes;
+        std::atomic<int>& chunked_closes;
+        std::mutex& rst_mu;
+        std::condition_variable& rst_cv;
+        std::atomic<int>& rst_closes;
+
+        StreamRoutes(const std::string& payload_in, serve::TaskPool& pool_in,
+                     std::atomic<int>& fc, std::atomic<int>& fw, std::atomic<int>& ec,
+                     std::atomic<int>& tc, std::atomic<int>& oc, std::atomic<int>& cc,
+                     std::mutex& rmu, std::condition_variable& rcv, std::atomic<int>& rc)
+            : expected_payload(payload_in),
+              io_pool(pool_in),
+              fixed_closes(fc),
+              fixed_waits(fw),
+              empty_closes(ec),
+              trunc_closes(tc),
+              overflow_closes(oc),
+              chunked_closes(cc),
+              rst_mu(rmu),
+              rst_cv(rcv),
+              rst_closes(rc) {}
+
+        bool is_fast(const serve::HttpRequest& req) const noexcept override {
+            return req.path == "/ping";
+        }
+        serve::HttpResponse on_fast(const serve::HttpRequest&) override {
+            serve::HttpResponse r;
+            r.status = 200;
+            r.content_type = "text/plain";
+            r.body = "pong";
+            return r;
+        }
+        void on_async(serve::HttpRequest req, serve::AsyncResponseHandle handle) override {
+            if (req.path == "/fixed") {
+                auto stream = std::make_shared<AsyncPrefetchStream>(
+                    expected_payload, io_pool, handle, fixed_closes, fixed_waits);
+                stream->weak_self = stream;
+                handle.start_stream(200, "application/octet-stream",
+                                    static_cast<std::uint64_t>(expected_payload.size()), stream,
+                                    {{"X-Stream-Tag", "fixed-2m"}});
+                return;
+            }
+            if (req.path == "/empty") {
+                handle.start_stream(200, "application/octet-stream", std::uint64_t{0},
+                                    std::make_shared<EmptyFixedStream>(empty_closes));
+                return;
+            }
+            if (req.path == "/rst") {
+                handle.start_stream(200, "application/octet-stream", std::uint64_t{1048576},
+                                    std::make_shared<WaitingRstStream>(rst_mu, rst_cv, rst_closes));
+                return;
+            }
+            if (req.path == "/truncated") {
+                handle.start_stream(200, "application/octet-stream", std::uint64_t{4096},
+                                    std::make_shared<TruncatedStream>(trunc_closes));
+                return;
+            }
+            if (req.path == "/overflow") {
+                handle.start_stream(200, "application/octet-stream", std::uint64_t{1024},
+                                    std::make_shared<OverflowStream>(overflow_closes));
+                return;
+            }
+            if (req.path == "/chunked") {
+                auto stream =
+                    std::make_shared<ChunkedAsyncStream>(io_pool, handle, chunked_closes);
+                stream->weak_self = stream;
+                handle.start_stream(200, "text/plain", std::nullopt, stream,
+                                    {{"X-Stream-Tag", "chunked-8"}});
+                return;
+            }
+            serve::HttpResponse r;
+            r.status = 404;
+            r.body = "{}";
+            handle.send(std::move(r));
+        }
+    } routes{expected_payload, io_pool,       fixed_closes, fixed_waits, empty_closes,
+             trunc_closes,     overflow_closes, chunked_closes, rst_mu, rst_cv, rst_closes};
+
+    serve::AsyncServerOptions aopts;
+    aopts.reactor_shards = 1;
+    aopts.parse_threads = 2;
+    aopts.write_ring_bytes = 16384;
+    aopts.heartbeat_interval_ms = 50;
+    serve::AsyncServer srv(aopts, routes);
+    SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+    srv.start();
+    const int port = srv.port();
+
+    {
+        test::OwnedSocket sock(test::connect_raw(port));
+        const int small_rcvbuf = 8192;
+        (void)::setsockopt(sock.fd, SOL_SOCKET, SO_RCVBUF,
+                           reinterpret_cast<const char*>(&small_rcvbuf), sizeof(small_rcvbuf));
+        test::send_all(sock.fd,
+                       "GET /fixed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+        std::string raw;
+        raw.reserve(k_payload_bytes + 512);
+        std::size_t max_conn_bytes = 0;
+        char buf[4096];
+        int reads = 0;
+        for (;;) {
+            const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+            if ((++reads & 15) == 0) {
+                max_conn_bytes = std::max(max_conn_bytes, srv.stats().conn_bytes_allocated);
+            }
+        }
+        const std::size_t sep = raw.find("\r\n\r\n");
+        SEPPIA_TEST_CHECK(sep != std::string::npos);
+        const std::string head = raw.substr(0, sep + 4);
+        const std::string body = raw.substr(sep + 4);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(head.find("Content-Length: " + std::to_string(k_payload_bytes) +
+                                    "\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(head.find("Content-Type: application/octet-stream\r\n") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(head.find("X-Stream-Tag: fixed-2m\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(head.find("Transfer-Encoding") == std::string::npos);
+        SEPPIA_TEST_EQ(body.size(), expected_payload.size());
+        SEPPIA_TEST_CHECK(body == expected_payload);
+        SEPPIA_TEST_CHECK(max_conn_bytes <= 262144u);
+        SEPPIA_TEST_EQ(fixed_closes.load(std::memory_order_acquire), 1);
+        SEPPIA_TEST_CHECK(fixed_waits.load(std::memory_order_acquire) >= 1);
+    }
+
+    {
+        test::OwnedSocket sock(test::connect_raw(port));
+        test::send_all(
+            sock.fd,
+            "GET /empty HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        std::string all;
+        char buf[4096];
+        for (;;) {
+            const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n <= 0) break;
+            all.append(buf, static_cast<std::size_t>(n));
+        }
+        SEPPIA_TEST_CHECK(all.find("Content-Length: 0\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(all.find("pong") != std::string::npos);
+        SEPPIA_TEST_EQ(empty_closes.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        constexpr int k_rst_cycles = 8;
+        for (int i = 0; i < k_rst_cycles; ++i) {
+            test::OwnedSocket sock(test::connect_raw(port));
+            test::send_all(sock.fd,
+                           "GET /rst HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            const std::string head = recv_response_head(sock.fd, 3000);
+            SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 200 OK\r\n"));
+            rst_close_socket(sock);
+            std::unique_lock lk(rst_mu);
+            SEPPIA_TEST_CHECK(rst_cv.wait_for(lk, std::chrono::seconds(3), [&] {
+                return rst_closes.load(std::memory_order_acquire) >= i + 1;
+            }));
+        }
+        SEPPIA_TEST_EQ(rst_closes.load(std::memory_order_acquire), k_rst_cycles);
+    }
+
+    {
+        const std::string trunc_resp = send_raw_and_read_all(
+            port, "GET /truncated HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        const std::size_t sep = trunc_resp.find("\r\n\r\n");
+        SEPPIA_TEST_CHECK(sep != std::string::npos);
+        SEPPIA_TEST_CHECK(trunc_resp.find("Content-Length: 4096\r\n") != std::string::npos);
+        SEPPIA_TEST_EQ(trunc_resp.substr(sep + 4).size(), std::size_t{1024});
+        SEPPIA_TEST_EQ(trunc_closes.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        const std::string over_resp = send_raw_and_read_all(
+            port, "GET /overflow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        const std::size_t sep = over_resp.find("\r\n\r\n");
+        if (sep != std::string::npos) {
+            SEPPIA_TEST_CHECK(over_resp.substr(sep + 4).size() <= std::size_t{1024});
+        }
+        SEPPIA_TEST_EQ(overflow_closes.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        const std::string ch_resp = send_raw_and_read_all(
+            port, "GET /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::size_t sep = ch_resp.find("\r\n\r\n");
+        SEPPIA_TEST_CHECK(sep != std::string::npos);
+        const std::string head = ch_resp.substr(0, sep + 4);
+        const std::string wire = ch_resp.substr(sep + 4);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(head.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(head.find("Content-Length:") == std::string::npos);
+        SEPPIA_TEST_CHECK(head.find("X-Stream-Tag: chunked-8\r\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(wire.ends_with("0\r\n\r\n"));
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(wire.find("chunk-" + std::to_string(i) + ";") != std::string::npos);
+        }
+        SEPPIA_TEST_EQ(chunked_closes.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        test::OwnedSocket held_sock(test::connect_raw(port));
+        test::send_all(held_sock.fd,
+                       "GET /rst HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::string head = recv_response_head(held_sock.fd, 3000);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        srv.stop();
+        SEPPIA_TEST_EQ(rst_closes.load(std::memory_order_acquire), 9);
+    }
+    io_pool.stop();
+}
+
+void test_per_route_max_body_bytes_content_length_and_chunked() {
+    static constexpr std::size_t k_control_cap = std::size_t{64} << 10;
+    static constexpr std::size_t k_default_cap = std::size_t{4} << 20;
+
+    std::atomic<int> async_calls{0};
+    std::atomic<int> reject_413{0};
+
+    struct CapRoutes final : serve::HttpRoutes {
+        std::atomic<int>& async_calls;
+        std::atomic<int>& reject_413;
+        CapRoutes(std::atomic<int>& calls_in, std::atomic<int>& rej_in)
+            : async_calls(calls_in), reject_413(rej_in) {}
+
+        bool is_fast(const serve::HttpRequest&) const noexcept override { return false; }
+        serve::HttpResponse on_fast(const serve::HttpRequest&) override { return {}; }
+        std::size_t max_body_bytes(const serve::HttpRequest& head) const noexcept override {
+            if (head.path == "/control") return k_control_cap;
+            return 0;
+        }
+        void on_reject(int status) noexcept override {
+            if (status == 413) reject_413.fetch_add(1, std::memory_order_acq_rel);
+        }
+        void on_async(serve::HttpRequest req, serve::AsyncResponseHandle handle) override {
+            async_calls.fetch_add(1, std::memory_order_acq_rel);
+            serve::HttpResponse r;
+            r.status = 200;
+            r.body = "{\"bytes\":" + std::to_string(req.body.size()) + "}";
+            handle.send(std::move(r));
+        }
+    } routes{async_calls, reject_413};
+
+    serve::AsyncServerOptions aopts;
+    aopts.max_body_bytes = k_default_cap;
+    aopts.reactor_shards = 1;
+    aopts.parse_threads = 2;
+    serve::AsyncServer srv(aopts, routes);
+    SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+    srv.start();
+    const int port = srv.port();
+
+    {
+        const std::string ok_body(k_control_cap, 'a');
+        const std::string resp = send_raw_and_read_all(
+            port,
+            "POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                std::to_string(ok_body.size()) + "\r\nConnection: close\r\n\r\n" + ok_body);
+        SEPPIA_TEST_CHECK(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(resp.find("\"bytes\":65536") != std::string::npos);
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        test::OwnedSocket sock(test::connect_raw(port));
+        test::send_all(
+            sock.fd,
+            "POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\n"
+            "Content-Length: " +
+                std::to_string(k_control_cap + 1u) + "\r\nConnection: close\r\n\r\n");
+        const std::string head = recv_response_head(sock.fd, 3000);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_CHECK(head.find("100 Continue") == std::string::npos);
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 1);
+        SEPPIA_TEST_EQ(reject_413.load(std::memory_order_acquire), 1);
+    }
+
+    {
+        std::string chunked =
+            "POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        const std::string piece(4096, 'c');
+        for (int i = 0; i < 16; ++i) chunked += "1000\r\n" + piece + "\r\n";
+        chunked += "0\r\n\r\n";
+        const std::string resp = send_raw_and_read_all(port, chunked);
+        SEPPIA_TEST_CHECK(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(resp.find("\"bytes\":65536") != std::string::npos);
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 2);
+    }
+
+    {
+        test::OwnedSocket sock(test::connect_raw(port));
+        test::send_all(sock.fd,
+                       "POST /control HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        const std::string piece(4096, 'd');
+        for (int i = 0; i < 16; ++i) test::send_all(sock.fd, "1000\r\n" + piece + "\r\n");
+        test::send_all(sock.fd, "1\r\n");
+        const std::string head = recv_response_head(sock.fd, 3000);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 2);
+        SEPPIA_TEST_EQ(reject_413.load(std::memory_order_acquire), 2);
+    }
+
+    {
+        constexpr std::size_t k_upload_bytes = std::size_t{128} << 10;
+        const std::string up_body(k_upload_bytes, 'u');
+        const std::string resp = send_raw_and_read_all(
+            port,
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                std::to_string(up_body.size()) + "\r\nConnection: close\r\n\r\n" + up_body);
+        SEPPIA_TEST_CHECK(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(resp.find("\"bytes\":131072") != std::string::npos);
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 3);
+    }
+
+    {
+        std::string chunked =
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        const std::string piece(4096, 'v');
+        for (int i = 0; i < 32; ++i) chunked += "1000\r\n" + piece + "\r\n";
+        chunked += "0\r\n\r\n";
+        const std::string resp = send_raw_and_read_all(port, chunked);
+        SEPPIA_TEST_CHECK(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        SEPPIA_TEST_CHECK(resp.find("\"bytes\":131072") != std::string::npos);
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 4);
+    }
+
+    {
+        test::OwnedSocket sock(test::connect_raw(port));
+        test::send_all(
+            sock.fd,
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                std::to_string(k_default_cap + 1u) + "\r\nConnection: close\r\n\r\n");
+        const std::string head = recv_response_head(sock.fd, 3000);
+        SEPPIA_TEST_CHECK(head.starts_with("HTTP/1.1 413 "));
+        SEPPIA_TEST_EQ(async_calls.load(std::memory_order_acquire), 4);
+        SEPPIA_TEST_EQ(reject_413.load(std::memory_order_acquire), 3);
+    }
+
+    srv.stop();
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     test::ContractConfig cfg;
@@ -2009,5 +2590,7 @@ int main(int argc, char** argv) {
         test_sse_no_lost_terminal_wake_between_record_stats_and_finish();
         test_rfc7230_lingering_close_mid_upload_rejection();
         test_sse_stream_16_thread_concurrent_cancel_disconnect();
+        test_response_stream_fixed_length_backpressure_rst_truncation_and_chunked();
+        test_per_route_max_body_bytes_content_length_and_chunked();
     });
 }

@@ -20,6 +20,7 @@
 
 namespace seppia::serve {
 
+class Caches;
 class Chat;
 class ServerGate;
 

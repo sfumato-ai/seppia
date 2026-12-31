@@ -605,7 +605,7 @@ def check_m3_static(repo_root: Path) -> list[str]:
         if not fp.is_file():
             continue
         clean = strip_cpp_comments_keep_strings(fp.read_text(encoding="utf-8", errors="replace"))
-        if rel in ("src/serve/http.cpp", "src/serve/openapi.cpp", "src/serve/reactor.cpp"):
+        if rel in ("src/serve/http.cpp", "src/serve/openapi.cpp"):
             if '#include "serve/routes.h"' not in clean:
                 errors.append(f"M3: {rel} must #include \"serve/routes.h\"")
         for legacy in _LEGACY_ROUTE_HELPERS:

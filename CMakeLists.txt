@@ -507,6 +507,7 @@ seppia_static_library(seppia_serve
   src/serve/responses.cpp
   src/serve/router.cpp
   src/serve/history.cpp
+  src/serve/task_pool.cpp
   src/serve/telemetry.cpp
   src/serve/trace.cpp
 )
