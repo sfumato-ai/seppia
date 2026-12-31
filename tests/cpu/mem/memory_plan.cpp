@@ -8334,6 +8334,323 @@ void test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity() 
     }
 }
 
+void test_issue740_residency_denominator_ssot() {
+    auto assert_entrypoints_match = [](const std::filesystem::path& model_path,
+                                       const engine::PlanHardware& hw,
+                                       const std::vector<std::string>& extra_args,
+                                       int expected_total_layers, bool expect_spilled,
+                                       int expected_resident_layers_if_fixed) {
+        const models::DetectedModel detected = models::detect_model(model_path);
+
+        Options opts{};
+        opts.model_path = model_path;
+        opts.use_cuda_graphs = false;
+        opts.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 2048};
+        opts.overrides.drafter = spec::Kind::none;
+        const auto planned = engine::plan_model_memory(opts, detected, hw, false);
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible);
+        SEPPIA_TEST_EQ(planned.plan.total_layers, expected_total_layers);
+        SEPPIA_TEST_EQ(planned.plan.has_spilled_experts, expect_spilled);
+        if (expect_spilled) {
+            SEPPIA_TEST_CHECK(planned.plan.resident_layers >= 0 &&
+                              planned.plan.resident_layers < expected_total_layers);
+            SEPPIA_TEST_CHECK(planned.plan.resident_ratio > 0.0 &&
+                              planned.plan.resident_ratio < 1.0);
+        } else {
+            SEPPIA_TEST_EQ(planned.plan.resident_layers, expected_total_layers);
+            SEPPIA_TEST_CHECK(std::abs(planned.plan.resident_ratio - 1.0) < 1e-12);
+        }
+        if (expected_resident_layers_if_fixed >= 0) {
+            SEPPIA_TEST_EQ(planned.plan.resident_layers, expected_resident_layers_if_fixed);
+        }
+
+        auto direct_req = engine::make_plan_request(planned.resolved, false);
+        direct_req.vram_budget_bytes = mem::effective_vram_budget(hw.devices.front(), direct_req);
+        direct_req.kv_grow = direct_req.kv_grow && hw.vmm_supported;
+        direct_req.pressures = hw.pressures;
+        direct_req.preferred_prefill_tokens = planned.resolved.profile.prefill_chunk_tokens;
+        const auto* fam = models::find_family(detected.family);
+        SEPPIA_TEST_CHECK(fam != nullptr);
+        const auto& batch = fam->caps.batch;
+        direct_req.pool_limits = mem::make_pool_limits(mem::PoolLimitsInput{
+            .max_slots = batch.max_slots,
+            .recommended_max_slots = batch.recommended_max_slots,
+            .checkpoint_slots = batch.checkpoint_slots,
+            .max_spec_verify_rows =
+                std::min(batch.max_spec_verify_rows, spec::k_batch_max_verify_rows),
+            .requested_max_batch_slots = planned.resolved.options.max_batch_slots,
+            .requested_checkpoint_slots = planned.resolved.options.checkpoint_slots,
+            .cache_isolation_enabled =
+                planned.resolved.options.cache_isolation != tier::CacheIsolation::off,
+            .use_multi_slot_spec = planned.resolved.options.use_multi_slot_spec,
+            .hybrid_max_decode_rows = moe::k_spill_max_decode_rows,
+            .auto_expand_slots = planned.resolved.options.max_batch_slots == 0,
+        });
+        const mem::MemoryPlan direct_plan =
+            mem::plan(hw.devices, hw.host, planned.footprint, direct_req);
+        SEPPIA_TEST_CHECK(direct_plan.is_feasible);
+        SEPPIA_TEST_EQ(direct_plan.total_layers, planned.plan.total_layers);
+        SEPPIA_TEST_EQ(direct_plan.resident_layers, planned.plan.resident_layers);
+        SEPPIA_TEST_EQ(direct_plan.has_spilled_experts, planned.plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(std::abs(direct_plan.resident_ratio - planned.plan.resident_ratio) <
+                          1e-12);
+
+        const std::string fmt_text = mem::format_plan(planned.plan, false);
+        const std::string expect_frac = std::to_string(planned.plan.resident_layers) + "/" +
+                                        std::to_string(expected_total_layers);
+        SEPPIA_TEST_CHECK(fmt_text.find(expect_frac) != std::string::npos);
+
+        const auto fmt_json = nlohmann::json::parse(mem::format_plan(planned.plan, true));
+        SEPPIA_TEST_EQ(fmt_json.at("total_layers").get<int>(), planned.plan.total_layers);
+        SEPPIA_TEST_EQ(fmt_json.at("resident_layers").get<int>(), planned.plan.resident_layers);
+        SEPPIA_TEST_EQ(fmt_json.at("has_spilled_experts").get<bool>(),
+                       planned.plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(
+            std::abs(fmt_json.at("resident_ratio").get<double>() - planned.plan.resident_ratio) <
+            1e-9);
+
+        std::vector<std::string> storage{
+            "seppia", model_path.string(), "--json", "--ctx", "2048", "--no-cuda-graphs",
+            "--drafter", "none"};
+        for (const auto& a : extra_args) storage.push_back(a);
+        std::vector<char*> argv;
+        argv.reserve(storage.size());
+        for (auto& s : storage) argv.push_back(s.data());
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            cli::run_plan(static_cast<int>(argv.size()), argv.data(), hw, out, err);
+        SEPPIA_TEST_EQ(rc, 0);
+        const auto cli_json = nlohmann::json::parse(out.str());
+        SEPPIA_TEST_CHECK(cli_json.at("is_feasible").get<bool>());
+        SEPPIA_TEST_EQ(cli_json.at("total_layers").get<int>(), planned.plan.total_layers);
+        SEPPIA_TEST_EQ(cli_json.at("resident_layers").get<int>(), planned.plan.resident_layers);
+        SEPPIA_TEST_EQ(cli_json.at("has_spilled_experts").get<bool>(),
+                       planned.plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(
+            std::abs(cli_json.at("resident_ratio").get<double>() - planned.plan.resident_ratio) <
+            1e-9);
+    };
+
+    test::TempDir tmp("seppia_issue740_residency");
+
+    {
+        const auto nc_gguf = tmp.child("nemochonk_29moe_40total.gguf");
+        const int total_layers = 40;
+        const int moe_layers = 29;
+        const int experts = 64;
+        const std::string pattern =
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEM-";
+        const auto sched = models::nemochonk::parse_hybrid_pattern(pattern);
+        SEPPIA_TEST_EQ(sched.num_blocks(), total_layers);
+        SEPPIA_TEST_EQ(sched.num_moe, moe_layers);
+
+        test::GgufWriter w;
+        const uint64_t n_tensors = static_cast<uint64_t>(3 + moe_layers * 2);
+        w.header(n_tensors, 18);
+        w.kv_str("general.architecture", "nemochonk");
+        w.kv_str("nemochonk.hybrid_layer_pattern", pattern);
+        w.kv_u32("nemochonk.embedding_length", 512);
+        w.kv_u32("nemochonk.block_count", static_cast<uint32_t>(total_layers));
+        w.kv_u32("nemochonk.attention.head_count", 8);
+        w.kv_u32("nemochonk.attention.head_count_kv", 1);
+        w.kv_u32("nemochonk.attention.key_length", 256);
+        w.kv_u32("nemochonk.feed_forward_length", 1024);
+        w.kv_u32("nemochonk.expert_feed_forward_length", 256);
+        w.kv_u32("nemochonk.expert_shared_feed_forward_length", 256);
+        w.kv_u32("nemochonk.expert_count", static_cast<uint32_t>(experts));
+        w.kv_u32("nemochonk.expert_used_count", 4);
+        w.kv_u32("nemochonk.vocab_size", 4096);
+        w.kv_u32("nemochonk.rope.dimension_count", 64);
+        w.kv_f32("nemochonk.rope.freq_base", 10000.0f);
+        w.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+        w.kv_u32("nemochonk.moe_latent_size", 256);
+        w.kv_u32("nemochonk.hyper_connection.count", 3);
+
+        const uint64_t exp_bytes = 256ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
+        auto add_t = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
+            w.str(name);
+            w.pod<uint32_t>(static_cast<uint32_t>(dims.size()));
+            for (uint64_t d : dims) w.pod<uint64_t>(d);
+            w.pod<uint32_t>(30u);
+            w.pod<uint64_t>(0ULL);
+        };
+        add_t("token_embd.weight", {512, 4096});
+        add_t("output.weight", {512, 4096});
+        add_t("blk.0.attn_q.weight", {512, 512});
+        for (int b = 0; b < total_layers; ++b) {
+            if (sched.blocks[static_cast<std::size_t>(b)].ffn != models::nemochonk::FfnKind::moe) {
+                continue;
+            }
+            add_t("blk." + std::to_string(b) + ".ffn_up_exps.weight",
+                  {256, 256, static_cast<uint64_t>(experts)});
+            add_t("blk." + std::to_string(b) + ".ffn_down_exps.weight",
+                  {256, 256, static_cast<uint64_t>(experts)});
+        }
+        w.pad_to(32);
+        std::vector<std::byte> zeros(static_cast<std::size_t>(exp_bytes), std::byte{0});
+        w.raw(zeros.data(), zeros.size());
+        w.write_to(nc_gguf);
+
+        mem::DeviceSnapshot tight_dev = make_dev(0, 2, 2);
+        tight_dev.total_vram_bytes = 2 * k_gib;
+        tight_dev.cuda_free_bytes = 1200 * k_mib;
+        const engine::PlanHardware hw_tight{{tight_dev}, make_host(32, 24)};
+        assert_entrypoints_match(nc_gguf, hw_tight, {}, moe_layers, true, -1);
+
+        const engine::PlanHardware hw_roomy{{make_dev(0, 24, 22)}, make_host(64, 48)};
+        assert_entrypoints_match(nc_gguf, hw_roomy, {}, moe_layers, false, moe_layers);
+    }
+
+    {
+        const auto q4_gguf = tmp.child("qwen4_40moe_40total.gguf");
+        const int layers = 40;
+        const int experts = 64;
+        test::GgufWriter w;
+        const uint64_t n_tensors = static_cast<uint64_t>(3 + layers * 2);
+        w.header(n_tensors, 27);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.kv_u32("qwen4exp.embedding_length", 512);
+        w.kv_u32("qwen4exp.block_count", static_cast<uint32_t>(layers));
+        w.kv_u32("qwen4exp.attention.head_count", 8);
+        w.kv_u32("qwen4exp.attention.head_count_kv", 2);
+        w.kv_u32("qwen4exp.attention.key_length", 64);
+        w.kv_u32("qwen4exp.expert_feed_forward_length", 256);
+        w.kv_u32("qwen4exp.expert_shared_feed_forward_length", 256);
+        w.kv_u32("qwen4exp.expert_count", static_cast<uint32_t>(experts));
+        w.kv_u32("qwen4exp.expert_used_count", 4);
+        w.kv_u32("qwen4exp.vocab_size", 4096);
+        w.kv_u32("qwen4exp.rope.dimension_count", 64);
+        w.kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+        w.kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.kv_u32("qwen4exp.full_attention_interval", 4);
+        w.kv_u32("qwen4exp.hyper_connection.count", 4);
+        w.kv_u32("qwen4exp.hyper_connection.low_rank", 64);
+        w.kv_u32("qwen4exp.ssm.group_count", 8);
+        w.kv_u32("qwen4exp.ssm.time_step_rank", 16);
+        w.kv_u32("qwen4exp.ssm.state_size", 64);
+        w.kv_u32("qwen4exp.ssm.conv_kernel", 4);
+        w.kv_u32("qwen4exp.attention.indexer.head_count", 4);
+        w.kv_u32("qwen4exp.attention.indexer.key_length", 64);
+        w.kv_u32("qwen4exp.attention.indexer.top_k", 1024);
+        const std::array<uint32_t, 4> cr{0, 0, 0, 4};
+        w.kv_u32_array("qwen4exp.attention.compress_ratios", cr);
+        const std::array<uint32_t, 1> ple_l{1};
+        w.kv_u32_array("qwen4exp.ple.layers", ple_l);
+        w.kv_u32("qwen4exp.embedding_length_per_layer_input", 64);
+
+        const uint64_t exp_bytes = 256ULL * 256ULL * static_cast<uint64_t>(experts) * 2ULL;
+        auto add_t = [&](const std::string& name, std::initializer_list<uint64_t> dims) {
+            w.str(name);
+            w.pod<uint32_t>(static_cast<uint32_t>(dims.size()));
+            for (uint64_t d : dims) w.pod<uint64_t>(d);
+            w.pod<uint32_t>(30u);
+            w.pod<uint64_t>(0ULL);
+        };
+        add_t("token_embd.weight", {512, 4096});
+        add_t("output.weight", {512, 4096});
+        add_t("blk.0.attn_q.weight", {512, 512});
+        for (int b = 0; b < layers; ++b) {
+            add_t("blk." + std::to_string(b) + ".ffn_gate_exps.weight",
+                  {256, 256, static_cast<uint64_t>(experts)});
+            add_t("blk." + std::to_string(b) + ".ffn_down_exps.weight",
+                  {256, 256, static_cast<uint64_t>(experts)});
+        }
+        w.pad_to(32);
+        std::vector<std::byte> zeros(static_cast<std::size_t>(exp_bytes), std::byte{0});
+        w.raw(zeros.data(), zeros.size());
+        w.write_to(q4_gguf);
+
+        mem::DeviceSnapshot tight_dev = make_dev(0, 2, 2);
+        tight_dev.total_vram_bytes = 2 * k_gib;
+        tight_dev.cuda_free_bytes = 1200 * k_mib;
+        const engine::PlanHardware hw_tight{{tight_dev}, make_host(32, 24)};
+        assert_entrypoints_match(q4_gguf, hw_tight, {}, layers, true, -1);
+
+        const engine::PlanHardware hw_roomy{{make_dev(0, 24, 22)}, make_host(64, 48)};
+        assert_entrypoints_match(q4_gguf, hw_roomy, {}, layers, false, layers);
+    }
+
+    {
+        const auto dense_dir = tmp.child("muse_glimmer_52_dense");
+        test::write_text_file(
+            dense_dir / "config.json",
+            R"({"model_type":"muse_glimmer","hidden_size":1536,"num_hidden_layers":52,"num_attention_heads":12,
+                "num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144})");
+        const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+        const weights::safetensors::WriteTensor wt{"model.embed_tokens.weight",
+                                                   weights::Storage::bf16, {16, 16}, dummy_embed};
+        weights::safetensors::write_file(dense_dir / "model.safetensors", std::span(&wt, 1));
+
+        const engine::PlanHardware hw_24g{{make_dev(0, 24, 22)}, make_host(64, 48)};
+        assert_entrypoints_match(dense_dir, hw_24g, {}, 52, false, 52);
+    }
+
+    {
+        mem::ModelFootprint hybrid_fp{};
+        hybrid_fp.num_layers = 40;
+        for (int i = 0; i < 29; ++i) {
+            hybrid_fp.moe_layers.push_back(
+                mem::LayerExpertFootprint{.layer = i + 3, .experts = 512, .top_k = 10});
+        }
+        mem::MemoryPlan spilled{};
+        spilled.is_feasible = true;
+        spilled.has_spilled_experts = true;
+        for (int i = 0; i < 29; ++i) {
+            spilled.expert_layers.push_back(mem::LayerExpertPlan{
+                .layer = i + 3,
+                .primary_vram_slots = 88,
+                .ram_slots = 512,
+            });
+        }
+        mem::apply_residency(spilled, hybrid_fp);
+        SEPPIA_TEST_EQ(spilled.total_layers, 29);
+        SEPPIA_TEST_EQ(spilled.resident_layers, 5);
+        SEPPIA_TEST_CHECK(spilled.has_spilled_experts);
+        SEPPIA_TEST_CHECK(std::abs(spilled.resident_ratio - (88.0 / 512.0)) < 1e-12);
+
+        for (auto& lp : spilled.expert_layers) lp.primary_vram_slots = 512;
+        mem::apply_residency(spilled, hybrid_fp);
+        SEPPIA_TEST_EQ(spilled.total_layers, 29);
+        SEPPIA_TEST_EQ(spilled.resident_layers, 29);
+        SEPPIA_TEST_CHECK(!spilled.has_spilled_experts);
+        SEPPIA_TEST_CHECK(std::abs(spilled.resident_ratio - 1.0) < 1e-12);
+    }
+
+    {
+        mem::ModelFootprint hetero_fp{};
+        hetero_fp.num_layers = 10;
+        hetero_fp.moe_layers.push_back(mem::LayerExpertFootprint{.layer = 1, .experts = 64});
+        hetero_fp.moe_layers.push_back(mem::LayerExpertFootprint{.layer = 4, .experts = 128});
+
+        mem::MemoryPlan plan{};
+        plan.has_spilled_experts = true;
+        plan.expert_layers.push_back(
+            mem::LayerExpertPlan{.layer = 1, .primary_vram_slots = 32, .ram_slots = 64});
+        plan.expert_layers.push_back(
+            mem::LayerExpertPlan{.layer = 4, .primary_vram_slots = 128, .ram_slots = 128});
+        mem::apply_residency(plan, hetero_fp);
+        SEPPIA_TEST_EQ(plan.total_layers, 2);
+        SEPPIA_TEST_EQ(plan.resident_layers, 1);
+        SEPPIA_TEST_CHECK(plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(std::abs(plan.resident_ratio - (160.0 / 192.0)) < 1e-12);
+
+        mem::ModelFootprint zero_exp_fp{};
+        zero_exp_fp.num_layers = 10;
+        mem::MemoryPlan fallback_plan{};
+        fallback_plan.has_spilled_experts = true;
+        fallback_plan.expert_layers.push_back(
+            mem::LayerExpertPlan{.layer = 1, .primary_vram_slots = 128, .ram_slots = 128});
+        fallback_plan.expert_layers.push_back(
+            mem::LayerExpertPlan{.layer = 4, .primary_vram_slots = 128, .ram_slots = 128});
+        mem::apply_residency(fallback_plan, zero_exp_fp);
+        SEPPIA_TEST_EQ(fallback_plan.total_layers, 2);
+        SEPPIA_TEST_EQ(fallback_plan.resident_layers, 2);
+        SEPPIA_TEST_CHECK(!fallback_plan.has_spilled_experts);
+        SEPPIA_TEST_CHECK(std::abs(fallback_plan.resident_ratio - 1.0) < 1e-12);
+    }
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -8398,5 +8715,6 @@ int main() {
         test_m5_verify_rows_never_one_and_auto_expand_order();
         test_direct_dispatch_ranking_and_no_squeeze_auto_expand();
         test_choice_rank_auto_expand_verify_priority_and_m5_18g_20g_monotonicity();
+        test_issue740_residency_denominator_ssot();
     });
 }

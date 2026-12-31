@@ -457,14 +457,6 @@ struct CardAllocation {
     int expert_slots_total = 0;
 };
 
-struct ResidencySummary {
-    int resident_layers = 0;
-    int total_layers = 0;
-    double resident_ratio = 1.0;
-    bool is_spilled = false;
-};
-static_assert(std::is_trivially_copyable_v<ResidencySummary>);
-
 struct SpecPlanSummary {
     bool is_auto = true;
     spec::Kind kind = spec::Kind::none;
@@ -611,8 +603,7 @@ std::size_t kv_resident_grow_vram_bytes(const MemoryPlan& plan, std::size_t vmm_
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);
 
-ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
-                                     int experts_per_layer = 0) noexcept;
+void apply_residency(MemoryPlan& plan, const ModelFootprint& footprint) noexcept;
 
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
                      FunctionRef<bool(const PoolConfig&)> accepts,

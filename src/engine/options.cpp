@@ -1468,6 +1468,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             probe.drafter_tap_count = 0;
         }
         auto fp = models::probe_footprint(out.detected, probe, vision);
+        if (fp.num_layers <= 0) fp.num_layers = model.num_layers;
         fp.static_dense_bytes = checked::add(fp.static_dense_bytes, out.edit.blob.size());
         return fp;
     };
@@ -1628,10 +1629,6 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
         plan.resident_ratio = 0.0;
         return out;
     }
-    const auto residency = mem::summarize_residency(plan, model.num_layers, model.experts);
-    plan.resident_layers = residency.resident_layers;
-    plan.total_layers = residency.total_layers;
-    plan.resident_ratio = residency.resident_ratio;
     if (!enable_spec) return out;
     settings.placement = plan.drafter_placement;
     if (settings.placement) {

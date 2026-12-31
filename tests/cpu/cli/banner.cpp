@@ -292,29 +292,36 @@ void test_no_color_env() {
     }
 }
 
-void test_summarize_residency() {
+void test_apply_residency() {
+    mem::ModelFootprint dense_fp{};
+    dense_fp.num_layers = 40;
     mem::MemoryPlan res_plan{};
     res_plan.has_spilled_experts = false;
-    const mem::ResidencySummary r_full = mem::summarize_residency(res_plan, 40, 512);
-    SEPPIA_TEST_EQ(r_full.resident_layers, 40);
-    SEPPIA_TEST_EQ(r_full.total_layers, 40);
-    SEPPIA_TEST_CHECK(!r_full.is_spilled);
-    SEPPIA_TEST_CHECK(r_full.resident_ratio > 0.999);
+    mem::apply_residency(res_plan, dense_fp);
+    SEPPIA_TEST_EQ(res_plan.resident_layers, 40);
+    SEPPIA_TEST_EQ(res_plan.total_layers, 40);
+    SEPPIA_TEST_CHECK(!res_plan.has_spilled_experts);
+    SEPPIA_TEST_CHECK(res_plan.resident_ratio > 0.999);
 
+    mem::ModelFootprint moe_fp{};
+    moe_fp.num_layers = 40;
+    for (int l = 0; l < 40; ++l) {
+        moe_fp.moe_layers.push_back(mem::LayerExpertFootprint{.layer = l, .experts = 512});
+    }
     mem::MemoryPlan spill_plan{};
     spill_plan.has_spilled_experts = true;
     for (int l = 0; l < 40; ++l) {
         spill_plan.expert_layers.push_back(mem::LayerExpertPlan{
             .layer = l,
             .primary_vram_slots = 179,
-            .ram_slots = 333,
+            .ram_slots = 512,
         });
     }
-    const mem::ResidencySummary r_spill = mem::summarize_residency(spill_plan, 40, 512);
-    SEPPIA_TEST_EQ(r_spill.resident_layers, 14);
-    SEPPIA_TEST_EQ(r_spill.total_layers, 40);
-    SEPPIA_TEST_CHECK(r_spill.is_spilled);
-    SEPPIA_TEST_CHECK(r_spill.resident_ratio > 0.34 && r_spill.resident_ratio < 0.36);
+    mem::apply_residency(spill_plan, moe_fp);
+    SEPPIA_TEST_EQ(spill_plan.resident_layers, 14);
+    SEPPIA_TEST_EQ(spill_plan.total_layers, 40);
+    SEPPIA_TEST_CHECK(spill_plan.has_spilled_experts);
+    SEPPIA_TEST_CHECK(spill_plan.resident_ratio > 0.34 && spill_plan.resident_ratio < 0.36);
 
     mem::MemoryPlan near_full{};
     near_full.has_spilled_experts = true;
@@ -322,12 +329,13 @@ void test_summarize_residency() {
         near_full.expert_layers.push_back(mem::LayerExpertPlan{
             .layer = l,
             .primary_vram_slots = 511,
-            .ram_slots = 1,
+            .ram_slots = 512,
         });
     }
-    const mem::ResidencySummary r_near = mem::summarize_residency(near_full, 40, 512);
-    SEPPIA_TEST_EQ(r_near.resident_layers, 39);
-    SEPPIA_TEST_EQ(r_near.total_layers, 40);
+    mem::apply_residency(near_full, moe_fp);
+    SEPPIA_TEST_EQ(near_full.resident_layers, 39);
+    SEPPIA_TEST_EQ(near_full.total_layers, 40);
+    SEPPIA_TEST_CHECK(near_full.has_spilled_experts);
 }
 
 void test_plan_cli_json_and_text_fields() {
@@ -794,7 +802,7 @@ int main() {
         test_dense_16g_embed_host_and_sub_tb_bw();
         test_user_override_and_spec_off();
         test_no_color_env();
-        test_summarize_residency();
+        test_apply_residency();
         test_plan_cli_json_and_text_fields();
         test_doctor_bandwidth_and_sm120a();
         test_sidecar_mtp_plan_and_off_reason_banner();

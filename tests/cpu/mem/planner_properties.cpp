@@ -187,8 +187,7 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                 const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host64, fx.fp, req);
                 check_conservation(r, mp, std::span(&dev, 1), host64, fx.fp, fx.name);
                 if (prev_feasible) {
-                    const double cur_res =
-                        mem::summarize_residency(mp, fx.cfg.num_layers, fx.cfg.experts).resident_ratio;
+                    const double cur_res = mp.resident_ratio;
                     bool ok = mp.is_feasible;
                     if (ok) {
                         if (mode == mem::CtxMode::fixed || std::abs(cur_res - prev_res) < 1e-6) {
@@ -206,8 +205,7 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                 if (mp.is_feasible) {
                     prev_feasible = true;
                     prev_ctx = mp.pool.kv.ctx_tokens;
-                    prev_res =
-                        mem::summarize_residency(mp, fx.cfg.num_layers, fx.cfg.experts).resident_ratio;
+                    prev_res = mp.resident_ratio;
                 }
             }
         }

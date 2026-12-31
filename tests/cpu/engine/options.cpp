@@ -1984,10 +1984,9 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     mcfg.num_layers = 40;
     mcfg.experts = 256;
     mcfg.top_k = 8;
-    const mem::ResidencySummary exp_res =
-        mem::summarize_residency(exp_plan, mcfg.num_layers, mcfg.experts);
-    SEPPIA_TEST_CHECK(exp_res.is_spilled);
-    SEPPIA_TEST_CHECK(exp_res.resident_layers < 40);
+    SEPPIA_TEST_CHECK(exp_plan.has_spilled_experts);
+    SEPPIA_TEST_CHECK(exp_plan.resident_layers < 40);
+    SEPPIA_TEST_EQ(exp_plan.total_layers, 40);
 
     auto frozen = exp_resolved;
     frozen.options.drafter.weight_format = weights::QuantFormat::int8;

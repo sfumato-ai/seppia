@@ -466,49 +466,63 @@ int recommended_batch_slots(const ModelFootprint& footprint,
     return std::max(1, best_slots);
 }
 
-ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
-                                     int experts_per_layer) noexcept {
-    ResidencySummary summary{};
-    const int moe_layers = static_cast<int>(plan.expert_layers.size());
-    summary.total_layers = total_layers > 0 ? total_layers : moe_layers;
-    summary.is_spilled = plan.has_spilled_experts;
-    if (!plan.has_spilled_experts || plan.expert_layers.empty()) {
-        summary.resident_ratio = 1.0;
-        summary.resident_layers = summary.total_layers;
-        return summary;
+void apply_residency(MemoryPlan& plan, const ModelFootprint& footprint) noexcept {
+    if (plan.expert_layers.empty()) {
+        const int total_layers = std::max(0, footprint.num_layers);
+        plan.total_layers = total_layers;
+        plan.resident_layers = total_layers;
+        plan.resident_ratio = 1.0;
+        plan.has_spilled_experts = false;
+        return;
     }
+
+    const int moe_layers = static_cast<int>(plan.expert_layers.size());
+    plan.total_layers = moe_layers;
 
     std::size_t vram_slots = 0;
     std::size_t total_slots = 0;
-    for (const LayerExpertPlan& layer_plan : plan.expert_layers) {
+    for (std::size_t idx = 0; idx < plan.expert_layers.size(); ++idx) {
+        const LayerExpertPlan& layer_plan = plan.expert_layers[idx];
         const std::size_t on_gpu_slots =
             static_cast<std::size_t>(std::max(0, layer_plan.primary_vram_slots)) +
             static_cast<std::size_t>(std::max(0, layer_plan.peer_vram_slots));
         const std::size_t off_gpu_slots =
             static_cast<std::size_t>(std::max(0, layer_plan.ram_slots)) +
             static_cast<std::size_t>(std::max(0, layer_plan.nvme_slots));
+        int layer_experts = 0;
+        if (idx < footprint.moe_layers.size() &&
+            footprint.moe_layers[idx].layer == layer_plan.layer) {
+            layer_experts = footprint.moe_layers[idx].experts;
+        } else {
+            const auto found =
+                std::ranges::find(footprint.moe_layers, layer_plan.layer,
+                                  &LayerExpertFootprint::layer);
+            if (found != footprint.moe_layers.end()) layer_experts = found->experts;
+        }
         const std::size_t layer_total_slots =
-            experts_per_layer > 0 ? static_cast<std::size_t>(experts_per_layer)
-                                  : (on_gpu_slots + off_gpu_slots);
+            layer_experts > 0 ? static_cast<std::size_t>(layer_experts)
+                              : std::max(on_gpu_slots, off_gpu_slots);
         vram_slots += std::min(on_gpu_slots, layer_total_slots);
         total_slots += std::max(on_gpu_slots, layer_total_slots);
     }
-    summary.resident_ratio =
+
+    const bool spilled = (vram_slots < total_slots);
+    plan.has_spilled_experts = spilled;
+    if (!spilled) {
+        plan.resident_ratio = 1.0;
+        plan.resident_layers = moe_layers;
+        return;
+    }
+
+    plan.resident_ratio =
         total_slots > 0
             ? std::clamp(static_cast<double>(vram_slots) / static_cast<double>(total_slots), 0.0,
                          1.0)
             : 0.0;
-
-    const int dense_layers = std::max(0, summary.total_layers - moe_layers);
-    const int accounted_moe = std::min(summary.total_layers, moe_layers);
-    const double effective_layers =
-        static_cast<double>(dense_layers) + summary.resident_ratio * static_cast<double>(accounted_moe);
-    int rounded_layers = static_cast<int>(std::lround(effective_layers));
-    if (summary.total_layers > 0) {
-        rounded_layers = std::clamp(rounded_layers, 0, summary.total_layers - 1);
-    }
-    summary.resident_layers = rounded_layers;
-    return summary;
+    const int rounded_layers =
+        static_cast<int>(std::lround(plan.resident_ratio * static_cast<double>(moe_layers)));
+    plan.resident_layers =
+        moe_layers > 0 ? std::clamp(rounded_layers, 0, moe_layers - 1) : 0;
 }
 
 }  // namespace seppia::mem

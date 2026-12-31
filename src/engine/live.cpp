@@ -1106,17 +1106,9 @@ class LiveEngine final : public Engine {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);
-        if (!committed_plan_.expert_layers.empty()) {
-            const auto residency = mem::summarize_residency(
-                committed_plan_, checked::narrow<int>(selection.footprint.moe_layers.size()),
-                selection.footprint.moe_layers.empty() ? 0
-                                                       : selection.footprint.moe_layers.front().experts);
-            st.resident_layers = residency.resident_layers;
-            st.total_layers = residency.total_layers;
-        } else {
-            st.resident_layers = plan.resident_layers;
-            st.total_layers = plan.total_layers;
-        }
+        mem::apply_residency(committed_plan_, selection.footprint);
+        st.resident_layers = committed_plan_.resident_layers;
+        st.total_layers = committed_plan_.total_layers;
         kv_page_bytes_ = bspec.kv_page_bytes;
         const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
         effective_prefill_chunk_tokens_ =

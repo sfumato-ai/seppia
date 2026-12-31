@@ -1815,18 +1815,13 @@ struct Planner {
             finalize_infeasible();
             return std::move(best);
         }
+        apply_residency(best, footprint);
         if (best.has_spilled_experts && best.resolved_spill_mode == SpillMode::gpu) {
             best.spill_mode_fallback_reason = spill.fallback_reason;
         }
         best.gpu_floor_fits_reserved_kv =
             gpu_floor_max_ctx_by_fmt[static_cast<std::size_t>(best.resolved_kv_format)] >=
             best.pool.kv.ctx_tokens;
-        const ResidencySummary residency = summarize_residency(
-            best, checked::narrow<int>(footprint.moe_layers.size()),
-            footprint.moe_layers.empty() ? 0 : footprint.moe_layers.front().experts);
-        best.resident_layers = residency.resident_layers;
-        best.total_layers = residency.total_layers;
-        best.resident_ratio = residency.resident_ratio;
         return std::move(best);
     }
 };

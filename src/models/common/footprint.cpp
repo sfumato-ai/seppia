@@ -26,6 +26,7 @@ kv::Format resolve_default_kv_format(const gpu::Facts& facts, const mem::Profile
 void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept {
     const ModelConfig& cfg = in.config;
+    if (fp.num_layers <= 0) fp.num_layers = cfg.num_layers;
     const kv::Format default_kv = spec.force_default_kv.value_or(
         resolve_default_kv_format(in.facts, in.profile, spec.supported_kv_mask));
     const int full_layers =
