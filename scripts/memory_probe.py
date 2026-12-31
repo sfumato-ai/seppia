@@ -44,12 +44,22 @@ CORE_PROBE_SYMBOLS: tuple[str, ...] = (
     "seppia::cuda::DmaBatch::copy_async",
 )
 
+_EMBED_FORWARD_SYM = (
+    "seppia::nn::Embedding::forward(seppia::nn::Ctx&, int const*, int, seppia::nn::Tensor<seppia::Bf16>) const"
+)
+_EMBED_FORWARD_HOST_SYM = (
+    "seppia::nn::Embedding::forward_host(seppia::nn::Ctx&, std::span<int const, 18446744073709551615ul>, seppia::nn::Tensor<seppia::Bf16>) const"
+)
+_DENSE_EMBED_SYM = (
+    "seppia::kernels::dense::embed(long const*, int, seppia::weights::Dense const&, float const*, float*, seppia::gpu::Paths const&, CUstream_st*)"
+)
+
 OPTIONAL_DISPATCH_SYMBOLS: tuple[str, ...] = (
     "seppia::models::nemochonk::kernels::wide_res_init",
     "seppia::models::deepseek::run_forward",
-    "seppia::nn::Embedding::forward(seppia::nn::Ctx&, int const*, int, seppia::nn::Tensor<__nv_bfloat16>)",
-    "seppia::nn::Embedding::forward_host(seppia::nn::Ctx&, std::span<int const, 18446744073709551615ul>, seppia::nn::Tensor<__nv_bfloat16>)",
-    "seppia::kernels::dense::embed(long const*, int, seppia::weights::Dense const&, float const*, void*, seppia::gpu::Paths const&, void*)",
+    _EMBED_FORWARD_SYM,
+    _EMBED_FORWARD_HOST_SYM,
+    _DENSE_EMBED_SYM,
 )
 
 
@@ -156,7 +166,7 @@ def deepseek_forward():
         log("eager", rows=rows)
 
 
-def _emit_generic_embed(rows: int, dim: int, ctx_ptr: int | None) -> None:
+def _emit_generic_embed(rows: int, dim: int, ctx_ptr: int | None, *, allow_eager: bool = True) -> None:
     if rows <= 0 or dim <= 0:
         return
     if ctx_ptr is not None:
@@ -164,13 +174,13 @@ def _emit_generic_embed(rows: int, dim: int, ctx_ptr: int | None) -> None:
         if scratch_base == 0:
             return
     stack = list(frames())
-    if any("::nemochonk::" in name or "::deepseek::" in name for name in stack):
+    if any("::nemochonk::" in name for name in stack):
         return
     if any(tag in name for name in stack for tag in SAMPLER_FRAME_TAGS):
         return
     if any("::prefill" in name for name in stack):
         log("chunk", rows=rows, dim=dim)
-    elif rows == 1:
+    elif allow_eager and rows == 1 and not any("::deepseek::" in name for name in stack):
         log("eager", rows=1)
 
 
@@ -186,11 +196,12 @@ def generic_embedding_forward():
 
 def generic_embedding_forward_host():
     # Embedding::forward_host(Ctx& c, std::span<const int32_t> host_token_ids, Tensor<Bf16> out)
+    # Host-staged decode calls forward_host outside CUDA graph replay, so only emit prefill chunks.
     this_ptr = reg("rdi")
     ctx_ptr = reg("rsi")
     rows = reg("rcx")
     _, dim = struct.unpack("<ii", read(this_ptr + 32, 8))
-    _emit_generic_embed(rows, dim, ctx_ptr)
+    _emit_generic_embed(rows, dim, ctx_ptr, allow_eager=False)
 
 
 def generic_dense_embed():
@@ -247,20 +258,13 @@ def install():
             attached_prefills += 1
     if attached_prefills == 0:
         raise RuntimeError("memory probe found no Model::prefill symbol")
-    _try_probe("seppia::models::nemochonk::kernels::wide_res_init", wide_res_init)
-    _try_probe("seppia::models::deepseek::run_forward", deepseek_forward)
-    _try_probe(
-        "seppia::nn::Embedding::forward(seppia::nn::Ctx&, int const*, int, seppia::nn::Tensor<__nv_bfloat16>)",
-        generic_embedding_forward,
-    )
-    _try_probe(
-        "seppia::nn::Embedding::forward_host(seppia::nn::Ctx&, std::span<int const, 18446744073709551615ul>, seppia::nn::Tensor<__nv_bfloat16>)",
-        generic_embedding_forward_host,
-    )
-    _try_probe(
-        "seppia::kernels::dense::embed(long const*, int, seppia::weights::Dense const&, float const*, void*, seppia::gpu::Paths const&, void*)",
-        generic_dense_embed,
-    )
+    for symbol, observer in zip(
+        OPTIONAL_DISPATCH_SYMBOLS,
+        (wide_res_init, deepseek_forward, generic_embedding_forward,
+         generic_embedding_forward_host, generic_dense_embed),
+        strict=True,
+    ):
+        _try_probe(symbol, observer)
     Probe("seppia::moe::ExpertTier::resolve_and_fetch_nvme", expert_lookup)
     Probe("seppia::moe::ExpertTier::fetch_nvme_experts_batch",
           lambda: log("miss", layer=reg("rsi"), count=reg("rcx")))

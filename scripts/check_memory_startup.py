@@ -35,10 +35,6 @@ def long_prompt(chunk: int = DEFAULT_CHUNK) -> str:
     return "Read the padding below and then answer the question.\n" + " a" * (chunk + 64) + "\n" + CITY
 
 
-def shipped_families(cmake_path: Path | None = None) -> tuple[str, ...]:
-    return gate_contract.parse_runtime_families(cmake_path)
-
-
 def slot_for_family(family: str) -> str:
     if family in SLOTS:
         return SLOTS[family]
@@ -77,12 +73,14 @@ def cases(
     ctx_startup: int = 4096,
     ctx_cold: int = 16384,
     vram_budget: str | None = None,
+    drafter: str = "none",
 ) -> list[Case]:
-    selected_families = tuple(families) if families else shipped_families()
+    selected_families = tuple(families) if families else gate_contract.parse_runtime_families()
     require(bool(selected_families), "at least one model family is required")
     extra_flags: tuple[str, ...] = ("--vram-budget", vram_budget) if vram_budget else ()
+    drafter_flags: tuple[str, ...] = ("--drafter", drafter) if drafter else ()
     if group == COLD:
-        cold_flags = ("--drafter", "none", "--ctx", str(ctx_cold), "--prefill-chunk", str(chunk),
+        cold_flags = (*drafter_flags, "--ctx", str(ctx_cold), "--prefill-chunk", str(chunk),
                       "--checkpoint-slots", "0", *extra_flags)
         return [
             Case(slot_for_family(family), mode, (*cold_flags, "--cuda-graphs", mode),
@@ -90,7 +88,7 @@ def cases(
             for family in selected_families
             for mode in ("off", "on")
         ]
-    base_flags = ("--drafter", "none", "--ctx", str(ctx_startup), *extra_flags)
+    base_flags = (*drafter_flags, "--ctx", str(ctx_startup), *extra_flags)
     result: list[Case] = []
     for family in selected_families:
         slot = slot_for_family(family)
@@ -219,13 +217,14 @@ def _cases_from_build(group: str, build: dict) -> list[Case]:
         ctx_startup=int(build.get("ctx_startup", 4096)),
         ctx_cold=int(build.get("ctx_cold", 16384)),
         vram_budget=build.get("vram_budget"),
+        drafter=build.get("drafter", "none"),
     )
 
 
 def capture(args: argparse.Namespace) -> int:
     binary = args.bin.resolve(strict=True)
     models = gate.load_and_resolve_manifest(args.manifest)
-    selected_families = tuple(args.family) if args.family else shipped_families()
+    selected_families = tuple(args.family) if args.family else gate_contract.parse_runtime_families()
     selected = cases(
         args.gate,
         families=selected_families,
@@ -233,6 +232,7 @@ def capture(args: argparse.Namespace) -> int:
         ctx_startup=args.ctx_startup,
         ctx_cold=args.ctx_cold,
         vram_budget=args.vram_budget,
+        drafter=args.drafter,
     )
     slots = sorted({case.slot for case in selected})
     missing_slots = [slot for slot in slots if slot not in models]
@@ -254,6 +254,7 @@ def capture(args: argparse.Namespace) -> int:
         "ctx_cold": args.ctx_cold,
         "ram_cap_gib": args.ram_cap_gib,
         "vram_budget": args.vram_budget,
+        "drafter": args.drafter,
         "models": {slot: str(models[slot]) for slot in slots},
         "instrument": args.instrument,
     }
@@ -347,7 +348,7 @@ def verify(group: str, root: Path, control: Path) -> int:
         print("Single-GPU startup replay. Non-P2P transfer needs separate multi-GPU evidence.", file=sys.stderr)
     old, new = archive(control, group, candidate=False), archive(root, group, candidate=True)
     require(old["sha256"] != new["sha256"], "control and candidate binaries are identical")
-    for key in ("models", "sources", "port", "families", "chunk", "steps", "ram_cap_gib", "vram_budget"):
+    for key in ("models", "sources", "port", "families", "chunk", "steps", "ram_cap_gib", "vram_budget", "drafter"):
         require(old.get(key) == new.get(key), f"unmatched {key}")
     for key in ("gpu_name", "cc", "vram_gib", "driver", "host_ram_gib", "os"):
         require(old["hardware"][key] == new["hardware"][key] != "unknown", f"unmatched hardware {key}")
@@ -417,6 +418,8 @@ def main() -> int:
                         help="optional expected cgroup RAM cap in GiB (enforced only when explicitly set)")
     parser.add_argument("--vram-budget", type=str, default=None,
                         help="optional --vram-budget flag forwarded to seppia (e.g. 16gb, 24gb, 32gb)")
+    parser.add_argument("--drafter", type=str, default="none",
+                        help="optional --drafter mode forwarded to seppia (default: none)")
     parser.add_argument("--case", action="append", default=[], help="capture a declared slot/variant, repeatable")
     parser.add_argument("--resume", action="store_true", help="continue a partial capture without overwriting cases")
     parser.add_argument("--instrument", action="store_true", help="record actual operations with the Linux GDB probe")

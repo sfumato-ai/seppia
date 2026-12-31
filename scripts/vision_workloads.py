@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import math
+import operator
 import re
 import struct
 import sys
@@ -84,35 +86,45 @@ def _strip_comments(text: str) -> str:
     return re.sub(r"/\*[\s\S]*?\*/", "", text)
 
 
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+}
+
+
+def _eval_ast_int(node: ast.AST, env: dict[str, int], expr: str) -> int:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        raise ValueError(f"unresolved C++ identifier {node.id!r} in {expr!r}")
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_ast_int(node.operand, env, expr)
+        return val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        return _BIN_OPS[type(node.op)](_eval_ast_int(node.left, env, expr), _eval_ast_int(node.right, env, expr))
+    raise ValueError(f"unsupported integer expression {expr!r}")
+
+
 def _eval_int_expr(expr: str, env: dict[str, int]) -> int:
     cleaned = expr.strip()
     if not cleaned:
         raise ValueError("empty integer expression")
-    if cleaned.isdigit():
-        return int(cleaned)
-    if cleaned in env:
-        return env[cleaned]
     if "?" in cleaned and ":" in cleaned:
         cond, rest = cleaned.split("?", 1)
         then_s, else_s = rest.split(":", 1)
         if ">" in cond:
             lhs, rhs = cond.split(">", 1)
             return _eval_int_expr(then_s, env) if _eval_int_expr(lhs, env) > _eval_int_expr(rhs, env) else _eval_int_expr(else_s, env)
-    # Strip C++ member prefixes like cfg. or vc.
-    cleaned = re.sub(r"\b[A-Za-z_]\w*\.", "", cleaned)
-    tokens = re.findall(r"[A-Za-z_]\w*|\d+|[()+\-*/]", cleaned)
-    rebuilt: list[str] = []
-    for tok in tokens:
-        if tok.isdigit() or tok in "()+-*/":
-            rebuilt.append("//" if tok == "/" else tok)
-        elif tok in env:
-            rebuilt.append(str(env[tok]))
-        else:
-            raise ValueError(f"unresolved C++ identifier {tok!r} in {expr!r}")
-    val = eval("".join(rebuilt), {"__builtins__": {}}, {})  # noqa: S307
-    if type(val) is not int:
-        raise ValueError(f"non-integer expression {expr!r} -> {val!r}")
-    return val
+    cleaned = re.sub(r"\b[A-Za-z_]\w*\.", "", cleaned).replace("/", "//")
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid integer expression {expr!r}") from exc
+    return _eval_ast_int(tree.body, env, expr)
 
 
 def _extract_braced(text: str, start_brace: int) -> str:

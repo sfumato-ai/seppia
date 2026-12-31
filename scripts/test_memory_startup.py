@@ -605,10 +605,13 @@ class MemoryStartupTest(unittest.TestCase):
             self.assertEqual(fam_cold, {"off", "on"}, f"family {family} missing cold variants: {fam_cold}")
         self.assertEqual(len({c.path for c in startup_cases}), 6 * len(shipped))
         self.assertEqual(len({c.path for c in cold_cases}), 2 * len(shipped))
-        # Subset filtering + explicit VRAM budget forwarding.
-        subset = runner.cases(runner.STARTUP, families=["inkling2", "muse_glimmer"], vram_budget="16gb")
+        # Subset filtering + explicit VRAM budget + configurable drafter forwarding.
+        subset = runner.cases(
+            runner.STARTUP, families=["inkling2", "muse_glimmer"], vram_budget="16gb", drafter="auto"
+        )
         self.assertEqual({c.family for c in subset}, {"inkling2", "muse_glimmer"})
         self.assertTrue(all("--vram-budget" in c.flags and "16gb" in c.flags for c in subset))
+        self.assertTrue(all("--drafter" in c.flags and "auto" in c.flags for c in subset))
 
         with tempfile.TemporaryDirectory() as raw:
             root, build, key = Path(raw) / "archive", {"sha256": "a" * 64}, str(startup_cases[0].path)
@@ -668,6 +671,25 @@ class MemoryStartupTest(unittest.TestCase):
                     f"owning scope {owner!r} for {sym!r} not found in src/",
                 )
 
+        # Exact typed overload signatures must match live C++ typedefs (Bf16, float*, CUstream_st*, const).
+        types_h = (REPO_ROOT / "include" / "seppia" / "types.h").read_text(encoding="utf-8")
+        self.assertIn("using Stream = CUstream_st*;", types_h)
+        self.assertRegex(types_h, r"\bstruct\s+(?:alignas\(\d+\)\s+)?Bf16\b")
+        probe_syms = set(probe.all_probe_symbols())
+        self.assertIn(
+            "seppia::nn::Embedding::forward(seppia::nn::Ctx&, int const*, int, seppia::nn::Tensor<seppia::Bf16>) const",
+            probe_syms,
+        )
+        self.assertIn(
+            "seppia::nn::Embedding::forward_host(seppia::nn::Ctx&, std::span<int const, 18446744073709551615ul>, seppia::nn::Tensor<seppia::Bf16>) const",
+            probe_syms,
+        )
+        self.assertIn(
+            "seppia::kernels::dense::embed(long const*, int, seppia::weights::Dense const&, float const*, float*, seppia::gpu::Paths const&, CUstream_st*)",
+            probe_syms,
+        )
+        self.assertFalse(any("Tensor<__nv_bfloat16>" in s for s in probe_syms))
+
         # Prefill symbols must cover every runtime family dynamically.
         shipped = gate_contract.parse_runtime_families()
         self.assertEqual(
@@ -686,6 +708,43 @@ class MemoryStartupTest(unittest.TestCase):
             self.assertTrue(probe.is_decode_stack([frame]), f"missed decode frame {frame}")
             self.assertFalse(probe.is_decode_stack(["seppia::nn::SlotSampler::sample()", frame]))
             self.assertFalse(probe.is_decode_stack(["seppia::nn::Sampler::sample()", frame]))
+
+    def test_generic_embed_probe_routing(self):
+        emitted: list[tuple[str, dict]] = []
+        orig_log, orig_frames = probe.log, probe.frames
+        try:
+            probe.log = lambda ev, **kw: emitted.append((ev, kw))
+
+            # DeepSeek prefill emits chunk; DeepSeek decode is skipped (handled by deepseek_forward).
+            probe.frames = lambda: iter(["seppia::models::deepseek::Model::prefill_one()"])
+            probe._emit_generic_embed(8192, 4096, None)
+            self.assertEqual(emitted, [("chunk", {"rows": 8192, "dim": 4096})])
+
+            emitted.clear()
+            probe.frames = lambda: iter(["seppia::models::deepseek::Model::run_step_impl()"])
+            probe._emit_generic_embed(1, 4096, None)
+            self.assertEqual(emitted, [])
+
+            # Nemochonk is skipped (handled by wide_res_init).
+            probe.frames = lambda: iter(["seppia::models::nemochonk::Model::prefill()"])
+            probe._emit_generic_embed(8192, 3072, None)
+            self.assertEqual(emitted, [])
+
+            # forward_host (allow_eager=False) emits chunk on prefill, never eager on graphed decode.
+            probe.frames = lambda: iter(["seppia::models::muse_glimmer::Model::prefill()"])
+            probe._emit_generic_embed(4096, 6656, None, allow_eager=False)
+            self.assertEqual(emitted, [("chunk", {"rows": 4096, "dim": 6656})])
+
+            emitted.clear()
+            probe.frames = lambda: iter(["seppia::models::muse_glimmer::Model::step_batch()"])
+            probe._emit_generic_embed(1, 6656, None, allow_eager=False)
+            self.assertEqual(emitted, [])
+
+            # Generic device Embedding::forward emits eager on 1-row decode.
+            probe._emit_generic_embed(1, 6656, None, allow_eager=True)
+            self.assertEqual(emitted, [("eager", {"rows": 1})])
+        finally:
+            probe.log, probe.frames = orig_log, orig_frames
 
     def test_vram_budget_and_cc_parsers_unhappy_paths(self):
         self.assertEqual(proof.parse_vram_budget_bytes("16gb"), 16 << 30)

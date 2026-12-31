@@ -165,10 +165,11 @@ def shape(record: dict, geometry: ModelGeometry, flags: dict, kv_format: str) ->
         expected_budget = parse_vram_budget_bytes(flags["--vram-budget"])
     else:
         expected_budget = geometry.vram_budget_bytes
+    spec_disabled = flags.get("--drafter", "none") == "none"
     require(result["ctx_tokens"] == ctx and result["kv_format"] == kv_format and
             result["reserved_pages"] == expected_reserved and
             valid_count(result["mapped_pages"], 1, expected_reserved) and
-            result["verify_rows"] == result["neural_slots"] == result["suffix_slots"] == 0 and
+            (not spec_disabled or result["verify_rows"] == result["neural_slots"] == result["suffix_slots"] == 0) and
             result["vram_budget_bytes"] == expected_budget, f"{stage}: wrong fixed layout")
     for option, field_name, minimum in (("--max-batch", "pool_slots", 1),
                                         ("--checkpoint-slots", "checkpoint_slots", 0),

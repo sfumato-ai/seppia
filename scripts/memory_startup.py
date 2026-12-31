@@ -17,8 +17,6 @@ import release_gate_gpu as gate
 DEFAULT_CHUNK = 8192
 DEFAULT_STEPS = 8
 PAGE_TOKENS = 16
-CHUNK = DEFAULT_CHUNK
-STEPS = DEFAULT_STEPS
 
 _VRAM_BUDGET_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(b|kb|k|mb|m|gb|g|tb|t|kib|mib|gib|tib)?\s*$", re.IGNORECASE)
 _VOCAB_LOG_RE = re.compile(r"recorded (\d+) stages \((\d+) vocab\)")
@@ -163,12 +161,6 @@ def logits(
     return tokens
 
 
-def expected_chunk_rows(total_tokens: int, chunk: int) -> list[int]:
-    require(type(chunk) is int and chunk > 0, f"invalid chunk size {chunk!r}")
-    full, rem = divmod(total_tokens, chunk)
-    return [chunk] * full + ([rem] if rem else [])
-
-
 def chunks(
     events_list: list[dict],
     tokens: list[int],
@@ -195,7 +187,8 @@ def chunks(
             require(dim == observed_dim and 0 < event["rows"] <= chunk and
                     sum(rows) + event["rows"] <= end, "chunk outside its input span or mismatched dim")
             rows.append(event["rows"])
-    want = expected_chunk_rows(len(tokens), chunk)
+    full, rem = divmod(len(tokens), chunk)
+    want = [chunk] * full + ([rem] if rem else [])
     require(len(tokens) >= chunk + 64 and rows == want,
             f"missing cold {chunk}-row dispatch and continuation, observed {rows}, expected {want}")
     return rows
@@ -451,11 +444,13 @@ def startup(
     expected_reserved = (ctx + PAGE_TOKENS - 1) // PAGE_TOKENS
     kv = stats["kv"]
     plan_drafter = (plan.get("spec") or {}).get("kind", "none")
+    drafter_ok = (plan_drafter == stats["drafter"]["kind"]
+                  and (expected_drafter == "auto" or plan_drafter == expected_drafter))
     require(plan["is_feasible"] is True and not plan["reject_reason"] and
             plan["fitted_ctx_tokens"] == ctx == kv["max_tokens"] and
             plan["kv_reserved_pages"] == expected_reserved == kv["reserved_pages"] and
             plan["resolved_kv_format"] == kv["format"] and
-            plan_drafter == stats["drafter"]["kind"] == expected_drafter,
+            drafter_ok,
             "plan or runtime intent mismatch")
     validate_hardware(stats, hardware=hardware, expected_ram_cap_gib=expected_ram_cap_gib)
     require(not stats["active_loras"] and stats["edit"] == "none" and stats["last_request"]["prompt_tokens"] == 0
@@ -464,7 +459,8 @@ def startup(
     pool = gate.parse_engine_telemetry(log)
     require(all(k in pool for k in gate.POOL_FIELDS), "missing engine batch pool telemetry in server log")
     active, checkpoints, verify, neural, suffix = (pool[k] for k in gate.POOL_FIELDS)
-    require(active == stats["batch"]["max"] > 0 and verify == neural == suffix == 0,
+    spec_disabled = (plan_drafter == "none")
+    require(active == stats["batch"]["max"] > 0 and (not spec_disabled or verify == neural == suffix == 0),
             "pool disagrees with runtime or disabled speculation")
     if "--max-batch" in flags:
         require(active == int(flags["--max-batch"]), "active neighbor was not exercised")
@@ -486,6 +482,7 @@ def wire(
     *,
     cold: bool,
     chunk: int = DEFAULT_CHUNK,
+    spec_disabled: bool = True,
 ) -> tuple[dict, str]:
     reply, stats = read(path, f"reply{turn}"), read(path, f"stats{turn}")
     last, usage, rid = stats["last_request"], reply["usage"], reply["id"]
@@ -493,7 +490,7 @@ def wire(
     message, finish = choice["message"], choice["finish_reason"]
     prompt, output, cached = last["prompt_tokens"], last["generated_tokens"], last["reused_tokens"]
     require(identity(stats) == initial and stats["model"] == reply["model"] and
-            last["spec_rounds"] == 0 and message["role"] == "assistant" and
+            (not spec_disabled or last["spec_rounds"] == 0) and message["role"] == "assistant" and
             (message["content"] or message.get("reasoning_content")) and
             finish == last["finish"] and finish in ("length", "stop"), f"turn {turn}: invalid completion")
     require(usage["prompt_tokens"] == prompt > 0 and usage["completion_tokens"] == output > 1 and
@@ -527,7 +524,9 @@ def inspect_case(
     log = (path / "server.log").read_text()
     flags = dict(zip(case.flags[::2], case.flags[1::2]))
     chunk = int(flags.get("--prefill-chunk", DEFAULT_CHUNK))
-    uses_nvme = uses_nvme_tier(read(path, "plan")) if nvme_tier is None else nvme_tier
+    plan_doc = read(path, "plan")
+    uses_nvme = uses_nvme_tier(plan_doc) if nvme_tier is None else nvme_tier
+    spec_disabled = (plan_doc.get("spec") or {}).get("kind", "none") == "none"
     report = startup(path, case, log, candidate=candidate, hardware=hardware,
                      expected_ram_cap_gib=expected_ram_cap_gib)
     prefix, *segments = log.split("start id=")
@@ -551,7 +550,8 @@ def inspect_case(
         report.update(worker=worker, prepared=len(handles))
     report["turns"] = []
     for i, segment in enumerate(segments, 1):
-        output, perf = wire(path, i, segment, report["identity"], cold=case.cold, chunk=chunk)
+        output, perf = wire(path, i, segment, report["identity"], cold=case.cold, chunk=chunk,
+                            spec_disabled=spec_disabled)
         evidence = {"wire": output}
         if candidate:
             live, _, after = segment.partition("request id=")
