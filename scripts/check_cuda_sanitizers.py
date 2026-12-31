@@ -28,6 +28,11 @@ ZERO_ERRORS_RE = gc.SANITIZER_ZERO_ERRORS_RE
 KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
 LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 INITCHECK_SUPPRESSIONS = SCRIPTS_DIR / "initcheck.supp.xml"
+INITCHECK_SHARED_EXCLUDES = (
+    "kns=cutlass,kns=nvjet,kns=ampere_,kns=sm80_,kns=sm90_,kns=cublas"
+)
+INITCHECK_PRINT_LIMIT = "20"
+INITCHECK_ADDRESS_SPACES: tuple[str, ...] = ("global", "shared")
 
 
 @dataclass(frozen=True)
@@ -140,11 +145,23 @@ def filter_tests(tests: list[DiscoveredTest], pattern: str | None) -> list[Disco
     return out
 
 
+def expand_tool_passes(tools: list[str]) -> list[tuple[str, str]]:
+    passes: list[tuple[str, str]] = []
+    for tool in tools:
+        if tool == "initcheck":
+            for space in INITCHECK_ADDRESS_SPACES:
+                passes.append((tool, space))
+        else:
+            passes.append((tool, ""))
+    return passes
+
+
 def build_sanitizer_cmd(
     sanitizer: str,
     test: DiscoveredTest,
     tool: str,
     full: bool,
+    initcheck_space: str = "global",
 ) -> list[str]:
     cmd = [
         sanitizer,
@@ -158,8 +175,15 @@ def build_sanitizer_cmd(
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
-        cmd += ["--initcheck-address-space", "all"]
-        if INITCHECK_SUPPRESSIONS.is_file():
+        cmd += [
+            "--initcheck-address-space",
+            initcheck_space,
+            "--print-limit",
+            INITCHECK_PRINT_LIMIT,
+        ]
+        if initcheck_space == "shared":
+            cmd += ["--kernel-name-exclude", INITCHECK_SHARED_EXCLUDES]
+        elif INITCHECK_SUPPRESSIONS.is_file():
             cmd += ["--suppressions", str(INITCHECK_SUPPRESSIONS)]
     cmd.extend(test.command)
     return cmd
@@ -171,9 +195,11 @@ def run_one(
     tool: str,
     full: bool,
     timeout_s: int,
+    initcheck_space: str = "global",
 ) -> RunResult:
-    cmd = build_sanitizer_cmd(sanitizer, test, tool, full)
+    cmd = build_sanitizer_cmd(sanitizer, test, tool, full, initcheck_space=initcheck_space)
     bin_name = Path(test.command[0]).name if test.command else test.name
+    tool_label = f"{tool}:{initcheck_space}" if tool == "initcheck" else tool
     fast_env = (not full) and (tool in ("racecheck", "initcheck"))
     run_env = os.environ.copy()
     run_env["SEPPIA_UNDER_SANITIZER"] = "1"
@@ -200,7 +226,7 @@ def run_one(
         return RunResult(
             test.name,
             bin_name,
-            tool,
+            tool_label,
             status,
             proc.returncode,
             dt,
@@ -219,7 +245,7 @@ def run_one(
         return RunResult(
             test.name,
             bin_name,
-            tool,
+            tool_label,
             "TIMEOUT",
             124,
             dt,
@@ -307,24 +333,24 @@ def main(argv: list[str] | None = None) -> int:
     for t in ready:
         run_tools = tools_for_test(t, explicit_tools, args.full)
         label = f"{t.name} [{t.tier}]"
-        for tool in run_tools:
-            res = run_one(sanitizer, t, tool, args.full, args.timeout)
+        for tool, initcheck_space in expand_tool_passes(run_tools):
+            res = run_one(sanitizer, t, tool, args.full, args.timeout, initcheck_space=initcheck_space)
             results.append(res)
             env_tag = " [fast-env]" if res.sanitizer_fast_env else ""
             if res.status == "PASS":
                 passed += 1
-                print(f"PASS  {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  {res.summary}", flush=True)
+                print(f"PASS  {label:<44s} {res.tool:<16s} {res.seconds:6.2f}s{env_tag}  {res.summary}", flush=True)
             elif res.status == "SKIP":
                 skipped += 1
                 print(
-                    f"SKIP  {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  {res.summary}",
+                    f"SKIP  {label:<44s} {res.tool:<16s} {res.seconds:6.2f}s{env_tag}  {res.summary}",
                     file=sys.stderr,
                     flush=True,
                 )
             else:
                 failed += 1
                 print(
-                    f"{res.status:<5s} {label:<44s} {tool:<10s} {res.seconds:6.2f}s{env_tag}  rc={res.returncode}  {res.summary}",
+                    f"{res.status:<5s} {label:<44s} {res.tool:<16s} {res.seconds:6.2f}s{env_tag}  rc={res.returncode}  {res.summary}",
                     file=sys.stderr,
                     flush=True,
                 )

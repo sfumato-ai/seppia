@@ -1,25 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ComputeSanitizerOutput>
   <record>
-    <kind>Initcheck</kind>
+    <kind>InitcheckApiError</kind>
+    <level>Error</level>
     <hostStack>
+      <saveLocation>error</saveLocation>
       <frame>
-        <module>.*libcuda\.so.*</module>
-      </frame>
-      <frame>
-        <module>.*libcublasLt\.so.*</module>
-      </frame>
-    </hostStack>
-  </record>
-  <record>
-    <kind>Initcheck</kind>
-    <hostStack>
-      <frame>
-        <module>.*libcuda\.so.*</module>
-      </frame>
-      <frame/>
-      <frame>
-        <module>.*libcublasLt\.so.*</module>
+        <func>cuGraphLaunch</func>
       </frame>
     </hostStack>
   </record>

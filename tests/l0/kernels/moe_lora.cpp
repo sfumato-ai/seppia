@@ -22,12 +22,11 @@ float swiglu_ref(float gate, float up, bool softcap) {
 }
 
 void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool with_conv,
-                       bool with_tree, int m_dec, int prefill_tokens) {
+                       bool with_tree, int m_dec, int prefill_tokens, int kR = 32) {
     constexpr int kH = 2304;
     constexpr int kI = 1152;
     constexpr int kE = 128;
     constexpr int kK = 8;
-    constexpr int kR = 32;
     const moe::Shape shape{kH, kI, kE, kK, softcap};
     const cudaStream_t stream = ctx.stream.get();
 
@@ -323,12 +322,11 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
 
 void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
                             weights::GateUpLayout gate_up, bool softcap, int m_dec,
-                            int prefill_tokens) {
+                            int prefill_tokens, int kR = 16) {
     constexpr int kH = 2048;
     constexpr int kI = 512;
     constexpr int kE = 16;
     constexpr int kK = 8;
-    constexpr int kR = 16;
     const moe::Shape shape{kH, kI, kE, kK, softcap};
     const cudaStream_t stream = ctx.stream.get();
 
@@ -518,12 +516,12 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::QuantFormat fmt,
     }
 }
 
-void test_moe_lora_over_65535_pairs(const GpuContext& ctx) {
+void test_moe_lora_over_65535_pairs(const GpuContext& ctx, bool fast) {
     constexpr int kH = 64;
     constexpr int kI = 64;
     constexpr int kE = 4;
     constexpr int kK = 8;
-    constexpr int kR = 8;
+    const int kR = fast ? 1 : 8;
     constexpr int kTokens = 8193;
     constexpr int kPairs = kTokens * kK;
     static_assert(kPairs == 65544 && kPairs > 65535);
@@ -727,18 +725,24 @@ void test_moe_lora_inactive_slots_and_wide_m(const GpuContext& ctx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_moe_lora", [] {
+    bool fast = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+    }
+    return seppia::test::run("kernels_moe_lora", [fast] {
         GpuContext ctx;
-        run_moe_lora_case(ctx, true, true, true, false, 1, 19);
-        run_moe_lora_case(ctx, true, true, true, true, 4, 0);
-        run_moe_lora_case(ctx, false, false, false, false, 4, 11);
+        const int r_nv = fast ? 8 : 32;
+        const int r_s8 = fast ? 8 : 16;
+        run_moe_lora_case(ctx, true, true, true, false, 1, fast ? 3 : 19, r_nv);
+        run_moe_lora_case(ctx, true, true, true, true, fast ? 2 : 4, 0, r_nv);
+        run_moe_lora_case(ctx, false, false, false, false, fast ? 2 : 4, fast ? 3 : 11, r_nv);
         run_moe_lora_s8tc_case(ctx, weights::QuantFormat::iq4_xs, weights::GateUpLayout::split,
-                               false, 1, 19);
+                               false, 1, fast ? 3 : 19, r_s8);
         run_moe_lora_s8tc_case(ctx, weights::QuantFormat::q4_k, weights::GateUpLayout::interleaved,
-                               true, 4, 19);
-        test_moe_lora_over_65535_pairs(ctx);
+                               true, fast ? 2 : 4, fast ? 3 : 19, r_s8);
+        test_moe_lora_over_65535_pairs(ctx, fast);
         test_moe_lora_inactive_slots_and_wide_m(ctx);
     });
 }

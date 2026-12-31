@@ -69,7 +69,7 @@ weights::Dense pack_split_q8(const DenseMat& mat, DeviceArray<uint8_t>& dq,
     return w;
 }
 
-bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& rng) {
+bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_hidden = 512;
     constexpr int k_inter = 512;
     constexpr int k_experts = 16;
@@ -115,7 +115,8 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     pol_on.pdl = true;
     const auto& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
 
-    for (int m : {1, 2, 4, 8}) {
+    const std::vector<int> ms = fast ? std::vector<int>{1, 4} : std::vector<int>{1, 2, 4, 8};
+    for (int m : ms) {
         for (bool all_inactive : {false, true}) {
             if (all_inactive && m != 4) continue;
             for (bool x_q8_ready : {false, true}) {
@@ -210,7 +211,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     return true;
 }
 
-bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng) {
+bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_hidden = 2048;
     constexpr int k_hc = 4;
     constexpr int k_hc_dim = k_hc * k_hidden;
@@ -320,7 +321,9 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
     const DenseMat r_inj_bf = make_dense(rng, k_hc, k_hc_dim, weights::QuantFormat::bf16, 0.04);
     DeviceArray<float> d_nw(nw);
 
-    for (int t : {9, 15, 16, 17, 32, 33, 48, 63}) {
+    const std::vector<int> ts =
+        fast ? std::vector<int>{9, 32, 63} : std::vector<int>{9, 15, 16, 17, 32, 33, 48, 63};
+    for (int t : ts) {
         const auto hc_h = randn_bf16(rng, sz(t, k_hc_dim), 0.5);
         DeviceArray<uint16_t> d_hc(to_bf16(hc_h));
         DeviceArray<uint16_t> d_xn(sz(t, k_hc_dim)), d_out_f(sz(t, k_hidden));
@@ -642,7 +645,7 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
 
     write_safetensors_raw(dir / "model.safetensors", ts);
 
-    const int prefill_len = fast ? 512 : 4096;
+    const int prefill_len = fast ? 256 : 4096;
     std::vector<int32_t> prompt(static_cast<std::size_t>(prefill_len));
     for (int i = 0; i < prefill_len; ++i) prompt[static_cast<std::size_t>(i)] = (i * 13 + 7) % k_vocab;
     std::array<int32_t, 16> step_toks{};
@@ -690,7 +693,7 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
         cfg.profile.precision.kv = kv::Format::int8;
         cfg.profile.precision.paths = ctx.paths;
         cfg.profile.precision.paths.pdl = false;
-        cfg.profile.prefill_chunk_tokens = fast ? 512 : 2048;
+        cfg.profile.prefill_chunk_tokens = fast ? 128 : 2048;
         cfg.max_ctx_tokens = prefill_len + 64;
         cfg.use_cuda_graphs = false;
         return cfg;
@@ -749,7 +752,7 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
 
 int main(int argc, char** argv) {
     if (!require_gpu()) return seppia::test::k_skip_code;
-    bool fast = false;
+    bool fast = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     }
@@ -758,8 +761,8 @@ int main(int argc, char** argv) {
         TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(202612183ULL);
         bool ok = true;
-        ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng);
-        ok &= test_wide_hc_t9_to_63_and_multilayer_cache(ctx, rng);
+        ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng, fast);
+        ok &= test_wide_hc_t9_to_63_and_multilayer_cache(ctx, rng, fast);
         ok &= test_exl3_drafter_none_prefill_and_hc_head_parity(ctx, fast);
         SEPPIA_TEST_CHECK(ok);
     });

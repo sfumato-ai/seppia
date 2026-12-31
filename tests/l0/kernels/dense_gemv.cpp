@@ -965,6 +965,7 @@ bool test_gemv_gated_mix(const GpuContext& ctx, Rng& rng, int m, int groups, int
     DeviceArray<uint16_t> dx(to_bf16(x)), dxn(to_bf16(xn)), out(sz(m, group_dim));
     constexpr int num_taps = 4, tap_slot = 2;
     DeviceArray<uint16_t> dtaps(sz(m, num_taps, group_dim)), next_got(sz(m, w_next.rows));
+    dtaps.zero(ctx.stream.get());
 
     TestQ8Workspace q8_ws(ctx.stream.get());
     SEPPIA_TEST_CHECK(dense::can_gemv_gated_mix(w.desc(), m, groups, group_dim));
@@ -1066,8 +1067,9 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
         ctx.sync();
         raw = bf16_download(raw_bf16);
     }
-    const auto got_lo = bf16_download(lo_bf16), got_tail = tail.download(),
-               got_up = bf16_download(up_got);
+    const auto got_lo = bf16_download(lo_bf16);
+    const auto got_tail = tail_rows > 0 ? tail.download() : std::vector<float>{};
+    const auto got_up = !is_native ? bf16_download(up_got) : std::vector<float>{};
 
     std::vector<float> ref_lo(sz(m, silu_rows));
     std::vector<double> ref_lo_d(ref_lo.size()), ref_tail_d(sz(m, tail_rows));
@@ -1200,7 +1202,7 @@ struct BenchPool {
     }
 };
 
-bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
+bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng, bool fast_mode = false) {
     using F = weights::QuantFormat;
     const Stream s = ctx.stream.get();
     TestQ8Workspace q8_ws(s);
@@ -1230,7 +1232,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
         std::snprintf(tag, sizeof(tag), "s8tc dequant_rows %.*s", static_cast<int>(fn.size()), fn.data());
         ok &= check_dp4a_parity(tag, bf16_download(dq_s8), to_f64_vec(bf16_download(dq_raw)));
 
-        for (int m : {1, 8, 32}) {
+        const std::vector<int> fmt_ms =
+            fast_mode ? std::vector<int>{1, 32} : std::vector<int>{1, 8, 32};
+        for (int m : fmt_ms) {
             const std::vector<float> x = randn_bf16(rng, sz(m, cols), 0.5);
             DeviceArray<uint16_t> dx(to_bf16(x)), y_s8(sz(m, rows));
             if (m <= 8) {
@@ -1253,7 +1257,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
         const DenseMat raw_q3 = make_dense(rng, 2048, 2048, F::q3_k, 0.03);
         DeviceArray<uint8_t> tiles;
         const weights::Dense w_s8 = repack_s8tc(ctx, raw_q3, tiles);
-        for (int m : {1, 4, 8}) {
+        const std::vector<int> q3_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 4, 8};
+        for (int m : q3_ms) {
             const std::vector<float> x = randn_bf16(rng, sz(m, 2048), 0.5);
             DeviceArray<uint16_t> dx(to_bf16(x)), y_s8(sz(m, 2048));
             dense::prepare_q8_1(dx.get(), m, 2048, false, q8_ws.view(), s, 0);
@@ -1273,7 +1279,12 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint8_t> t_dn, t_up;
         const weights::Dense w_dn = repack_s8tc(ctx, raw_dn, t_dn), w_up = repack_s8tc(ctx, raw_up, t_up);
 
-        for (int m : {1, 2, 4, 8}) {
+        const std::vector<int> hc_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+        const std::vector<int> hc_sms_list =
+            fast_mode ? std::vector<int>{128} : std::vector<int>{82, 128, 188};
+        const int hc_reps = fast_mode ? 1 : 2;
+        for (int m : hc_ms) {
             const std::vector<float> xn = randn_bf16(rng, sz(m, cols), 0.5);
             DeviceArray<uint16_t> dxn(to_bf16(xn)), silu_raw(sz(m, silu_rows)), silu_s8(sz(m, silu_rows)),
                 mix_raw(sz(m, 2048)), mix_s8(sz(m, 2048)), tap_s8(sz(m, 2048));
@@ -1294,9 +1305,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                 dense::gemv_gated_mix(silu_s8.get(), dxn.get(), m, 256, w_up, mspec, true,
                                       mix_s8.get(), f, ctx.paths, s, q8_ws.view());
             };
-            for (int test_sms : {82, 128, 188}) {
+            for (int test_sms : hc_sms_list) {
                 const auto f_sms = sms_facts(test_sms);
-                for (int rep = 0; rep < 2; ++rep) {
+                for (int rep = 0; rep < hc_reps; ++rep) {
                     silu_s8.poison_nan(s); tail_s8.poison_nan(s); mix_s8.poison_nan(s); tap_s8.poison_nan(s);
                     run_pair(f_sms);
                     ctx.sync();
@@ -1318,7 +1329,7 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             DeviceArray<uint8_t> tg, tu, to;
             const weights::Dense wg = repack_s8tc(ctx, raw_g, tg), wu = repack_s8tc(ctx, raw_u, tu),
                                  wo = repack_s8tc(ctx, raw_o, to);
-            for (int m : {1, 2, 4, 8}) {
+            for (int m : hc_ms) {
                 const std::vector<float> x = randn_bf16(rng, sz(m, 2048), 0.5);
                 DeviceArray<uint16_t> dx(to_bf16(x)), sw_out(sz(m, 512)), dn_out(sz(m, 2048));
                 const auto sw_ref = swiglu_ref_vec(raw_g, raw_u, x, m);
@@ -1330,9 +1341,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                     dense::gemv_bf16_prepared(sw_out.get(), m, 512, wo, dn_out.get(), f, ctx.paths,
                                               s, 1, q8_ws.view());
                 };
-                for (int test_sms : {82, 128, 188}) {
+                for (int test_sms : hc_sms_list) {
                     const auto f_sms = sms_facts(test_sms);
-                    for (int rep = 0; rep < 2; ++rep) {
+                    for (int rep = 0; rep < hc_reps; ++rep) {
                         sw_out.poison_nan(s); dn_out.poison_nan(s);
                         run_sw(f_sms);
                         ctx.sync();
@@ -1420,7 +1431,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             ok &= check_rel_l2("s8tc small_gemm_gated_mix M=48 out", bf16_download(mix_s8), ref_m, 2.0e-2);
         }
 
-        for (int m : {16, 24, 32}) {
+        const std::vector<int> wide_sw_ms =
+            fast_mode ? std::vector<int>{16, 32} : std::vector<int>{16, 24, 32};
+        for (int m : wide_sw_ms) {
             const DenseMat rg = make_dense(rng, 256, 2048, F::q4_k, 0.03);
             const DenseMat ru = make_dense(rng, 256, 2048, F::q4_k, 0.03);
             DeviceArray<uint8_t> tg, tu;
@@ -1471,7 +1484,9 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                 dense::gemv_bf16_prepared(dx.get(), m, wc.cols, w, y_s8.get(), f, ctx.paths, s, 0,
                                           q8_ws.view());
             };
-            for (int test_sms : {82, 128, 170}) {
+            const std::vector<int> wave_sms =
+                fast_mode ? std::vector<int>{128} : std::vector<int>{82, 128, 170};
+            for (int test_sms : wave_sms) {
                 const auto f_sms = sms_facts(test_sms);
                 y_s8.poison_nan(s);
                 run_g(f_sms);
@@ -1780,7 +1795,7 @@ bool test_s8tc_q8_0_dequant_1pass(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
+bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng, bool fast_mode = false) {
     using F = weights::QuantFormat;
     bool ok = true;
     constexpr uint8_t k_e4m3_vals[16] = {
@@ -1883,18 +1898,26 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         ok &= pass;
     }
 
-    // 2. mx_decode m16n8k16 parity across formats, m={1,3,8}, odd rows/cols, WPB=8==WPB=32, fused==sep, zero row.
     struct MxCase { F fmt; int rows, cols; float gscale; };
-    for (const MxCase& tc : {MxCase{F::mxfp8, 256, 512, 1.0f},
-                             MxCase{F::mxfp8, 33, 256, 1.0f},
-                             MxCase{F::mxfp8_block32, 33, 288, 1.0f},
-                             MxCase{F::mxfp8_block32, 256, 512, 1.0f},
-                             MxCase{F::fp8_block, 129, 160, 1.0f},
-                             MxCase{F::fp8_block, 256, 512, 1.0f},
-                             MxCase{F::nvfp4, 33, 144, 0.25f},
-                             MxCase{F::nvfp4, 129, 272, 1.75f},
-                             MxCase{F::nvfp4, 768, 160, 0.5f},
-                             MxCase{F::bf16, 768, 272, 1.0f}}) {
+    const std::vector<MxCase> mx_cases =
+        fast_mode ? std::vector<MxCase>{MxCase{F::mxfp8, 33, 256, 1.0f},
+                                        MxCase{F::mxfp8_block32, 33, 288, 1.0f},
+                                        MxCase{F::fp8_block, 129, 160, 1.0f},
+                                        MxCase{F::nvfp4, 129, 272, 1.75f},
+                                        MxCase{F::bf16, 768, 272, 1.0f}}
+                  : std::vector<MxCase>{MxCase{F::mxfp8, 256, 512, 1.0f},
+                                        MxCase{F::mxfp8, 33, 256, 1.0f},
+                                        MxCase{F::mxfp8_block32, 33, 288, 1.0f},
+                                        MxCase{F::mxfp8_block32, 256, 512, 1.0f},
+                                        MxCase{F::fp8_block, 129, 160, 1.0f},
+                                        MxCase{F::fp8_block, 256, 512, 1.0f},
+                                        MxCase{F::nvfp4, 33, 144, 0.25f},
+                                        MxCase{F::nvfp4, 129, 272, 1.75f},
+                                        MxCase{F::nvfp4, 768, 160, 0.5f},
+                                        MxCase{F::bf16, 768, 272, 1.0f}};
+    const std::vector<int> mx_ms =
+        fast_mode ? std::vector<int>{1, 3} : std::vector<int>{1, 3, 8};
+    for (const MxCase& tc : mx_cases) {
         std::vector<uint8_t> d_h, s8_h;
         std::vector<float> sf_h;
         std::vector<double> ref_w;
@@ -1914,7 +1937,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         w.global_scale = tc.gscale;
         gpu::Paths paths = ctx.paths;
         paths.dense_m1 = gpu::DenseM1Path::tensor_core;
-        for (int m : {1, 3, 8}) {
+        for (int m : mx_ms) {
             auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
             if (m == 3) std::fill_n(&x[sz(1, tc.cols)], tc.cols, 0.0f);
             DeviceArray<uint16_t> d_x(to_bf16(x));
@@ -2034,16 +2057,25 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
             float gs_g;
             float gs_u;
         };
-        for (const SplitCase& tc : {SplitCase{F::mxfp8, 260, 1024, false, 1.0f, 1.0f},
-                                    SplitCase{F::mxfp8, 64, 2048, false, 1.0f, 1.0f},
-                                    SplitCase{F::mxfp8, 512, 2048, true, 1.0f, 1.0f},
-                                    SplitCase{F::mxfp8, 512, 512, false, 1.0f, 1.0f},
-                                    SplitCase{F::nvfp4, 512, 2048, false, 0.35f, 1.0f},
-                                    SplitCase{F::nvfp4, 512, 2048, true, 0.35f, 1.40f},
-                                    SplitCase{F::nvfp4, 2048, 512, false, 0.50f, 1.0f},
-                                    SplitCase{F::nvfp4, 2048, 1024, false, 0.75f, 1.0f},
-                                    SplitCase{F::nvfp4, 2048, 1024, true, 0.45f, 1.25f},
-                                    SplitCase{F::nvfp4, 260, 768, false, 0.60f, 1.0f}}) {
+        const std::vector<SplitCase> split_cases =
+            fast_mode
+                ? std::vector<SplitCase>{SplitCase{F::mxfp8, 260, 1024, false, 1.0f, 1.0f},
+                                         SplitCase{F::mxfp8, 512, 2048, true, 1.0f, 1.0f},
+                                         SplitCase{F::nvfp4, 512, 2048, false, 0.35f, 1.0f},
+                                         SplitCase{F::nvfp4, 512, 2048, true, 0.35f, 1.40f}}
+                : std::vector<SplitCase>{SplitCase{F::mxfp8, 260, 1024, false, 1.0f, 1.0f},
+                                         SplitCase{F::mxfp8, 64, 2048, false, 1.0f, 1.0f},
+                                         SplitCase{F::mxfp8, 512, 2048, true, 1.0f, 1.0f},
+                                         SplitCase{F::mxfp8, 512, 512, false, 1.0f, 1.0f},
+                                         SplitCase{F::nvfp4, 512, 2048, false, 0.35f, 1.0f},
+                                         SplitCase{F::nvfp4, 512, 2048, true, 0.35f, 1.40f},
+                                         SplitCase{F::nvfp4, 2048, 512, false, 0.50f, 1.0f},
+                                         SplitCase{F::nvfp4, 2048, 1024, false, 0.75f, 1.0f},
+                                         SplitCase{F::nvfp4, 2048, 1024, true, 0.45f, 1.25f},
+                                         SplitCase{F::nvfp4, 260, 768, false, 0.60f, 1.0f}};
+        const std::vector<int> split_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+        for (const SplitCase& tc : split_cases) {
             std::vector<uint8_t> dg_h, sg_h, du_h, su_h;
             std::vector<float> sgf_h, suf_h;
             std::vector<double> ref_g, ref_u;
@@ -2066,7 +2098,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
             wu.scales = d_su.get();
             wu.global_scale = tc.gs_u;
 
-            for (int m : {1, 2, 4, 8}) {
+            for (int m : split_ms) {
                 const auto x = randn_bf16(rng, sz(m, tc.cols), 0.5);
                 DeviceArray<uint16_t> d_x(to_bf16(x));
                 DeviceArray<uint16_t> d_y(sz(m, tc.rows));
@@ -3122,6 +3154,7 @@ bool test_dense_epilogue_matrix(const GpuContext& ctx, Rng& rng, bool fast_mode)
                 }
                 DeviceArray<uint16_t> dx_full(to_bf16(x_full));
                 DeviceArray<uint16_t> dout(sz(max_m, rows));
+                dout.zero(stream);
 
                 nn::Linear lin{};
                 lin.w = w;
@@ -3218,7 +3251,7 @@ bool test_dense_epilogue_matrix(const GpuContext& ctx, Rng& rng, bool fast_mode)
     return failed_cells == 0;
 }
 
-bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
+bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng, bool fast_mode = false) {
     using F = weights::QuantFormat;
     const Stream s = ctx.stream.get();
     TestQ8Workspace q8_ws(s);
@@ -3272,7 +3305,9 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint8_t> tiles;
         const weights::Dense w_s8 = repack_s8tc(ctx, raw, tiles);
         const auto fn = weights::name_of(fmt);
-        for (int m : {17, 64, 65, 128, 256}) {
+        const std::vector<int> tiled_ms =
+            fast_mode ? std::vector<int>{17, 65} : std::vector<int>{17, 64, 65, 128, 256};
+        for (int m : tiled_ms) {
             const std::vector<float> x = randn_bf16(rng, sz(m, cols), 0.5);
             DeviceArray<uint16_t> dx(to_bf16(x)), y_tiled(sz(m, rows));
             const std::size_t ws_b = dense::small_gemm_q8_scratch_bytes(m, cols);
@@ -3294,12 +3329,17 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
 
     for (F fmt : {F::q4_k, F::q8_0}) {
         const auto fn = weights::name_of(fmt);
-        for (int rows : {16, 48, 256, 272, 304, 1024}) {
+        const std::vector<int> parity_rows =
+            fast_mode ? std::vector<int>{16, 272} : std::vector<int>{16, 48, 256, 272, 304, 1024};
+        const std::vector<int> parity_ms =
+            fast_mode ? std::vector<int>{17, 64, 65}
+                      : std::vector<int>{17, 19, 32, 48, 49, 63, 64, 65, 96, 127, 128, 255, 256};
+        for (int rows : parity_rows) {
             const int cols = 512;
             const DenseMat raw = make_dense(rng, rows, cols, fmt, 0.04);
             DeviceArray<uint8_t> tiles;
             const weights::Dense w_s8 = repack_s8tc(ctx, raw, tiles);
-            for (int m : {17, 19, 32, 48, 49, 63, 64, 65, 96, 127, 128, 255, 256}) {
+            for (int m : parity_ms) {
                 if (rows != 272 && (m == 19 || m == 49 || m == 63 || m == 96 || m == 127 || m == 255)) {
                     continue;
                 }
@@ -3354,7 +3394,9 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         const DenseMat raw = make_dense(rng, rows, cols, F::q4_k, 0.05);
         DeviceArray<uint8_t> tiles;
         const weights::Dense w_s8 = repack_s8tc(ctx, raw, tiles);
-        for (int m : {12, 32, 128}) {
+        const std::vector<int> epi_ms =
+            fast_mode ? std::vector<int>{12, 64} : std::vector<int>{12, 32, 128};
+        for (int m : epi_ms) {
             const std::vector<float> x = randn_bf16(rng, sz(m, cols), 0.7);
             const std::vector<float> base_f = randn_bf16(rng, sz(m, rows), 0.5);
             const std::vector<uint16_t> base_u16 = to_bf16(base_f);
@@ -3414,14 +3456,20 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
 
     for (F fmt : {F::bf16, F::int8, F::fp8}) {
         const auto fn = weights::name_of(fmt);
-        for (int cols : {6656, 19968}) {
+        const std::vector<int> rt_cols =
+            fast_mode ? std::vector<int>{6656} : std::vector<int>{6656, 19968};
+        const std::vector<int> rt_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+        const std::vector<int> rt_wide_ms =
+            fast_mode ? std::vector<int>{9} : std::vector<int>{9, 16};
+        for (int cols : rt_cols) {
             const int rows = 272;
             const DenseMat w = make_dense(rng, rows, cols, fmt, 0.02);
             SEPPIA_TEST_CHECK(dense::supports_gemv(w.desc(), 1));
             SEPPIA_TEST_CHECK(dense::supports_gemv(w.desc(), 8));
             const std::vector<float> x = randn_bf16(rng, sz(16, cols), 0.5);
             DeviceArray<uint16_t> dx(to_bf16(x));
-            for (int m : {1, 2, 4, 8}) {
+            for (int m : rt_ms) {
                 std::vector<double> rnd;
                 const std::vector<double> ref = matvec_ref(w, x, m, &rnd);
                 DeviceArray<uint16_t> ob(sz(m, rows));
@@ -3442,7 +3490,7 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
                     ok = false;
                 }
             }
-            for (int m : {9, 16}) {
+            for (int m : rt_wide_ms) {
                 if (fmt == F::fp8) {
                     SEPPIA_TEST_CHECK(!dense::supports_native_wide_gemv(w.desc(), m));
                     continue;
@@ -3471,7 +3519,9 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         const DenseMat w_int8 = make_dense(rng, k_rows, k_cols, F::int8, 0.04);
         const std::vector<float> x_128 = randn_bf16(rng, sz(128, k_cols), 0.7);
         DeviceArray<uint16_t> dx(to_bf16(x_128));
-        for (int m : {33, 48, 64, 96, 128}) {
+        const std::vector<int> wide_chunk_ms =
+            fast_mode ? std::vector<int>{33, 64} : std::vector<int>{33, 48, 64, 96, 128};
+        for (int m : wide_chunk_ms) {
             SEPPIA_TEST_CHECK(dense::supports_native_wide_gemv(w_bf16.desc(), m));
             SEPPIA_TEST_CHECK(!dense::supports_native_wide_gemv(w_int8.desc(), m));
             SEPPIA_TEST_EQ(
@@ -3501,7 +3551,10 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
     {
         constexpr int k_rows = 256;
         constexpr int k_cols = 2048;
-        const std::vector<float> x_64 = randn_bf16(rng, sz(64, k_cols), 0.65);
+        const int strip_max_m = fast_mode ? 24 : 64;
+        const std::vector<int> strip_ms =
+            fast_mode ? std::vector<int>{24} : std::vector<int>{24, 32, 48, 64};
+        const std::vector<float> x_64 = randn_bf16(rng, sz(strip_max_m, k_cols), 0.65);
         const std::vector<uint16_t> x_64_u16 = to_bf16(x_64);
         DeviceArray<uint16_t> dx_64(x_64_u16);
         for (F fmt : {F::iq4_xs, F::q8_0}) {
@@ -3515,13 +3568,13 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
             lin.prefer_a16_decode = true;
 
             nn::Ctx mctx = nn::Ctx::measure();
-            lin.forward(mctx, nn::Tensor<const seppia::Bf16>{nullptr, 64, k_cols},
-                        nn::Tensor<seppia::Bf16>{nullptr, 64, k_rows});
+            lin.forward(mctx, nn::Tensor<const seppia::Bf16>{nullptr, strip_max_m, k_cols},
+                        nn::Tensor<seppia::Bf16>{nullptr, strip_max_m, k_rows});
             DeviceArray<uint8_t> arena(std::max<std::size_t>(mctx.peak_bytes, 4096u));
 
-            std::vector<uint16_t> ref_rows(sz(64, k_rows));
+            std::vector<uint16_t> ref_rows(sz(strip_max_m, k_rows));
             DeviceArray<uint16_t> ob1(k_rows);
-            for (int r = 0; r < 64; ++r) {
+            for (int r = 0; r < strip_max_m; ++r) {
                 nn::Ctx ectx = nn::Ctx::over(arena.get(), arena.bytes(), s, {}, q8_ws.view());
                 ob1.poison_nan(s);
                 lin.forward(
@@ -3537,7 +3590,7 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
                             ref_rows.data() +
                                 static_cast<std::size_t>(r) * static_cast<std::size_t>(k_rows));
             }
-            for (int m : {24, 32, 48, 64}) {
+            for (int m : strip_ms) {
                 DeviceArray<uint16_t> obm(sz(m, k_rows));
                 nn::Ctx ectx = nn::Ctx::over(arena.get(), arena.bytes(), s, {}, q8_ws.view());
                 obm.poison_nan(s);
@@ -3585,14 +3638,14 @@ int main(int argc, char** argv) {
         }
         if (env_enabled("SEPPIA_T6_ONLY")) {
             Rng rng_t6(20261206);
-            SEPPIA_TEST_CHECK(test_s8tc_tiled_and_runtime_k_gemv(ctx, rng_t6));
+            SEPPIA_TEST_CHECK(test_s8tc_tiled_and_runtime_k_gemv(ctx, rng_t6, fast_mode));
             return;
         }
         if (env_enabled("SEPPIA_DENSE_MX_S8TC_ONLY")) {
             Rng rng_only(20261201);
-            SEPPIA_TEST_CHECK(test_s8tc_16x32(ctx, rng_only));
-            SEPPIA_TEST_CHECK(test_s8tc_tiled_and_runtime_k_gemv(ctx, rng_only));
-            SEPPIA_TEST_CHECK(test_mx_decode_and_block_formats(ctx, rng_only));
+            SEPPIA_TEST_CHECK(test_s8tc_16x32(ctx, rng_only, fast_mode));
+            SEPPIA_TEST_CHECK(test_s8tc_tiled_and_runtime_k_gemv(ctx, rng_only, fast_mode));
+            SEPPIA_TEST_CHECK(test_mx_decode_and_block_formats(ctx, rng_only, fast_mode));
             return;
         }
 
@@ -3619,56 +3672,79 @@ int main(int argc, char** argv) {
             {.nb = 3, .q = 1, .base = false, .write = true, .abl = weights::edit::AblationKind::detected, .det_thresh = 0.1f, .steer_alpha = 0.5f, .partial = true, .side = true},
             {.nb = 5, .q = 4, .base = true, .write = true, .steer_alpha = -0.3f, .f32 = true},
         };
-        for (int m : {1, 3}) for (const MixCase& mc : mix_cases) ok &= test_mix(ctx, rng, m, mc);
+        const std::vector<int> mix_ms =
+            fast_mode ? std::vector<int>{3} : std::vector<int>{1, 3};
+        for (int m : mix_ms) for (const MixCase& mc : mix_cases) ok &= test_mix(ctx, rng, m, mc);
 
         ok &= test_gates(ctx, rng, 1, 1, false);
         ok &= test_gates(ctx, rng, 3, 4, true);
         ok &= test_gates(ctx, rng, 3, 8, false);
-        for (int m : {1, 2, 3, 8}) {
+        const std::vector<int> router_ink_ms =
+            fast_mode ? std::vector<int>{2, 8} : std::vector<int>{1, 2, 3, 8};
+        for (int m : router_ink_ms) {
             ok &= test_router(ctx, rng, m, k_h, seppia::models::inkling2::k_experts,
                               seppia::models::inkling2::k_top_k, false, m == 2, true);
         }
 
         { Rng fp8_rng(0x587cf8ULL); ok &= test_dequant_fp8_rows(ctx, fp8_rng, F::q8_0, 70, 128); }
         const F dp4a_fmts[] = {F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_xs};
+        const std::vector<int> dq_fp8_cols =
+            fast_mode ? std::vector<int>{512} : std::vector<int>{512, 2048};
         for (F fmt : dp4a_fmts) {
-            for (int c : {512, 2048}) ok &= test_dequant_fp8_rows(ctx, rng, fmt, 70, c);
+            for (int c : dq_fp8_cols) ok &= test_dequant_fp8_rows(ctx, rng, fmt, 70, c);
         }
-        for (F fmt : dp4a_fmts) {
-            for (int m : {1, 8}) {
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {640, 2048}, {512, 2048}, {260, 8192}, {64, 2048}, {256, 1280}, {512, 256}}) {
-                    ok &= test_gemv_any(ctx, rng, m, r, c, fmt, false);
+        const std::vector<std::pair<int, int>> dp4a_shapes_f =
+            fast_mode ? std::vector<std::pair<int, int>>{{640, 2048}, {260, 8192}, {512, 256}}
+                      : std::vector<std::pair<int, int>>{{640, 2048}, {512, 2048}, {260, 8192},
+                                                         {64, 2048},  {256, 1280}, {512, 256}};
+        const std::vector<std::pair<int, int>> dp4a_shapes_t =
+            fast_mode ? std::vector<std::pair<int, int>>{{512, 2048}}
+                      : std::vector<std::pair<int, int>>{{260, 8192}, {512, 2048}, {640, 2048}};
+        {
+            Rng fast_single_row_rng(20261205);
+            Rng& single_row_rng = fast_mode ? fast_single_row_rng : rng;
+            for (F fmt : dp4a_fmts) {
+                for (int m : {1, 8}) {
+                    for (const auto& [r, c] : dp4a_shapes_f) {
+                        ok &= test_gemv_any(ctx, rng, m, r, c, fmt, false);
+                    }
+                    for (const auto& [r, c] : dp4a_shapes_t) {
+                        ok &= test_gemv_any(ctx, rng, m, r, c, fmt, true);
+                    }
                 }
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {260, 8192}, {512, 2048}, {640, 2048}}) {
-                    ok &= test_gemv_any(ctx, rng, m, r, c, fmt, true);
-                }
+                ok &= test_gemv_any(ctx, single_row_rng, 1, 1, 2048, fmt, false);
             }
-            ok &= test_gemv_any(ctx, rng, 1, 1, 2048, fmt, false);
         }
+        const std::vector<std::pair<int, int>> native_gemv_shapes =
+            fast_mode ? std::vector<std::pair<int, int>>{{256, 2048}}
+                      : std::vector<std::pair<int, int>>{{256, 2048}, {128, 4096}};
         for (F fmt : {F::bf16, F::fp8, F::int8}) {
             for (int m : {1, 8}) {
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{{256, 2048}, {128, 4096}}) {
+                for (const auto& [r, c] : native_gemv_shapes) {
                     ok &= test_gemv_any(ctx, rng, m, r, c, fmt, true);
                 }
             }
         }
 
-        for (int m : {1, 2, 4, 8}) ok &= test_router(ctx, rng, m, 2048, 256, 8, true, false);
+        const std::vector<int> rtr_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+        for (int m : rtr_ms) ok &= test_router(ctx, rng, m, 2048, 256, 8, true, false);
         for (const auto& [h, e, tk, ti] : std::initializer_list<std::tuple<int, int, int, bool>>{
                  {2048, 256, 8, true}, {256, 37, 4, false}, {256, 256, 12, false}, {256, 300, 8, false}}) {
             ok &= test_router(ctx, rng, 2, h, e, tk, true, ti);
         }
         ok &= test_router_softmax_nonfinite(ctx);
-        for (int m : {1, 2, 4, 8}) {
+        for (int m : rtr_ms) {
             for (bool ex : {false, true}) ok &= test_router(ctx, rng, m, 2048, 256, 8, true, false, false, ex, true);
         }
         ok &= test_router(ctx, rng, 2, 2048, 256, 8, true, true, false, true, true);
 
+        const std::vector<std::pair<int, int>> q8_sp_shapes =
+            fast_mode ? std::vector<std::pair<int, int>>{{256, 256}, {260, 8192}, {1, 2048}}
+                      : std::vector<std::pair<int, int>>{{256, 256},   {512, 2048}, {260, 8192},
+                                                         {2048, 512},  {2048, 4096}, {1, 2048}};
         for (int m : {1, 8}) {
-            for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                     {256, 256}, {512, 2048}, {260, 8192}, {2048, 512}, {2048, 4096}, {1, 2048}}) {
+            for (const auto& [r, c] : q8_sp_shapes) {
                 ok &= test_q8_split_plane(ctx, rng, m, r, c);
             }
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 2048);
@@ -3679,7 +3755,9 @@ int main(int argc, char** argv) {
         for (int m : {1, 8}) {
             for (int r : {512, 640}) ok &= test_gemv_swiglu_bf16_prepared(ctx, rng, m, r, 2048, F::q8_0, true);
         }
-        for (int m : {1, 2, 3, 4, 8}) {
+        const std::vector<int> silu_mix_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 8};
+        for (int m : silu_mix_ms) {
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 4, 8192, F::q8_0, true, true);
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 0, 8192, F::q8_0, true, false);
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 20, 4096, F::q8_0, true, true);
@@ -3694,28 +3772,28 @@ int main(int argc, char** argv) {
             ok &= test_gemv_any(ctx, rng, m, 256, 10240, F::bf16, true, 0.02, 0.5, 1.0 / 64.0);
         }
 
-        ok &= test_s8tc_16x32(ctx, rng);
-        ok &= test_mx_decode_and_block_formats(ctx, rng);
+        ok &= test_s8tc_16x32(ctx, rng, fast_mode);
+        ok &= test_mx_decode_and_block_formats(ctx, rng, fast_mode);
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
         ok &= test_w8a8_gemm(ctx, rng);
         ok &= test_dequant_int8_rows(ctx, rng);
         ok &= test_s8tc_q8_0_dequant_1pass(ctx, rng);
 
         Rng q23_rng(20261230);
+        const std::vector<int> q23_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 4, 8};
         for (F fmt : {F::q2_k, F::q3_k}) {
             ok &= test_proj(ctx, q23_rng, 1, fmt, false, true);
             ok &= test_proj(ctx, q23_rng, 3, fmt, true, false);
             ok &= test_gemv_any(ctx, q23_rng, 2, 256, k_h, fmt, false);
             ok &= test_gemv_any(ctx, q23_rng, 4, 128, 512, fmt, false);
             ok &= test_dequant_and_quantize(ctx, q23_rng, fmt);
-            for (int c : {512, 2048}) ok &= test_dequant_fp8_rows(ctx, q23_rng, fmt, 70, c);
-            for (int m : {1, 4, 8}) {
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {640, 2048}, {512, 2048}, {260, 8192}, {64, 2048}, {256, 1280}, {512, 256}}) {
+            for (int c : dq_fp8_cols) ok &= test_dequant_fp8_rows(ctx, q23_rng, fmt, 70, c);
+            for (int m : q23_ms) {
+                for (const auto& [r, c] : dp4a_shapes_f) {
                     ok &= test_gemv_any(ctx, q23_rng, m, r, c, fmt, false);
                 }
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {260, 8192}, {512, 2048}, {640, 2048}}) {
+                for (const auto& [r, c] : dp4a_shapes_t) {
                     ok &= test_gemv_any(ctx, q23_rng, m, r, c, fmt, true);
                 }
             }
@@ -3745,7 +3823,11 @@ int main(int argc, char** argv) {
 
         Rng extra_rng(20261202);
         const F native_fmts[] = {F::bf16, F::int8, F::fp8};
-        for (int sms : {82, 128, 188}) {
+        const std::vector<int> extra_sms =
+            fast_mode ? std::vector<int>{128} : std::vector<int>{82, 128, 188};
+        const std::vector<int> proj_conv_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+        for (int sms : extra_sms) {
             const int max_barrier = (sms >= 160) ? 132 : (sms >= 112 ? 68 : 36);
             if (ctx.facts.sms * 2 >= max_barrier) {
                 for (int m : {1, 2}) {
@@ -3757,7 +3839,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (F fmt : {F::bf16, F::fp8, F::int8}) {
-                for (int m : {1, 2, 4, 8}) ok &= test_proj_conv(ctx, extra_rng, m, fmt, sms);
+                for (int m : proj_conv_ms) ok &= test_proj_conv(ctx, extra_rng, m, fmt, sms);
             }
         }
         for (F fmt : {F::int8, F::fp8}) {
@@ -3768,26 +3850,43 @@ int main(int argc, char** argv) {
             ok &= test_mix_router_fused(ctx, extra_rng, m, 2);
             for (F fmt : native_fmts) ok &= test_mix_gate_router_fused(ctx, extra_rng, m, 3, 0, fmt);
         }
-        for (int m : {1, 2, 4}) {
+        Rng fast_pair_gate_rng(20261209);
+        Rng& pair_gate_rng = fast_mode ? fast_pair_gate_rng : extra_rng;
+        const std::vector<int> pair_gate_ms =
+            fast_mode ? std::vector<int>{1, 4} : std::vector<int>{1, 2, 4};
+        for (int m : pair_gate_ms) {
             for (F fmt : native_fmts) {
-                ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 2, 1, fmt);
-                ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 3, 3, fmt);
+                ok &= test_mix_pair_gates_fused(ctx, pair_gate_rng, m, 2, 1, fmt);
+                ok &= test_mix_pair_gates_fused(ctx, pair_gate_rng, m, 3, 3, fmt);
             }
         }
 
         Rng r2a_rng(20261214);
+        const std::vector<int> r2a_gemv_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 4, 8};
+        const std::vector<std::pair<int, int>> r2a_gemv_shapes =
+            fast_mode ? std::vector<std::pair<int, int>>{{512, 2048}, {260, 8192}}
+                      : std::vector<std::pair<int, int>>{{2048, 4096}, {512, 2048}, {2048, 512},
+                                                         {128, 2048},  {64, 2048},  {260, 8192}};
+        const std::vector<int> r2a_epi_ms =
+            fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 5, 7, 8};
+        const std::vector<std::pair<int, int>> r2a_sw_shapes =
+            fast_mode ? std::vector<std::pair<int, int>>{{512, 2048}}
+                      : std::vector<std::pair<int, int>>{{512, 2048}, {128, 4096}};
+        const std::vector<std::pair<int, int>> r2a_silu_shapes =
+            fast_mode ? std::vector<std::pair<int, int>>{{4, 8192}, {0, 8192}}
+                      : std::vector<std::pair<int, int>>{{4, 8192}, {0, 8192}, {4, 512}};
         for (F fmt : {F::bf16, F::fp8, F::int8}) {
-            for (int m : {1, 4, 8}) {
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                         {2048, 4096}, {512, 2048}, {2048, 512}, {128, 2048}, {64, 2048}, {260, 8192}}) {
+            for (int m : r2a_gemv_ms) {
+                for (const auto& [r, c] : r2a_gemv_shapes) {
                     ok &= test_gemv_any(ctx, r2a_rng, m, r, c, fmt, true);
                 }
             }
-            for (int m : {1, 2, 3, 4, 5, 7, 8}) {
-                for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{{512, 2048}, {128, 4096}}) {
+            for (int m : r2a_epi_ms) {
+                for (const auto& [r, c] : r2a_sw_shapes) {
                     ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, r, c, fmt, false);
                 }
-                for (const auto& [tr, c] : std::initializer_list<std::pair<int, int>>{{4, 8192}, {0, 8192}, {4, 512}}) {
+                for (const auto& [tr, c] : r2a_silu_shapes) {
                     ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, tr, c, fmt, false, false);
                 }
                 for (bool tap : {true, false}) {
@@ -3797,8 +3896,10 @@ int main(int argc, char** argv) {
         }
 
         Rng wave_rng(20261215);
-        for (int test_sms : {82, 128, 170}) {
-            for (int m : {1, 2, 4, 8}) {
+        const std::vector<int> wave_sms =
+            fast_mode ? std::vector<int>{128} : std::vector<int>{82, 128, 170};
+        for (int test_sms : wave_sms) {
+            for (int m : rtr_ms) {
                 for (bool ex : {false, true}) {
                     ok &= test_router(ctx, wave_rng, m, 2048, 256, 8, true, false, false, ex, true, test_sms);
                 }
@@ -3807,7 +3908,9 @@ int main(int argc, char** argv) {
         }
 
         Rng batch32_rng(20261216);
-        for (int m : {16, 24, 32}) {
+        const std::vector<int> batch32_ms =
+            fast_mode ? std::vector<int>{16, 32} : std::vector<int>{16, 24, 32};
+        for (int m : batch32_ms) {
             for (bool ex : {false, true}) {
                 ok &= test_router(ctx, batch32_rng, m, 2048, 256, 8, true, false, false, ex, false);
             }
@@ -3827,21 +3930,25 @@ int main(int argc, char** argv) {
         ok &= test_solo_m8_vs_batch_m20_bit_identity(ctx, batch32_rng);
 
         {
+            Rng fast_mixed_hc_rng(202612171ULL);
+            Rng& mixed_hc_rng = fast_mode ? fast_mixed_hc_rng : batch32_rng;
             const int hc_groups = 4;
             const int hidden = 2048;
             const int hc_dim = hc_groups * hidden;
             const int silu_rows = 256;
             const int tail_rows = 4;
-            const DenseMat raw_dn = make_dense(batch32_rng, silu_rows + tail_rows, hc_dim, F::fp8, 0.04);
-            const DenseMat raw_up = make_dense(batch32_rng, hc_dim, silu_rows, F::q6_k, 0.04);
+            const DenseMat raw_dn = make_dense(mixed_hc_rng, silu_rows + tail_rows, hc_dim, F::fp8, 0.04);
+            const DenseMat raw_up = make_dense(mixed_hc_rng, hc_dim, silu_rows, F::q6_k, 0.04);
             DeviceArray<uint8_t> d_up_s8(1);
             const weights::Dense w_dn = raw_dn.desc();
             const weights::Dense w_up = repack_s8tc(ctx, raw_up, d_up_s8);
-            for (int m : {1, 8, 20}) {
+            const std::vector<int> mixed_ms =
+                fast_mode ? std::vector<int>{1, 20} : std::vector<int>{1, 8, 20};
+            for (int m : mixed_ms) {
                 SEPPIA_TEST_CHECK(dense::supports_fp8_a16(w_dn, m));
                 SEPPIA_TEST_CHECK(!dense::can_gemv_silu_q8(w_dn, m, silu_rows, tail_rows, true));
                 SEPPIA_TEST_CHECK(dense::can_gemv_gated_mix(w_up, m, hc_groups, hidden));
-                const std::vector<float> h_xn_f = randn_bf16(batch32_rng, sz(m, hc_dim), 0.25);
+                const std::vector<float> h_xn_f = randn_bf16(mixed_hc_rng, sz(m, hc_dim), 0.25);
                 DeviceArray<uint16_t> d_xn(to_bf16(h_xn_f));
                 DeviceArray<uint16_t> d_lo(sz(m, silu_rows));
                 DeviceArray<float> d_tail(sz(m, tail_rows));
@@ -4237,12 +4344,16 @@ int main(int argc, char** argv) {
                 SEPPIA_TEST_CHECK(!dense::supports_small_gemm_gated_mix(
                     raw_dn.desc(), w_up, 16, silu_rows, tail_rows, groups, group_dim));
 
-                for (int m : {9, 16, 32, 33, 48, 64}) {
+                const std::vector<int> sg_mix_ms =
+                    fast_mode ? std::vector<int>{9, 33, 64}
+                              : std::vector<int>{9, 16, 32, 33, 48, 64};
+                for (int m : sg_mix_ms) {
                     SEPPIA_TEST_CHECK(dense::supports_small_gemm_gated_mix(
                         w_dn, w_up, m, silu_rows, tail_rows, groups, group_dim));
                     const std::vector<float> xn = randn_bf16(rng, sz(m, in_cols), 0.5);
                     DeviceArray<uint16_t> dxn(to_bf16(xn)), out_d(sz(m, group_dim));
                     DeviceArray<uint16_t> tap_d(sz(m, group_dim * 2));
+                    tap_d.zero(s);
                     DeviceArray<float> tail_d(sz(m, tail_rows));
                     const std::size_t ws_b =
                         dense::small_gemm_gated_mix_scratch_bytes(m, in_cols, down_rows, silu_rows);
@@ -4493,8 +4604,10 @@ int main(int argc, char** argv) {
         {
             const Stream s = ctx.stream.get();
             constexpr int k_cols = 512;
+            const std::vector<int> chunk_rows_list =
+                fast_mode ? std::vector<int>{16, 1000} : std::vector<int>{16, 1000, 16384, 20000};
             for (const F fmt : {F::bf16, F::fp8, F::mxfp8, F::q8_0}) {
-                for (const int rows : {16, 1000, 16384, 20000}) {
+                for (const int rows : chunk_rows_list) {
                     const DenseMat mat = make_dense(rng, rows, k_cols, fmt, 0.2);
                     const weights::Dense src = mat.desc();
                     const std::size_t raw_bytes =
@@ -4522,14 +4635,14 @@ int main(int argc, char** argv) {
             }
 
             {
-                constexpr int k_big_rows = 131072;
+                const int big_rows = fast_mode ? 4096 : 131072;
                 constexpr int k_big_cols = 256;
                 SEPPIA_TEST_CHECK(
-                    dense::q4_0_s8tc_chunk_scratch_bytes(k_big_rows, k_big_cols) <=
+                    dense::q4_0_s8tc_chunk_scratch_bytes(131072, k_big_cols) <=
                     (std::size_t{20} << 20));
-                const DenseMat big = make_dense(rng, k_big_rows, k_big_cols, F::bf16, 0.1);
+                const DenseMat big = make_dense(rng, big_rows, k_big_cols, F::bf16, 0.1);
                 const std::size_t s8_bytes =
-                    dense::s8tc_matrix_bytes(F::q4_0, k_big_rows, k_big_cols);
+                    dense::s8tc_matrix_bytes(F::q4_0, big_rows, k_big_cols);
                 DeviceArray<uint8_t> d_got(s8_bytes);
                 ctx.sync();
                 std::size_t free_before = 0, total_before = 0;
@@ -4556,7 +4669,7 @@ int main(int argc, char** argv) {
             }
             std::printf("PASS test_pack_dense_to_q4_0_s8tc_chunked\n");
         }
-        ok &= test_s8tc_tiled_and_runtime_k_gemv(ctx, rng);
+        ok &= test_s8tc_tiled_and_runtime_k_gemv(ctx, rng, fast_mode);
 
         {
             const Stream s = ctx.stream.get();
@@ -4567,10 +4680,14 @@ int main(int argc, char** argv) {
                 return (bits & 0xFFFFu) == 0u;
             };
 
-            for (const int k : {2048, 2560}) {
+            const std::vector<int> pf32_ks =
+                fast_mode ? std::vector<int>{2048} : std::vector<int>{2048, 2560};
+            const std::vector<int> pf32_ms =
+                fast_mode ? std::vector<int>{1, 8} : std::vector<int>{1, 4, 8};
+            for (const int k : pf32_ks) {
                 constexpr int rows = 256;
                 const DenseMat w = make_dense(rng, rows, k, F::bf16, 0.04);
-                for (const int m : {1, 4, 8}) {
+                for (const int m : pf32_ms) {
                     const std::vector<float> x = randn_bf16(rng, sz(m, k), 1.0);
                     DeviceArray<uint16_t> dx(to_bf16(x));
                     DeviceArray<float> d_def(sz(m, rows)), d_f32(sz(m, rows)), d_lt(sz(m, rows));
@@ -4612,7 +4729,7 @@ int main(int argc, char** argv) {
                 const DenseMat w_q4k = make_dense(rng, rows, k, F::q4_k, 0.04);
                 DeviceArray<uint8_t> d_s8_buf(1);
                 const weights::Dense w_s8 = repack_s8tc(ctx, w_q4k, d_s8_buf);
-                for (const int m : {1, 4, 8}) {
+                for (const int m : pf32_ms) {
                     const std::vector<float> x = randn_bf16(rng, sz(m, k), 1.0);
                     DeviceArray<uint16_t> dx(to_bf16(x));
 

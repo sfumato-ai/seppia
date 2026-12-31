@@ -124,8 +124,9 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 seen_cmds.clear()
                 rc = mod.main(["--build", str(root), "--filter", "(kern_one|life_one)"])
                 self.assertEqual(rc, 0)
-                # kernel gets 4 tools (memcheck, synccheck, racecheck, initcheck), lifecycle gets 2 (memcheck, initcheck)
-                self.assertEqual(len(seen_cmds), 6)
+                # kernel gets 5 passes (memcheck, synccheck, racecheck, initcheck:global, initcheck:shared),
+                # lifecycle gets 3 passes (memcheck, initcheck:global, initcheck:shared).
+                self.assertEqual(len(seen_cmds), 8)
                 for c in seen_cmds:
                     self.assertNotIn("--fast", c)
                     self.assertIn("--target-processes", c)
@@ -135,23 +136,36 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                         self.assertEqual(c[c.index("--leak-check") + 1], "no")
                     if "initcheck" in c:
                         self.assertIn("--initcheck-address-space", c)
-                        self.assertEqual(c[c.index("--initcheck-address-space") + 1], "all")
-                        self.assertIn("--suppressions", c)
-                        self.assertEqual(
-                            c[c.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
-                        )
+                        space = c[c.index("--initcheck-address-space") + 1]
+                        self.assertIn(space, ("global", "shared"))
+                        self.assertIn("--print-limit", c)
+                        self.assertEqual(c[c.index("--print-limit") + 1], mod.INITCHECK_PRINT_LIMIT)
+                        if space == "shared":
+                            self.assertIn("--kernel-name-exclude", c)
+                            self.assertEqual(
+                                c[c.index("--kernel-name-exclude") + 1],
+                                mod.INITCHECK_SHARED_EXCLUDES,
+                            )
+                            self.assertNotIn("--suppressions", c)
+                        else:
+                            self.assertNotIn("--kernel-name-exclude", c)
+                            self.assertIn("--suppressions", c)
+                            self.assertEqual(
+                                c[c.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
+                            )
                     else:
                         self.assertNotIn("--suppressions", c)
+                        self.assertNotIn("--kernel-name-exclude", c)
 
                 # Any skip even alongside a pass MUST fail closed (rc=1).
                 rc_partial_skip = mod.main(["--build", str(root), "--filter", "(kern_one|skip_one)", "--tools", "memcheck"])
                 self.assertEqual(rc_partial_skip, 1)
 
-                # --full runs all 4 tools on lifecycle too, with --leak-check full
+                # --full runs all 4 tools (5 passes) on lifecycle too, with --leak-check full
                 seen_cmds.clear()
                 rc_full = mod.main(["--build", str(root), "--full", "--filter", "^life_one$"])
                 self.assertEqual(rc_full, 0)
-                self.assertEqual(len(seen_cmds), 4)
+                self.assertEqual(len(seen_cmds), 5)
                 mem_cmd = [c for c in seen_cmds if "memcheck" in c][0]
                 self.assertEqual(mem_cmd[mem_cmd.index("--leak-check") + 1], "full")
 
@@ -182,14 +196,33 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         self.assertEqual(cmd_direct[cmd_direct.index("--target-processes") + 1], "all")
         self.assertNotIn("--suppressions", cmd_direct)
 
-        cmd_init = mod.build_sanitizer_cmd("/fake/compute-sanitizer", direct, "initcheck", False)
-        self.assertTrue(mod.INITCHECK_SUPPRESSIONS.is_file())
-        self.assertIn("--suppressions", cmd_init)
-        self.assertEqual(
-            cmd_init[cmd_init.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
+        cmd_init_g = mod.build_sanitizer_cmd(
+            "/fake/compute-sanitizer", direct, "initcheck", False, initcheck_space="global"
         )
+        self.assertTrue(mod.INITCHECK_SUPPRESSIONS.is_file())
+        self.assertEqual(cmd_init_g[cmd_init_g.index("--initcheck-address-space") + 1], "global")
+        self.assertEqual(cmd_init_g[cmd_init_g.index("--print-limit") + 1], mod.INITCHECK_PRINT_LIMIT)
+        self.assertIn("--suppressions", cmd_init_g)
+        self.assertEqual(
+            cmd_init_g[cmd_init_g.index("--suppressions") + 1], str(mod.INITCHECK_SUPPRESSIONS)
+        )
+        self.assertNotIn("--kernel-name-exclude", cmd_init_g)
+
+        cmd_init_s = mod.build_sanitizer_cmd(
+            "/fake/compute-sanitizer", direct, "initcheck", False, initcheck_space="shared"
+        )
+        self.assertEqual(cmd_init_s[cmd_init_s.index("--initcheck-address-space") + 1], "shared")
+        self.assertEqual(cmd_init_s[cmd_init_s.index("--print-limit") + 1], mod.INITCHECK_PRINT_LIMIT)
+        self.assertIn("--kernel-name-exclude", cmd_init_s)
+        self.assertEqual(
+            cmd_init_s[cmd_init_s.index("--kernel-name-exclude") + 1],
+            mod.INITCHECK_SHARED_EXCLUDES,
+        )
+        self.assertNotIn("--suppressions", cmd_init_s)
+
         supp_xml = mod.INITCHECK_SUPPRESSIONS.read_text(encoding="utf-8")
-        self.assertIn("libcublasLt", supp_xml)
+        self.assertIn("InitcheckApiError", supp_xml)
+        self.assertIn("cuGraphLaunch", supp_xml)
         self.assertNotIn("seppia", supp_xml.lower())
 
         with mock.patch.object(
@@ -277,7 +310,8 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                     "memcheck": False,
                     "synccheck": False,
                     "racecheck": True,
-                    "initcheck": True,
+                    "initcheck:global": True,
+                    "initcheck:shared": True,
                 },
             )
 
