@@ -581,21 +581,33 @@ _QUANT_TOKENS: tuple[tuple[str, str], ...] = (
 )
 TRUETOK_MODEL_SPECS: dict[str, dict[str, Any]] = {
     "qwen4": {
-        "slots": ({"slot": "qwen4_nvfp4", "quant": "NVFP4", "min_vram": 28.0, "blackwell": True}, {"slot": "qwen4_iq4xs", "quant": "IQ4_XS"}, {"slot": "qwen4_nvfp4", "quant": "NVFP4"}),
-        "drafter_slot": "qwen4_dflash2", "kv": ("fp8", "int8"), "draft_gguf": "int8",
+        "slots": (
+            {"slot": "qwen4_nvfp4", "quant": "NVFP4", "min_vram": 28.0, "blackwell": True},
+            {"slot": "qwen4_iq4xs", "quant": "IQ4_XS"},
+            {"slot": "qwen4_nvfp4", "quant": "NVFP4"},
+        ),
+        "drafter_slot": "qwen4_dflash2",
     },
-    "qwen36": {"slots": ({"slot": "qwen36_fp8_or_nvfp4", "quant": "FP8"},), "drafter_slot": "qwen36_dflash2", "drafter_glob": "qwen3.6*dflash*", "kv": ("fp8", "int8")},
+    "qwen36": {
+        "slots": ({"slot": "qwen36_fp8_or_nvfp4", "quant": "FP8"},),
+        "drafter_slot": "qwen36_dflash2",
+        "drafter_glob": "qwen3.6*dflash*",
+    },
     "nemochonk": {
         "slots": (
-            {"slot": "mistral5_mxfp4", "quant": "MXFP4", "min_vram": 56.0, "qflag": "dense=mxfp8,kv=int8", "drafter": "mtp"},
-            {"slot": "mistral5_mxfp4", "quant": "MXFP4", "min_vram": 28.0, "qflag": "kv=int8", "drafter": "suffix", "extra": ("--spill-mode", "hybrid")},
-            {"slot": "mistral5_q4kxl", "quant": "Q4_K_XL", "qflag": "kv=int8", "drafter": "suffix", "extra": ("--spill-mode", "hybrid"), "ctx": 32768},
-            {"slot": "mistral5_mxfp4", "quant": "MXFP4", "qflag": "kv=int8", "drafter": "suffix", "extra": ("--spill-mode", "hybrid"), "ctx": 32768},
+            {"slot": "mistral5_mxfp4", "quant": "MXFP4", "min_vram": 28.0},
+            {"slot": "mistral5_q4kxl", "quant": "Q4_K_XL"},
+            {"slot": "mistral5_mxfp4", "quant": "MXFP4"},
         ),
-        "kv": ("int8", "int8"),
     },
-    "muse_glimmer": {"slots": ({"slot": "muse_glimmer_checkpoint", "quant": "NVFP4"},), "drafter_slot": "muse_glimmer_dflash2", "kv": ("fp8", "int8")},
-    "inkling2": {"slots": ({"slot": "inkling2_q4km", "quant": "Q4_K_M"},), "drafter_slot": "inkling2_dflash2", "kv": ("seal2", "seal2")},
+    "muse_glimmer": {
+        "slots": ({"slot": "muse_glimmer_checkpoint", "quant": "NVFP4"},),
+        "drafter_slot": "muse_glimmer_dflash2",
+    },
+    "inkling2": {
+        "slots": ({"slot": "inkling2_q4km", "quant": "Q4_K_M"},),
+        "drafter_slot": "inkling2_dflash2",
+    },
 }
 WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
@@ -3829,23 +3841,98 @@ def _run_batch_matrix_case(
     }
 
 
-def _infer_quant_label(path: Path, fallback: str = "GGUF") -> str:
-    for part in (path.name, path.parent.name):
-        probe = part.lower().replace("-", "_")
-        for tok, lbl in _QUANT_TOKENS:
-            if tok in probe:
+def _match_quant_token(text: str) -> str | None:
+    probe = text.lower().replace("-", "_")
+    for tok, lbl in _QUANT_TOKENS:
+        if tok in probe:
+            return lbl
+    return None
+
+
+def _infer_quant_from_config(cfg_path: Path) -> str | None:
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    qc = cfg.get("quantization_config")
+    if not isinstance(qc, dict):
+        qc = text_cfg.get("quantization_config")
+    if isinstance(qc, dict):
+        for key in ("quant_algo", "format", "quant_method", "weights_dtype", "dtype"):
+            val = qc.get(key)
+            if isinstance(val, str) and (lbl := _match_quant_token(val)):
                 return lbl
-    if path.suffix.lower() == ".gguf":
+        qlayers = qc.get("quantized_layers")
+        if isinstance(qlayers, dict):
+            algos = [str(v.get("quant_algo") or "") for v in qlayers.values() if isinstance(v, dict)]
+            if lbl := _match_quant_token(" ".join(dict.fromkeys(algos))):
+                return lbl
+        groups = qc.get("config_groups")
+        if isinstance(groups, dict):
+            group_labels: list[str] = []
+            for grp in groups.values():
+                w = grp.get("weights") if isinstance(grp, dict) else None
+                if not isinstance(w, dict):
+                    continue
+                bits, wtype, gsize = w.get("num_bits"), str(w.get("type") or "").lower(), w.get("group_size")
+                if bits == 4 and "float" in wtype:
+                    group_labels.append("NVFP4" if gsize == 16 else ("MXFP4" if gsize == 32 else "FP4"))
+                elif bits == 8 and "float" in wtype:
+                    group_labels.append("FP8")
+                elif type(bits) is int and bits in (4, 8):
+                    group_labels.append(f"INT{bits}")
+            for pref in ("NVFP4", "MXFP4", "FP4", "FP8", "INT4", "INT8"):
+                if pref in group_labels:
+                    return pref
+        method = str(qc.get("quant_method") or "").strip().lower()
+        if method in ("awq", "gptq"):
+            return method.upper()
+        bits = qc.get("bits")
+        if type(bits) is int and bits in (4, 8):
+            return "FP8" if (bits == 8 and "fp" in method) else f"INT{bits}"
+    raw_dtype = str(
+        cfg.get("torch_dtype") or cfg.get("dtype") or text_cfg.get("torch_dtype") or text_cfg.get("dtype") or ""
+    ).strip().lower()
+    if raw_dtype in ("bfloat16", "bf16"):
+        return "BF16"
+    if raw_dtype in ("float16", "fp16"):
+        return "FP16"
+    if raw_dtype in ("float32", "fp32"):
+        return "FP32"
+    if "float8" in raw_dtype or "fp8" in raw_dtype:
+        return "FP8"
+    return None
+
+
+def _infer_quant_label(path: Path, fallback: str = "GGUF") -> str:
+    if lbl := _match_quant_token(path.name):
+        return lbl
+    is_gguf = path.suffix.lower() == ".gguf"
+    if not is_gguf:
+        cfg_dir = path if path.is_dir() else (path.parent if path.suffix.lower() == ".safetensors" else None)
+        if cfg_dir is not None:
+            cfg_path = cfg_dir / "config.json"
+            if cfg_path.is_file() and (lbl := _infer_quant_from_config(cfg_path)):
+                return lbl
+    if is_gguf or path.suffix.lower() == ".safetensors":
+        if lbl := _match_quant_token(path.parent.name):
+            return lbl
+    if not is_gguf and path.is_dir():
+        with contextlib.suppress(OSError):
+            entries = list(path.iterdir())
+            has_st = any(p.suffix.lower() == ".safetensors" for p in entries)
+            ggufs = [p for p in entries if p.suffix.lower() == ".gguf"]
+            if ggufs and not has_st:
+                for g in sorted(ggufs, key=lambda x: x.name):
+                    if lbl := _match_quant_token(g.name):
+                        return lbl
+                return fallback if fallback in _GGUF_QUANTS else "GGUF"
+    if is_gguf:
         return fallback if fallback in _GGUF_QUANTS else "GGUF"
-    return fallback or "BF16"
-
-
-def _quant_flag_value(qflag: str, key: str, default: str = "") -> str:
-    for part in qflag.split(","):
-        k, sep, v = part.strip().partition("=")
-        if sep and k == key and v:
-            return v
-    return default
+    return fallback if (fallback and fallback not in _GGUF_QUANTS) else "BF16"
 
 
 def parse_truetok_models(
@@ -3884,7 +3971,6 @@ def resolve_truetok_plan(
     if chosen is None or model_path is None:
         return None
     quant = _infer_quant_label(model_path, chosen.get("quant", "GGUF"))
-    is_gguf = model_path.suffix.lower() == ".gguf" or quant in _GGUF_QUANTS
     dpath = manifest.get(spec.get("drafter_slot", ""))
     if dpath is not None and check_exists and not dpath.exists():
         dpath = None
@@ -3893,19 +3979,11 @@ def resolve_truetok_plan(
             dpath = next((p for p in sorted(model_path.parent.iterdir(), key=lambda x: x.name)
                           if p != model_path and (p.is_dir() or p.suffix == ".gguf")
                           and fnmatch.fnmatch(p.name.lower(), spec["drafter_glob"])), None)
-    drafter, dflags = (
-        (chosen["drafter"], ["--drafter", chosen["drafter"]]) if "drafter" in chosen
-        else ("hybrid", ["--drafter", "hybrid", "--drafter-path", str(dpath)]) if dpath is not None
-        else ("suffix", ["--drafter", "suffix"])
-    )
-    kv_def = spec["kv"][1 if is_gguf else 0]
-    qflag = chosen.get("qflag") or (f"kv={kv_def},draft={spec['draft_gguf']}" if (is_gguf and dpath and spec.get("draft_gguf")) else f"kv={kv_def}")
-    ctx = int(chosen.get("ctx", 65536))
-    flags = [*dflags, "--quant", qflag, *chosen.get("extra", ()), "--ctx", str(ctx), "--max-batch", "auto"]
+    flags = ["--drafter-path", str(dpath)] if dpath is not None else []
     return {
-        "family": family, "slot": chosen["slot"], "model_path": model_path, "drafter": drafter,
-        "drafter_path": dpath, "quant": quant, "quant_flag": qflag, "kv_dtype": _quant_flag_value(qflag, "kv", kv_def),
-        "ctx": ctx, "flags": flags, "concurrencies": "1,4" if (mode == "fast" or vram_gib <= 25.0) else "1,4,8", "mode": mode,
+        "family": family, "slot": chosen["slot"], "model_path": model_path,
+        "drafter": "auto", "drafter_path": dpath, "quant": quant, "kv_dtype": "auto",
+        "flags": flags, "concurrencies": "1,4" if (mode == "fast" or vram_gib <= 25.0) else "1,4,8", "mode": mode,
     }
 
 
@@ -3935,6 +4013,16 @@ def build_truetok_eval_cmd(url: str, model: str, revision: str, launch: list[str
     ]
 
 
+def _extract_live_truetok_config(stats: dict[str, Any]) -> tuple[str, str]:
+    kv_obj = stats.get("kv")
+    raw_kv = kv_obj.get("format") if isinstance(kv_obj, dict) else stats.get("kv_format")
+    kv_dtype = str(raw_kv or "").strip().lower() or "auto"
+    draft_obj = stats.get("drafter")
+    raw_draft = draft_obj.get("kind") if isinstance(draft_obj, dict) else (draft_obj if isinstance(draft_obj, str) else None)
+    drafter = str(raw_draft or "").strip().lower() or "auto"
+    return kv_dtype, drafter
+
+
 def _quality_metrics(
     receipt: dict[str, Any], model: str, revision: str, *,
     expected_quant: str | None = None, expected_kv_dtype: str | None = None,
@@ -3944,9 +4032,7 @@ def _quality_metrics(
         raise ValueError(f"unsupported truetok mode: {mode!r}")
     engine, target = receipt["engine"], receipt["model"]
     drafter = str(engine.get("drafter") or "")
-    sidecar_kinds = ("hybrid", "dflash2", "dspark")
-    d_ok = expected_drafter is None or drafter == expected_drafter or (expected_drafter in sidecar_kinds and drafter in sidecar_kinds)
-    if engine["name"] != "seppia" or engine["version"] != revision or not drafter or not d_ok:
+    if engine["name"] != "seppia" or engine["version"] != revision or not drafter or (expected_drafter and drafter != expected_drafter):
         raise ValueError("truetok measured a different engine, revision or drafter")
     quant, kv_dtype = str(target.get("quant") or ""), str(target.get("kv_dtype") or "")
     if target["name"] != model or not quant or not kv_dtype or (expected_quant and quant != expected_quant) or (expected_kv_dtype and kv_dtype != expected_kv_dtype):
@@ -3972,6 +4058,7 @@ def _quality_metrics(
         "truetok_pass_rates": scores, "truetok_counts": counts,
         "truetok_manifest": receipt["eval_manifest_sha256"], "truetok_receipt_sha256": receipt["receipt_sha256"],
         "truetok_mode": mode, "truetok_quality_pct": round(100.0 * sum(scores[k] for k in q_keys) / len(q_keys), 2),
+        "kv_dtype": kv_dtype, "drafter": drafter,
         "solo_decode_tps": round(sum(solo) / len(solo), 2) if solo else None,
         "cold_prefill_tps": round(prefill, 2) if prefill and prefill > 0 else None,
         "warm_ttft_ms": round(ttft, 2) if ttft is not None and ttft >= 0 else None,
@@ -3991,27 +4078,20 @@ def _run_quality(
     launch = _server_command(binary, plan["model_path"], plan["flags"], port)
     with managed_server(binary, plan["model_path"], plan["flags"], port) as (url, _):
         stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-        model, draft = stats.get("model"), stats.get("drafter") or {}
-        dkind, dlabel, exp_d = str(draft.get("kind") or "").lower(), str(draft.get("label") or "").lower(), plan["drafter"]
-        draft_q = _quant_flag_value(plan["quant_flag"], "draft").lower()
-        if exp_d in ("hybrid", "dflash2", "dspark"):
-            bad_draft = (
-                dkind not in ("dflash2", "dspark", "hybrid")
-                or not any(tok in dlabel for tok in ("dflash2", "dspark"))
-                or bool(draft_q and draft_q not in dlabel)
-            )
-        elif exp_d == "mtp":
-            bad_draft = dkind not in ("mtp", "hybrid") or "mtp" not in (dlabel or dkind)
-        else:
-            bad_draft = dkind != exp_d
-        if not model or (stats.get("kv") or {}).get("format") != plan["kv_dtype"] or bad_draft:
-            raise ValueError("truetok server configuration does not match the quality case")
-        subprocess.run(build_truetok_eval_cmd(url, str(model), revision, launch, plan, output), cwd=ROOT, check=True)
+        model = str(stats.get("model") or "").strip()
+        if not model:
+            raise ValueError("truetok server /v1/stats missing model id")
+        live_kv, live_drafter = _extract_live_truetok_config(stats)
+        live_plan = {**plan, "kv_dtype": live_kv, "drafter": live_drafter}
+        print(f"    [truetok:{family}] live /v1/stats: model={model} kv={live_kv} drafter={live_drafter}", flush=True)
+        subprocess.run(build_truetok_eval_cmd(url, model, revision, launch, live_plan, output), cwd=ROOT, check=True)
     subprocess.run(["truetok", "verify", str(output)], cwd=ROOT, check=True)
     return _quality_metrics(
-        json.loads(output.read_text(encoding="utf-8")), str(model), revision,
-        expected_quant=plan["quant"], expected_kv_dtype=plan["kv_dtype"],
-        expected_drafter=exp_d, mode=mode, require_c8="8" in plan["concurrencies"].split(","),
+        json.loads(output.read_text(encoding="utf-8")), model, revision,
+        expected_quant=live_plan["quant"],
+        expected_kv_dtype=None if live_kv == "auto" else live_kv,
+        expected_drafter=None if live_drafter == "auto" else live_drafter,
+        mode=mode, require_c8="8" in live_plan["concurrencies"].split(","),
     )
 
 
@@ -4082,7 +4162,7 @@ def _run_truetok_sweep(
         fam = plan["family"]
         model_out = base_out.with_suffix(f".{fam}.truetok.json") if base_out else None
         meta = _truetok_meta(plan, model_out)
-        print(f"==> [truetok:{fam}] {plan['quant']} kv={plan['kv_dtype']} drafter={plan['drafter']} mode={plan['mode']}", flush=True)
+        print(f"==> [truetok:{fam}] {plan['quant']} mode={plan['mode']} flags={shlex.join(plan['flags']) or '(default)'}", flush=True)
         try:
             with tempfile.TemporaryDirectory(prefix=f"seppia_tt_{fam}_") as tt_tmp:
                 out_file = model_out or Path(tt_tmp) / f"{fam}.truetok.json"
@@ -6287,7 +6367,7 @@ def main(argv: list[str] | None = None) -> int:
         e1, q4 = cases_out.get("E1_mem_leak_and_quality"), tt_models_out.get("qwen4")
         if (isinstance(e1, dict) and e1.get("status") == "RUN" and isinstance(q4, dict)
                 and q4.get("mode") == "core" and q4.get("truetok_pass_rates")):
-            e1.update({k: v for k, v in q4.items() if k.startswith("truetok_") or k.endswith(("_tps", "_ttft_ms"))})
+            e1.update({k: v for k, v in q4.items() if k.startswith("truetok_") or k.endswith(("_tps", "_ttft_ms")) or k in ("kv_dtype", "drafter")})
             if base_out and base_out.with_suffix(".qwen4.truetok.json").is_file():
                 shutil.copyfile(base_out.with_suffix(".qwen4.truetok.json"), base_out.with_suffix(".truetok.json"))
 
