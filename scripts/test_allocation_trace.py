@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""Replay and corrupt an anonymized 4090 trace without CUDA."""
+"""Replay and corrupt an anonymized CUDA allocation trace without requiring a GPU."""
+
+from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_allocation_trace import Trace, read_events
+import gate_contract
+from check_allocation_trace import (
+    StateGeometry,
+    Trace,
+    default_other_family_count,
+    parse_fallback_slab_bytes,
+    parse_inkling2_state_geometry,
+    read_events,
+)
 
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/golden/allocations.trace"
 EVENTS = read_events(FIXTURE.read_text(encoding="utf-8"))
@@ -35,6 +46,70 @@ class TestTrace(unittest.TestCase):
             "bytes": 29360128, "event": 415,
             "backing_events": [399, 401, 403, 407, 415],
         })
+
+    def test_dynamic_ssot_parsing_and_scaling(self):
+        geom = parse_inkling2_state_geometry()
+        self.assertEqual(geom.visits, 48)
+        self.assertEqual(geom.sliding_visits, 40)
+        self.assertEqual(geom.kv_dim, 1024)
+        self.assertEqual(geom.hidden, 2304)
+        self.assertEqual(default_other_family_count(), len(gate_contract.parse_runtime_families()) - 1)
+        self.assertEqual(parse_fallback_slab_bytes(), 16 << 20)
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "CMakeLists.txt").write_text(
+                "set(SEPPIA_RUNTIME_FAMILIES a b c d e f g h)\n", encoding="utf-8"
+            )
+            self.assertEqual(default_other_family_count(root), 7)
+
+            arch_dir = root / "src" / "models" / "inkling2"
+            arch_dir.mkdir(parents=True)
+            (arch_dir / "arch.h").write_text(
+                "\n".join([
+                    "inline constexpr int k_visits = 16;",
+                    "inline constexpr int k_sliding_visits = 12;",
+                    "inline constexpr int k_kv_heads = 4;",
+                    "inline constexpr int k_head_dim = 64;",
+                    "inline constexpr int k_hidden = 1024;",
+                    "inline constexpr int k_window = 512;",
+                    "inline constexpr int k_conv_k = 4;",
+                    "inline constexpr int k_page_tokens = 16;",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            custom = parse_inkling2_state_geometry(root)
+            self.assertEqual(custom, StateGeometry(16, 12, 4, 64, 1024, 512, 4, 16))
+            self.assertEqual(custom.full_visits, 4)
+            self.assertEqual(custom.kv_dim, 256)
+
+            heap_dir = root / "src" / "cuda"
+            heap_dir.mkdir(parents=True)
+            (heap_dir / "heap.cpp").write_text(
+                "constexpr std::size_t k_fallback_slab_bytes = std::size_t{32} << 20;\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(parse_fallback_slab_bytes(root), 32 << 20)
+
+    def test_invalid_ssot_or_overrides_fail_closed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with self.assertRaises(ValueError):
+                parse_inkling2_state_geometry(root)
+            with self.assertRaises(ValueError):
+                parse_fallback_slab_bytes(root)
+            (root / "CMakeLists.txt").write_text("set(SEPPIA_RUNTIME_FAMILIES solo)\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                default_other_family_count(root)
+            arch_dir = root / "src" / "models" / "inkling2"
+            arch_dir.mkdir(parents=True)
+            (arch_dir / "arch.h").write_text("inline constexpr int k_visits = 48;\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_inkling2_state_geometry(root)
+        with self.assertRaises(ValueError):
+            Trace([], other_family_count=-1)
+        with self.assertRaises(ValueError):
+            Trace([], fallback_slab_bytes=0)
 
     def test_missing_repeated_or_failed_calls(self):
         for index, (name, args) in enumerate(EVENTS):

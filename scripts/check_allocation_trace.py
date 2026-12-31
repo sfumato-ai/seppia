@@ -7,10 +7,112 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import gate_contract
+
+REPO_ROOT = _SCRIPT_DIR.parent
+
+_INT_CONST_RE = re.compile(r"\binline\s+constexpr\s+int\s+(\w+)\s*=\s*(\d+)\s*;")
+_SHIFT_CONST_RE = re.compile(
+    r"\bconstexpr\s+std::size_t\s+(\w+)\s*=\s*std::size_t\{(\d+)\}\s*<<\s*(\d+)\s*;"
+)
+
+
+@dataclass(frozen=True)
+class StateGeometry:
+    """State allocation geometry parsed dynamically from live C++ architecture headers."""
+
+    visits: int
+    sliding_visits: int
+    kv_heads: int
+    head_dim: int
+    hidden: int
+    window: int
+    conv_k: int
+    page_tokens: int
+    max_slots: int = 2
+    checkpoint_slots: int = 1
+
+    @property
+    def kv_dim(self) -> int:
+        return self.kv_heads * self.head_dim
+
+    @property
+    def full_visits(self) -> int:
+        return self.visits - self.sliding_visits
+
+    @property
+    def total_slots(self) -> int:
+        return self.max_slots + self.checkpoint_slots
+
+
+def parse_inkling2_state_geometry(repo_root: Path | None = None) -> StateGeometry:
+    root = repo_root or REPO_ROOT
+    arch_path = root / "src" / "models" / "inkling2" / "arch.h"
+    if not arch_path.is_file():
+        raise ValueError(f"missing arch header: {arch_path}")
+    text = arch_path.read_text(encoding="utf-8")
+    consts = {m.group(1): int(m.group(2)) for m in _INT_CONST_RE.finditer(text)}
+    required = (
+        "k_visits",
+        "k_sliding_visits",
+        "k_kv_heads",
+        "k_head_dim",
+        "k_hidden",
+        "k_window",
+        "k_conv_k",
+        "k_page_tokens",
+    )
+    missing = [name for name in required if name not in consts]
+    if missing:
+        raise ValueError(f"missing constants {missing} in {arch_path}")
+    geom = StateGeometry(
+        visits=consts["k_visits"],
+        sliding_visits=consts["k_sliding_visits"],
+        kv_heads=consts["k_kv_heads"],
+        head_dim=consts["k_head_dim"],
+        hidden=consts["k_hidden"],
+        window=consts["k_window"],
+        conv_k=consts["k_conv_k"],
+        page_tokens=consts["k_page_tokens"],
+    )
+    if (geom.visits <= 0 or geom.sliding_visits < 0 or geom.sliding_visits >= geom.visits
+            or geom.kv_heads <= 0 or geom.head_dim <= 0 or geom.hidden <= 0
+            or geom.window <= 0 or geom.conv_k <= 1 or geom.page_tokens <= 0):
+        raise ValueError(f"invalid parsed StateGeometry: {geom}")
+    return geom
+
+
+def parse_fallback_slab_bytes(repo_root: Path | None = None) -> int:
+    root = repo_root or REPO_ROOT
+    heap_path = root / "src" / "cuda" / "heap.cpp"
+    if not heap_path.is_file():
+        raise ValueError(f"missing heap source: {heap_path}")
+    text = heap_path.read_text(encoding="utf-8")
+    for match in _SHIFT_CONST_RE.finditer(text):
+        if match.group(1) == "k_fallback_slab_bytes":
+            value = int(match.group(2)) << int(match.group(3))
+            if value > 0:
+                return value
+    raise ValueError(f"k_fallback_slab_bytes not found in {heap_path}")
+
+
+def default_other_family_count(repo_root: Path | None = None) -> int:
+    root = repo_root or REPO_ROOT
+    families = gate_contract.parse_runtime_families(root / "CMakeLists.txt")
+    if len(families) < 2:
+        raise ValueError(f"expected >= 2 runtime families in CMakeLists.txt, got {families}")
+    return len(families) - 1
 
 
 def read_events(text: str) -> list[tuple[str, tuple[int, ...]]]:
@@ -30,13 +132,32 @@ def round_up(size: int, alignment: int) -> int:
 
 
 class Trace:
-    def __init__(self, events: list[tuple[str, tuple[int, ...]]]):
+    def __init__(
+        self,
+        events: list[tuple[str, tuple[int, ...]]],
+        *,
+        state_geom: StateGeometry | None = None,
+        other_family_count: int | None = None,
+        fallback_slab_bytes: int | None = None,
+        repo_root: Path | None = None,
+    ):
         self.events = events
         self.index = 0
-        self.live = {}
-        self.peaks = {}
+        self.live: dict[str, dict[int, tuple[int, int, int]]] = {}
+        self.peaks: dict[str, dict] = {}
         self.granule = 0
         self.stream = 0
+        self.state_geom = state_geom or parse_inkling2_state_geometry(repo_root)
+        self.other_family_count = (
+            other_family_count if other_family_count is not None else default_other_family_count(repo_root)
+        )
+        if self.other_family_count < 0:
+            raise ValueError(f"invalid other_family_count {self.other_family_count}")
+        self.fallback_slab_bytes = (
+            fallback_slab_bytes if fallback_slab_bytes is not None else parse_fallback_slab_bytes(repo_root)
+        )
+        if self.fallback_slab_bytes <= 0:
+            raise ValueError(f"invalid fallback_slab_bytes {self.fallback_slab_bytes}")
 
     def expect(self, name: str, *fields: int | None) -> tuple[int, ...]:
         expected = fields if name in {"begin", "end"} else (0, *fields)
@@ -129,33 +250,38 @@ class Trace:
 
     def check_state(self):
         granule = self.granule
-        steps, sliding, width, hidden = 48, 40, 8 * 128, 2304
-        ring = sliding * 1024 * width * 2
-        position = sliding * 1024 * 8
-        kv = steps * 3 * width * 4
-        conv = steps * 3 * hidden * 4
+        g = self.state_geom
+        width = g.kv_dim
+        conv_hist = g.conv_k - 1
+        ring = g.sliding_visits * g.window * width * 2
+        position = g.sliding_visits * g.window * 8
+        kv = g.visits * conv_hist * width * 4
+        conv = g.visits * conv_hist * g.hidden * 4
         rows = [ring, ring, position, kv, kv, conv, conv]
-        reserved = round_up(3 * sum(rows), granule)
+        slots = g.total_slots
+        reserved = round_up(slots * sum(rows), granule)
         base = self.reserve(reserved)
         fixed = []
         mapped = 0
-        offsets = [3 * sum(rows[:index]) for index in range(len(rows))]
+        offsets = [slots * sum(rows[:index]) for index in range(len(rows))]
         for start, row in zip(offsets, rows):
-            end = round_up(start + 3 * row, granule)
+            end = round_up(start + slots * row, granule)
             if end > mapped:
                 fixed.append(self.bind(base + mapped, end - mapped))
                 mapped = end
         for index, (start, row) in enumerate(zip(offsets, rows)):
-            self.fill(base + start, 255 if index == 2 else 0, 3 * row)
+            self.fill(base + start, 255 if index == 2 else 0, slots * row)
         for start, row in zip(offsets[2:], rows[2:]):
-            self.fill(base + start + 2 * row, 255 if row == position else 0, row)
+            self.fill(base + start + g.max_slots * row, 255 if row == position else 0, row)
 
-        tokens = granule // 1024 + 1
-        pages = (tokens + 15) // 16
-        head_blocks = 8 * pages
-        sizes = [round_up(head_blocks * size, granule) for size in (16 * 128 + 32, 8 * 128)]
+        tokens = granule // width + 1
+        pages = (tokens + g.page_tokens - 1) // g.page_tokens
+        head_blocks = g.kv_heads * pages
+        k8_block = g.page_tokens * g.head_dim + 2 * g.page_tokens
+        v4_block = (g.page_tokens * g.head_dim) // 2
+        sizes = [round_up(head_blocks * size, granule) for size in (k8_block, v4_block)]
         planes = [[], []]
-        for _ in range(steps - sliding):
+        for _ in range(g.full_visits):
             for plane, size in zip(planes, sizes):
                 start = self.reserve(size)
                 chunks = self.bind_range(
@@ -190,11 +316,11 @@ class Trace:
             for heap in (reversed(plane) if is_reverse else plane):
                 self.close(*heap)
         self.close(base, reserved, fixed)
-        return reserved + (steps - sliding) * sum(sizes)
+        return reserved + g.full_visits * sum(sizes)
 
     def check_other_families(self):
         g = self.granule
-        for _ in range(5):
+        for _ in range(self.other_family_count):
             base = self.reserve(2 * g)
             chunks = self.bind_range([(base, g, None), (base + g, g, None)])
             self.fill(base, 0, 2 * g)
@@ -205,7 +331,7 @@ class Trace:
             self.fill(base + g, 0, g)
             self.expect("fence", self.stream)
             self.close(base, 2 * g, chunks)
-        return 2 * g
+        return 2 * g if self.other_family_count else 0
 
     def check_transfer(self):
         g = self.granule
@@ -220,7 +346,7 @@ class Trace:
         self.expect("fence", self.stream)
         self.expect("unmap", source + 4 * g, g)
         self.expect("unmap", source + 2 * g, 2 * g)
-        slab_bytes = 16 * 1024**2
+        slab_bytes = self.fallback_slab_bytes
         slab = self.expect("malloc", None, slab_bytes)[0]
         self.acquire("buffers", slab, slab_bytes)
         retained = self.live["handles"]
@@ -338,7 +464,8 @@ class Trace:
         return self.peaks
 
 
-def run_probe(probe: Path, out: Path) -> None:
+def run_probe(probe: Path, out: Path, *, repo_root: Path | None = None,
+              other_families: int | None = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     capture = out / "allocations.trace"
     summary = out / "proof.json"
@@ -368,7 +495,11 @@ def run_probe(probe: Path, out: Path) -> None:
                 raise ValueError("wrong file size after final truncation")
             events = read_events(capture.read_text(encoding="utf-8"))
             report["events"] = len(events)
-            report["peak_requests"] = Trace(events).verify(report["page_bytes"], file_id)
+            report["peak_requests"] = Trace(
+                events,
+                other_family_count=other_families,
+                repo_root=repo_root,
+            ).verify(report["page_bytes"], file_id)
     except (OSError, ValueError, subprocess.CalledProcessError) as err:
         report["error"] = str(err)
         raise
@@ -381,10 +512,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path, help="built test_allocation_trace executable")
     parser.add_argument("--out", type=Path, help="new directory for raw calls and peak evidence")
+    parser.add_argument("--repo-root", type=Path, default=None, help="override repo root for C++ SSOT headers")
+    parser.add_argument("--other-families", type=int, default=None,
+                        help="override count of secondary families exercised in check_other_families")
     args = parser.parse_args()
     probe = args.probe.resolve()
     out = args.out or Path(tempfile.mkdtemp(prefix="allocation-", dir=probe.parent))
-    run_probe(probe, out.resolve())
+    run_probe(probe, out.resolve(), repo_root=args.repo_root, other_families=args.other_families)
 
 
 if __name__ == "__main__":

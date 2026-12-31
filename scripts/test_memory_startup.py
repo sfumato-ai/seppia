@@ -1,41 +1,200 @@
 #!/usr/bin/env python3
-"""Parser mutation tests. The release verdict additionally needs the complete production captures."""
+"""Unit and regression tests for memory startup, layout, and GDB probe scripts."""
 
 from __future__ import annotations
 
+import array
 import json
+import re
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
 import check_memory_startup as runner
+import gate_contract
+import memory_backing_probe as backing_probe
 import memory_layout as layout
+import memory_probe as probe
 import memory_startup as proof
 
-# v0.8.3 4090, both Nemo token streams. Only the repeated padding token is compressed.
-IDS = ([1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3,
-        9758, 1327, 12281, 10337, 1413, 3351, 5873, 1327, 5830, 1452] + [1263] * 8256 +
-       [1010, 16237, 1327, 2715, 1398, 1327, 9056, 1398, 36096, 1320, 12938, 1046, 110870,
-        1724, 3827, 1327, 11205, 2715, 1046, 4])
-# Shortened observations with addresses and thread IDs normalized.
-PREFILL = [{"event": "input", "start": 0, "rows": 8300, "digest": proof.TOKEN_SHA256},
-           {"event": "chunk", "dim": 3072, "rows": 8192},
-           {"event": "chunk", "dim": 3072, "rows": 108}]
-CAPTURE = [{"event": "capture", "thread": 2, "stream": 5},
-           {"event": "end", "thread": 2, "stream": 5, "topology": 7},
-           {"event": "instantiate", "thread": 2, "topology": 7, "handle": 11}]
+REPO_ROOT = _SCRIPT_DIR.parent
+
+# Deterministic synthetic continuation token stream (len = 8300 > 8192 + 64).
+IDS = (
+    [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3,
+     9758, 1327, 12281, 10337, 1413, 3351, 5873, 1327, 5830, 1452]
+    + [1263] * 8256
+    + [1010, 16237, 1327, 2715, 1398, 1327, 9056, 1398, 36096, 1320, 12938, 1046, 110870,
+       1724, 3827, 1327, 11205, 2715, 1046, 4]
+)
+IDS_SHA256 = proof.digest(IDS)
+PREFILL = [
+    {"event": "input", "start": 0, "rows": len(IDS), "digest": IDS_SHA256},
+    {"event": "chunk", "dim": 3072, "rows": 8192},
+    {"event": "chunk", "dim": 3072, "rows": 108},
+]
+CAPTURE = [
+    {"event": "capture", "thread": 2, "stream": 5},
+    {"event": "end", "thread": 2, "stream": 5, "topology": 7},
+    {"event": "instantiate", "thread": 2, "topology": 7, "handle": 11},
+]
 UPLOAD = {"event": "upload", "thread": 2, "handle": 11}
 DECODE = {"event": "launch", "thread": 2, "handle": 11, "decode": True}
 EAGER = {"event": "eager", "thread": 2, "rows": 1}
 
 
+def _make_plan(
+    *,
+    ctx: int = 4096,
+    kv_format: str = "fp8",
+    chunk: int = 4096,
+    pool_slots: int = 2,
+    checkpoint_slots: int = 1,
+    mapped_pages: int = 256,
+    expert_layers: list[dict] | None = None,
+    vram_budget_bytes: int | None = None,
+    has_spilled: bool = False,
+    expert_backing: str = "vram",
+    drafter_kind: str = "none",
+) -> dict:
+    layers = expert_layers if expert_layers is not None else []
+    reserved_pages = (ctx + 15) // 16
+    shape = {
+        "ctx_tokens": ctx,
+        "kv_format": kv_format,
+        "prefill_chunk_tokens": chunk,
+        "pool_slots": pool_slots,
+        "checkpoint_slots": checkpoint_slots,
+        "verify_rows": 0,
+        "neural_slots": 0,
+        "suffix_slots": 0,
+        "mapped_pages": mapped_pages,
+        "reserved_pages": reserved_pages,
+        "expert_slots": [entry["primary_vram_slots"] for entry in layers],
+        "fetch_slots": [entry.get("fetch_scratch_slots", 0) for entry in layers],
+        "layer_ids": [entry["layer"] for entry in layers],
+        "vram_budget_bytes": vram_budget_bytes,
+    }
+    return {
+        "is_feasible": True,
+        "reject_reason": "",
+        "fitted_ctx_tokens": ctx,
+        "kv_reserved_pages": reserved_pages,
+        "resolved_kv_format": kv_format,
+        "checkpoint_slots": checkpoint_slots,
+        "has_spilled_experts": has_spilled,
+        "expert_backing": expert_backing,
+        "spec": {"kind": drafter_kind},
+        "expert_layers": layers,
+        "layout_v1": {
+            "stage": "preview",
+            "generation": 0,
+            "source_id": "c001cafe00000001",
+            "snapshot_id": 3,
+            "shape": shape,
+            "adjustment": "",
+            "completion": "preview",
+        },
+    }
+
+
+def _make_stats(
+    *,
+    model: str = "test-model",
+    gpu_name: str = "NVIDIA GeForce RTX 5090",
+    cc: int = 120,
+    sms: int = 170,
+    vram_gib: int = 32,
+    ram_gib: int = 128,
+    ctx: int = 4096,
+    kv_format: str = "fp8",
+    mapped_pages: int = 256,
+    chunk: int = 4096,
+    max_batch: int = 2,
+    drafter_kind: str = "none",
+) -> dict:
+    reserved_pages = (ctx + 15) // 16
+    return {
+        "model": model,
+        "precision": "fp8",
+        "kv": {
+            "format": kv_format,
+            "max_tokens": ctx,
+            "used_tokens": 0,
+            "mapped_pages": mapped_pages,
+            "reserved_pages": reserved_pages,
+        },
+        "gpu": {
+            "name": gpu_name,
+            "cc": cc,
+            "sms": sms,
+            "vram_total_bytes": vram_gib << 30,
+        },
+        "system": {
+            "cpu_name": "AMD EPYC",
+            "ram_total_bytes": ram_gib << 30,
+            "swap_total_bytes": 0,
+        },
+        "drafter": {"kind": drafter_kind},
+        "active_loras": [],
+        "edit": "none",
+        "last_request": {"prompt_tokens": 0},
+        "batch": {"current": 0, "max": max_batch},
+        "prefill_chunk_tokens": chunk,
+    }
+
+
+def _write_logits(path: Path, vocab: int, prompt_ids: list[int], decode_tokens: list[int]) -> None:
+    header = json.dumps({
+        "vocab_size": vocab,
+        "cases": [{"name": "continuation", "prompt_ids": prompt_ids, "decode_tokens": decode_tokens}],
+    }).encode("utf-8")
+    buf = bytearray(b"SEPLOG1\0")
+    buf += struct.pack("<Q", len(header))
+    buf += header
+    steps = len(decode_tokens)
+    for step in range(steps + 1):
+        row = array.array("f", [-1.0] * vocab)
+        winner = decode_tokens[step] if step < steps else 0
+        row[winner] = 5.0
+        if sys.byteorder != "little":
+            row.byteswap()
+        buf += row.tobytes()
+    (path / "logits.bin").write_bytes(bytes(buf))
+
+
 class MemoryStartupTest(unittest.TestCase):
-    def test_exact_cold_dispatch(self):
+    def test_exact_cold_dispatch_and_dynamic_dims(self):
         self.assertEqual(proof.chunks(PREFILL, IDS), [8192, 108])
+        # Works with any positive hidden dim and any chunk size (not locked to 3072 or 8192).
+        short_tokens = list(range(1, 601))
+        short_trace = [
+            {"event": "input", "start": 0, "rows": 600, "digest": proof.digest(short_tokens)},
+            {"event": "chunk", "dim": 2048, "rows": 256},
+            {"event": "chunk", "dim": 2048, "rows": 256},
+            {"event": "chunk", "dim": 2048, "rows": 88},
+        ]
+        self.assertEqual(proof.chunks(short_trace, short_tokens, chunk=256), [256, 256, 88])
+        self.assertEqual(proof.chunks(short_trace, short_tokens, chunk=256, expected_dim=2048), [256, 256, 88])
+        with self.assertRaises(ValueError):
+            proof.chunks(short_trace, short_tokens, chunk=256, expected_dim=4096)
+        # Reject mid-stream hidden dim drift or invalid dim.
+        for bad_chunk in (
+            [short_trace[0], short_trace[1], dict(short_trace[2], dim=2049), short_trace[3]],
+            [short_trace[0], dict(short_trace[1], dim=0), short_trace[2], short_trace[3]],
+            [short_trace[0], dict(short_trace[1], dim=-1), short_trace[2], short_trace[3]],
+        ):
+            with self.assertRaises(ValueError):
+                proof.chunks(bad_chunk, short_tokens, chunk=256)
         for damaged in (PREFILL[:1], PREFILL[:-1], PREFILL[1:], PREFILL + PREFILL,
                         [dict(PREFILL[0], start=1), *PREFILL[1:]], [dict(PREFILL[0], digest=""), *PREFILL[1:]],
                         [PREFILL[0], dict(PREFILL[1], rows=32), PREFILL[2]],
-                        [PREFILL[0], dict(PREFILL[1], dim=3071), PREFILL[2]],
                         [PREFILL[0], dict(PREFILL[1], rows=4096), dict(PREFILL[1], rows=4096), PREFILL[2]]):
             with self.subTest(damaged=damaged), self.assertRaises(ValueError):
                 proof.chunks(damaged, IDS)
@@ -50,20 +209,215 @@ class MemoryStartupTest(unittest.TestCase):
             with self.subTest(trace=trace, mode=mode), self.assertRaises(ValueError):
                 proof.cold_ops(PREFILL + trace, {}, mode, IDS)
 
+    def test_logits_dynamic_vocab_and_unhappy_paths(self):
+        # Verify multiple model vocab sizes (dense & MoE) without hardcoded VOCAB=262144.
+        for vocab, chunk, steps in ((32000, 256, 4), (129280, 512, 6), (200058, 256, 3), (262144, 256, 2)):
+            prompt_ids = list(range(10, 10 + chunk + 70))
+            decode_tokens = [100 + i for i in range(steps)]
+            with tempfile.TemporaryDirectory() as raw:
+                cand, ref = Path(raw) / "cand", Path(raw) / "ref"
+                cand.mkdir()
+                ref.mkdir()
+                _write_logits(cand, vocab, prompt_ids, decode_tokens)
+                _write_logits(ref, vocab, prompt_ids, decode_tokens)
+                got = proof.logits(cand, ref, chunk=chunk, steps=steps)
+                self.assertEqual(got, prompt_ids)
+                self.assertEqual(proof.read_logits_header(cand)["vocab_size"], vocab)
+                with self.assertRaises(ValueError):
+                    proof.logits(cand, ref, chunk=chunk, steps=steps, vocab=vocab + 1)
+                with self.assertRaises(ValueError):
+                    proof.logits(cand, ref, chunk=chunk, steps=steps + 1)
+                # Mutate one byte in candidate logits -> fail closed.
+                blob = bytearray((cand / "logits.bin").read_bytes())
+                blob[-1] ^= 0x01
+                (cand / "logits.bin").write_bytes(bytes(blob))
+                with self.assertRaises(ValueError):
+                    proof.logits(cand, ref, chunk=chunk, steps=steps)
+
+    def test_multi_vram_and_multi_gpu_startup_tiers(self):
+        tiers = (
+            ("NVIDIA GeForce RTX 4060 Ti", 89, 34, 16, 32, "16gb", None),
+            ("NVIDIA GeForce RTX 3090", 86, 82, 24, 64, "24gb", None),
+            ("NVIDIA GeForce RTX 5090", 120, 170, 32, 128, None, None),
+            ("NVIDIA RTX PRO 6000 Blackwell", 120, 188, 96, 256, None, None),
+            ("NVIDIA GeForce RTX 4090", 89, 128, 24, 34, None, 34.0),
+        )
+        for gpu_name, cc, sms, vram_gib, ram_gib, vram_budget, ram_cap in tiers:
+            with self.subTest(gpu=gpu_name, vram_gib=vram_gib):
+                flags = ("--drafter", "none", "--ctx", "4096", "--max-batch", "2", "--checkpoint-slots", "1")
+                if vram_budget:
+                    flags = (*flags, "--vram-budget", vram_budget)
+                case = runner.Case("test_slot", "pool-2-1", flags, family="muse_glimmer")
+                plan = _make_plan(
+                    ctx=4096,
+                    pool_slots=2,
+                    checkpoint_slots=1,
+                    vram_budget_bytes=proof.parse_vram_budget_bytes(vram_budget),
+                )
+                stats = _make_stats(
+                    model="muse_glimmer",
+                    gpu_name=gpu_name,
+                    cc=cc,
+                    sms=sms,
+                    vram_gib=vram_gib,
+                    ram_gib=ram_gib,
+                    max_batch=2,
+                )
+                log = (
+                    "engine: batch pool slots=2 ckpt=1 verify_rows=0 neural=0 suffix=0\n"
+                    "seppia serve: ready model=muse_glimmer ok\n"
+                )
+                hw = {"gpu_name": gpu_name, "cc": f"{cc // 10}.{cc % 10}", "vram_gib": vram_gib}
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    runner.write(root / "plan.json", plan)
+                    runner.write(root / "stats0.json", stats)
+                    out = proof.startup(
+                        root, case, log, candidate=True, hardware=hw, expected_ram_cap_gib=ram_cap
+                    )
+                    self.assertEqual((out["active"], out["checkpoints"]), (2, 1))
+                    # Explicit wrong RAM cap fails closed.
+                    with self.assertRaises(ValueError):
+                        proof.startup(
+                            root, case, log, candidate=True, hardware=hw, expected_ram_cap_gib=ram_gib + 8
+                        )
+                    # Mismatched GPU CC or name fails closed.
+                    with self.assertRaises(ValueError):
+                        proof.startup(
+                            root, case, log, candidate=True, hardware={**hw, "cc": cc + 1}
+                        )
+                    with self.assertRaises(ValueError):
+                        proof.startup(
+                            root, case, log, candidate=True, hardware={**hw, "gpu_name": "Wrong GPU"}
+                        )
+
+    def test_dense_and_moe_geometry_from_plan_and_unhappy_paths(self):
+        # 1. Dense model (0 expert layers)
+        dense_plan = _make_plan(ctx=4096, expert_layers=[])
+        dense_geom = layout.geometry_from_plan(dense_plan)
+        self.assertFalse(dense_geom.is_moe)
+        self.assertEqual(dense_geom.layer_ids, ())
+        layout.shape(dense_plan["layout_v1"], dense_geom, {"--ctx": "4096"}, "fp8")
+
+        # 2. Sparse non-contiguous MoE (e.g. arbitrary layer IDs + spilled + explicit VRAM budget)
+        sparse_layers = [
+            {"layer": lid, "primary_vram_slots": 96, "peer_vram_slots": 0, "ram_slots": 416,
+             "nvme_slots": 0, "fetch_scratch_slots": 0, "is_elastic": True}
+            for lid in (2, 5, 9, 14)
+        ]
+        sparse_plan = _make_plan(
+            ctx=16384, chunk=8192, mapped_pages=512, checkpoint_slots=0,
+            expert_layers=sparse_layers, vram_budget_bytes=16 << 30, has_spilled=True,
+        )
+        sparse_geom = layout.geometry_from_plan(sparse_plan, checkpoint_meta={"num_experts_per_tok": 10})
+        self.assertTrue(sparse_geom.is_moe)
+        self.assertEqual(sparse_geom.layer_ids, (2, 5, 9, 14))
+        self.assertEqual(sparse_geom.experts_per_layer[5], 512)
+        self.assertEqual(sparse_geom.min_active_experts, 10)
+        flags = {"--ctx": "16384", "--prefill-chunk": "8192", "--checkpoint-slots": "0", "--vram-budget": "16gb"}
+        layout.shape(sparse_plan["layout_v1"], sparse_geom, flags, "fp8")
+        # Mismatched VRAM budget fails closed.
+        with self.assertRaises(ValueError):
+            layout.shape(sparse_plan["layout_v1"], sparse_geom, {**flags, "--vram-budget": "24gb"}, "fp8")
+
+        # 3. Fully resident MoE (e.g. inkling2-style) enforces full residency on resident_only_layers.
+        res_layers = [
+            {"layer": i, "primary_vram_slots": 128, "peer_vram_slots": 0, "ram_slots": 0,
+             "nvme_slots": 0, "fetch_scratch_slots": 0, "is_elastic": False}
+            for i in range(6)
+        ]
+        res_plan = _make_plan(ctx=4096, expert_layers=res_layers)
+        res_geom = layout.geometry_from_plan(res_plan)
+        self.assertEqual(res_geom.resident_only_layers, frozenset(range(6)))
+        partial_record = dict(
+            res_plan["layout_v1"],
+            shape=dict(res_plan["layout_v1"]["shape"], expert_slots=[127] + [128] * 5),
+        )
+        with self.assertRaises(ValueError):
+            layout.shape(partial_record, res_geom, {"--ctx": "4096"}, "fp8")
+
+        # 4. NVMe tiered MoE (generic, arbitrary layer/expert counts, NOT hardcoded to 40/384).
+        nvme_layers = [
+            {"layer": i, "primary_vram_slots": 20, "peer_vram_slots": 0, "ram_slots": 40,
+             "nvme_slots": 100, "fetch_scratch_slots": 8, "is_elastic": False}
+            for i in range(12)
+        ]
+        nvme_plan = _make_plan(ctx=4096, expert_layers=nvme_layers, expert_backing="nvme")
+        nvme_geom = layout.geometry_from_plan(nvme_plan)
+        self.assertEqual(nvme_geom.nvme_layers, frozenset(range(12)))
+        self.assertTrue(proof.uses_nvme_tier(nvme_plan))
+        self.assertFalse(proof.uses_nvme_tier(dense_plan))
+
+        # 5. Unhappy plan geometries fail closed.
+        for bad_plan in (
+            {"expert_layers": [{"layer": 0, "primary_vram_slots": 0}]},
+            {"expert_layers": [{"layer": 0, "primary_vram_slots": 8}, {"layer": 0, "primary_vram_slots": 8}]},
+            {"expert_layers": [{"layer": -1, "primary_vram_slots": 8}]},
+            {"layout_v1": {"shape": {"layer_ids": [0, 1], "vram_budget_bytes": 0}},
+             "expert_layers": [{"layer": 0, "primary_vram_slots": 8}]},
+            {"layout_v1": {"shape": {"layer_ids": [99]}},
+             "expert_layers": [{"layer": 0, "primary_vram_slots": 8}]},
+        ):
+            with self.subTest(bad_plan=bad_plan), self.assertRaises(ValueError):
+                layout.geometry_from_plan(bad_plan)
+
+    def test_geometry_from_checkpoint_dense_moe_and_invalid(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            dense_dir = root / "dense"
+            dense_dir.mkdir()
+            (dense_dir / "config.json").write_text(json.dumps({
+                "num_hidden_layers": 52, "vocab_size": 202048, "hidden_size": 6656,
+            }), encoding="utf-8")
+            self.assertEqual(layout.geometry_from_checkpoint(dense_dir), {
+                "num_layers": 52, "vocab_size": 202048, "hidden_size": 6656,
+                "num_experts": 0, "num_experts_per_tok": 0,
+            })
+
+            moe_cfg = root / "moe_config.json"
+            moe_cfg.write_text(json.dumps({
+                "text_config": {
+                    "num_hidden_layers": 40, "vocab_size": 151936, "hidden_size": 2048,
+                    "num_experts": 256, "num_experts_per_tok": 8,
+                },
+            }), encoding="utf-8")
+            self.assertEqual(layout.geometry_from_checkpoint(moe_cfg), {
+                "num_layers": 40, "vocab_size": 151936, "hidden_size": 2048,
+                "num_experts": 256, "num_experts_per_tok": 8,
+            })
+
+            for bad in (
+                {"num_hidden_layers": 0, "vocab_size": 100, "hidden_size": 64},
+                {"num_hidden_layers": 4, "vocab_size": 100, "hidden_size": 64,
+                 "num_experts": 4, "num_experts_per_tok": 8},
+            ):
+                bad_path = root / "bad.json"
+                bad_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    layout.geometry_from_checkpoint(bad_path)
+            with self.assertRaises(ValueError):
+                layout.geometry_from_checkpoint(root / "nonexistent")
+
     def test_cold_geometry_tied_to_explicit_invocation(self):
-        case = runner.cases(runner.COLD)[0]
+        case = runner.cases(runner.COLD, families=["nemochonk"])[0]
         flags = dict(zip(case.flags[::2], case.flags[1::2]))
+        layer_ids = (3, 4, 5, 7, 8)
+        geom = layout.ModelGeometry(
+            layer_ids=layer_ids,
+            experts_per_layer={lid: 512 for lid in layer_ids},
+            min_active_experts=10,
+        )
         shape = dict(ctx_tokens=16384, kv_format="fp8", prefill_chunk_tokens=8192, pool_slots=2,
                      checkpoint_slots=0, verify_rows=0, neural_slots=0, suffix_slots=0, mapped_pages=512,
-                     reserved_pages=1024, expert_slots=[100] * 28, fetch_slots=[0] * 28,
-                     layer_ids=list(layout.NEMO_LAYERS), vram_budget_bytes=None)
+                     reserved_pages=1024, expert_slots=[100] * len(layer_ids),
+                     fetch_slots=[0] * len(layer_ids), layer_ids=list(layer_ids), vram_budget_bytes=None)
         row = dict(stage="committed", generation=1, source_id="8c346400774dec86", snapshot_id=3,
                    shape=shape, completion="acquired")
-        layout.shape(row, "nemochonk", flags, "fp8")
+        layout.shape(row, geom, flags, "fp8")
         for damaged in (dict(shape, prefill_chunk_tokens=32), dict(shape, prefill_chunk_tokens=8191),
                         dict(shape, checkpoint_slots=1), dict(shape, mapped_pages=511), dict(shape, ctx_tokens=8192)):
             with self.assertRaises(ValueError):
-                layout.shape(dict(row, shape=damaged), "nemochonk", flags, "fp8")
+                layout.shape(dict(row, shape=damaged), geom, flags, "fp8")
 
     def test_prepared_handle_must_replay_on_actual_worker(self):
         ready = CAPTURE + [UPLOAD, DECODE]
@@ -113,23 +467,25 @@ class MemoryStartupTest(unittest.TestCase):
                 proof.observer(damaged)
 
     def test_layout_boundaries_and_retained_ranges(self):
-        # Shape from the Qwen4 target header, no native next-token layer in this operation.
         case = next(c for c in runner.cases(runner.STARTUP)
-                    if c.slot == runner.SLOTS["qwen4"] and c.variant == "pool-2-1")
-        shape = dict(ctx_tokens=4096, kv_format="fp8", prefill_chunk_tokens=4096, pool_slots=2,
-                     checkpoint_slots=1, verify_rows=0, neural_slots=0, suffix_slots=0, mapped_pages=256,
-                     reserved_pages=256, expert_slots=[8] * 40, fetch_slots=[0] * 40,
-                     layer_ids=list(range(40)), vram_budget_bytes=None)
-        preview = dict(stage="preview", generation=0, source_id="c001cafe00000001", snapshot_id=3, shape=shape,
-                       adjustment="", completion="preview")
-        bound = dict(preview, stage="bound", generation=1, completion="acquired", arenas=[dict(id=11, bytes=8192)],
-                     observed_owned_bytes=8192, observed_pending_bytes=0)
+                    if c.family == "qwen4" and c.variant == "pool-2-1")
+        layers = [
+            {"layer": i, "primary_vram_slots": 8, "peer_vram_slots": 0, "ram_slots": 248,
+             "nvme_slots": 0, "fetch_scratch_slots": 0, "is_elastic": True}
+            for i in range(40)
+        ]
+        plan = _make_plan(ctx=4096, chunk=4096, pool_slots=2, checkpoint_slots=1,
+                          mapped_pages=256, expert_layers=layers)
+        preview = plan["layout_v1"]
+        shape = preview["shape"]
+        bound = dict(preview, stage="bound", generation=1, completion="acquired",
+                     arenas=[dict(id=11, bytes=8192)], observed_owned_bytes=8192, observed_pending_bytes=0)
         base = dict(bound, stage="protected")
         final = dict(bound, stage="committed", shape=dict(shape, expert_slots=[9] * 40))
         observation = dict(worker=2, chunk=4096, active=2, checkpoints=1)
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            runner.write(root / "plan.json", {"layout_v1": preview})
+            runner.write(root / "plan.json", plan)
             runner.write(root / "stats0.json", {"kv": dict(format="fp8", mapped_pages=256)})
 
             def check(first, second, third):
@@ -138,7 +494,7 @@ class MemoryStartupTest(unittest.TestCase):
                 lines.insert(1, "memory_probe " + json.dumps(dict(event="blas", thread=2, device=0)))
                 lines.append("seppia serve: ready model=qwen4")
                 (root / "server.log").write_text("\n".join(lines))
-                return layout.boundaries(root, case, "qwen4", observation)[2]
+                return layout.boundaries(root, case, None, observation)[2]
 
             actual = check(bound, base, final)
             self.assertEqual((actual["protected_experts"], actual["committed_experts"]), (320, 360))
@@ -173,7 +529,6 @@ class MemoryStartupTest(unittest.TestCase):
                     layout.check_backing(damaged, 2)
 
     def test_seed_ranges_and_published_gauges(self):
-        # First Qwen4 base table under --vram-budget 12gb. Plane starts, strides and mapped bytes are observed.
         first = dict(event="map", device=0, handle=1, base=38184943616, size=10485760)
         second = dict(event="map", device=0, handle=2, base=38352715776, size=6291456)
         seed = dict(event="seed", table=11, experts=256, slots=138, live=8, fetch=0,
@@ -201,43 +556,151 @@ class MemoryStartupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             layout.check_gauges(hybrid, {"spill": {0: 132, 1: 107}})
 
-    def test_driver_unmap_and_tier_tables(self):
-        # DeepSeek layer 0 raw IQ1_S axes and actual resident and fetch backing on the 4090.
-        first = dict(event="map", device=0, handle=1, base=12918456320, size=213909504)
-        second = dict(event="map", device=0, handle=2, base=13153337344, size=106954752)
-        plane = dict(event="plane", owner=7, layer=0, index=0, base=first["base"])
+    def test_driver_unmap_and_dynamic_tier_tables(self):
+        # Dynamic tier table with arbitrary layer index (55 >= 40), arbitrary expert count (160 != 384),
+        # and observed live strides (no hardcoded deepseek_strides).
+        strides = [4608000, 2304000]
+        first = dict(event="map", device=0, handle=1, base=12918456320, size=strides[0] * 46)
+        second = dict(event="map", device=0, handle=2, base=13153337344, size=strides[1] * 46)
+        plane = dict(event="plane", owner=7, layer=55, index=0, base=first["base"])
         other = dict(plane, index=1, base=second["base"])
-        tier = dict(event="tier", owner=7, layer=0, table=11, experts=384, slots=34, live=34, fetch=12)
+        tier = dict(event="tier", owner=7, layer=55, table=11, experts=160, slots=34, live=34, fetch=12,
+                    strides=strides)
         unmap = dict(event="unmap", base=first["base"], size=first["size"], status=0)
+        geom = layout.ModelGeometry(layer_ids=(55,), experts_per_layer={55: 160}, nvme_layers=frozenset({55}))
 
-        def check(*rows):
+        def check(*rows, geometry=geom):
             log = "\n".join("memory_backing " + json.dumps(row) for row in rows)
-            return layout.check_backing(log, 2)["tier"]
+            return layout.check_backing(log, 2, geometry=geometry)["tier"]
 
         raw = [first, second, plane, other, tier]
-        self.assertEqual(check(*raw), {0: (34, 12)})
-        self.assertEqual(check(first, unmap, *raw), {0: (34, 12)})
-        self.assertEqual(layout.deepseek_strides(30), (6082560, 3041280))
-        for damaged in ([first, dict(unmap, status=1), *raw], [first, dict(unmap, size=1), *raw],
-                        [*raw, unmap], [dict(first, size=4608000 * 46 - 1), *raw[1:]],
-                        [*raw[:-1], dict(tier, fetch=13)], [*raw[:3], dict(other, base=first["base"]), tier]):
+        self.assertEqual(check(*raw), {55: (34, 12)})
+        self.assertEqual(check(first, unmap, *raw), {55: (34, 12)})
+        # Reject missing strides, wrong expert geometry, insufficient mapped bytes, or aliased planes.
+        for damaged in (
+            [first, dict(unmap, status=1), *raw],
+            [first, dict(unmap, size=1), *raw],
+            [*raw, unmap],
+            [dict(first, size=strides[0] * 46 - 1), *raw[1:]],
+            [*raw[:-1], dict(tier, fetch=13)],
+            [*raw[:-1], {k: v for k, v in tier.items() if k != "strides"}],
+            [*raw[:-1], dict(tier, experts=384)],
+            [*raw[:3], dict(other, base=first["base"]), tier],
+        ):
             with self.assertRaises(ValueError):
                 check(*damaged)
 
-    def test_archive_cannot_change_identity_or_overwrite_evidence(self):
-        cases = runner.cases(runner.STARTUP)
-        self.assertEqual(sum(c.variant == "none" for c in cases), 7)
-        self.assertEqual(len({c.path for c in cases}), 21)
-        self.assertEqual(len({c.path for c in runner.cases(runner.COLD)}), 4)
+    def test_all_shipped_families_covered_in_startup_pool_and_cold(self):
+        shipped = gate_contract.parse_runtime_families()
+        startup_cases = runner.cases(runner.STARTUP)
+        cold_cases = runner.cases(runner.COLD)
+        for family in shipped:
+            fam_startup = {c.variant for c in startup_cases if c.family == family}
+            self.assertEqual(
+                fam_startup,
+                {"none", "eager", "two", "pool-1-1", "pool-2-1", "pool-2-0"},
+                f"family {family} missing startup/pool variants: {fam_startup}",
+            )
+            fam_cold = {c.variant for c in cold_cases if c.family == family}
+            self.assertEqual(fam_cold, {"off", "on"}, f"family {family} missing cold variants: {fam_cold}")
+        self.assertEqual(len({c.path for c in startup_cases}), 6 * len(shipped))
+        self.assertEqual(len({c.path for c in cold_cases}), 2 * len(shipped))
+        # Subset filtering + explicit VRAM budget forwarding.
+        subset = runner.cases(runner.STARTUP, families=["inkling2", "muse_glimmer"], vram_budget="16gb")
+        self.assertEqual({c.family for c in subset}, {"inkling2", "muse_glimmer"})
+        self.assertTrue(all("--vram-budget" in c.flags and "16gb" in c.flags for c in subset))
+
         with tempfile.TemporaryDirectory() as raw:
-            root, build, key = Path(raw) / "archive", {"sha256": "a" * 64}, str(cases[0].path)
-            self.assertEqual(runner.remaining(root, build, cases, [key], False), cases[:1])
+            root, build, key = Path(raw) / "archive", {"sha256": "a" * 64}, str(startup_cases[0].path)
+            self.assertEqual(runner.remaining(root, build, startup_cases, [key], False), startup_cases[:1])
             (root / key).mkdir(parents=True)
             runner.write(root / key / "result.json", {"case": key, "error": None})
-            self.assertEqual(runner.remaining(root, build, cases, [], True), cases[1:])
+            self.assertEqual(runner.remaining(root, build, startup_cases, [], True), startup_cases[1:])
             for modified, keys in (({}, []), (build, [key]), (build, ["bogus"]), (build, [key, key])):
                 with self.subTest(keys=keys), self.assertRaises(ValueError):
-                    runner.remaining(root, modified, cases, keys, True)
+                    runner.remaining(root, modified, startup_cases, keys, True)
+
+    def test_probe_symbols_match_live_src_and_ban_retired_symbols(self):
+        retired = (
+            "seppia::model::MoeCache::fill",
+            "seppia::models::ExpertTier::",
+            "seppia::models::SpillMoe::",
+            "seppia::models::nemochonk::kernels_nc::",
+            "seppia::cuda::VmmChunk::map\"",
+            "seppia::engine::Loop::worker_main",
+        )
+        for script_name in (
+            "memory_probe.py",
+            "memory_backing_probe.py",
+            "memory_startup.py",
+            "memory_layout.py",
+            "check_memory_startup.py",
+        ):
+            text = (_SCRIPT_DIR / script_name).read_text(encoding="utf-8")
+            for sym in retired:
+                self.assertNotIn(sym, text, f"retired symbol {sym!r} found in {script_name}")
+
+        # Every C++ symbol probed by memory_probe.py and memory_backing_probe.py must exist in live src/.
+        src_dir = REPO_ROOT / "src"
+        src_corpus = "\n".join(
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in src_dir.rglob("*")
+            if p.suffix in (".h", ".hpp", ".cpp", ".cu", ".cuh")
+        )
+        all_syms = probe.all_probe_symbols() + backing_probe.all_backing_symbols()
+        for sym in all_syms:
+            if not sym.startswith("seppia::"):
+                continue
+            base = sym.split("(", 1)[0]
+            parts = base.split("::")
+            method = parts[-1]
+            owner = parts[-2]
+            ns_tail = "::".join(parts[1:-1])
+            with self.subTest(symbol=sym):
+                # Verify method/function definition exists AND owning class/namespace exists in src/.
+                self.assertRegex(
+                    src_corpus,
+                    rf"\b{re.escape(method)}\s*\(",
+                    f"probed method {method!r} for {sym!r} not found in src/",
+                )
+                self.assertTrue(
+                    owner in src_corpus or ns_tail in src_corpus,
+                    f"owning scope {owner!r} for {sym!r} not found in src/",
+                )
+
+        # Prefill symbols must cover every runtime family dynamically.
+        shipped = gate_contract.parse_runtime_families()
+        self.assertEqual(
+            probe.family_prefill_symbols(),
+            tuple(f"seppia::models::{f}::Model::prefill" for f in shipped),
+        )
+
+        # Decode stack detection must recognize every model family's step wrapper and exclude samplers.
+        for frame in (
+            "seppia::models::muse_glimmer::Model::run_or_replay_step(...)",
+            "seppia::models::qwen4::Model::run_step_graph(...)",
+            "seppia::models::nemochonk::Model::run_step_graphed(...)",
+            "seppia::models::deepseek::Model::run_step_impl(int, bool, bool)",
+            "seppia::models::inkling2::Model::run_step(int)",
+        ):
+            self.assertTrue(probe.is_decode_stack([frame]), f"missed decode frame {frame}")
+            self.assertFalse(probe.is_decode_stack(["seppia::nn::SlotSampler::sample()", frame]))
+            self.assertFalse(probe.is_decode_stack(["seppia::nn::Sampler::sample()", frame]))
+
+    def test_vram_budget_and_cc_parsers_unhappy_paths(self):
+        self.assertEqual(proof.parse_vram_budget_bytes("16gb"), 16 << 30)
+        self.assertEqual(proof.parse_vram_budget_bytes("24G"), 24 << 30)
+        self.assertEqual(proof.parse_vram_budget_bytes("512mb"), 512 << 20)
+        self.assertEqual(proof.parse_vram_budget_bytes(None), None)
+        for bad in ("0gb", "-16gb", "bogus", "", 0, -1, True):
+            with self.assertRaises(ValueError):
+                proof.parse_vram_budget_bytes(bad)  # type: ignore[arg-type]
+
+        self.assertEqual(proof.parse_cc("8.9"), 89)
+        self.assertEqual(proof.parse_cc("sm_120a"), 120)
+        self.assertEqual(proof.parse_cc(86), 86)
+        self.assertIsNone(proof.parse_cc("unknown"))
+        self.assertIsNone(proof.parse_cc(True))
 
 
 if __name__ == "__main__":

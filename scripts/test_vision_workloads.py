@@ -6,13 +6,29 @@ import copy
 import io
 import json
 import struct
+import tempfile
 import threading
 import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import check_vision_workloads as runner
-from vision_workloads import GRIDS, Case, Image, check_identity, expected, matrix, verify_wave, witness
+import gate_contract
+from vision_workloads import (
+    GRIDS,
+    Case,
+    Grid,
+    Image,
+    Resize,
+    check_identity,
+    expected,
+    grid_from_dict,
+    load_grids,
+    matrix,
+    verify_wave,
+    witness,
+)
 
 
 class Inputs(unittest.TestCase):
@@ -90,6 +106,82 @@ class Inputs(unittest.TestCase):
         for invalid in (False, 0, -1, 42, 100000):
             with self.assertRaises(ValueError):
                 runner.prepare(case, GRIDS["qwen4"], 512, prior, lambda _: invalid)
+
+    def test_dynamic_grids_match_runtime_families_and_scale(self):
+        shipped = set(gate_contract.parse_runtime_families())
+        self.assertEqual(set(GRIDS), shipped)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / "CMakeLists.txt").write_text(
+                "set(SEPPIA_RUNTIME_FAMILIES zebra)\n", encoding="utf-8"
+            )
+            (root / "include" / "seppia").mkdir(parents=True)
+            (root / "include" / "seppia" / "vision.h").write_text(
+                "struct GridSpec {\n"
+                "    int tile_px = 40;\n"
+                "    int row_extra_tokens = 0;\n"
+                "    int image_extra_tokens = 0;\n"
+                "    int max_tokens = 4096;\n"
+                "    int max_side_px = 0;\n"
+                "    ResizePolicy resize_policy = ResizePolicy::area_u8;\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "vision").mkdir(parents=True)
+            (root / "src" / "vision" / "config.h").write_text(
+                "struct Config { static constexpr Config standard_27l() { cfg.patch_px = 16; cfg.merge_size = 2; } };\n",
+                encoding="utf-8",
+            )
+            zdir = root / "src" / "models" / "zebra"
+            zdir.mkdir(parents=True)
+            (zdir / "arch.h").write_text(
+                "inline constexpr int k_vit_patch = 16;\n"
+                "inline constexpr int k_vit_merge = 3;\n"
+                "inline constexpr vision::GridSpec k_vision_grid{\n"
+                "    .tile_px = k_vit_patch * k_vit_merge,\n"
+                "    .row_extra_tokens = 2,\n"
+                "    .image_extra_tokens = 1,\n"
+                "    .max_tokens = 2048,\n"
+                "    .max_side_px = 1920,\n"
+                "    .resize_policy = vision::ResizePolicy::max_side_deferred_f32,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            loaded = load_grids(root)
+            self.assertEqual(loaded, {"zebra": Grid(48, 2048, 2, 1, 1920, Resize.MAX_SIDE)})
+
+            # Missing family vision spec fails closed.
+            (zdir / "arch.h").write_text("inline constexpr int k_unrelated = 1;\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_grids(root)
+
+    def test_grid_from_dict_and_unhappy_paths(self):
+        self.assertEqual(
+            grid_from_dict({
+                "tile_px": 28,
+                "max_tokens": 3080,
+                "row_extra_tokens": 1,
+                "image_extra_tokens": 0,
+                "max_side_px": 1540,
+                "resize_policy": "max_side_deferred_f32",
+            }),
+            Grid(28, 3080, 1, 0, 1540, Resize.MAX_SIDE),
+        )
+        self.assertEqual(
+            grid_from_dict({"tile": 28, "cap": 4096, "policy": "smart"}),
+            Grid(28, 4096, 0, 0, 0, Resize.SMART),
+        )
+        for bad in (
+            "not-a-dict",
+            {"tile": 0, "cap": 4096},
+            {"tile": 32, "cap": 0},
+            {"tile": True, "cap": 4096},
+            {"tile": 32, "cap": 4096, "row_extra": -1},
+            {"tile": 32, "cap": 4096, "policy": "unknown"},
+            {"tile": 32, "cap": 4096, "policy": 99},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                grid_from_dict(bad)  # type: ignore[arg-type]
 
 
 def sample(width, cancel=False):

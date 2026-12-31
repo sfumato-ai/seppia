@@ -7,9 +7,19 @@ import hashlib
 import math
 import re
 import struct
+import sys
 import zlib
 from enum import IntEnum
-from typing import NamedTuple
+from pathlib import Path
+from typing import Any, NamedTuple
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import gate_contract
+
+REPO_ROOT = _SCRIPT_DIR.parent
 
 
 class Resize(IntEnum):
@@ -27,15 +37,244 @@ class Grid(NamedTuple):
     policy: Resize = Resize.AREA
 
 
-# Reference encoder contracts, independent of the planner and server counts.
-GRIDS = {
-    "qwen4": Grid(32, 4096),
-    "qwen35": Grid(32, 4096),
-    "inkling2": Grid(40, 4096),
-    "deepseek": Grid(42, 1024, 1, 2),
-    "nemochonk": Grid(28, 3080, 1, side=1540, policy=Resize.MAX_SIDE),
-    "muse_glimmer": Grid(28, 4096, policy=Resize.SMART),
+_POLICY_MAP: dict[str, Resize] = {
+    "area_u8": Resize.AREA,
+    "area": Resize.AREA,
+    "max_side_deferred_f32": Resize.MAX_SIDE,
+    "max_side": Resize.MAX_SIDE,
+    "smart_resize_deferred": Resize.SMART,
+    "smart": Resize.SMART,
 }
+
+_CPP_INT_CONST_RE = re.compile(r"\binline\s+constexpr\s+int\s+(\w+)\s*=\s*(\d+)\s*;")
+_CPP_INT_FIELD_RE = re.compile(r"\bint\s+(\w+)\s*=\s*([A-Za-z0-9_]+)\s*;")
+_CPP_POLICY_RE = re.compile(r"ResizePolicy::(\w+)")
+
+
+def grid_from_dict(spec: dict[str, Any]) -> Grid:
+    """Build and validate a Grid from either Python Grid keys or C++ vision::GridSpec JSON keys."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"grid spec must be a dict, got {type(spec).__name__}")
+    tile = spec.get("tile", spec.get("tile_px"))
+    cap = spec.get("cap", spec.get("max_tokens"))
+    row_extra = spec.get("row_extra", spec.get("row_extra_tokens", 0))
+    image_extra = spec.get("image_extra", spec.get("image_extra_tokens", 0))
+    side = spec.get("side", spec.get("max_side_px", 0))
+    raw_policy = spec.get("policy", spec.get("resize_policy", Resize.AREA))
+    if isinstance(raw_policy, Resize):
+        policy = raw_policy
+    elif isinstance(raw_policy, int) and not isinstance(raw_policy, bool):
+        try:
+            policy = Resize(raw_policy)
+        except ValueError as exc:
+            raise ValueError(f"unknown resize policy {raw_policy!r}") from exc
+    elif isinstance(raw_policy, str) and raw_policy.strip().lower() in _POLICY_MAP:
+        policy = _POLICY_MAP[raw_policy.strip().lower()]
+    else:
+        raise ValueError(f"unknown resize policy {raw_policy!r}")
+    for name, val, low in (("tile", tile, 1), ("cap", cap, 1), ("row_extra", row_extra, 0),
+                           ("image_extra", image_extra, 0), ("side", side, 0)):
+        if type(val) is not int or val < low:
+            raise ValueError(f"invalid grid {name}: {val!r}")
+    return Grid(tile=tile, cap=cap, row_extra=row_extra, image_extra=image_extra, side=side, policy=policy)
+
+
+def _strip_comments(text: str) -> str:
+    text = re.sub(r"//[^\n]*", "", text)
+    return re.sub(r"/\*[\s\S]*?\*/", "", text)
+
+
+def _eval_int_expr(expr: str, env: dict[str, int]) -> int:
+    cleaned = expr.strip()
+    if not cleaned:
+        raise ValueError("empty integer expression")
+    if cleaned.isdigit():
+        return int(cleaned)
+    if cleaned in env:
+        return env[cleaned]
+    if "?" in cleaned and ":" in cleaned:
+        cond, rest = cleaned.split("?", 1)
+        then_s, else_s = rest.split(":", 1)
+        if ">" in cond:
+            lhs, rhs = cond.split(">", 1)
+            return _eval_int_expr(then_s, env) if _eval_int_expr(lhs, env) > _eval_int_expr(rhs, env) else _eval_int_expr(else_s, env)
+    # Strip C++ member prefixes like cfg. or vc.
+    cleaned = re.sub(r"\b[A-Za-z_]\w*\.", "", cleaned)
+    tokens = re.findall(r"[A-Za-z_]\w*|\d+|[()+\-*/]", cleaned)
+    rebuilt: list[str] = []
+    for tok in tokens:
+        if tok.isdigit() or tok in "()+-*/":
+            rebuilt.append("//" if tok == "/" else tok)
+        elif tok in env:
+            rebuilt.append(str(env[tok]))
+        else:
+            raise ValueError(f"unresolved C++ identifier {tok!r} in {expr!r}")
+    val = eval("".join(rebuilt), {"__builtins__": {}}, {})  # noqa: S307
+    if type(val) is not int:
+        raise ValueError(f"non-integer expression {expr!r} -> {val!r}")
+    return val
+
+
+def _extract_braced(text: str, start_brace: int) -> str:
+    depth = 0
+    for idx in range(start_brace, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start_brace + 1:idx]
+    raise ValueError("unmatched brace in C++ vision header")
+
+
+def _parse_default_grid_spec(repo_root: Path) -> Grid:
+    vision_h = repo_root / "include" / "seppia" / "vision.h"
+    if not vision_h.is_file():
+        raise ValueError(f"missing vision header: {vision_h}")
+    text = _strip_comments(vision_h.read_text(encoding="utf-8"))
+    match = re.search(r"\bstruct\s+GridSpec\s*\{", text)
+    if not match:
+        raise ValueError(f"struct GridSpec not found in {vision_h}")
+    body = _extract_braced(text, match.end() - 1)
+    fields: dict[str, int] = {}
+    for m in _CPP_INT_FIELD_RE.finditer(body):
+        if m.group(2).isdigit():
+            fields[m.group(1)] = int(m.group(2))
+    policy_match = _CPP_POLICY_RE.search(body)
+    policy = _POLICY_MAP[policy_match.group(1)] if policy_match else Resize.AREA
+    return grid_from_dict({
+        "tile_px": fields.get("tile_px"),
+        "max_tokens": fields.get("max_tokens"),
+        "row_extra_tokens": fields.get("row_extra_tokens", 0),
+        "image_extra_tokens": fields.get("image_extra_tokens", 0),
+        "max_side_px": fields.get("max_side_px", 0),
+        "resize_policy": policy,
+    })
+
+
+def _parse_standard_27l_grid(repo_root: Path, defaults: Grid) -> Grid:
+    cfg_h = repo_root / "src" / "vision" / "config.h"
+    if not cfg_h.is_file():
+        raise ValueError(f"missing vision config header: {cfg_h}")
+    text = _strip_comments(cfg_h.read_text(encoding="utf-8"))
+    match = re.search(r"\bstandard_27l\s*\([^)]*\)[^{]*\{", text)
+    if not match:
+        raise ValueError(f"Config::standard_27l not found in {cfg_h}")
+    body = _extract_braced(text, match.end() - 1)
+    patch_m = re.search(r"\bcfg\.patch_px\s*=\s*(\d+)\s*;", body)
+    merge_m = re.search(r"\bcfg\.merge_size\s*=\s*(\d+)\s*;", body)
+    tile_m = re.search(r"\.tile_px\s*=\s*(\d+)", body)
+    if tile_m:
+        tile = int(tile_m.group(1))
+    elif patch_m and merge_m:
+        tile = int(patch_m.group(1)) * int(merge_m.group(1))
+    else:
+        raise ValueError(f"unable to derive standard_27l tile_px from {cfg_h}")
+    return defaults._replace(tile=tile)
+
+
+def _parse_struct_ints(text: str, struct_name: str, env: dict[str, int]) -> dict[str, int]:
+    match = re.search(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{", text)
+    if not match:
+        return {}
+    body = _extract_braced(text, match.end() - 1)
+    out = dict(env)
+    for m in _CPP_INT_FIELD_RE.finditer(body):
+        name, rhs = m.group(1), m.group(2)
+        if rhs.isdigit():
+            out[name] = int(rhs)
+        elif rhs in out:
+            out[name] = out[rhs]
+    return out
+
+
+def _apply_grid_body(body: str, env: dict[str, int], defaults: Grid) -> Grid:
+    local_env = dict(env)
+    for m in re.finditer(r"\bconst\s+int\s+(\w+)\s*=\s*([^;]+);", body):
+        local_env[m.group(1)] = _eval_int_expr(m.group(2), local_env)
+
+    spec: dict[str, Any] = {
+        "tile": defaults.tile,
+        "cap": defaults.cap,
+        "row_extra": defaults.row_extra,
+        "image_extra": defaults.image_extra,
+        "side": defaults.side,
+        "policy": defaults.policy,
+    }
+    field_map = {
+        "tile_px": "tile",
+        "max_tokens": "cap",
+        "row_extra_tokens": "row_extra",
+        "image_extra_tokens": "image_extra",
+        "max_side_px": "side",
+    }
+    for cpp_field, py_field in field_map.items():
+        # Match either designated initializer `.field = expr` or assignment `gs.field = expr;`
+        for pat in (
+            rf"\.{cpp_field}\s*=\s*([^,}}\n;]+)",
+            rf"\b\w+\.{cpp_field}\s*=\s*([^;]+);",
+        ):
+            m = re.search(pat, body)
+            if m:
+                spec[py_field] = _eval_int_expr(m.group(1), local_env)
+                local_env[cpp_field] = spec[py_field]
+                break
+    policy_match = _CPP_POLICY_RE.search(body)
+    if policy_match:
+        spec["policy"] = _POLICY_MAP[policy_match.group(1)]
+    return grid_from_dict(spec)
+
+
+def _parse_family_grid(family: str, repo_root: Path, defaults: Grid, standard_27l: Grid) -> Grid:
+    fam_dir = repo_root / "src" / "models" / family
+    if not fam_dir.is_dir():
+        raise ValueError(f"missing model family directory: {fam_dir}")
+    sources: dict[str, str] = {}
+    for rel in ("arch.h", "probe.h", "vision.h", f"{family}.cpp"):
+        p = fam_dir / rel
+        if p.is_file():
+            sources[rel] = _strip_comments(p.read_text(encoding="utf-8"))
+    combined_headers = "\n".join(sources.get(k, "") for k in ("arch.h", "probe.h", "vision.h"))
+    env = {m.group(1): int(m.group(2)) for m in _CPP_INT_CONST_RE.finditer(combined_headers)}
+    for struct_name in ("VisionConfig", "VisionArch"):
+        env.update(_parse_struct_ints(combined_headers, struct_name, env))
+
+    # 1. Dedicated constexpr `k_vision_grid{...}`
+    m = re.search(r"\bk_vision_grid\s*\{", combined_headers)
+    if m:
+        return _apply_grid_body(_extract_braced(combined_headers, m.end() - 1), env, defaults)
+
+    # 2. Dedicated `vision_grid_spec(...)` function
+    m = re.search(r"\bvision_grid_spec\s*\([^)]*\)[^{]*\{", combined_headers)
+    if m:
+        return _apply_grid_body(_extract_braced(combined_headers, m.end() - 1), env, defaults)
+
+    # 3. `info_.vision_grid = ...` in `<family>.cpp`
+    fam_cpp = sources.get(f"{family}.cpp", "")
+    if "standard_27l()" in fam_cpp:
+        return standard_27l
+    if "VisionArch::production().tile_px()" in fam_cpp:
+        tile_m = re.search(r"\btile_px\s*\(\s*\)[^{]*\{\s*return\s+([^;]+);", combined_headers)
+        if tile_m:
+            return defaults._replace(tile=_eval_int_expr(tile_m.group(1), env))
+    m = re.search(r"info_\.vision_grid\s*=\s*vision::GridSpec\s*\{", fam_cpp)
+    if m:
+        return _apply_grid_body(_extract_braced(fam_cpp, m.end() - 1), env, defaults)
+
+    raise ValueError(f"could not determine vision::GridSpec for family {family!r} in {fam_dir}")
+
+
+def load_grids(repo_root: Path | None = None) -> dict[str, Grid]:
+    """Derive encoder Grid contracts dynamically from live C++ SSOT headers for all shipped families."""
+    root = repo_root or REPO_ROOT
+    families = gate_contract.parse_runtime_families(root / "CMakeLists.txt")
+    defaults = _parse_default_grid_spec(root)
+    standard_27l = _parse_standard_27l_grid(root, defaults)
+    return {family: _parse_family_grid(family, root, defaults, standard_27l) for family in families}
+
+
+GRIDS: dict[str, Grid] = load_grids()
 RGB = {"red": b"\xff\0\0", "green": b"\0\xff\0", "blue": b"\0\0\xff", "yellow": b"\xff\xff\0"}
 
 
