@@ -723,23 +723,26 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     bank.bind_spill(*spill);
     std::array<mem::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
-    for (int i = 0; i < 2; ++i) {
-        const auto& d = cfg.layers[i];
-        const int backed = spill->is_fallback_vmm() ? d.vram_slots : d.initial_slots;
-        SEPPIA_TEST_EQ(spill->live_slots(i), backed);
-        SEPPIA_TEST_EQ(spill->max_slots(i), backed);
-        SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, backed);
-    }
     const auto expected_slots = [&](int i) {
         const auto& d = cfg.layers[i];
         return moe::spill_vmm_cap_slots(d.vram_slots, d.shape.experts, !spill->is_fallback_vmm());
     };
+    for (int i = 0; i < 2; ++i) {
+        const auto& d = cfg.layers[i];
+        const int backed = spill->is_fallback_vmm() ? d.vram_slots : d.initial_slots;
+        SEPPIA_TEST_EQ(spill->live_slots(i), backed);
+        SEPPIA_TEST_EQ(spill->restore_target_slots(i), backed);
+        SEPPIA_TEST_EQ(spill->max_slots(i), expected_slots(i));
+        SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, backed);
+    }
+    SEPPIA_TEST_CHECK(!spill->is_degraded());
     bank.fill(0, ctx.stream.get(), {});
     bank.report(placement);
     for (int i = 0; i < 2; ++i) {
         const auto& d = cfg.layers[i];
         const int cap = expected_slots(i);
         SEPPIA_TEST_EQ(spill->live_slots(i), cap);
+        SEPPIA_TEST_EQ(spill->restore_target_slots(i), cap);
         SEPPIA_TEST_EQ(spill->max_slots(i), cap);
         SEPPIA_TEST_EQ(placement[1 - i].primary_vram_slots, cap);
         const auto check = [&](const void* host, const void* device, std::size_t stride) {
@@ -812,8 +815,11 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
 
             const std::size_t rem = spill->set_kv_lend_bytes(0, ctx.stream.get());
             SEPPIA_TEST_EQ(rem, std::size_t{0});
-            SEPPIA_TEST_EQ(spill->live_slots(0), spill->max_slots(0));
-            SEPPIA_TEST_EQ(spill->live_slots(1), spill->max_slots(1));
+            SEPPIA_TEST_EQ(spill->restore_target_slots(0), syn.vram_slots);
+            SEPPIA_TEST_EQ(spill->restore_target_slots(1), syn.vram_slots);
+            SEPPIA_TEST_EQ(spill->live_slots(0), spill->restore_target_slots(0));
+            SEPPIA_TEST_EQ(spill->live_slots(1), spill->restore_target_slots(1));
+            SEPPIA_TEST_CHECK(!spill->is_degraded());
         }
 
         reservoir.clear();

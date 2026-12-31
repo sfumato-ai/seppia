@@ -226,7 +226,7 @@ void kernels_by_width(const GpuContext& gpu, kv::Format fmt, bool graph) {
         captured.capture(stream, run);
         captured.instantiate(stream);
     }
-    constexpr std::array<int, 8> buckets{7, 8, 16, 20, 24, 32, 48, 64};
+    constexpr std::array<int, 5> buckets{7, 8, 16, 32, 64};
     for (int live = 7; live <= 64; ++live) {
         const int bucket = *std::lower_bound(buckets.begin(), buckets.end(), live);
         const nn::StepKey key{
