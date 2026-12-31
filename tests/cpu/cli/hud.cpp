@@ -2,9 +2,11 @@
 #include "cli/hud.h"
 #include "cli/sfumato_ui.h"
 #include "core/log.h"
+#include "seppia/mem.h"
 #include "seppia/spec.h"
 #include "test_support.h"
 
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -460,6 +462,98 @@ void test_localized_hud_labels() {
     SEPPIA_TEST_CHECK(fr_out.find("inactif") != std::string::npos || fr_out.find("attente") != std::string::npos);
 }
 
+void test_ctx_line_dense_vs_moe_matrix() {
+    auto make_facts = [](int major, int minor, bool sm120a) {
+        gpu::Facts f{};
+        f.cc_major = major;
+        f.cc_minor = minor;
+        f.sms = major >= 12 ? 170 : (minor >= 9 ? 128 : 82);
+        f.vram_bytes = major >= 12 ? (std::size_t{32} << 30) : (std::size_t{24} << 30);
+        f.l2_bytes = 64ULL << 20;
+        f.persisting_l2_max_bytes = 32ULL << 20;
+        f.access_policy_max_window_bytes = 128ULL << 20;
+        f.cuda_runtime_version = 13040;
+        f.cuda_driver_version = 13040;
+        f.has_fp8 = (major * 10 + minor) >= 89;
+        f.has_pdl = major >= 9;
+        f.has_l2_evict_first = true;
+        f.has_coop_launch = true;
+        f.has_block_scaled_mma = sm120a;
+        return f;
+    };
+
+    const std::array<gpu::Facts, 3> gpus = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, true),
+    };
+
+    ModelConfig muse_glimmer{};
+    muse_glimmer.num_layers = 52;
+    muse_glimmer.experts = 0;
+
+    ModelConfig dense_qwen35 = ModelConfig::qwen35_35b_a3b();
+    dense_qwen35.experts = 0;
+    dense_qwen35.top_k = 0;
+
+    ModelConfig dense_qwen4 = ModelConfig::qwen4_35b_a3b();
+    dense_qwen4.experts = 0;
+    dense_qwen4.top_k = 0;
+
+    ModelConfig dense_inkling2 = ModelConfig::inkling2_mini();
+    dense_inkling2.experts = 0;
+    dense_inkling2.top_k = 0;
+
+    for (const gpu::Facts& facts : gpus) {
+        for (const ModelConfig& cfg :
+             {muse_glimmer, dense_qwen35, dense_qwen4, dense_inkling2}) {
+            mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, cfg);
+            prof.precision.dense = weights::QuantFormat::q5_k;
+            prof.precision.w13_expert = weights::QuantFormat::nvfp4;
+            prof.precision.w2_expert = weights::QuantFormat::nvfp4;
+
+            cli::HudSnapshot snap = make_state();
+            snap.stats.kv_format = prof.precision.kv;
+            snap.stats.precision_name = mem::describe(prof.precision);
+            for (const bool color : {false, true}) {
+                const std::string ctx = line_with(cli::format_hud(snap, color, 2, 0), "ctx");
+                SEPPIA_TEST_CHECK(ctx.find("dense=q5_k") != std::string::npos);
+                SEPPIA_TEST_CHECK(ctx.find("expert=") == std::string::npos);
+                SEPPIA_TEST_CHECK(ctx.find("[sm120a]") == std::string::npos);
+            }
+        }
+    }
+
+    ModelConfig nemochonk{};
+    nemochonk.num_layers = 40;
+    nemochonk.experts = 512;
+    nemochonk.top_k = 22;
+
+    ModelConfig deepseek{};
+    deepseek.num_layers = 61;
+    deepseek.experts = 256;
+    deepseek.top_k = 8;
+
+    for (const gpu::Facts& facts : gpus) {
+        for (const ModelConfig& cfg : {ModelConfig::qwen4_35b_a3b(), ModelConfig::qwen35_35b_a3b(),
+                                       nemochonk, deepseek}) {
+            mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, cfg);
+            prof.precision.w13_expert = weights::QuantFormat::q4_k;
+            prof.precision.w2_expert = weights::QuantFormat::q6_k;
+
+            cli::HudSnapshot snap = make_state();
+            snap.stats.kv_format = prof.precision.kv;
+            snap.stats.precision_name = mem::describe(prof.precision);
+            for (const bool color : {false, true}) {
+                const std::string ctx = line_with(cli::format_hud(snap, color, 2, 0), "ctx");
+                SEPPIA_TEST_CHECK(ctx.find("expert=q4_k/q6_k") != std::string::npos);
+                SEPPIA_TEST_EQ(ctx.find("[sm120a]") != std::string::npos,
+                               facts.has_block_scaled_mma);
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -480,5 +574,6 @@ int main() {
         test_prefill_falls_back_without_progress();
         test_events_arrive_out_of_order();
         test_localized_hud_labels();
+        test_ctx_line_dense_vs_moe_matrix();
     });
 }

@@ -1,6 +1,7 @@
 #include "contract_runtime.h"
 #include "models/common/model.h"
 #include "qwen4_chat_fixture.h"
+#include "seppia/mem.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
 #include "serve/history.h"
@@ -11,6 +12,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <barrier>
 #include <cmath>
 #include <string>
@@ -274,6 +276,78 @@ void test_f4d_history_uaf_and_multi_server_log_sink_registry() {
     }
 }
 
+void test_status_json_dense_vs_moe_precision() {
+    auto make_facts = [](int major, int minor, bool sm120a) {
+        gpu::Facts f{};
+        f.cc_major = major;
+        f.cc_minor = minor;
+        f.sms = major >= 12 ? 170 : (minor >= 9 ? 128 : 82);
+        f.vram_bytes = major >= 12 ? (std::size_t{32} << 30) : (std::size_t{24} << 30);
+        f.l2_bytes = 64ULL << 20;
+        f.persisting_l2_max_bytes = 32ULL << 20;
+        f.access_policy_max_window_bytes = 128ULL << 20;
+        f.cuda_runtime_version = 13040;
+        f.cuda_driver_version = 13040;
+        f.has_fp8 = (major * 10 + minor) >= 89;
+        f.has_pdl = major >= 9;
+        f.has_l2_evict_first = true;
+        f.has_coop_launch = true;
+        f.has_block_scaled_mma = sm120a;
+        return f;
+    };
+
+    const std::array<gpu::Facts, 3> gpus = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, true),
+    };
+
+    ModelConfig muse_glimmer{};
+    muse_glimmer.num_layers = 52;
+    muse_glimmer.experts = 0;
+
+    ModelConfig dense_qwen4 = ModelConfig::qwen4_35b_a3b();
+    dense_qwen4.experts = 0;
+    dense_qwen4.top_k = 0;
+
+    serve::telemetry::Snapshot tel{};
+    for (const gpu::Facts& facts : gpus) {
+        for (const ModelConfig& cfg : {muse_glimmer, dense_qwen4}) {
+            mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, cfg);
+            prof.precision.dense = weights::QuantFormat::q5_k;
+            prof.precision.w13_expert = weights::QuantFormat::nvfp4;
+            prof.precision.w2_expert = weights::QuantFormat::nvfp4;
+
+            LiveStats st{};
+            st.model_id = "dense-model";
+            st.kv_format = prof.precision.kv;
+            st.precision_name = mem::describe(prof.precision);
+            st.dense_summary = "L0-51:q5_k,head:q6_k,embed:q5_k";
+
+            const Json j = serve::stats_json(st, engine::SchedulerStats{}, &tel);
+            const std::string prec = j.at("precision").get<std::string>();
+            SEPPIA_TEST_CHECK(prec.find("dense=q5_k") != std::string::npos);
+            SEPPIA_TEST_CHECK(prec.find("expert=") == std::string::npos);
+            SEPPIA_TEST_CHECK(prec.find("[sm120a]") == std::string::npos);
+        }
+
+        const ModelConfig moe_cfg = ModelConfig::qwen4_35b_a3b();
+        mem::Profile moe_prof = mem::pick(facts, mem::Preset::auto_pick, {}, moe_cfg);
+        moe_prof.precision.w13_expert = weights::QuantFormat::q4_k;
+        moe_prof.precision.w2_expert = weights::QuantFormat::q6_k;
+
+        LiveStats st{};
+        st.model_id = "qwen4-35b-a3b";
+        st.kv_format = moe_prof.precision.kv;
+        st.precision_name = mem::describe(moe_prof.precision);
+
+        const Json j = serve::stats_json(st, engine::SchedulerStats{}, &tel);
+        const std::string prec = j.at("precision").get<std::string>();
+        SEPPIA_TEST_CHECK(prec.find("expert=q4_k/q6_k") != std::string::npos);
+        SEPPIA_TEST_EQ(prec.find("[sm120a]") != std::string::npos, facts.has_block_scaled_mma);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -283,5 +357,6 @@ int main() {
         test_stats_history_ring_and_histograms();
         test_public_hud_and_history_endpoints();
         test_f4d_history_uaf_and_multi_server_log_sink_registry();
+        test_status_json_dense_vs_moe_precision();
     });
 }

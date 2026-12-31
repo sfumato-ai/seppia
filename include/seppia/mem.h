@@ -367,6 +367,7 @@ struct Precision {
     weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
     std::optional<weights::QuantFormat> draft;
     gpu::Paths paths{};
+    bool is_moe = false;
 
     constexpr bool operator==(const Precision&) const noexcept = default;
 };

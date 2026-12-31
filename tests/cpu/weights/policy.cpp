@@ -950,9 +950,75 @@ int main() {
             base, 2, weights::QuantFormat::bf16, weights::QuantFormat::bf16, true,
             [](std::size_t) { return weights::ResolvedLayerFormats{}; });
         SEPPIA_TEST_CHECK(dense_only.wproj[0] == weights::QuantFormat::bf16);
-        SEPPIA_TEST_CHECK(dense_only.w13_expert[0] == weights::QuantFormat::bf16);
-        SEPPIA_TEST_CHECK(dense_only.w2_expert[0] == weights::QuantFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.w13_expert.empty());
+        SEPPIA_TEST_CHECK(dense_only.w2_expert.empty());
         SEPPIA_TEST_CHECK(dense_only.is_embed_host);
+    }
+
+    {
+        ModelConfig muse_glimmer{};
+        muse_glimmer.num_layers = 52;
+        muse_glimmer.experts = 0;
+
+        ModelConfig dense_qwen35 = ModelConfig::qwen35_35b_a3b();
+        dense_qwen35.experts = 0;
+        dense_qwen35.top_k = 0;
+
+        ModelConfig dense_qwen4 = ModelConfig::qwen4_35b_a3b();
+        dense_qwen4.experts = 0;
+        dense_qwen4.top_k = 0;
+
+        ModelConfig dense_inkling2 = ModelConfig::inkling2_mini();
+        dense_inkling2.experts = 0;
+        dense_inkling2.top_k = 0;
+
+        const std::array<ModelConfig, 4> dense_models = {
+            muse_glimmer, dense_qwen35, dense_qwen4, dense_inkling2};
+        const std::array<QuantFormat, 7> base_formats = {
+            QuantFormat::bf16, QuantFormat::int8, QuantFormat::fp8, QuantFormat::q4_k,
+            QuantFormat::q5_k, QuantFormat::nvfp4, QuantFormat::exl3};
+
+        for (const ModelConfig& cfg : dense_models) {
+            for (const QuantFormat fmt : base_formats) {
+                const Policy p = resolve(fmt, false, {}, cfg);
+                SEPPIA_TEST_EQ(p.wproj.size(), static_cast<std::size_t>(cfg.num_layers));
+                SEPPIA_TEST_EQ(p.wo.size(), static_cast<std::size_t>(cfg.num_layers));
+                SEPPIA_TEST_CHECK(p.w13_expert.empty());
+                SEPPIA_TEST_CHECK(p.w2_expert.empty());
+                SEPPIA_TEST_CHECK(summarize(p).find("expert") == std::string::npos);
+            }
+        }
+
+        const LayerOverrides mixed_ov =
+            parse_overrides("L0-51:q5_k,head:q6_k,embed:q5_k", muse_glimmer);
+        const Policy mixed_dense = resolve(QuantFormat::bf16, false, mixed_ov, muse_glimmer);
+        SEPPIA_TEST_EQ(mixed_dense.wproj.size(), std::size_t{52});
+        SEPPIA_TEST_CHECK(mixed_dense.w13_expert.empty());
+        SEPPIA_TEST_CHECK(mixed_dense.w2_expert.empty());
+        SEPPIA_TEST_EQ(summarize(mixed_dense), std::string("L0-51:q5_k,head:q6_k,embed:q5_k"));
+
+        ModelConfig nemochonk{};
+        nemochonk.num_layers = 40;
+        nemochonk.experts = 512;
+        nemochonk.top_k = 22;
+
+        ModelConfig deepseek{};
+        deepseek.num_layers = 61;
+        deepseek.experts = 256;
+        deepseek.top_k = 8;
+
+        const std::array<ModelConfig, 5> moe_models = {
+            ModelConfig::qwen4_35b_a3b(), ModelConfig::qwen35_35b_a3b(),
+            ModelConfig::inkling2_mini(), nemochonk, deepseek};
+        for (const ModelConfig& cfg : moe_models) {
+            const Policy p = resolve(QuantFormat::fp8, false, {}, cfg);
+            SEPPIA_TEST_EQ(p.w13_expert.size(), static_cast<std::size_t>(cfg.num_layers));
+            SEPPIA_TEST_EQ(p.w2_expert.size(), static_cast<std::size_t>(cfg.num_layers));
+            for (std::size_t i = 0; i < p.w13_expert.size(); ++i) {
+                SEPPIA_TEST_CHECK(p.w13_expert[i] == QuantFormat::nvfp4);
+                SEPPIA_TEST_CHECK(p.w2_expert[i] == QuantFormat::nvfp4);
+            }
+        }
     }
 
     });

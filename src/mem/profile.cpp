@@ -113,6 +113,7 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
                      std::optional<std::size_t> vram_budget_bytes) noexcept {
     Profile p{};
     p.support = support;
+    p.precision.is_moe = model.experts > 0;
     p.precision.w13_expert = weights::QuantFormat::nvfp4;
     p.precision.w2_expert = weights::QuantFormat::nvfp4;
     p.precision.vision = std::nullopt;
@@ -303,20 +304,24 @@ Profile pick(const gpu::Facts& facts, Preset preset, const Overrides& overrides,
 std::string describe(const Precision& p) {
     std::string out = "dense=";
     out.append(weights::name_of(p.dense));
-    out.append(" expert=");
-    out.append(weights::name_of(p.w13_expert));
-    if (p.w2_expert != p.w13_expert) {
-        out.push_back('/');
-        out.append(weights::name_of(p.w2_expert));
+    if (p.is_moe) {
+        out.append(" expert=");
+        out.append(weights::name_of(p.w13_expert));
+        if (p.w2_expert != p.w13_expert) {
+            out.push_back('/');
+            out.append(weights::name_of(p.w2_expert));
+        }
     }
     out.append(" kv=");
     out.append(kv::name_of(p.kv));
-    if (p.w13_expert == weights::QuantFormat::exl3 || p.dense == weights::QuantFormat::exl3 ||
+    const bool has_exl3_expert = p.is_moe && (p.w13_expert == weights::QuantFormat::exl3 ||
+                                              p.w2_expert == weights::QuantFormat::exl3);
+    if (has_exl3_expert || p.dense == weights::QuantFormat::exl3 ||
         p.exl3_dense != weights::Exl3DenseMode::native) {
         out.append(" exl3_dense=");
         out.append(weights::name_of(p.exl3_dense));
     }
-    if (p.paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a) {
+    if (p.is_moe && p.paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a) {
         out.append(" [sm120a]");
     }
     return out;

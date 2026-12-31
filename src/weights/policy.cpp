@@ -151,8 +151,10 @@ Policy resolve(QuantFormat base_dense, bool is_embed_host, const LayerOverrides&
     Policy policy{};
     policy.wproj.resize(n);
     policy.wo.resize(n);
-    policy.w13_expert.resize(n);
-    policy.w2_expert.resize(n);
+    if (cfg.experts > 0) {
+        policy.w13_expert.resize(n, QuantFormat::nvfp4);
+        policy.w2_expert.resize(n, QuantFormat::nvfp4);
+    }
     for (std::size_t i = 0; i < n; ++i) {
         const QuantFormat layer_dense =
             (i < overrides.dense.size() && overrides.dense[i]) ? *overrides.dense[i] : base_dense;
@@ -160,8 +162,6 @@ Policy resolve(QuantFormat base_dense, bool is_embed_host, const LayerOverrides&
             (i < overrides.wproj.size() && overrides.wproj[i]) ? *overrides.wproj[i] : layer_dense;
         policy.wo[i] =
             (i < overrides.wo.size() && overrides.wo[i]) ? *overrides.wo[i] : layer_dense;
-        policy.w13_expert[i] = QuantFormat::nvfp4;
-        policy.w2_expert[i] = QuantFormat::nvfp4;
     }
     const QuantFormat default_head =
         (base_dense == QuantFormat::mxfp8) ? QuantFormat::fp8 : base_dense;

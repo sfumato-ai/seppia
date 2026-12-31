@@ -379,6 +379,8 @@ void Model::load_weights() {
     const int n = arch_.num_layers;
     resolved_policy_.wproj.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
     resolved_policy_.wo.assign(static_cast<std::size_t>(n), weights::QuantFormat::bf16);
+    resolved_policy_.w13_expert.clear();
+    resolved_policy_.w2_expert.clear();
     for (int l = 0; l < n; ++l) {
         const BlockWeights& b = blocks_[static_cast<std::size_t>(l)];
         resolved_policy_.wproj[static_cast<std::size_t>(l)] =

@@ -785,6 +785,167 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
     }
 }
 
+void test_dense_vs_moe_banner_precision_matrix() {
+    auto make_facts = [](int major, int minor, bool sm120a) {
+        gpu::Facts f{};
+        f.cc_major = major;
+        f.cc_minor = minor;
+        f.sms = major >= 12 ? 170 : (minor >= 9 ? 128 : 82);
+        f.vram_bytes = major >= 12 ? (32 * k_gib) : (24 * k_gib);
+        f.l2_bytes = 64ULL << 20;
+        f.persisting_l2_max_bytes = 32ULL << 20;
+        f.access_policy_max_window_bytes = 128ULL << 20;
+        f.cuda_runtime_version = 13040;
+        f.cuda_driver_version = 13040;
+        f.has_fp8 = (major * 10 + minor) >= 89;
+        f.has_pdl = major >= 9;
+        f.has_l2_evict_first = true;
+        f.has_coop_launch = true;
+        f.has_block_scaled_mma = sm120a;
+        return f;
+    };
+
+    const std::array<gpu::Facts, 3> gpus = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, true),
+    };
+
+    ModelConfig muse_glimmer{};
+    muse_glimmer.num_layers = 52;
+    muse_glimmer.experts = 0;
+
+    ModelConfig dense_qwen35 = ModelConfig::qwen35_35b_a3b();
+    dense_qwen35.experts = 0;
+    dense_qwen35.top_k = 0;
+
+    ModelConfig dense_qwen4 = ModelConfig::qwen4_35b_a3b();
+    dense_qwen4.experts = 0;
+    dense_qwen4.top_k = 0;
+
+    ModelConfig dense_inkling2 = ModelConfig::inkling2_mini();
+    dense_inkling2.experts = 0;
+    dense_inkling2.top_k = 0;
+
+    struct DenseCase {
+        const char* id;
+        ModelConfig cfg;
+        const char* override_spec;
+        weights::QuantFormat base_dense;
+    };
+    const std::array<DenseCase, 5> dense_cases = {{
+        {"MuseGlimmer-27B", muse_glimmer, "L0-51:q5_k,head:q6_k,embed:q5_k",
+         weights::QuantFormat::q5_k},
+        {"Qwen35-Dense", dense_qwen35, "L0-39:q4_k,head:q6_k", weights::QuantFormat::q4_k},
+        {"Qwen4-Dense", dense_qwen4, "L0-39:int8,head:bf16", weights::QuantFormat::int8},
+        {"Inkling2-Dense", dense_inkling2, "L0-23:q5_k,head:q6_k", weights::QuantFormat::q5_k},
+        {"MuseGlimmer-EXL3", muse_glimmer, "", weights::QuantFormat::exl3},
+    }};
+
+    for (const gpu::Facts& facts : gpus) {
+        for (const DenseCase& dc : dense_cases) {
+            const weights::LayerOverrides ov =
+                std::string_view(dc.override_spec).empty()
+                    ? weights::LayerOverrides{}
+                    : weights::parse_overrides(dc.override_spec, dc.cfg);
+            const weights::Policy pol =
+                weights::resolve(dc.base_dense, false, ov, dc.cfg);
+            SEPPIA_TEST_CHECK(pol.w13_expert.empty());
+            SEPPIA_TEST_CHECK(pol.w2_expert.empty());
+
+            mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, dc.cfg);
+            prof.precision.dense = pol.wproj[0];
+            prof.precision.is_moe = false;
+
+            LiveStats st{};
+            st.model_id = dc.id;
+            st.gpu_name = "NVIDIA GeForce RTX 4090";
+            st.gpu_cc = facts.cc();
+            st.gpu_has_sm120a = facts.has_block_scaled_mma;
+            st.vram_total_bytes = facts.vram_bytes;
+            st.kv_format = prof.precision.kv;
+            st.max_ctx_tokens = 65536;
+            st.precision_name = mem::describe(prof.precision);
+            st.dense_summary = weights::summarize(pol);
+
+            for (const bool tty : {true, false}) {
+                const std::string rendered =
+                    strip_ansi(cli::format_banner(st, "http://127.0.0.1:8080", tty));
+                SEPPIA_TEST_CHECK(rendered.find("expert=") == std::string::npos);
+                SEPPIA_TEST_CHECK(rendered.find("[sm120a]") == std::string::npos);
+                if (!std::string_view(dc.override_spec).empty()) {
+                    const std::string expect_dense =
+                        "dense=" + std::string(weights::name_of(dc.base_dense));
+                    SEPPIA_TEST_CHECK(rendered.find(expect_dense) != std::string::npos);
+                }
+            }
+        }
+    }
+
+    ModelConfig nemochonk{};
+    nemochonk.num_layers = 40;
+    nemochonk.experts = 512;
+    nemochonk.top_k = 22;
+
+    ModelConfig deepseek{};
+    deepseek.num_layers = 61;
+    deepseek.experts = 256;
+    deepseek.top_k = 8;
+
+    struct MoeCase {
+        const char* id;
+        ModelConfig cfg;
+        weights::QuantFormat dense;
+        weights::QuantFormat w13;
+        weights::QuantFormat w2;
+        const char* expect_expert;
+    };
+    const std::array<MoeCase, 6> moe_cases = {{
+        {"Qwen4-35B-A3B", ModelConfig::qwen4_35b_a3b(), weights::QuantFormat::int8,
+         weights::QuantFormat::nvfp4, weights::QuantFormat::nvfp4, "expert=nvfp4"},
+        {"Qwen35-35B-A3B", ModelConfig::qwen35_35b_a3b(), weights::QuantFormat::q4_k,
+         weights::QuantFormat::q4_k, weights::QuantFormat::q6_k, "expert=q4_k/q6_k"},
+        {"NemoChonk-95B", nemochonk, weights::QuantFormat::int8, weights::QuantFormat::mxfp4,
+         weights::QuantFormat::mxfp4, "expert=mxfp4"},
+        {"DeepSeek-V3", deepseek, weights::QuantFormat::fp8, weights::QuantFormat::fp8,
+         weights::QuantFormat::fp8, "expert=fp8"},
+        {"Qwen4-EXL3", ModelConfig::qwen4_35b_a3b(), weights::QuantFormat::int8,
+         weights::QuantFormat::exl3, weights::QuantFormat::exl3, "expert=exl3"},
+        {"Inkling2-Mini", ModelConfig::inkling2_mini(), weights::QuantFormat::int8,
+         weights::QuantFormat::nvfp4, weights::QuantFormat::nvfp4, "expert=nvfp4"},
+    }};
+
+    for (const gpu::Facts& facts : gpus) {
+        for (const MoeCase& mc : moe_cases) {
+            mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick, {}, mc.cfg);
+            SEPPIA_TEST_CHECK(prof.precision.is_moe);
+            prof.precision.dense = mc.dense;
+            prof.precision.w13_expert = mc.w13;
+            prof.precision.w2_expert = mc.w2;
+
+            LiveStats st{};
+            st.model_id = mc.id;
+            st.gpu_name = "NVIDIA RTX PRO 6000";
+            st.gpu_cc = facts.cc();
+            st.gpu_has_sm120a = facts.has_block_scaled_mma;
+            st.vram_total_bytes = facts.vram_bytes;
+            st.kv_format = prof.precision.kv;
+            st.max_ctx_tokens = 65536;
+            st.precision_name = mem::describe(prof.precision);
+            st.dense_summary = "L0-39:int8,head:q6_k";
+
+            for (const bool tty : {true, false}) {
+                const std::string rendered =
+                    strip_ansi(cli::format_banner(st, "http://127.0.0.1:8080", tty));
+                SEPPIA_TEST_CHECK(rendered.find(mc.expect_expert) != std::string::npos);
+                if (facts.has_block_scaled_mma && st.precision_name.size() <= 36) {
+                    SEPPIA_TEST_CHECK(rendered.find("[sm120a]") != std::string::npos);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -798,5 +959,6 @@ int main() {
         test_plan_cli_json_and_text_fields();
         test_doctor_bandwidth_and_sm120a();
         test_sidecar_mtp_plan_and_off_reason_banner();
+        test_dense_vs_moe_banner_precision_matrix();
     });
 }

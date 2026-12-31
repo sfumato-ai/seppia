@@ -313,13 +313,121 @@ int main() {
 
     {
         Precision pr{};
+        pr.is_moe = true;
         pr.dense = weights::QuantFormat::q4_k;
         pr.w13_expert = weights::QuantFormat::q4_k;
         pr.w2_expert = weights::QuantFormat::q6_k;
         pr.kv = kv::Format::k8v4;
         const std::string desc = describe(pr);
-        SEPPIA_TEST_CHECK(desc.find("q4_k/q6_k") != std::string::npos);
-        SEPPIA_TEST_CHECK(desc.find("k8v4") != std::string::npos);
+        SEPPIA_TEST_CHECK(desc.find("expert=q4_k/q6_k") != std::string::npos);
+        SEPPIA_TEST_CHECK(desc.find("kv=k8v4") != std::string::npos);
+    }
+
+    {
+        ModelConfig muse_glimmer{};
+        muse_glimmer.num_layers = 52;
+        muse_glimmer.experts = 0;
+
+        ModelConfig dense_qwen35 = ModelConfig::qwen35_35b_a3b();
+        dense_qwen35.experts = 0;
+        dense_qwen35.top_k = 0;
+
+        ModelConfig dense_qwen4 = ModelConfig::qwen4_35b_a3b();
+        dense_qwen4.experts = 0;
+        dense_qwen4.top_k = 0;
+
+        ModelConfig dense_inkling2 = ModelConfig::inkling2_mini();
+        dense_inkling2.experts = 0;
+        dense_inkling2.top_k = 0;
+
+        const std::array<Facts, 4> gpu_matrix = {f3090, f4090, f5090_no120a, f5090};
+        const std::array<ModelConfig, 4> dense_models = {
+            muse_glimmer, dense_qwen35, dense_qwen4, dense_inkling2};
+
+        for (const Facts& gpu_facts : gpu_matrix) {
+            for (const ModelConfig& cfg : dense_models) {
+                for (const Preset preset : {Preset::auto_pick, Preset::none}) {
+                    const Profile p = pick(gpu_facts, preset, {}, cfg);
+                    SEPPIA_TEST_CHECK(!p.precision.is_moe);
+                    const std::string desc = describe(p.precision);
+                    SEPPIA_TEST_CHECK(desc.find("dense=") == 0);
+                    SEPPIA_TEST_CHECK(desc.find("kv=") != std::string::npos);
+                    SEPPIA_TEST_CHECK(desc.find("expert=") == std::string::npos);
+                    SEPPIA_TEST_CHECK(desc.find("[sm120a]") == std::string::npos);
+                }
+            }
+        }
+
+        for (const weights::QuantFormat dense_fmt : {weights::QuantFormat::bf16,
+                                                     weights::QuantFormat::int8,
+                                                     weights::QuantFormat::q5_k,
+                                                     weights::QuantFormat::exl3}) {
+            Overrides ov{};
+            ov.dense = dense_fmt;
+            const Profile p = pick(f5090, Preset::auto_pick, ov, muse_glimmer);
+            SEPPIA_TEST_CHECK(!p.precision.is_moe);
+            const std::string desc = describe(p.precision);
+            SEPPIA_TEST_CHECK(desc.find("expert=") == std::string::npos);
+            SEPPIA_TEST_CHECK(desc.find("[sm120a]") == std::string::npos);
+            const bool expect_exl3 = (dense_fmt == weights::QuantFormat::exl3);
+            SEPPIA_TEST_EQ(desc.find("exl3_dense=") != std::string::npos, expect_exl3);
+        }
+
+        Precision poisoned_dense{};
+        poisoned_dense.is_moe = false;
+        poisoned_dense.dense = weights::QuantFormat::q5_k;
+        poisoned_dense.w13_expert = weights::QuantFormat::exl3;
+        poisoned_dense.w2_expert = weights::QuantFormat::nvfp4;
+        poisoned_dense.kv = kv::Format::k8v4;
+        poisoned_dense.paths.moe_mma = MoeMmaPath::block_scaled_120a;
+        const std::string poisoned_desc = describe(poisoned_dense);
+        SEPPIA_TEST_EQ(poisoned_desc, std::string("dense=q5_k kv=k8v4"));
+
+        ModelConfig nemochonk{};
+        nemochonk.num_layers = 40;
+        nemochonk.experts = 512;
+        nemochonk.top_k = 22;
+
+        ModelConfig deepseek{};
+        deepseek.num_layers = 61;
+        deepseek.experts = 256;
+        deepseek.top_k = 8;
+
+        const std::array<ModelConfig, 5> moe_models = {
+            ModelConfig::qwen4_35b_a3b(), ModelConfig::qwen35_35b_a3b(),
+            ModelConfig::inkling2_mini(), nemochonk, deepseek};
+
+        for (const Facts& gpu_facts : gpu_matrix) {
+            for (const ModelConfig& cfg : moe_models) {
+                const Profile p = pick(gpu_facts, Preset::auto_pick, {}, cfg);
+                SEPPIA_TEST_CHECK(p.precision.is_moe);
+                const std::string desc = describe(p.precision);
+                SEPPIA_TEST_CHECK(desc.find("expert=nvfp4") != std::string::npos);
+                const bool expect_120a =
+                    p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a;
+                SEPPIA_TEST_EQ(desc.find("[sm120a]") != std::string::npos, expect_120a);
+            }
+        }
+
+        Precision moe_exl3{};
+        moe_exl3.is_moe = true;
+        moe_exl3.dense = weights::QuantFormat::int8;
+        moe_exl3.w13_expert = weights::QuantFormat::exl3;
+        moe_exl3.w2_expert = weights::QuantFormat::exl3;
+        moe_exl3.kv = kv::Format::k8v4;
+        moe_exl3.paths.moe_mma = MoeMmaPath::bf16_dequant;
+        SEPPIA_TEST_EQ(describe(moe_exl3),
+                       std::string("dense=int8 expert=exl3 kv=k8v4 exl3_dense=native"));
+
+        Precision moe_asym_120a{};
+        moe_asym_120a.is_moe = true;
+        moe_asym_120a.dense = weights::QuantFormat::fp8;
+        moe_asym_120a.w13_expert = weights::QuantFormat::iq4_xs;
+        moe_asym_120a.w2_expert = weights::QuantFormat::q6_k;
+        moe_asym_120a.kv = kv::Format::fp8;
+        moe_asym_120a.paths.moe_mma = MoeMmaPath::block_scaled_120a;
+        SEPPIA_TEST_EQ(describe(moe_asym_120a),
+                       std::string("dense=fp8 expert=iq4_xs/q6_k kv=fp8 [sm120a]"));
     }
 
     {

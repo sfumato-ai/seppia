@@ -1085,8 +1085,17 @@ class LiveEngine final : public Engine {
         const nn::BatchSpec bspec = runtime_->batch_spec();
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         mem::Precision precision = resolved.profile.precision;
-        if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
-        if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
+        const bool is_moe =
+            runtime_->config().experts > 0 || !selection.footprint.moe_layers.empty();
+        precision.is_moe = is_moe;
+        if (is_moe) {
+            if (!resolved_policy.w13_expert.empty()) {
+                precision.w13_expert = resolved_policy.w13_expert[0];
+            }
+            if (!resolved_policy.w2_expert.empty()) {
+                precision.w2_expert = resolved_policy.w2_expert[0];
+            }
+        }
         if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
         precision.kv = kv_format_;
 
