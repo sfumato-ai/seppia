@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "kernels/attn/gqa_decode_device.cuh"
 #include "kernels/common/q8_emit.cuh"
 
@@ -264,7 +265,7 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
                 m_max = fmaxf(m_max, __shfl_xor_sync(0xFFFFFFFFu, m_max, off));
             }
             const float w = (lane < eff_splits && ls > 0.0f) ? ex2_approx_ftz(my_m - m_max) : 0.0f;
-            if (lane < eff_splits) s_w[lane] = w;
+            s_w[lane] = w;
             float l_tot = ls * w;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -294,9 +295,10 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
 
         const float m_max = fmaxf(fmaxf(s_wm[0], s_wm[1]), fmaxf(s_wm[2], s_wm[3]));
         float my_l = 0.0f;
-        if (tid < eff_splits) {
-            const float ls = s_l[tid];
-            const float w = (ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
+        if (tid < k_gqa_max_splits) {
+            const bool active = tid < eff_splits;
+            const float ls = active ? s_l[tid] : 0.0f;
+            const float w = (active && ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
             s_w[tid] = w;
             my_l = ls * w;
         }
@@ -435,8 +437,11 @@ void launch_gqa_reduce_splits(const GqaDecode& args, int splits, bool use_tc_den
 
 }  // namespace
 
-std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape) noexcept {
-    return gqa_decode_partials_bytes(max_m, shape, k_gqa_det_splits);
+std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape, int sms) noexcept {
+    if (max_m <= 0) return 0;
+    const int splits =
+        sms > 0 ? plan_gqa_decode_splits(shape.kv_heads, max_m, sms) : k_gqa_max_splits;
+    return gqa_decode_partials_bytes(max_m, shape, splits);
 }
 
 bool gqa_decode(const GqaDecode& args, Stream stream) {
@@ -478,7 +483,8 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
         args.scale > 0.0f ? args.scale : (1.0f / std::sqrt(static_cast<float>(args.shape.head_dim)));
     const float scale_log2e = attn_scale * k_log2e;
 
-    const std::size_t need_scratch = gqa_decode_scratch_bytes(args.m, args.shape);
+    const int planned_splits = plan_gqa_decode_splits(args.shape.kv_heads, args.m, args.sms);
+    const std::size_t need_scratch = gqa_decode_partials_bytes(args.m, args.shape, planned_splits);
     const bool has_scratch = (args.scratch != nullptr && args.scratch_bytes >= need_scratch);
 
     const bool guaranteed_dense = (args.selected_blocks == nullptr || args.top_blocks <= 0);
@@ -525,7 +531,15 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     const bool host_direct_short =
         (args.pos_dev == nullptr && eff_keys <= k_direct_short_cutoff &&
          (guaranteed_dense || static_cast<int>(args.pos0 + args.m) <= args.budget_tokens));
-    const int splits = (has_scratch && eff_keys > 16 && !host_direct_short) ? k_gqa_det_splits : 1;
+    const bool want_splits = (planned_splits > 1 && eff_keys > 16 && !host_direct_short);
+    if (want_splits && !has_scratch) {
+        perf::state().note(
+            "gqa_decode_split_fallback",
+            args.scratch == nullptr
+                ? "gqa_decode degraded to splits=1 (null scratch workspace)"
+                : "gqa_decode degraded to splits=1 (undersized scratch workspace)");
+    }
+    const int splits = (want_splits && has_scratch) ? planned_splits : 1;
 
     auto s = static_cast<cudaStream_t>(stream);
     if (use_tc_dense_m) {

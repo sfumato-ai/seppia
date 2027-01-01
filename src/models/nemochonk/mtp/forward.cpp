@@ -712,7 +712,8 @@ class MtpBackend final : public spec::MtpBackend {
 
         auto attn_out = c.alloc<__nv_bfloat16>(rows, m.q_heads * m.head_dim);
         if (batch_mode) {
-            const std::size_t ws_b = seppia::kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape);
+            const std::size_t ws_b = seppia::kernels::attn::gqa_decode_paged_scratch_bytes(
+                rows, gshape, rt.facts().sms);
             auto dec_ws = c.alloc_ws(ws_b);
             if (!c.is_measuring()) {
                 seppia::kernels::attn::GqaDecodePaged dec{
@@ -744,7 +745,8 @@ class MtpBackend final : public spec::MtpBackend {
                 (void)seppia::kernels::attn::gqa_decode_paged(dec, c.stream);
             }
         } else {
-            const std::size_t ws_b = seppia::kernels::attn::gqa_decode_scratch_bytes(rows, gshape);
+            const std::size_t ws_b =
+                seppia::kernels::attn::gqa_decode_scratch_bytes(rows, gshape, rt.facts().sms);
             auto dec_ws = c.alloc_ws(ws_b);
             if (!c.is_measuring()) {
                 const spec::MtpSlotView& sv = pool->slot(slot_id);

@@ -5411,6 +5411,24 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
     return ok;
 }
 
+bool test_gqa_decode_split_ssot_bytes() {
+    for (int sms : {82, 128, 170, 188}) {
+        for (int kv_heads : {2, 4, 8}) {
+            const attn::GqaShape shape{kv_heads * 4, kv_heads, attn::k_gqa_head_dim};
+            for (int m : {1, 4, 8, 16, 32}) {
+                const int sp = attn::plan_gqa_decode_splits(kv_heads, m, sms);
+                const std::size_t expect = attn::gqa_decode_partials_bytes(m, shape, sp);
+                SEPPIA_TEST_EQ(attn::gqa_decode_scratch_bytes(m, shape, sms), expect);
+                SEPPIA_TEST_EQ(attn::gqa_decode_paged_scratch_bytes(m, shape, sms), expect);
+                SEPPIA_TEST_CHECK(attn::gqa_decode_scratch_bytes(m, shape, 0) >= expect);
+                SEPPIA_TEST_CHECK(attn::gqa_decode_paged_scratch_bytes(m, shape, 0) >= expect);
+            }
+        }
+    }
+    std::printf("PASS gqa_decode_split_ssot_bytes (sms=82,128,170,188 kv_heads=2,4,8)\n");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5462,6 +5480,7 @@ int main(int argc, char** argv) {
         ok &= test_inkling2_seal_paged_to_solo_handoff(ctx, rng, fast);
         ok &= test_gqa_paged_seal_spec_boundary_invariance(ctx, rng, fast);
         ok &= test_gqa_paged_fail_closed_unsupported(ctx);
+        ok &= test_gqa_decode_split_ssot_bytes();
         SEPPIA_TEST_CHECK(ok);
     });
 }

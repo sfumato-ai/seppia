@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "kernels/attn/gqa_common.cuh"
 #include "kernels/attn/gqa_decode_device.cuh"
 #include "kernels/common/q8_emit.cuh"
@@ -1641,7 +1642,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
                 m_max = fmaxf(m_max, __shfl_xor_sync(0xFFFFFFFFu, m_max, off));
             }
             const float w = (lane < es && ls > 0.0f) ? ex2_approx_ftz(my_m - m_max) : 0.0f;
-            if (lane < es) s_w[lane] = w;
+            s_w[lane] = w;
             float l_tot = ls * w;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -1695,9 +1696,10 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
         const float m_max = fmaxf(fmaxf(s_wm[0], s_wm[1]), fmaxf(s_wm[2], s_wm[3]));
 
         float my_l = 0.0f;
-        if (tid < eff_splits) {
-            const float ls = s_l[tid];
-            const float w = (ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
+        if (tid < k_gqa_max_splits) {
+            const bool active = tid < eff_splits;
+            const float ls = active ? s_l[tid] : 0.0f;
+            const float w = (active && ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
             s_w[tid] = w;
             my_l = ls * w;
         }
@@ -1801,10 +1803,6 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     pdl_launch_dependents();
 }
 
-constexpr int gqa_paged_max_splits(int max_rows) noexcept {
-    return max_rows > 0 ? k_gqa_det_splits : 1;
-}
-
 template <int HeadDim>
 void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m_groups, int splits,
                              float scale_log2e, float* partials, cudaStream_t cu_stream,
@@ -1876,8 +1874,8 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m
 }  // namespace
 
 
-std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape) noexcept {
-    return gqa_decode_partials_bytes(max_rows, shape, gqa_paged_max_splits(max_rows));
+std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape, int sms) noexcept {
+    return gqa_decode_scratch_bytes(max_rows, shape, sms);
 }
 
 bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
@@ -1928,10 +1926,17 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
         a.selected_blocks != nullptr && a.top_blocks > 0);
     const int m_groups = plan.m_groups;
     const bool use_dense_slot = !kv::is_sealed(a.format) && plan.use_dense_slot;
-    const int splits = (a.scratch != nullptr &&
-                        a.scratch_bytes >= gqa_decode_paged_scratch_bytes(a.max_rows, a.shape))
-                           ? gqa_paged_max_splits(a.max_rows)
-                           : 1;
+    const int planned_splits = plan_gqa_decode_splits(a.shape.kv_heads, a.max_rows, a.sms);
+    const std::size_t need_scratch = gqa_decode_partials_bytes(a.max_rows, a.shape, planned_splits);
+    const bool has_scratch = (a.scratch != nullptr && a.scratch_bytes >= need_scratch);
+    if (planned_splits > 1 && !has_scratch) {
+        perf::state().note(
+            "gqa_decode_paged_split_fallback",
+            a.scratch == nullptr
+                ? "gqa_decode_paged degraded to splits=1 (null scratch workspace)"
+                : "gqa_decode_paged degraded to splits=1 (undersized scratch workspace)");
+    }
+    const int splits = has_scratch ? planned_splits : 1;
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const bool use_pdl = pdl_device_enabled();
     auto* const partials = splits > 1 ? static_cast<float*>(a.scratch) : nullptr;

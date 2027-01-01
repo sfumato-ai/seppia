@@ -734,7 +734,8 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
             }
         }
     } else if (slots_dev != nullptr) {
-        auto dec_ws = c.alloc_ws(seppia::kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape));
+        auto dec_ws = c.alloc_ws(
+            seppia::kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape, facts().sms));
         if (!c.is_measuring()) {
             if (kv_.resident.is_active()) {
                 kv_.resident.resolve_and_copy(
@@ -779,7 +780,8 @@ void Model::run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const _
                 c.stream);
         }
     } else {
-        auto dec_ws = c.alloc_ws(seppia::kernels::attn::gqa_decode_scratch_bytes(rows, gshape));
+        auto dec_ws = c.alloc_ws(
+            seppia::kernels::attn::gqa_decode_scratch_bytes(rows, gshape, facts().sms));
         if (!c.is_measuring()) {
             if (kv_.resident.is_active() && block_table != nullptr && pos_dev == nullptr) {
                 kv_.resident.resolve_and_copy_solo(

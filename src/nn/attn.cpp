@@ -364,7 +364,7 @@ void run_gqa_swa_attn(Ctx& c, const GqaQkvProjOut& qkv, const GqaLayerArgs& args
     const bool is_batched = (args.slots_dev != nullptr);
 
     if (is_batched) {
-        auto ws = c.alloc_ws(kernels::attn::gqa_decode_paged_scratch_bytes(tokens, args.shape));
+        auto ws = c.alloc_ws(kernels::attn::gqa_decode_paged_scratch_bytes(tokens, args.shape, f.sms));
         if (!c.is_measuring()) {
             kernels::attn::GqaDecodePaged dp{};
             dp.q = detail::as_bf16(qkv.q.data);
@@ -395,7 +395,7 @@ void run_gqa_swa_attn(Ctx& c, const GqaQkvProjOut& qkv, const GqaLayerArgs& args
     }
 
     if (!swa.use_prefill_kernel) {
-        auto ws = c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(tokens, args.shape));
+        auto ws = c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(tokens, args.shape, f.sms));
         if (!c.is_measuring()) {
             kernels::attn::GqaDecode gd{};
             gd.q = detail::as_bf16(qkv.q.data);
@@ -519,9 +519,9 @@ void run_gqa_layer(Ctx& c, const GqaLayerWeights& w, const GqaLayerArgs& args) {
         attn_ws_bytes = kernels::attn::gqa_prefill_scratch_bytes(
             args.kv.format, std::max(1, est_kv_len), args.shape);
     } else if (is_batched) {
-        attn_ws_bytes = kernels::attn::gqa_decode_paged_scratch_bytes(tokens, args.shape);
+        attn_ws_bytes = kernels::attn::gqa_decode_paged_scratch_bytes(tokens, args.shape, f.sms);
     } else if (tokens <= kernels::attn::k_gqa_max_m) {
-        attn_ws_bytes = kernels::attn::gqa_decode_scratch_bytes(tokens, args.shape);
+        attn_ws_bytes = kernels::attn::gqa_decode_scratch_bytes(tokens, args.shape, f.sms);
     } else {
         const int est_kv_len = args.pos_dev != nullptr
                                    ? args.kv.max_ctx_tokens

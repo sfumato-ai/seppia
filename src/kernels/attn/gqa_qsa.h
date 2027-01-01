@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/math.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -20,7 +22,7 @@ inline constexpr std::size_t k_gqa_i8_aux_token_bytes =
     static_cast<std::size_t>(2 * k_gqa_i8_groups) * sizeof(uint16_t);
 inline constexpr std::size_t k_gqa_fp8_aux_token_bytes = 2 * sizeof(float);
 inline constexpr int k_gqa_seal_halves = 2;
-inline constexpr int k_gqa_max_splits = 128;
+inline constexpr int k_gqa_max_splits = 64;
 inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 2048;
@@ -43,6 +45,28 @@ struct GqaShape {
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
 };
 static_assert(std::is_trivially_copyable_v<GqaShape>);
+
+constexpr int plan_gqa_decode_splits(int kv_heads, int m, int sms) noexcept {
+    if (kv_heads <= 0 || m <= 0) return 1;
+    const int eff_sms = sms > 0 ? sms : 64;
+    const int target_ctas = eff_sms * 2;
+    const int row_groups = math::ceil_div(m, 8);
+    const int base_ctas = kv_heads * row_groups;
+    return std::clamp(math::ceil_div(target_ctas, base_ctas), 1, k_gqa_max_splits);
+}
+
+constexpr std::size_t gqa_decode_partials_bytes(int max_rows, const GqaShape& shape,
+                                                int splits) noexcept {
+    if (max_rows <= 0 || shape.q_heads <= 0) return 0;
+    if (splits <= 1) return 256;
+    const int hd = shape.head_dim > 0 ? shape.head_dim : k_gqa_head_dim;
+    const std::size_t items = static_cast<std::size_t>(max_rows) *
+                              static_cast<std::size_t>(shape.q_heads) *
+                              static_cast<std::size_t>(splits);
+    const std::size_t acc_bytes = items * static_cast<std::size_t>(hd) * sizeof(float);
+    const std::size_t ml_bytes = items * (2u * sizeof(float));
+    return math::align_up(acc_bytes + ml_bytes, std::size_t{256});
+}
 
 constexpr int gqa_seal_k_bits(kv::Format fmt) noexcept {
     switch (fmt) {
@@ -331,7 +355,7 @@ struct GqaDecode {
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 
-std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
+std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}, int sms = 0) noexcept;
 bool gqa_decode(const GqaDecode& args, Stream stream);
 
 struct GqaCompactKv {
@@ -633,7 +657,8 @@ constexpr GqaDecodePagedPlan plan_gqa_decode_paged(int bucket_slots, int max_row
     return {max_slot_m, m_groups, use_dense_slot};
 }
 
-std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape = {}) noexcept;
+std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape = {},
+                                           int sms = 0) noexcept;
 bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream);
 
 struct QsaIndexAppendPaged {

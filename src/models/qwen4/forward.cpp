@@ -684,7 +684,8 @@ bool qsa_run_batch_decode(nn::Ctx& c, State& st, const LayerWeights& lw,
     auto sel_ws = alloc_sel ? c.alloc_ws(seppia::kernels::attn::qsa_index_select_slots_scratch_bytes(
                                   tokens, st.max_qsa_blocks))
                             : nn::Workspace{};
-    auto dec_ws = c.alloc_ws(seppia::kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape));
+    auto dec_ws =
+        c.alloc_ws(seppia::kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape, sms));
     if (c.is_measuring()) return false;
 
     const bool direct_kv =
@@ -759,7 +760,8 @@ bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
     auto sel_ws = alloc_sel ? c.alloc_ws(seppia::kernels::attn::qsa_index_select_scratch_bytes(
                                   tokens, st.max_qsa_blocks))
                             : nn::Workspace{};
-    auto dec_ws = c.alloc_ws(seppia::kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape));
+    auto dec_ws =
+        c.alloc_ws(seppia::kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape, sms));
     if (c.is_measuring()) return false;
 
     const int64_t rope_pos0 = static_cast<int64_t>(pos0) + st.rope_pos_delta[0];
@@ -2559,7 +2561,8 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
             alloc_sel ? c.alloc_ws(seppia::kernels::attn::qsa_index_select_scratch_bytes(
                             tokens, state_->max_qsa_blocks))
                       : nn::Workspace{};
-        auto dec_ws = c.alloc_ws(seppia::kernels::attn::gqa_decode_scratch_bytes(tokens, shape));
+        auto dec_ws = c.alloc_ws(
+            seppia::kernels::attn::gqa_decode_scratch_bytes(tokens, shape, cfg_.facts.sms));
         if (!c.is_measuring()) {
             if (any_sparse) {
                 qsa_select_blocks(*state_, d, full_idx, q_idx.data, tokens, pos0, pos_dev,

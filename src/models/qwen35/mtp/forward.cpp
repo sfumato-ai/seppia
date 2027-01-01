@@ -193,8 +193,9 @@ void MtpBackend::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     auto q = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
     auto attn_out = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
     auto o_out = c.alloc<__nv_bfloat16>(rows, hidden);
-    auto dec_ws = c.alloc_ws(batched ? kernels::attn::gqa_decode_paged_scratch_bytes(rows, shape)
-                                     : kernels::attn::gqa_decode_scratch_bytes(1, shape));
+    auto dec_ws = c.alloc_ws(
+        batched ? kernels::attn::gqa_decode_paged_scratch_bytes(rows, shape, rt_.facts().sms)
+                : kernels::attn::gqa_decode_scratch_bytes(1, shape, rt_.facts().sms));
 
     if (!c.is_measuring()) {
         SEPPIA_CHECK(pool_ != nullptr && pool_->initialized(),
