@@ -704,11 +704,14 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
     const std::vector<int32_t> first_toks = fmt.tokenizer().encode("</think>hi ", true);
 
     {
+        std::promise<void> worker_started_p;
+        auto worker_started_f = worker_started_p.get_future();
         std::promise<void> saw_cancel_p;
         auto saw_cancel_f = saw_cancel_p.get_future();
         std::promise<void> release_worker_p;
         auto release_worker_f = release_worker_p.get_future().share();
         std::atomic<bool> worker_exited{false};
+        std::atomic<bool> started_promised{false};
         std::atomic<bool> promised{false};
 
         LatchEngine eng(
@@ -716,6 +719,9 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
             [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
                 const std::function<bool(std::span<const int32_t>)>& on_tokens,
                 CancelToken cancel) -> GenerateStats {
+                if (!started_promised.exchange(true, std::memory_order_acq_rel)) {
+                    worker_started_p.set_value();
+                }
                 (void)on_tokens(first_toks);
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 while (!cancel.is_requested() && std::chrono::steady_clock::now() < deadline) {
@@ -759,6 +765,8 @@ void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
                 if (n <= 0) break;
                 buf.append(tmp, static_cast<std::size_t>(n));
             }
+            SEPPIA_TEST_CHECK(worker_started_f.wait_for(std::chrono::seconds(5)) ==
+                              std::future_status::ready);
         }
 
         SEPPIA_TEST_CHECK(saw_cancel_f.wait_for(std::chrono::seconds(5)) ==
@@ -1936,6 +1944,305 @@ void test_sse_stream_16_thread_concurrent_cancel_disconnect() {
     }
 }
 
+std::string recv_http_keepalive_response(socket_t fd) {
+    std::string buf;
+    char tmp[4096];
+    std::size_t header_end = std::string::npos;
+    while (header_end == std::string::npos) {
+        const auto n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+        SEPPIA_TEST_CHECK(n > 0);
+        buf.append(tmp, static_cast<std::size_t>(n));
+        header_end = buf.find("\r\n\r\n");
+    }
+    const std::string headers = buf.substr(0, header_end);
+    std::size_t content_length = 0;
+    const std::size_t cl_pos = headers.find("Content-Length:");
+    SEPPIA_TEST_CHECK(cl_pos != std::string::npos);
+    content_length = static_cast<std::size_t>(std::stoull(headers.substr(cl_pos + 15)));
+    const std::size_t total_len = header_end + 4 + content_length;
+    while (buf.size() < total_len) {
+        const auto n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+        SEPPIA_TEST_CHECK(n > 0);
+        buf.append(tmp, static_cast<std::size_t>(n));
+    }
+    return buf.substr(0, total_len);
+}
+
+void test_keepalive_stale_set_disconnect_and_sync_ordering() {
+    {
+        struct DisconnectFlag {
+            std::atomic<bool> fired{false};
+            std::promise<void> done;
+        };
+
+        struct StaleRaceRoutes final : serve::HttpRoutes {
+            std::mutex mu;
+            serve::AsyncResponseHandle req1_handle;
+            std::shared_ptr<std::atomic<uint8_t>> req1_stale_cancel =
+                std::make_shared<std::atomic<uint8_t>>(0);
+            std::shared_ptr<std::atomic<uint8_t>> req2_cancel =
+                std::make_shared<std::atomic<uint8_t>>(0);
+            std::shared_ptr<DisconnectFlag> req2_flag = std::make_shared<DisconnectFlag>();
+            std::promise<void> req2_armed;
+
+            bool is_fast(const serve::HttpRequest&) const noexcept override { return false; }
+            serve::HttpResponse on_fast(const serve::HttpRequest&) override { return {}; }
+
+            void on_async(serve::HttpRequest request, serve::AsyncResponseHandle handle) override {
+                if (request.path == "/r1") {
+                    {
+                        std::lock_guard lk(mu);
+                        req1_handle = handle;
+                    }
+                    serve::HttpResponse resp;
+                    resp.status = 200;
+                    resp.body = "r1";
+                    handle.send(std::move(resp));
+                    return;
+                }
+                if (request.path == "/r2_disconnect") {
+                    serve::AsyncResponseHandle stale;
+                    {
+                        std::lock_guard lk(mu);
+                        stale = req1_handle;
+                    }
+                    handle.set_disconnect(serve::OnDisconnect{
+                        .cancel_reason = req2_cancel,
+                        .notify = [](const std::shared_ptr<void>& ctx) noexcept {
+                            auto flag = std::static_pointer_cast<DisconnectFlag>(ctx);
+                            if (!flag->fired.exchange(true, std::memory_order_acq_rel)) {
+                                flag->done.set_value();
+                            }
+                        },
+                        .notify_ctx = req2_flag,
+                    });
+                    stale.set_disconnect(serve::OnDisconnect{.cancel_reason = req1_stale_cancel});
+                    serve::HttpResponse stale_resp;
+                    stale_resp.status = 200;
+                    stale_resp.body = "stale-r1";
+                    stale.send(std::move(stale_resp));
+                    req2_armed.set_value();
+                    return;
+                }
+                if (request.path == "/r2_reply") {
+                    serve::AsyncResponseHandle stale;
+                    {
+                        std::lock_guard lk(mu);
+                        stale = req1_handle;
+                    }
+                    serve::HttpResponse stale_resp;
+                    stale_resp.status = 200;
+                    stale_resp.body = "stale-r1";
+                    stale.send(std::move(stale_resp));
+                    serve::HttpResponse real_resp;
+                    real_resp.status = 200;
+                    real_resp.body = "real-r2";
+                    handle.send(std::move(real_resp));
+                    return;
+                }
+                serve::HttpResponse resp;
+                resp.status = 404;
+                handle.send(std::move(resp));
+            }
+        };
+
+        StaleRaceRoutes routes;
+        serve::AsyncServerOptions opts;
+        opts.reactor_shards = 1;
+        opts.parse_threads = 2;
+        serve::AsyncServer srv(opts, routes);
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+
+        {
+            auto req2_armed_f = routes.req2_armed.get_future();
+            auto req2_disc_f = routes.req2_flag->done.get_future();
+            test::OwnedSocket sock(test::connect_raw(srv.port()));
+
+            const std::string r1 =
+                "POST /r1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            test::send_all(sock.fd, r1);
+            const std::string resp1 = recv_http_keepalive_response(sock.fd);
+            SEPPIA_TEST_CHECK(resp1.find("200 OK") != std::string::npos);
+            SEPPIA_TEST_CHECK(resp1.ends_with("\r\n\r\nr1"));
+
+            auto req1_idle_cancel = std::make_shared<std::atomic<uint8_t>>(0);
+            {
+                std::lock_guard lk(routes.mu);
+                routes.req1_handle.set_disconnect(
+                    serve::OnDisconnect{.cancel_reason = req1_idle_cancel});
+            }
+
+            const std::string r2 =
+                "POST /r2_disconnect HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            test::send_all(sock.fd, r2);
+            SEPPIA_TEST_CHECK(req2_armed_f.wait_for(std::chrono::seconds(5)) ==
+                              std::future_status::ready);
+            rst_close_socket(sock);
+
+            SEPPIA_TEST_CHECK(req2_disc_f.wait_for(std::chrono::seconds(5)) ==
+                              std::future_status::ready);
+            SEPPIA_TEST_EQ(routes.req2_cancel->load(std::memory_order_acquire),
+                           static_cast<uint8_t>(CancelReason::client_disconnect));
+            SEPPIA_TEST_EQ(routes.req1_stale_cancel->load(std::memory_order_acquire), uint8_t{0});
+            SEPPIA_TEST_EQ(req1_idle_cancel->load(std::memory_order_acquire), uint8_t{0});
+        }
+
+        {
+            test::OwnedSocket sock(test::connect_raw(srv.port()));
+            const std::string r1 =
+                "POST /r1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            test::send_all(sock.fd, r1);
+            const std::string resp1 = recv_http_keepalive_response(sock.fd);
+            SEPPIA_TEST_CHECK(resp1.ends_with("\r\n\r\nr1"));
+
+            const std::string r2 =
+                "POST /r2_reply HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n"
+                "Connection: keep-alive\r\n\r\n";
+            test::send_all(sock.fd, r2);
+            const std::string resp2 = recv_http_keepalive_response(sock.fd);
+            SEPPIA_TEST_CHECK(resp2.find("200 OK") != std::string::npos);
+            SEPPIA_TEST_CHECK(resp2.ends_with("\r\n\r\nreal-r2"));
+        }
+
+        srv.stop();
+    }
+
+    {
+        const text::ChatFormat fmt = test::make_qwen4_chat_format();
+        const auto fast_ids = fmt.tokenizer().encode("</think>\n\nok<|im_end|>", true);
+        const auto slow_tok = fmt.tokenizer().encode("a", false);
+        SEPPIA_TEST_CHECK(!slow_tok.empty());
+
+        std::atomic<int> slow_started{0};
+        std::atomic<int> slow_cancelled{0};
+        std::mutex mu;
+        std::condition_variable cv;
+
+        class KeepAliveSyncEngine final : public Engine {
+          public:
+            KeepAliveSyncEngine(std::vector<int32_t> fast_reply, int32_t slow_token,
+                                std::atomic<int>& started, std::atomic<int>& cancelled,
+                                std::mutex& mu_in, std::condition_variable& cv_in)
+                : fast_reply_(std::move(fast_reply)),
+                  slow_token_(slow_token),
+                  started_(started),
+                  cancelled_(cancelled),
+                  mu_(mu_in),
+                  cv_(cv_in) {}
+
+            std::string_view model_id() const noexcept override { return "ka-sync"; }
+            int max_ctx_tokens() const noexcept override { return 4096; }
+            bool has_vision() const noexcept override { return false; }
+            LiveStats live_stats() const override { return LiveStats{}; }
+
+            GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling&,
+                                   std::span<const int32_t>, TokenStream& stream,
+                                   CancelToken cancel = {}) override {
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                stream.on_prefill(0, st.prompt_tokens);
+                if (max_new_tokens <= 4) {
+                    const int n = std::min(max_new_tokens, static_cast<int>(fast_reply_.size()));
+                    if (n > 0) {
+                        (void)stream.on_tokens(
+                            std::span<const int32_t>(fast_reply_.data(), static_cast<std::size_t>(n)));
+                    }
+                    st.generated_tokens = n;
+                    st.finish = FinishReason::stop;
+                    return st;
+                }
+                {
+                    std::lock_guard lk(mu_);
+                    started_.fetch_add(1, std::memory_order_acq_rel);
+                }
+                cv_.notify_all();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!cancel.is_requested() && std::chrono::steady_clock::now() < deadline) {
+                    std::unique_lock lk(mu_);
+                    cv_.wait_for(lk, std::chrono::milliseconds(2),
+                                 [&] { return cancel.is_requested(); });
+                }
+                if (cancel.is_requested()) {
+                    {
+                        std::lock_guard lk(mu_);
+                        cancelled_.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                    cv_.notify_all();
+                    st.finish = FinishReason::cancelled;
+                    return st;
+                }
+                (void)stream.on_tokens(std::span<const int32_t>(&slow_token_, 1));
+                st.generated_tokens = 1;
+                st.finish = FinishReason::stop;
+                return st;
+            }
+
+          private:
+            std::vector<int32_t> fast_reply_;
+            int32_t slow_token_ = 0;
+            std::atomic<int>& started_;
+            std::atomic<int>& cancelled_;
+            std::mutex& mu_;
+            std::condition_variable& cv_;
+        };
+
+        KeepAliveSyncEngine eng(fast_ids, slow_tok[0], slow_started, slow_cancelled, mu, cv);
+        serve::ServerOptions opts;
+        opts.model_id = "ka-sync";
+        opts.max_queue = 64;
+        opts.http.reactor_shards = 1;
+        opts.http.parse_threads = 4;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        const std::string fast_body =
+            test::chat_req("ka-sync", "hi", {{"stream", false}, {"max_tokens", 2}}).dump();
+        const std::string slow_body =
+            test::chat_req("ka-sync", "hold", {{"stream", false}, {"max_tokens", 32}}).dump();
+        const std::string fast_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(fast_body.size()) + "\r\nConnection: keep-alive\r\n\r\n" + fast_body;
+        const std::string slow_req =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+            std::to_string(slow_body.size()) + "\r\nConnection: keep-alive\r\n\r\n" + slow_body;
+
+        constexpr int k_rounds = 6;
+        for (int round = 0; round < k_rounds; ++round) {
+            test::OwnedSocket sock(test::connect_raw(server.port()));
+            for (int i = 0; i < 8; ++i) {
+                test::send_all(sock.fd, fast_req);
+                const std::string resp = recv_http_keepalive_response(sock.fd);
+                SEPPIA_TEST_CHECK(resp.find("200 OK") != std::string::npos);
+            }
+            const int target_started = round + 1;
+            test::send_all(sock.fd, slow_req);
+            {
+                std::unique_lock lk(mu);
+                SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] {
+                    return slow_started.load(std::memory_order_acquire) >= target_started;
+                }));
+            }
+            rst_close_socket(sock);
+            {
+                std::unique_lock lk(mu);
+                SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] {
+                    return slow_cancelled.load(std::memory_order_acquire) >= target_started;
+                }));
+            }
+        }
+        SEPPIA_TEST_EQ(slow_cancelled.load(std::memory_order_acquire), k_rounds);
+        server.stop();
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     test::ContractConfig cfg;
@@ -2009,5 +2316,6 @@ int main(int argc, char** argv) {
         test_sse_no_lost_terminal_wake_between_record_stats_and_finish();
         test_rfc7230_lingering_close_mid_upload_rejection();
         test_sse_stream_16_thread_concurrent_cancel_disconnect();
+        test_keepalive_stale_set_disconnect_and_sync_ordering();
     });
 }

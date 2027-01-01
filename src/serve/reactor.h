@@ -107,6 +107,7 @@ struct Conn {
     };
 
     uint64_t id = 0;
+    uint64_t request_gen = 0;
     os::SocketHandle fd = os::k_invalid_socket;
     Phase phase = Phase::reading_headers;
     bool keep_alive = true;
@@ -158,7 +159,8 @@ class AsyncResponseHandle {
 
     AsyncResponseHandle() = default;
     AsyncResponseHandle(std::weak_ptr<Inbox> inbox, uint64_t conn_id,
-                        std::shared_ptr<std::atomic<bool>> closed) noexcept;
+                        std::shared_ptr<std::atomic<bool>> closed,
+                        uint64_t request_gen = 0) noexcept;
 
     void send(HttpResponse response) const;
     void start_sse(std::shared_ptr<SseStream> stream,
@@ -170,6 +172,7 @@ class AsyncResponseHandle {
   private:
     std::weak_ptr<Inbox> inbox_;
     uint64_t conn_id_ = 0;
+    uint64_t request_gen_ = 0;
     std::shared_ptr<std::atomic<bool>> closed_;
 };
 

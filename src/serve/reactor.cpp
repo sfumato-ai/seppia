@@ -389,6 +389,7 @@ struct AsyncResponseHandle::Inbox {
     struct Item {
         Kind kind = Kind::wake_sse;
         uint64_t conn_id = 0;
+        uint64_t request_gen = 0;
         std::variant<std::monostate, HttpResponse, StartSse, OnDisconnect, os::SocketHandle,
                      FallbackError>
             payload;
@@ -438,11 +439,12 @@ struct AsyncResponseHandle::Inbox {
         reactor.wake();
     }
 
-    void wake_conn(uint64_t conn_id) noexcept {
+    void wake_conn(uint64_t conn_id, uint64_t request_gen) noexcept {
         try {
             Item item;
             item.kind = Kind::wake_sse;
             item.conn_id = conn_id;
+            item.request_gen = request_gen;
             push(std::move(item));
         } catch (...) {
             reactor.wake();
@@ -451,14 +453,19 @@ struct AsyncResponseHandle::Inbox {
 };
 
 AsyncResponseHandle::AsyncResponseHandle(std::weak_ptr<Inbox> inbox, uint64_t conn_id,
-                                         std::shared_ptr<std::atomic<bool>> closed) noexcept
-    : inbox_(std::move(inbox)), conn_id_(conn_id), closed_(std::move(closed)) {}
+                                         std::shared_ptr<std::atomic<bool>> closed,
+                                         uint64_t request_gen) noexcept
+    : inbox_(std::move(inbox)),
+      conn_id_(conn_id),
+      request_gen_(request_gen),
+      closed_(std::move(closed)) {}
 
 void AsyncResponseHandle::send(HttpResponse response) const {
     if (auto in = inbox_.lock()) {
         Inbox::Item item;
         item.kind = Inbox::Kind::response;
         item.conn_id = conn_id_;
+        item.request_gen = request_gen_;
         item.payload.emplace<HttpResponse>(std::move(response));
         in->push(std::move(item));
     }
@@ -485,6 +492,7 @@ void AsyncResponseHandle::start_sse(
         Inbox::Item item;
         item.kind = Inbox::Kind::start_sse;
         item.conn_id = conn_id_;
+        item.request_gen = request_gen_;
         item.payload.emplace<Inbox::StartSse>(
             Inbox::StartSse{std::move(stream), std::move(headers)});
         in->push(std::move(item));
@@ -494,7 +502,7 @@ void AsyncResponseHandle::start_sse(
 }
 
 void AsyncResponseHandle::wake_sse() const noexcept {
-    if (auto in = inbox_.lock()) in->wake_conn(conn_id_);
+    if (auto in = inbox_.lock()) in->wake_conn(conn_id_, request_gen_);
 }
 
 bool AsyncResponseHandle::is_closed() const noexcept {
@@ -510,6 +518,7 @@ void AsyncResponseHandle::set_disconnect(OnDisconnect action) const {
         Inbox::Item item;
         item.kind = Inbox::Kind::set_disconnect;
         item.conn_id = conn_id_;
+        item.request_gen = request_gen_;
         item.payload.emplace<OnDisconnect>(std::move(action));
         in->push(std::move(item));
     } else {
@@ -890,13 +899,14 @@ struct AsyncServer::Impl {
             if (!c.write_buf.empty()) return;
             if (!hit_ring_cap) return;
             if (tick_bytes >= tick_cap) {
-                shard.inbox->wake_conn(conn_id);
+                shard.inbox->wake_conn(conn_id, c.request_gen);
                 return;
             }
         }
     }
 
     void route_request(Shard& shard, Conn& c, HttpRequest request) {
+        const uint64_t request_gen = ++c.request_gen;
         c.keep_alive = request.keep_alive && !c.peer_read_eof;
         if (c.read_buf.empty() && c.read_buf.capacity() > 8192) c.read_buf.shrink_to_fit();
         c.decoded_body.clear();
@@ -927,12 +937,12 @@ struct AsyncServer::Impl {
         const uint64_t conn_id = c.id;
         std::string request_path = request.path;
         std::weak_ptr<AsyncResponseHandle::Inbox> weak_inbox = shard.inbox;
-        AsyncResponseHandle handle(shard.inbox, conn_id, c.closed_flag);
+        AsyncResponseHandle handle(shard.inbox, conn_id, c.closed_flag, request_gen);
         const std::size_t request_body_bytes = request.body.size();
         const bool submitted =
             parse_pool &&
             parse_pool->submit([this, request = std::move(request), handle = std::move(handle),
-                                weak_inbox = std::move(weak_inbox), conn_id,
+                                weak_inbox = std::move(weak_inbox), conn_id, request_gen,
                                 request_path = std::move(request_path),
                                 request_body_bytes]() mutable {
                 struct TrimScope {
@@ -949,6 +959,7 @@ struct AsyncServer::Impl {
                             AsyncResponseHandle::Inbox::Item item;
                             item.kind = AsyncResponseHandle::Inbox::Kind::fallback_error;
                             item.conn_id = conn_id;
+                            item.request_gen = request_gen;
                             item.payload.emplace<AsyncResponseHandle::Inbox::FallbackError>(
                                 AsyncResponseHandle::Inbox::FallbackError{500, std::move(message),
                                                                           request_path});
@@ -1202,6 +1213,9 @@ struct AsyncServer::Impl {
                 continue;
             }
             Conn& c = *it->second;
+            if (item.request_gen != c.request_gen) {
+                continue;
+            }
             if (c.phase == Conn::Phase::lingering_close) {
                 AsyncResponseHandle::Inbox::cleanup_item(item);
                 continue;
@@ -1241,7 +1255,9 @@ struct AsyncServer::Impl {
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::wake_sse) {
                 pump_sse(shard, c);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect) {
-                c.disconnect = std::move(std::get<OnDisconnect>(item.payload));
+                if (c.phase == Conn::Phase::waiting_dispatch) {
+                    c.disconnect = std::move(std::get<OnDisconnect>(item.payload));
+                }
             }
         }
     }
