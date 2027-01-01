@@ -470,6 +470,7 @@ void State::reset(Stream stream) {
     if (kv::is_sealed(kv.format)) {
         for (int s = 0; s < total; ++s) kv.reset_seal_slot(s, stream);
     }
+    for (int s = 0; s < slots.max_slots; ++s) slots.clear_slot(s);
     length = 0;
 }
 

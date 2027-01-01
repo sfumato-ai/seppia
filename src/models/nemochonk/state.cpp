@@ -453,6 +453,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
 
         const std::size_t pinned_bytes =
             math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
+            math::align_up(sizeof(nn::SlotError), k_align) +
             math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
             math::align_up(sizeof(int32_t) * 2u, k_align) +
             math::align_up(sizeof(seppia::kernels::head::Acceptance), k_align) +
@@ -471,6 +472,8 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());
         st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
+        st.host_solo_error_pinned = reinterpret_cast<nn::SlotError*>(hp);
+        hp += math::align_up(sizeof(nn::SlotError), k_align);
         st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
         st.host_special_ids_pinned = reinterpret_cast<int32_t*>(hp);
@@ -690,7 +693,8 @@ void Model::reset_all_state() {
     if (kv_.resident.is_active()) {
         kv_.resident.reset_maps(stream_.get());
     }
-    reset_slot(0);
+    flush_pending_gdp_if_needed(stream_.get());
+    for (int slot = 0; slot < slots_.max_slots; ++slot) reset_slot(slot);
     state_->cur_pos = 0;
 }
 
@@ -815,6 +819,9 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
                                Stream unpack_stream) {
     if (unpack_stream != nullptr) {
         State& st = *state_;
+        const int phys = slots_.resolve_phys_slot(state_slot);
+        st.pending_gdp.discard_slot(phys);
+        flush_pending_gdp_if_needed(unpack_stream);
         if (state_slot.kind != nn::SlotKind::checkpoint && state_slot.id >= 0 &&
             state_slot.id < slots_.max_slots) {
             st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot.id)] = -1;

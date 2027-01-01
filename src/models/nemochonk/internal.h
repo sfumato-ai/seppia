@@ -306,6 +306,7 @@ struct State {
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;
+    nn::SlotError* host_solo_error_pinned = nullptr;
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_special_ids_pinned = nullptr;
     seppia::kernels::head::Acceptance* host_accept_pinned = nullptr;

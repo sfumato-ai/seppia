@@ -670,6 +670,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
             state_->host_tree_spec_ring[0] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_tree_spec_ring[1] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);
+            state_->host_solo_error_pinned = b.alloc<nn::SlotError>(1, k_align_bytes);
             state_->host_accept_pinned = b.alloc<seppia::kernels::head::Acceptance>(1, k_align_bytes);
             state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
             state_->host_draft_tokens_pinned =
@@ -967,8 +968,15 @@ void Model::reset_all_state() {
     zero_buf(state_->router_counters, state_->router_counter_bytes);
     zero_buf(state_->gdn_norm_counters, state_->gdn_norm_counter_bytes);
     if (state_->host_slot_ple_prev.empty()) state_->host_slot_ple_prev.resize(1);
-    state_->host_slot_ple_prev[0].fill(-1);
-    state_->slots.clear_slot(0);
+    for (auto& prev : state_->host_slot_ple_prev) prev.fill(-1);
+    const Stream stream = stream_.get();
+    const int total_seal_slots =
+        std::max(1, state_->slots.max_slots + state_->slots.checkpoint_slots);
+    for (int s = 0; s < total_seal_slots; ++s) state_->kv.reset_seal_slot(s, stream);
+    for (int s = 0; s < state_->slots.max_slots; ++s) {
+        state_->slots.clear_slot(s);
+        if (sampler_.is_initialized()) sampler_.reset_slot(s, stream);
+    }
     state_->cur_pos = 0;
     state_->rope_pos_delta.fill(0);
 }

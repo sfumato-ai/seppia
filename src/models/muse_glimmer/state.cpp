@@ -509,7 +509,9 @@ int Model::resize_kv(const KvResizeRequest& req) {
 
 void Model::reset_slot(int32_t slot_id) {
     if (slot_id == k_all_slots) {
-        reset_slot(0);
+        const Stream s = stream_.get();
+        flush_pending_swa_if_needed(s);
+        for (int slot = 0; slot < slots_.max_slots; ++slot) reset_slot(slot);
         cur_pos_ = 0;
         return;
     }
@@ -611,7 +613,12 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
 
 bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
                                Stream unpack_stream) {
-    if (unpack_stream != nullptr) return true;
+    if (unpack_stream != nullptr) {
+        const int phys = slots_.resolve_phys_slot(state_slot);
+        pending_swa_.discard_slot(phys);
+        flush_pending_swa_if_needed(unpack_stream);
+        return true;
+    }
     const int limit =
         state_slot.kind == nn::SlotKind::checkpoint ? slots_.checkpoint_slots : slots_.max_slots;
     if (state_slot.id < 0 || state_slot.id >= limit) {

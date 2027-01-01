@@ -225,9 +225,11 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                     out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
                 }
             }
-        } else if (is_forced) {
-            out.next_token = req.forced_tokens[static_cast<std::size_t>(req.generated_tokens)];
         } else {
+            if (is_forced && spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens,
+                                                      req.generated_tokens, out)) {
+                return out;
+            }
             SEPPIA_CHECK(static_cast<int>(req.tokens.size()) >= m,
                          "muse_glimmer::verify_step: host tokens required for dense verify");
             m_.sampler_.ensure_spec_rows(
@@ -277,6 +279,12 @@ class MuseGlimmerVerify final : public models::ModelVerify {
             cuda::sync_download(s);
             if (*m_.host_solo_error_pinned_ != nn::SlotError::none) {
                 throw std::runtime_error("invalid_logits");
+            }
+            if (is_forced) {
+                out.next_token = m_.host_out_token_pinned_[out.accepted];
+                out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
+                out.emitted_filled = true;
+                return out;
             }
             const int emitted = std::clamp(*m_.host_solo_accepted_pinned_, 1, m);
             out.accepted = emitted - 1;

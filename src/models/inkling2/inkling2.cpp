@@ -520,8 +520,12 @@ void Model::prepare_single_stream_graphs() {
 }
 
 void Model::reset_all_state() {
-    state_->reset(stream_.get());
-    scratch_->reset_counters(stream_.get());
+    const Stream stream = stream_.get();
+    state_->reset(stream);
+    scratch_->reset_counters(stream);
+    if (sampler_.is_initialized()) {
+        for (int s = 0; s < state_->slots.max_slots; ++s) sampler_.reset_slot(s, stream);
+    }
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {

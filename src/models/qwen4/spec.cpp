@@ -314,8 +314,14 @@ class Qwen4Verify final : public models::ModelVerify {
                 CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned,
                                            rt.sampler_.sampled_tokens_dev(), sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(st.host_solo_error_pinned,
+                                           rt.sampler_.slot_errors_dev(), sizeof(nn::SlotError),
+                                           cudaMemcpyDeviceToHost, stream));
                 cuda::sync_download(stream);
                 st.step_io.in_flight = false;
+                if (*st.host_solo_error_pinned != nn::SlotError::none) {
+                    throw std::runtime_error("invalid_logits");
+                }
                 single_tok = *st.host_out_token_pinned;
                 if (req.sampling.temperature > 0.0f) outcome.rng_counter_after = req.rng.counter + 1;
             }
@@ -431,7 +437,7 @@ class Qwen4Verify final : public models::ModelVerify {
             outcome.commit = out.tree_commit;
             outcome.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
             outcome.is_tree_actual = true;
-            if (tree_head == nn::StepHeadKind::pruned_topk) {
+            if (req.sampling.temperature > 0.0f) {
                 outcome.rng_counter_after = req.rng.counter + static_cast<uint64_t>(accepted + 1);
             }
             return outcome;
@@ -613,8 +619,13 @@ class Qwen4Verify final : public models::ModelVerify {
                                        rt.sampler_.sampled_tokens_dev(),
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(st.host_solo_error_pinned, rt.sampler_.slot_errors_dev(),
+                                       sizeof(nn::SlotError), cudaMemcpyDeviceToHost, stream));
             cuda::sync_download(stream);
             st.step_io.in_flight = false;
+            if (*st.host_solo_error_pinned != nn::SlotError::none) {
+                throw std::runtime_error("invalid_logits");
+            }
             const int acc_total = std::clamp(*st.host_out_token_pinned, 1, m);
             accepted = acc_total - 1;
             next_tok = st.host_draft_tokens_pinned[accepted];
@@ -888,7 +899,10 @@ SoloTreeVerifyInput Model::solo_tree_verify_input(const spec::Drafter& drafter,
 
 bool Model::supports_solo_fastpath(const spec::Drafter& drafter,
                                    const Sampling& sampling) const noexcept {
-    if (info_.kv_resident_active || !state_ || !weights_) return false;
+    if (info_.kv_resident_active || !state_ || !weights_ || !sampling.forced.empty() ||
+        state_->gdn_stash_max_rows < k_max_decode_m) {
+        return false;
+    }
     return allows_solo_fastpath(
         solo_tree_verify_input(drafter, sampling, sampling.has_logit_modifiers()));
 }

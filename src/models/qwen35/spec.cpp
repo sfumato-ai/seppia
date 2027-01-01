@@ -152,11 +152,13 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, req.m, k_graph_top_k)) &&
         !req.has_modifiers && req.sampling.temperature > 0.0f && req.sampling.top_k >= 1 &&
         req.sampling.top_k <= k_graph_top_k;
+    const bool is_constrained =
+        req.constrain_round || (req.constraint != nullptr && req.constraint->is_active());
     const bool use_solo_linear =
-        !is_forced && !req.has_modifiers && !weights_->embed_on_host &&
+        !is_forced && !is_constrained && !req.has_modifiers && !weights_->embed_on_host &&
         !kv::is_sealed(kv_.format) && req.m <= gdn_stash_max_rows_ && req.m <= batch_logits_rows_ &&
         (req.path == spec::VerifyPath::wide || req.path == spec::VerifyPath::cascade ||
-         (req.m > 1 && fast_greedy && !(req.constraint != nullptr && req.constraint->is_active())));
+         (req.m > 1 && fast_greedy));
 
     if (use_solo_linear) {
         const uint8_t bucket_rows =
@@ -233,15 +235,15 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
 
     const int bm_words = sampler_.bitmask_words();
     const int bm_stride = sampler_.bitmask_stride_words();
-    if (req.constraint != nullptr &&
-        host_spec_bitmask_.size() <
-            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(bm_stride)) {
-        host_spec_bitmask_.assign(
-            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(bm_stride), 0u);
+    if (is_constrained && host_spec_bitmask_.size() < static_cast<std::size_t>(bm_stride)) {
+        host_spec_bitmask_.assign(static_cast<std::size_t>(bm_stride), 0u);
     }
-    const bool masked = req.constraint != nullptr && req.constraint->is_active() &&
+    const bool masked = is_constrained && req.constraint != nullptr &&
+                        req.constraint->is_active() &&
                         req.constraint->fill_bitmask(host_spec_bitmask_.data(), bm_words);
-    const int k_draft = std::max(0, req.m - 1);
+    const int eff_m = is_constrained ? 1 : req.m;
+    const int k_draft = std::max(0, eff_m - 1);
+    outcome.verified_rows = eff_m;
     const nn::SlotInput slot{
         .slot_id = 0,
         .token_id = req.tokens[0],
@@ -266,9 +268,9 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
 
     const nn::BatchRequest breq{
         .bucket_slots = 1,
-        .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(req.m)) : 0,
+        .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(eff_m)) : 0,
         .active_slots = 1,
-        .total_rows = req.m,
+        .total_rows = eff_m,
         .slots = std::span<const nn::SlotInput>(&slot, 1),
         .sampling = std::span<const nn::SlotSampling>(&ss, 1),
         .draft_token_ids =
@@ -280,8 +282,11 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         .allow_graph = graphs_enabled_,
     };
     const nn::BatchOut br = step_batch(breq);
+    if (!br.slot_errors.empty() && br.slot_errors[0] != nn::SlotError::none) {
+        throw std::runtime_error("invalid_logits");
+    }
     spec_last_batch_armed_rows_ =
-        !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
+        !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, eff_m) : 1;
 
     if (is_forced && k_draft > 0) {
         if (!spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens, req.generated_tokens,

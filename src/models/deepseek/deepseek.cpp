@@ -377,7 +377,15 @@ int Model::resize_kv(const KvResizeRequest& req) {
 }
 
 void Model::reset_all_state() {
-    if (state_) state_->reset(stream_.get());
+    const Stream s = stream_.get();
+    if (state_) {
+        state_->reset(s);
+        if (sampler_.is_initialized()) {
+            for (int slot = 0; slot < state_->max_slots; ++slot) sampler_.reset_slot(slot, s);
+        }
+    } else if (sampler_.is_initialized()) {
+        sampler_.reset_slot(0, s);
+    }
     pending_tokens_.clear();
     pending_pos_ = 0;
 }
@@ -808,7 +816,7 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
 
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const std::size_t free_vram =
-        cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
+        cuda::try_available_vram_above_floor(-1, cfg_.inference_vram_floor_bytes()).value_or(0);
     const std::size_t per_tok_bytes =
         static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
         static_cast<std::size_t>(hc_count) * sizeof(float) +
@@ -816,9 +824,8 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
         static_cast<std::size_t>(mask_stride) + sizeof(int32_t) + 1u;
     const std::size_t chunk_io_bytes =
         static_cast<std::size_t>(chunk_tokens) * (sizeof(int32_t) + hidden * sizeof(__nv_bfloat16));
-    const std::size_t raw_budget = free_vram / 2u;
     const std::size_t budget_vram =
-        raw_budget > chunk_io_bytes ? (raw_budget - chunk_io_bytes) : 0u;
+        models::prefill_transient_vram_budget_bytes(free_vram, chunk_io_bytes);
     const int max_sb = std::clamp(
         per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 64, 4096);
 
@@ -1123,13 +1130,13 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
             static_cast<std::size_t>(hc_count) * sizeof(float) +
             static_cast<std::size_t>(idx_topk) * sizeof(int32_t) +
             static_cast<std::size_t>(state_->l20_block_mask_stride) + sizeof(int32_t) + 1u;
-        const std::size_t min_sb_bytes =
-            std::size_t{64} * per_tok_bytes +
+        const std::size_t chunk_io_bytes =
             static_cast<std::size_t>(chunk_tokens) *
-                (sizeof(int32_t) + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+            (sizeof(int32_t) + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
         const std::size_t free_vram =
-            cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes).value_or(0);
-        if (free_vram >= min_sb_bytes) {
+            cuda::try_available_vram_above_floor(-1, cfg_.inference_vram_floor_bytes()).value_or(0);
+        if (models::prefill_transient_vram_budget_bytes(free_vram, chunk_io_bytes) >=
+            std::size_t{64} * per_tok_bytes) {
             return prefill_layer_major(req, img_embs);
         }
     }

@@ -278,7 +278,12 @@ class NemochonkVerify final : public models::ModelVerify {
         CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned,
                                    m_.sampler_.slot_accepted_tokens_dev(), sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(st.host_solo_error_pinned, m_.sampler_.slot_errors_dev(),
+                                   sizeof(nn::SlotError), cudaMemcpyDeviceToHost, s));
         cuda::sync_download(s);
+        if (*st.host_solo_error_pinned != nn::SlotError::none) {
+            throw std::runtime_error("invalid_logits");
+        }
         if (is_forced) {
             out.next_token = st.host_out_token_pinned[out.accepted];
             out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;

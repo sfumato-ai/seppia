@@ -718,7 +718,10 @@ void Model::reset_all_state() {
     drain_prefill_tok_ring();
     rope_pos_delta_.fill(0);
     pending_gdn_.reset();
-    for (int s = 0; s < slots_.max_slots; ++s) sampler_.reset_slot(s, stream);
+    for (int s = 0; s < slots_.max_slots; ++s) {
+        slots_.clear_slot(s);
+        if (sampler_.is_initialized()) sampler_.reset_slot(s, stream);
+    }
 }
 
 void Model::reset_slot(int32_t slot_id) {
@@ -839,6 +842,8 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
     if (unpack_stream != nullptr) {
         if (num_gdn_ <= 0) return true;
         const int phys = slots_.resolve_phys_slot(state_slot);
+        pending_gdn_.discard_slot(phys);
+        flush_pending_gdn_if_needed(unpack_stream);
         const auto src_bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
         const auto dst_bank = src_bank ^ 1u;
         const std::size_t conv_b = model_.gdn_conv_layer_elems() * sizeof(float);

@@ -810,6 +810,8 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
     if (unpack_stream != nullptr) {
         if (state_ == nullptr) return true;
         const int slot = state_->slots.resolve_phys_slot(state_slot);
+        state_->pending_gdn.discard_slot(slot);
+        flush_pending_gdn_if_needed(unpack_stream);
         if (state_->gdn_conv_slot_stride <= 0) return true;
         const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
         for (int g = 0; g < state_->num_gdn; ++g) {

@@ -487,6 +487,7 @@ struct State {
     std::array<seppia::kernels::TreeSpec*, 2> host_tree_spec_ring = {nullptr, nullptr};
     PlePrevRing ple_prev_ring;
     int32_t* host_out_token_pinned = nullptr;
+    nn::SlotError* host_solo_error_pinned = nullptr;
     seppia::kernels::head::Acceptance* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;

@@ -11,6 +11,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "nn/sampler.h"
 #include "seppia/spec.h"
 #include "seppia/engine.h"
 #include "test_support.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <span>
@@ -583,6 +585,104 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
         ++assertions;
         ledger.record_positive("M4", fam->name, "U3_zero_fallback_notes",
                                OracleKind::state_conservation, 1);
+    }
+
+    {
+        std::vector<int32_t> rep_prompt;
+        rep_prompt.reserve(40);
+        for (int r = 0; r < 8; ++r) {
+            for (int t = 0; t < 4; ++t) rep_prompt.push_back(10 + t);
+        }
+        rep_prompt.push_back(10);
+
+        Options opt = make_options(cfg, base_kv, true, spec::Kind::suffix);
+        opt.max_batch_slots = 1;
+        auto eng = open_engine(opt);
+
+        const std::vector<int32_t> forced_target{11, 12, 13};
+        Sampling forced_sp = greedy();
+        forced_sp.forced = forced_target;
+        const GenResult forced_res = run_gen(*eng, Prompt{rep_prompt, {}}, 3, forced_sp);
+        SEPPIA_TEST_EQ(forced_res.tokens, forced_target);
+
+        class SequenceConstraint final : public TokenConstraint {
+          public:
+            explicit SequenceConstraint(std::vector<int32_t> expected)
+                : expected_(std::move(expected)) {}
+
+            bool is_active() const noexcept override { return step_ < expected_.size(); }
+            bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+                if (!is_active()) return false;
+                std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
+                const int32_t tok = expected_[step_];
+                const int word = tok / 32;
+                if (word >= 0 && word < word_count) {
+                    dst_words[word] |= (uint32_t{1} << (tok % 32));
+                }
+                return true;
+            }
+            bool try_accept(int32_t token) override {
+                if (!is_active()) return true;
+                if (token != expected_[step_]) return false;
+                ++step_;
+                return true;
+            }
+            void accept(int32_t token) override {
+                if (!is_active()) return;
+                SEPPIA_CHECK(token == expected_[step_],
+                             "SequenceConstraint::accept: grammar violation on draft verify row");
+                ++step_;
+            }
+            int checkpoint() const override { return static_cast<int>(step_); }
+            void rollback_to(int mark) override {
+                step_ = static_cast<std::size_t>(std::max(0, mark));
+            }
+
+          private:
+            std::vector<int32_t> expected_;
+            std::size_t step_ = 0;
+        };
+
+        const std::vector<int32_t> target_seq{11, 20, 21, 22};
+        Sampling constrained_sp = greedy();
+        constrained_sp.constraint = std::make_shared<SequenceConstraint>(target_seq);
+        const GenResult constrained_res =
+            run_gen(*eng, Prompt{rep_prompt, {}}, static_cast<int>(target_seq.size()),
+                    constrained_sp);
+        SEPPIA_TEST_EQ(constrained_res.tokens, target_seq);
+        assertions += 2;
+    }
+
+    if (fam->caps.batch.max_slots >= 2) {
+        Options opt = make_options(cfg, base_kv, false, spec::Kind::none);
+        opt.max_batch_slots = 2;
+        const engine::PlannedMemory sel = engine::plan_engine_memory(opt, false);
+        SEPPIA_TEST_CHECK(sel.plan.is_feasible);
+        const models::RuntimeConfig rc = engine::plan_runtime_config(sel, false, false);
+        auto rt = models::open_model(rc, weights::edit::Plan{});
+        const nn::BatchSpec bspec = rt->batch_spec();
+        const int pt = bspec.page_tokens > 0 ? bspec.page_tokens : 16;
+        mem::PoolConfig pcfg{};
+        pcfg.max_slots = 2;
+        pcfg.kv.page_tokens = pt;
+        pcfg.kv.reserved_pages = 8;
+        pcfg.kv.initial_mapped_pages = 8;
+        pcfg.kv.floor_pages = 8;
+        rt->init_batch_pool(pcfg);
+        SEPPIA_TEST_CHECK(rt->sampler() != nullptr && rt->sampler()->is_initialized());
+
+        Sampling pen_sp = greedy();
+        pen_sp.repeat_penalty = 1.5f;
+        const std::array<int32_t, 2> hist{11, 12};
+        rt->set_slot_modifiers(0, pen_sp, hist);
+        rt->set_slot_modifiers(1, pen_sp, hist);
+        SEPPIA_TEST_CHECK(rt->sampler()->slot_has_modifiers(0));
+        SEPPIA_TEST_CHECK(rt->sampler()->slot_has_modifiers(1));
+
+        rt->reset_slot(models::Model::k_all_slots);
+        SEPPIA_TEST_CHECK(!rt->sampler()->slot_has_modifiers(0));
+        SEPPIA_TEST_CHECK(!rt->sampler()->slot_has_modifiers(1));
+        ++assertions;
     }
 
     ledger.record_positive("M1", fam->name, "U3_spec_tree_suffix_scratch", OracleKind::zero_ulp,
