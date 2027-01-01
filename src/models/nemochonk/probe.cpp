@@ -389,7 +389,9 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             .total_vram_bytes = eff_vram_bytes,
         });
         fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
-        fp.drafter.neural_slot_bytes = std::max(mtp_plan.extra_slot_bytes, mtp_plan.slot0_bytes);
+        fp.drafter.neural_slot_bytes = mtp_plan.slot0_bytes;
+        fp.drafter.neural_extra_budget_bytes = mtp_plan.ring.extra_vram_budget_bytes;
+        fp.drafter.neural_slot_min_bytes = mtp_plan.extra_slot_bytes;
         const std::size_t mtp_io_bytes =
             math::align_up(static_cast<std::size_t>(spec::k_suffix_max_tokens) * sizeof(int32_t),
                            weights::k_align_bytes) +

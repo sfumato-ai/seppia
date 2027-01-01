@@ -1112,16 +1112,20 @@ inline mem::ModelFootprint probe_standard_footprint(
                 break;
             }
             case HostEmbedMode::native_or_bf16: {
-                const auto layout = weights::host_embedding_layout(
-                    *embed_source, selected_embed.rows, selected_embed.cols);
-                fp.embed_host_payload_bytes =
-                    layout ? layout->bytes
-                           : (selected_embed.format == weights::QuantFormat::nvfp4
-                                  ? fp.embed_bytes
-                                  : std::max(fp.embed_bytes,
-                                             weights::matrix_elements(selected_embed.rows,
-                                                                      selected_embed.cols) *
-                                                 sizeof(uint16_t)));
+                const std::size_t bf16_bytes =
+                    weights::matrix_elements(selected_embed.rows, selected_embed.cols) *
+                    sizeof(uint16_t);
+                if (embed_has_lora) {
+                    fp.embed_host_payload_bytes = bf16_bytes;
+                } else {
+                    const auto layout = weights::host_embedding_layout(
+                        *embed_source, selected_embed.rows, selected_embed.cols);
+                    fp.embed_host_payload_bytes =
+                        layout ? layout->bytes
+                               : (selected_embed.format == weights::QuantFormat::nvfp4
+                                      ? fp.embed_bytes
+                                      : std::max(fp.embed_bytes, bf16_bytes));
+                }
                 break;
             }
             case HostEmbedMode::always_bf16:

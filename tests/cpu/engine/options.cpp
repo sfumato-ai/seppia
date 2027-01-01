@@ -8,6 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "weights/io/safetensors.h"
 #include "cli/args.h"
 #include "mem/plan.h"
@@ -3386,6 +3387,8 @@ void test_place_dflash2_embed_on_host_matrix_and_resize_loop() {
 
     std::vector<bool> seen;
     g_seen_embed_modes = &seen;
+    const core::ScopeExit reset_seen_embed_modes(
+        []() noexcept { g_seen_embed_modes = nullptr; });
 
     {
         seen.clear();
@@ -3469,7 +3472,6 @@ void test_place_dflash2_embed_on_host_matrix_and_resize_loop() {
         SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
         SEPPIA_TEST_CHECK(planned.plan.is_embed_host);
     }
-    g_seen_embed_modes = nullptr;
 }
 
 }  // namespace

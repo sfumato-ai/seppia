@@ -259,6 +259,8 @@ struct WorkingSet {
 struct DrafterLayout {
     WorkingSet storage{};
     std::size_t neural_slot_bytes = 0;
+    std::size_t neural_extra_budget_bytes = 0;
+    std::size_t neural_slot_min_bytes = 0;
     int max_neural_slots = 0;
     int tap_count = 0;
     weights::Dense unembed{};

@@ -1760,7 +1760,152 @@ void test_mtp_runtime_workspace_accounting() {
     SEPPIA_TEST_CHECK(mtp_plan.slot0_bytes >= mtp_plan.extra_slot_bytes);
     SEPPIA_TEST_CHECK(fp_mtp.decode_scratch_bytes >= fp_none.decode_scratch_bytes + mtp_plan.slot0_bytes);
     SEPPIA_TEST_EQ(fp_mtp.drafter.neural_slot_bytes, mtp_plan.slot0_bytes);
+    SEPPIA_TEST_EQ(fp_mtp.drafter.neural_extra_budget_bytes, mtp_plan.ring.extra_vram_budget_bytes);
+    SEPPIA_TEST_EQ(fp_mtp.drafter.neural_slot_min_bytes, mtp_plan.extra_slot_bytes);
     SEPPIA_TEST_EQ(fp_mtp.drafter.storage.minimum_bytes, std::size_t{0});
+}
+
+void test_mtp_extra_slot_budget_cap_in_memory_plan() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+
+    auto make_host = []() {
+        mem::HostSnapshot host{};
+        host.mem = HostMemInfo{std::size_t{256} * k_gib, std::size_t{200} * k_gib,
+                               std::size_t{200} * k_gib, 0};
+        host.pin_limit_bytes = default_host_pin_limit_bytes(host.mem.total_bytes, false);
+        host.pin_headroom_bytes = 2 * k_gib;
+        return host;
+    };
+
+    auto run_plan_for_neural_slots = [&](std::size_t vram_gib, kv::Format kv_fmt, int max_slots,
+                                         int neural_slots,
+                                         const mem::ModelFootprint& fp) -> mem::MemoryPlan {
+        mem::DeviceSnapshot dev{};
+        dev.device_id = 0;
+        dev.facts.cc_major = 8;
+        dev.facts.cc_minor = 9;
+        dev.facts.has_fp8 = true;
+        dev.facts.vram_bytes = vram_gib * k_gib;
+        dev.total_vram_bytes = vram_gib * k_gib;
+        dev.cuda_free_bytes = (vram_gib - 1) * k_gib;
+        dev.is_blas_prewarmed = true;
+
+        mem::PoolLimits limits{};
+        limits.max_slots = max_slots;
+        limits.target_active_slots = max_slots;
+        limits.checkpoint_slots = 0;
+        limits.target_checkpoint_slots = 0;
+        limits.max_spec_verify_rows = max_slots;
+        limits.max_neural_slots = neural_slots;
+        limits.max_suffix_slots = 0;
+        limits.use_multi_slot_spec = true;
+        limits.auto_expand_slots = false;
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
+        req.kv_format = kv_fmt;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = false;
+        req.has_drafter = true;
+        req.max_decode_m = 4;
+        req.max_batch_slots = max_slots;
+        req.is_max_batch_explicit = true;
+        req.use_cuda_graphs = false;
+        req.pool_limits = limits;
+
+        const std::array<mem::DeviceSnapshot, 1> devs{dev};
+        return mem::plan(devs, make_host(), fp, req);
+    };
+
+    auto expected_extra_charge = [](const mem::DrafterLayout& d, int neural_slots) {
+        const std::size_t extra = static_cast<std::size_t>(std::max(0, neural_slots - 1));
+        const std::size_t raw = extra * d.neural_slot_bytes;
+        if (d.neural_extra_budget_bytes == 0) return raw;
+        return std::min(raw, std::max(d.neural_extra_budget_bytes, extra * d.neural_slot_min_bytes));
+    };
+
+    for (const kv::Format kv_fmt : {kv::Format::fp8, kv::Format::bf16}) {
+        models::FootprintProbeInput in{};
+        in.config = nc::default_nano_model_config();
+        in.facts.cc_major = 8;
+        in.facts.cc_minor = 9;
+        in.facts.has_fp8 = true;
+        in.facts.vram_bytes = 96 * k_gib;
+        in.profile.precision.kv = kv_fmt;
+        in.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
+        in.has_drafter = true;
+        in.profile.drafter = spec::Kind::mtp;
+
+        const mem::ModelFootprint fp = nc::family().probe_footprint(in);
+        SEPPIA_TEST_CHECK(fp.drafter.neural_extra_budget_bytes > 0);
+        SEPPIA_TEST_CHECK(fp.drafter.neural_slot_bytes > fp.drafter.neural_slot_min_bytes);
+        SEPPIA_TEST_CHECK(std::size_t{31} * fp.drafter.neural_slot_bytes >
+                          fp.drafter.neural_extra_budget_bytes + 10 * k_gib);
+
+        const mem::MemoryPlan p1 = run_plan_for_neural_slots(96, kv_fmt, 32, 1, fp);
+        const mem::MemoryPlan p2 = run_plan_for_neural_slots(96, kv_fmt, 32, 2, fp);
+        const mem::MemoryPlan p32 = run_plan_for_neural_slots(96, kv_fmt, 32, 32, fp);
+        SEPPIA_TEST_CHECK(p1.is_feasible && p2.is_feasible && p32.is_feasible);
+        SEPPIA_TEST_EQ(p1.pool.neural_slots, 1);
+        SEPPIA_TEST_EQ(p2.pool.neural_slots, 2);
+        SEPPIA_TEST_EQ(p32.pool.neural_slots, 32);
+
+        const std::size_t base_scratch = p1.cards[0].scratch_and_graph_bytes;
+        const std::size_t delta_c2 = p2.cards[0].scratch_and_graph_bytes - base_scratch;
+        const std::size_t delta_c32 = p32.cards[0].scratch_and_graph_bytes - base_scratch;
+        SEPPIA_TEST_EQ(delta_c2, fp.drafter.neural_slot_bytes);
+        SEPPIA_TEST_EQ(delta_c32, expected_extra_charge(fp.drafter, 32));
+        SEPPIA_TEST_EQ(delta_c32, fp.drafter.neural_extra_budget_bytes);
+        SEPPIA_TEST_CHECK(delta_c32 + 10 * k_gib < std::size_t{31} * fp.drafter.neural_slot_bytes);
+    }
+
+    {
+        models::FootprintProbeInput in{};
+        in.config = nc::default_nano_model_config();
+        in.facts.cc_major = 8;
+        in.facts.cc_minor = 9;
+        in.facts.has_fp8 = true;
+        in.facts.vram_bytes = 24 * k_gib;
+        in.profile.precision.kv = kv::Format::fp8;
+        in.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
+        in.has_drafter = true;
+        in.profile.drafter = spec::Kind::mtp;
+
+        const mem::ModelFootprint fp = nc::family().probe_footprint(in);
+        const mem::MemoryPlan p1 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 1, fp);
+        const mem::MemoryPlan p2 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 2, fp);
+        const mem::MemoryPlan p4 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 4, fp);
+        const mem::MemoryPlan p8 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 8, fp);
+        SEPPIA_TEST_CHECK(p1.is_feasible && p2.is_feasible && p4.is_feasible && p8.is_feasible);
+        SEPPIA_TEST_EQ(p2.pool.neural_slots, 2);
+        SEPPIA_TEST_EQ(p4.pool.neural_slots, 4);
+        SEPPIA_TEST_EQ(p8.pool.neural_slots, 8);
+
+        const std::size_t base_scratch = p1.cards[0].scratch_and_graph_bytes;
+        SEPPIA_TEST_EQ(p2.cards[0].scratch_and_graph_bytes - base_scratch,
+                       expected_extra_charge(fp.drafter, 2));
+        SEPPIA_TEST_EQ(p2.cards[0].scratch_and_graph_bytes - base_scratch,
+                       fp.drafter.neural_slot_bytes);
+        SEPPIA_TEST_EQ(p4.cards[0].scratch_and_graph_bytes - base_scratch,
+                       expected_extra_charge(fp.drafter, 4));
+        SEPPIA_TEST_EQ(p8.cards[0].scratch_and_graph_bytes - base_scratch,
+                       expected_extra_charge(fp.drafter, 8));
+        SEPPIA_TEST_CHECK((p4.cards[0].scratch_and_graph_bytes - base_scratch) <
+                          std::size_t{3} * fp.drafter.neural_slot_bytes);
+        SEPPIA_TEST_CHECK((p8.cards[0].scratch_and_graph_bytes - base_scratch) <
+                          std::size_t{7} * fp.drafter.neural_slot_bytes);
+
+        mem::ModelFootprint fp_floor = fp;
+        fp_floor.drafter.neural_slot_bytes = 256 * k_mib;
+        fp_floor.drafter.neural_slot_min_bytes = 64 * k_mib;
+        fp_floor.drafter.neural_extra_budget_bytes = 128 * k_mib;
+        const mem::MemoryPlan pf1 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 1, fp_floor);
+        const mem::MemoryPlan pf8 = run_plan_for_neural_slots(24, kv::Format::fp8, 8, 8, fp_floor);
+        SEPPIA_TEST_CHECK(pf1.is_feasible && pf8.is_feasible);
+        SEPPIA_TEST_EQ(pf8.cards[0].scratch_and_graph_bytes - pf1.cards[0].scratch_and_graph_bytes,
+                       std::size_t{7} * 64 * k_mib);
+    }
 }
 
 }  // namespace
@@ -1787,5 +1932,6 @@ int main() {
     test_mtp_ring_ctx_and_slot_caps_pro6000_geometry();
     test_prefill_arena_reclaim_and_q8_footprint();
     test_mtp_runtime_workspace_accounting();
+    test_mtp_extra_slot_budget_cap_in_memory_plan();
     return 0;
 }

@@ -9559,6 +9559,43 @@ void test_word_table_embed_lora_and_host_payload() {
             {.host_embed = models::HostEmbedMode::always_bf16});
         SEPPIA_TEST_CHECK(fp_always.supports_embed_host);
         SEPPIA_TEST_EQ(fp_always.embed_host_payload_bytes, q4k_bf16_bytes);
+
+        const auto lora_q4k_embed_path = tmp.child("lora_q4k_embed.safetensors");
+        const std::vector<std::byte> lora_q4k_a =
+            make_bf16_ones(static_cast<std::size_t>(k_rank) * k_q4k_hidden);
+        const std::vector<std::byte> lora_q4k_b =
+            make_bf16_ones(static_cast<std::size_t>(k_vocab) * k_rank);
+        weights::safetensors::write_file(
+            lora_q4k_embed_path,
+            std::array<weights::safetensors::WriteTensor, 2>{{
+                {"model.embed_tokens.lora_A.weight",
+                 weights::Storage::bf16,
+                 {k_rank, k_q4k_hidden},
+                 lora_q4k_a},
+                {"model.embed_tokens.lora_B.weight",
+                 weights::Storage::bf16,
+                 {k_vocab, k_rank},
+                 lora_q4k_b},
+            }});
+        auto in_q4k_lora = make_probe_input(gguf_path, &lora_q4k_embed_path);
+        in_q4k_lora.config.hidden = k_q4k_hidden;
+        const auto open_q4k_adapters = [&in_q4k_lora](const weights::checkpoint::Bundle&) {
+            const std::array<lora::Linear, 1> linears{{
+                {"token_embd.weight", k_vocab, k_q4k_hidden},
+            }};
+            lora::AliasTable aliases{};
+            aliases.globals = {
+                {"embed_tokens", "token_embd.weight", 0, false},
+            };
+            return lora::open(in_q4k_lora.loras, linears, &aliases);
+        };
+        const auto fp_q4k_lora = models::probe_standard_footprint(
+            in_q4k_lora, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.supports_lora_host_embed = true, .host_embed = models::HostEmbedMode::native_or_bf16},
+            open_q4k_adapters);
+        SEPPIA_TEST_CHECK(fp_q4k_lora.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_q4k_lora.embed_host_payload_bytes, q4k_bf16_bytes);
+        SEPPIA_TEST_CHECK(fp_q4k_lora.embed_host_payload_bytes > q4k_bytes);
     }
 }
 

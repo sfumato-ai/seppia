@@ -47,6 +47,18 @@ std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
     return total_bytes;
 }
 
+std::size_t charge_extra_neural_slots(int neural_slots, std::size_t neural_ring_bytes,
+                                      const spec::Placement* draft,
+                                      const DrafterLayout& drafter) {
+    const int extra_neural = std::max(0, neural_slots - 1);
+    const std::size_t raw_neural_extra = mul(extra_neural, neural_ring_bytes);
+    if (draft || drafter.neural_extra_budget_bytes == 0) return raw_neural_extra;
+    const std::size_t capped_extra =
+        std::max(drafter.neural_extra_budget_bytes,
+                 mul(extra_neural, drafter.neural_slot_min_bytes));
+    return std::min(raw_neural_extra, capped_extra);
+}
+
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
     for (const auto& [dev_id, bytes] : request.reclaim_bytes) {
         if (dev_id == device_id) return bytes;
@@ -985,13 +997,14 @@ struct Planner {
             const int step_rows = kv_resident_max_step_rows(
                 raw_verify_rows, request.max_decode_m, pool_candidate.max_slots);
             const KvBytes kv_bytes = charge_kv(pool_candidate.kv, step_rows, active_chunk);
+            const std::size_t neural_extra_bytes = charge_extra_neural_slots(
+                pool_candidate.neural_slots, neural_ring_bytes, draft, footprint.drafter);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  dual_cap_safety_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, fmt_slot_state_bytes),
                  mul(pool_candidate.checkpoint_slots, fmt_checkpoint_bytes),
-                 mul(bucketed_verify_rows, fmt_verify_row_bytes),
-                 mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
+                 mul(bucketed_verify_rows, fmt_verify_row_bytes), neural_extra_bytes});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource,
                             kv_bytes.initial_vram_bytes);
