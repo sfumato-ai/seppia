@@ -289,8 +289,10 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         const auto& embed = require_tensor(bundle, TensorRole::embed, -1, resolved);
         return open_adapters(bundle, embedding_shape(embed, resolved).rows, eff.loras, resolved);
     };
-    mem::ModelFootprint fp =
-        probe_standard_footprint(eff, k_inkling2_schema, nullptr, select, {}, adapters);
+    mem::ModelFootprint fp = probe_standard_footprint(
+        eff, k_inkling2_schema, nullptr, select,
+        {.supports_lora_host_embed = true, .host_embed = HostEmbedMode::native_or_bf16},
+        adapters);
     fp.supports_nvme_experts = false;
     for (auto& layer : fp.moe_layers) layer.resident_only = true;
     constexpr std::size_t k_align = 256;

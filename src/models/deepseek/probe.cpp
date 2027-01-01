@@ -871,8 +871,8 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         const auto layers = resolve_layers(source, cfg, sched);
         return open_adapters(gm, layers, cfg, sched, eff.loras);
     };
-    mem::ModelFootprint fp =
-        probe_standard_footprint(eff, k_deepseek_schema, &bundle, select, {}, adapters);
+    mem::ModelFootprint fp = probe_standard_footprint(
+        eff, k_deepseek_schema, &bundle, select, {.host_embed = HostEmbedMode::none}, adapters);
     if (!fp.moe_layers.empty()) {
         SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
                      "deepseek: missing expert layer");
@@ -888,7 +888,6 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.supports_nvme_experts = true;
     fp.kv_backing = mem::KvBacking::vmm;
     fp.supports_tier_parking = true;
-    fp.supports_embed_host = false;
     fp.aux_pinned_ram_bytes = std::max(fp.aux_pinned_ram_bytes, std::size_t{64} << 20);
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;

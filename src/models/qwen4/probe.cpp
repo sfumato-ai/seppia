@@ -250,7 +250,7 @@ mem::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
         {.reload_tied_head = true,
-         .native_host_only = true,
+         .host_embed = HostEmbedMode::native_only,
          .host_table = measure_ple_table,
          .fold_policy = k_qwen4_fold_policy},
         adapters);

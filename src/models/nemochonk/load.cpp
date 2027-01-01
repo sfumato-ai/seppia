@@ -1235,7 +1235,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const std::string emb_raw = resolve_key("token_embd.weight");
         const weights::checkpoint::TensorInfo* emb_ti = bundle.find(emb_raw);
         SEPPIA_CHECK(emb_ti != nullptr, "nemochonk::load: missing token_embd.weight");
-        if (cfg.profile.is_embed_host) {
+        if (cfg.policy.is_embed_host) {
             const std::size_t bf16_bytes =
                 checked::mul_bytes(static_cast<std::size_t>(m.vocab_size),
                                   static_cast<std::size_t>(m.hidden) * sizeof(uint16_t),

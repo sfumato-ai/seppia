@@ -887,9 +887,17 @@ inline std::optional<weights::QuantFormat> infer_moe_expert_format(
     return weights::storage_to_quant_format(ti.storage);
 }
 
+enum class HostEmbedMode : std::uint8_t {
+    none,
+    native_only,
+    native_or_bf16,
+    always_bf16,
+};
+
 struct WordTableConfig {
     bool reload_tied_head = false;
-    bool native_host_only = false;
+    bool supports_lora_host_embed = false;
+    HostEmbedMode host_embed = HostEmbedMode::native_or_bf16;
     FunctionRef<void(const weights::checkpoint::Bundle&, const ModelConfig&, mem::ModelFootprint&)>
         host_table{};
     ProjectionConfig fold_policy{};
@@ -940,6 +948,13 @@ inline mem::ModelFootprint probe_standard_footprint(
         SEPPIA_CHECK(in.loras.empty(), "LoRA requires a target checkpoint");
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
+        if (tables.host_embed == HostEmbedMode::none) {
+            fp.supports_embed_host = false;
+            fp.embed_host_payload_bytes = 0;
+        } else if (tables.host_embed == HostEmbedMode::always_bf16 ||
+                   tables.host_embed == HostEmbedMode::native_or_bf16) {
+            fp.embed_host_payload_bytes = fp.embed_bytes;
+        }
         if (in.use_pruned_unembed) {
             const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden};
             fp.pruned_unembed_bytes = kernels::head::pruned::reserve_bytes(head, cfg.vocab_size);
@@ -981,6 +996,7 @@ inline mem::ModelFootprint probe_standard_footprint(
     };
     const weights::checkpoint::TensorInfo* embed_source = nullptr;
     weights::Dense selected_head{}, selected_embed{};
+    bool embed_has_lora = false;
     auto embed = Bump::measure();
     auto head = Bump::measure();
     auto dense = Bump::measure();
@@ -1010,6 +1026,7 @@ inline mem::ModelFootprint probe_standard_footprint(
         if (is_embed || is_head_tensor_name(name, schema)) {
             if (is_host_scalar_scale_tensor(name, ti)) continue;
             DenseTensor tensor(ti, is_embed ? DenseRole::embed : DenseRole::head, stack);
+            if (is_embed && tensor.folded_linear() != nullptr) embed_has_lora = true;
             const auto planes = measure(tensor);
             auto& selected = is_embed ? selected_embed : selected_head;
             if (selected.rows == 0 && is_weight_payload_tensor_name(name)) {
@@ -1079,11 +1096,40 @@ inline mem::ModelFootprint probe_standard_footprint(
     fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
     fp.has_moe_lora = factors.has_moe_adapters;
     if (tables.host_table) tables.host_table(bundle, cfg, fp);
-    if (embed_source && tables.native_host_only) {
-        const auto layout = weights::host_embedding_layout(*embed_source, selected_embed.rows,
-                                                           selected_embed.cols);
-        fp.supports_embed_host = layout.has_value();
-        if (layout) fp.embed_host_payload_bytes = layout->bytes;
+    if (tables.host_embed == HostEmbedMode::none ||
+        (embed_has_lora && !tables.supports_lora_host_embed)) {
+        fp.supports_embed_host = false;
+        fp.embed_host_payload_bytes = 0;
+    } else if (embed_source != nullptr) {
+        switch (tables.host_embed) {
+            case HostEmbedMode::none:
+                break;
+            case HostEmbedMode::native_only: {
+                const auto layout = weights::host_embedding_layout(
+                    *embed_source, selected_embed.rows, selected_embed.cols);
+                fp.supports_embed_host = layout.has_value();
+                if (layout) fp.embed_host_payload_bytes = layout->bytes;
+                break;
+            }
+            case HostEmbedMode::native_or_bf16: {
+                const auto layout = weights::host_embedding_layout(
+                    *embed_source, selected_embed.rows, selected_embed.cols);
+                fp.embed_host_payload_bytes =
+                    layout ? layout->bytes
+                           : (selected_embed.format == weights::QuantFormat::nvfp4
+                                  ? fp.embed_bytes
+                                  : std::max(fp.embed_bytes,
+                                             weights::matrix_elements(selected_embed.rows,
+                                                                      selected_embed.cols) *
+                                                 sizeof(uint16_t)));
+                break;
+            }
+            case HostEmbedMode::always_bf16:
+                fp.embed_host_payload_bytes =
+                    weights::matrix_elements(selected_embed.rows, selected_embed.cols) *
+                    sizeof(uint16_t);
+                break;
+        }
     }
     if (embed_source && !selected_head.rows) {
         if (tables.reload_tied_head && selected_embed.format != weights::QuantFormat::exl3) {
@@ -1092,7 +1138,10 @@ inline mem::ModelFootprint probe_standard_footprint(
             selected_head = tied.weight;
         } else {
             fp.lm_head_bytes = fp.embed_bytes;
-            if (!tables.reload_tied_head) fp.embed_bytes = 0;
+            if (!tables.reload_tied_head) {
+                fp.embed_bytes = 0;
+                fp.embed_host_payload_bytes = 0;
+            }
             selected_head = selected_embed;
         }
     }

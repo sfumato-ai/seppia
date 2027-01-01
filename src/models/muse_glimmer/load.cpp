@@ -155,21 +155,8 @@ void Model::load_weights() {
     const bool allow_s8tc = cfg_.facts.cc_major >= 8;
     const std::string embed_name =
         sources.resolve("model.language_model.embed_tokens.weight", "token_embd.weight");
-    const std::size_t embed_est = estimate_dense_vram_bytes(
-        bundle, sources.gguf, embed_name, arch_.vocab_size, arch_.hidden);
     const bool has_lora_embed = ld.has_lora(embed_name);
-
-    bool place_on_host = cfg_.policy.is_embed_host;
-    if (!place_on_host && !has_lora_embed) {
-        const std::size_t usable_vram =
-            cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
-        if (usable_vram > 0 && embed_est + non_embed_est > usable_vram &&
-            non_embed_est <= usable_vram) {
-            place_on_host = true;
-            perf::state().note("embed_host_auto",
-                               "muse_glimmer: auto-mapped token_embd to host UVA for tight VRAM");
-        }
-    }
+    const bool place_on_host = cfg_.policy.is_embed_host;
 
     if (!place_on_host) {
         embed_ = ld.load_dense(embed_name, arch_.vocab_size, arch_.hidden,

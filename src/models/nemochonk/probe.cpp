@@ -204,14 +204,10 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
 
     FootprintProbeInput probe_in = in;
     probe_in.config = cfg;
-    std::size_t host_embed = 0;
     auto select = [&](DenseTensor& tensor, const FootprintProbeInput& input,
                       const weights::checkpoint::Bundle& bundle) -> weights::DensePlanes {
         using F = weights::QuantFormat;
         const auto& src = tensor.src;
-        if (tensor.role == DenseRole::embed && tensor.weight.rows > 0) {
-            host_embed = weights::matrix_elements(tensor.weight.rows, tensor.weight.cols) * sizeof(uint16_t);
-        }
         const bool gguf = src.source_container == weights::Container::gguf;
         if (src.name.ends_with(".qscale_weight")) return {};
         const auto key = gguf ? std::nullopt : map_safetensors_key(src.name, arch.schedule);
@@ -286,9 +282,8 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const auto adapters = [&](const weights::checkpoint::Bundle&) {
         return open_adapters(arch, probe_in.loras);
     };
-    mem::ModelFootprint fp =
-        probe_standard_footprint(probe_in, schema, &bundle, select, {}, adapters);
-    if (fp.embed_bytes) fp.embed_host_payload_bytes = host_embed;
+    mem::ModelFootprint fp = probe_standard_footprint(
+        probe_in, schema, &bundle, select, {.host_embed = HostEmbedMode::always_bf16}, adapters);
     const bool has_bundle = !in.model_path.empty() && bundle.size() > 0;
     const bool bundle_is_safetensors = has_bundle && bundle.gguf() == nullptr;
     fp.supports_nvme_experts = false;

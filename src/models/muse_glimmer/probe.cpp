@@ -129,7 +129,8 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
     };
     mem::ModelFootprint fp = probe_standard_footprint(
-        eff, k_muse_glimmer_schema, nullptr, select, {.fold_policy = {.native_fp8 = true}},
+        eff, k_muse_glimmer_schema, nullptr, select,
+        {.host_embed = HostEmbedMode::native_or_bf16, .fold_policy = {.native_fp8 = true}},
         adapters);
     fp.supports_nvme_experts = false;
 

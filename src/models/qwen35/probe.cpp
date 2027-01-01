@@ -163,7 +163,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     mem::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen35_schema, nullptr, select,
         {.reload_tied_head = true,
-         .native_host_only = true,
+         .host_embed = HostEmbedMode::native_only,
          .fold_policy = {.native_fp8 = true, .fold_scratch = k_lora_fold_scratch_bytes}},
         adapters);
     const int eff_prefill_chunk =
