@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/json.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
@@ -89,6 +90,39 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
 
 constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema();
 
+std::size_t estimate_prefill_scratch_bytes(const ArchParams& arch, int chunk_tokens) noexcept {
+    constexpr std::size_t k_align = 256;
+    const std::size_t rows = static_cast<std::size_t>(std::max(chunk_tokens, 64));
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, arch.hidden));
+    const std::size_t inter = static_cast<std::size_t>(std::max(1, arch.inter_size));
+    const std::size_t q_dim = static_cast<std::size_t>(std::max(1, arch.q_dim()));
+    const std::size_t kv_dim = static_cast<std::size_t>(std::max(1, arch.kv_dim()));
+    const std::size_t qkvg_dim = static_cast<std::size_t>(std::max(1, arch.qkvg_dim()));
+    const std::size_t win_tail =
+        arch.num_sliding_layers() > 0 && arch.sliding_window_tokens > 0
+            ? static_cast<std::size_t>(arch.sliding_window_tokens - 1)
+            : std::size_t{0};
+
+    auto bf16_buf = [&](std::size_t r, std::size_t c) noexcept -> std::size_t {
+        return math::align_up(mem::sat_mul(mem::sat_mul(r, c), sizeof(uint16_t)), k_align);
+    };
+
+    const std::size_t outer = mem::sat_mul(std::size_t{3}, bf16_buf(rows, hidden));
+    const std::size_t qkv_and_attn = mem::sat_add(
+        mem::sat_add(bf16_buf(rows, qkvg_dim), mem::sat_mul(std::size_t{2}, bf16_buf(rows, q_dim))),
+        mem::sat_mul(std::size_t{2}, bf16_buf(rows, kv_dim)));
+    const std::size_t swa_stage =
+        win_tail > 0 ? mem::sat_mul(std::size_t{2}, bf16_buf(mem::sat_add(win_tail, rows), kv_dim))
+                     : std::size_t{0};
+    const std::size_t swa_peak = mem::sat_add(
+        mem::sat_add(qkv_and_attn, swa_stage), seppia::kernels::blas::k_default_workspace_bytes);
+    const std::size_t tail_headroom = mem::sat_mul(std::size_t{2}, bf16_buf(std::size_t{1}, hidden));
+    const std::size_t mlp_peak = mem::sat_add(
+        mem::sat_add(mem::sat_mul(std::size_t{2}, bf16_buf(rows, inter)), tail_headroom),
+        seppia::kernels::blas::k_default_workspace_bytes);
+    return mem::sat_add(outer, std::max(swa_peak, mlp_peak));
+}
+
 mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};
     if (!in.model_path.empty()) {
@@ -155,8 +189,9 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const std::size_t bound_arena_bytes =
         estimate_bound_arena_bytes(arch, eff_chunk, fp.drafter.tap_count);
     const std::size_t prefill_extra_bytes = mem::sat_add(q8_ws_bytes, bound_arena_bytes);
-    fp.prefill.minimum_bytes = mem::sat_add(fp.prefill.minimum_bytes, prefill_extra_bytes);
-    fp.prefill.preferred_bytes = mem::sat_add(fp.prefill.preferred_bytes, prefill_extra_bytes);
+    const std::size_t base_prefill =
+        std::max(fp.prefill.preferred_bytes, estimate_prefill_scratch_bytes(arch, eff_chunk));
+    fp.prefill = mem::WorkingSet{mem::sat_add(base_prefill, prefill_extra_bytes)};
     fp.decode_scratch_bytes = mem::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,

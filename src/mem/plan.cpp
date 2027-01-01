@@ -962,9 +962,11 @@ struct Planner {
                     : add(prefill_working_bytes, footprint.decode_scratch_bytes);
             const int solo_verify_rows =
                 request.has_drafter ? std::max(1, request.max_decode_m) : 1;
-            const int verify_rows =
+            const int raw_verify_rows =
                 std::max({pool_candidate.max_spec_verify_rows, pool_candidate.max_slots,
                           solo_verify_rows, footprint.min_verify_rows});
+            const int bucketed_verify_rows =
+                snap_step_row_bucket(raw_verify_rows, footprint.warm_graphs);
             const bool keep_dual_graphs =
                 pool_candidate.kv.reserved_pages > pool_candidate.kv.initial_mapped_pages;
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
@@ -980,15 +982,15 @@ struct Planner {
                  request.vram_budget_bytes.has_value())
                     ? k_dual_cap_safety_bytes
                     : std::size_t{0};
-            const int step_rows =
-                kv_resident_max_step_rows(verify_rows, request.max_decode_m, pool_candidate.max_slots);
+            const int step_rows = kv_resident_max_step_rows(
+                raw_verify_rows, request.max_decode_m, pool_candidate.max_slots);
             const KvBytes kv_bytes = charge_kv(pool_candidate.kv, step_rows, active_chunk);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  dual_cap_safety_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, fmt_slot_state_bytes),
                  mul(pool_candidate.checkpoint_slots, fmt_checkpoint_bytes),
-                 mul(verify_rows, fmt_verify_row_bytes),
+                 mul(bucketed_verify_rows, fmt_verify_row_bytes),
                  mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource,

@@ -190,6 +190,18 @@ constexpr void set_step_row_buckets(WarmGraphProfile& profile,
     for (std::size_t i = 0; i < N; ++i) profile.step_row_buckets[i] = buckets[i];
 }
 
+constexpr int snap_step_row_bucket(int rows, const WarmGraphProfile& profile) noexcept {
+    const std::size_t count =
+        std::min<std::size_t>(profile.step_row_bucket_count, profile.step_row_buckets.size());
+    if (count == 0u || rows <= 0) return rows;
+    for (std::size_t i = 0; i < count; ++i) {
+        const int b = static_cast<int>(profile.step_row_buckets[i]);
+        if (rows <= b) return b;
+    }
+    const int max_bucket = static_cast<int>(profile.step_row_buckets[count - 1u]);
+    return rows > max_bucket ? rows : max_bucket;
+}
+
 void for_each_decode_graph(const WarmDecodeConfig& cfg,
                            FunctionRef<void(const WarmBatch&)> emit);
 

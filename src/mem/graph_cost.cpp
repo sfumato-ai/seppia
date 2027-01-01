@@ -12,15 +12,6 @@
 namespace seppia::mem {
 namespace {
 
-int snap_step_rows(int rows, const WarmGraphProfile& profile) noexcept {
-    if (profile.step_row_bucket_count == 0) return rows;
-    for (std::uint8_t i = 0; i < profile.step_row_bucket_count; ++i) {
-        const int b = static_cast<int>(profile.step_row_buckets[i]);
-        if (rows <= b) return b;
-    }
-    return static_cast<int>(profile.step_row_buckets[profile.step_row_bucket_count - 1u]);
-}
-
 void emit_verify_pass(int slots, int rows, bool force_verify, WarmFlags flags,
                       FunctionRef<void(const WarmBatch&)> emit) {
     const bool fast_head = has_warm_flag(flags, k_warm_fast_head);
@@ -134,7 +125,12 @@ void for_each_warm_graph(const WarmGraphPlan& plan, std::span<const int> slot_bu
 
 std::uint64_t warm_batch_graph_key(const WarmBatch& batch,
                                    const WarmGraphProfile& profile) noexcept {
-    const int eff_rows = snap_step_rows(batch.rows, profile);
+    const std::size_t n =
+        std::min<std::size_t>(profile.step_row_bucket_count, profile.step_row_buckets.size());
+    const int capped =
+        n > 0u ? std::min(batch.rows, static_cast<int>(profile.step_row_buckets[n - 1u]))
+               : batch.rows;
+    const int eff_rows = snap_step_row_bucket(capped, profile);
     const bool fast_head = has_warm_flag(profile.flags, k_warm_fast_head);
     const int pruned_cap = profile.max_pruned_batch_rows > 0 ? profile.max_pruned_batch_rows
                                                              : k_max_pruned_batch_rows;

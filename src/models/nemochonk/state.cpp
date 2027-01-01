@@ -350,8 +350,9 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             mb, static_cast<std::size_t>(eff_max_slots) *
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
         const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
+        const int min_bl_rows = (drafter_ != nullptr) ? k_max_decode_m : 1;
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
-            std::clamp(std::max({eff_max_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
+            std::clamp(std::max({eff_max_slots, max_verify_rows, min_bl_rows}), min_bl_rows,
                        k_max_step_rows)));
         const std::size_t blog_off = weights::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *

@@ -205,6 +205,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
             .seal_verify_row_extra_bytes = seal_verify_extra,
             .vmm_grow_chunk_bytes = std::size_t{2} << 20,
             .min_prefill_chunk_tokens = min_prefill_chunk,
+            .min_verify_rows = in.has_drafter ? k_max_decode_m : 0,
         },
         eff);
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {

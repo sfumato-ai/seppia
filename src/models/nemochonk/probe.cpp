@@ -355,6 +355,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             .family_verify_row_bytes = family_verify_row_bytes,
             .vmm_grow_chunk_bytes = std::size_t{2} << 20,
             .min_prefill_chunk_tokens = std::min(fp.max_prefill_chunk_tokens, 4096),
+            .min_verify_rows = in.has_drafter ? k_max_decode_m : 0,
         },
         probe_in);
 
