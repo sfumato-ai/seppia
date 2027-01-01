@@ -1,6 +1,7 @@
 #include "l0_harness.h"
 
 #include "core/convert.h"
+#include "core/os.h"
 #include "cuda/graph.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
@@ -77,6 +78,8 @@ void test_pack_oracles(GpuContext& ctx) {
     DeviceArray<uint16_t> lat_dev(lat_bf);
     DeviceArray<uint8_t> win_dev(8u * attn::mla::k_window_row_fp8_bytes);
     DeviceArray<uint8_t> comp_dev(8u * attn::mla::k_compressed_row_fp4_bytes);
+    win_dev.zero(ctx.stream.get());
+    comp_dev.zero(ctx.stream.get());
 
     attn::mla::pack_window_fp8(lat_dev.get(), 3, 2, 8, win_dev.get(), ctx.stream.get());
     attn::mla::pack_compressed_fp4(lat_dev.get(), 3, 1, comp_dev.get(), nullptr, 64,
@@ -547,6 +550,8 @@ void test_dual_branch_prefill_parity_and_scored_compress(GpuContext& ctx, bool f
         DeviceArray<float> vh_sc(static_cast<std::size_t>(n_tok) * head_dim);
         DeviceArray<uint16_t> out_bf(static_cast<std::size_t>(n_tok) * head_dim);
         DeviceArray<int32_t> out_cnt(1);
+        vh_kv.zero(ctx.stream.get());
+        out_bf.zero(ctx.stream.get());
         CUDA_CHECK(cudaMemsetAsync(st_val.get(), 0, sizeof(int32_t), ctx.stream.get()));
 
         attn::mla::CompressState cst{};
@@ -1235,10 +1240,167 @@ void test_mla_dynamic_splits_over_16(GpuContext& ctx, bool fast) {
     vram.check_clean("mla_dynamic_splits_over_16");
 }
 
+void test_mla_batch_invariant_splits_and_bit_identity(GpuContext& ctx, bool fast) {
+    VramScope vram;
+    {
+        for (int sms : {82, 128, 170, 188}) {
+            int ref_splits = 0;
+            for (int batch : {1, 2, 3, 4, 8}) {
+                attn::mla::DualBranchArgs probe{};
+                probe.batch = batch;
+                probe.q_heads = 64;
+                probe.head_dim = 512;
+                probe.pos_dev = reinterpret_cast<const int32_t*>(std::uintptr_t{4});
+                probe.compress_len_dev = reinterpret_cast<const int32_t*>(std::uintptr_t{4});
+                probe.compressed_cache = reinterpret_cast<const void*>(std::uintptr_t{1});
+                probe.split_scratch = reinterpret_cast<void*>(std::uintptr_t{1});
+                probe.split_scratch_bytes = attn::mla::dual_branch_decode_scratch_bytes(batch, 64);
+                probe.sms = sms;
+                const int sp = attn::mla::dual_branch_decode_pick_splits(probe);
+                SEPPIA_TEST_CHECK(sp > 16);
+                if (ref_splits == 0) {
+                    ref_splits = sp;
+                } else {
+                    SEPPIA_TEST_EQ(sp, ref_splits);
+                }
+            }
+        }
+
+        struct CaseSpec {
+            int pos;
+            int compress_ratio;
+            int comp_rows;
+        };
+        const CaseSpec cases[] = {
+            {97, 2, 64},
+            {140, 1, 144},
+        };
+        const int q_heads = fast ? 16 : 64;
+        constexpr int k_head_dim = 512;
+        constexpr int k_window_size = 128;
+        constexpr int k_ring_slots = 136;
+        constexpr int k_page_tokens = 64;
+        constexpr int k_slots = 4;
+        constexpr int k_pages_per_slot = 4;
+        const std::size_t win_slot_bytes =
+            static_cast<std::size_t>(k_ring_slots) * attn::mla::k_window_row_fp8_bytes;
+        const std::size_t comp_slot_bytes =
+            static_cast<std::size_t>(k_pages_per_slot * k_page_tokens) *
+            attn::mla::k_compressed_row_fp4_bytes;
+
+        Rng rng(0x5A17C0DEULL);
+        std::vector<uint16_t> q_batch(static_cast<std::size_t>(k_slots) * q_heads * k_head_dim);
+        for (auto& v : q_batch) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+        std::vector<uint16_t> win_in(static_cast<std::size_t>(k_slots * k_ring_slots) * k_head_dim);
+        for (auto& v : win_in) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+        std::vector<uint16_t> comp_in(
+            static_cast<std::size_t>(k_slots * k_pages_per_slot * k_page_tokens) * k_head_dim);
+        for (auto& v : comp_in) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+        std::vector<float> sink(static_cast<std::size_t>(q_heads), 0.1f);
+
+        DeviceArray<uint16_t> d_q(q_batch);
+        DeviceArray<uint16_t> d_win_in(win_in);
+        DeviceArray<uint16_t> d_comp_in(comp_in);
+        DeviceArray<float> d_sink(sink);
+        DeviceArray<uint8_t> d_win_fp8(static_cast<std::size_t>(k_slots) * win_slot_bytes);
+        DeviceArray<uint8_t> d_comp_fp4(static_cast<std::size_t>(k_slots) * comp_slot_bytes);
+
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(k_slots * k_pages_per_slot), 0);
+        for (int s = 0; s < k_slots; ++s) {
+            attn::mla::pack_window_fp8(
+                d_win_in.get() + static_cast<std::size_t>(s * k_ring_slots) * k_head_dim,
+                k_ring_slots, 0, k_ring_slots,
+                d_win_fp8.get() + static_cast<std::size_t>(s) * win_slot_bytes, ctx.stream.get());
+            attn::mla::pack_compressed_fp4(
+                d_comp_in.get() +
+                    static_cast<std::size_t>(s * k_pages_per_slot * k_page_tokens) * k_head_dim,
+                k_pages_per_slot * k_page_tokens, 0,
+                d_comp_fp4.get() + static_cast<std::size_t>(s) * comp_slot_bytes, nullptr, 0,
+                ctx.stream.get());
+            for (int p = 0; p < k_pages_per_slot; ++p) {
+                h_bt[static_cast<std::size_t>(s * k_pages_per_slot + p)] = s * k_pages_per_slot + p;
+            }
+        }
+        DeviceArray<int32_t> d_bt(h_bt);
+        const std::vector<int32_t> h_sids{0, 1, 2, 3};
+        DeviceArray<int32_t> d_sids(h_sids);
+
+        const std::size_t sb1 = attn::mla::dual_branch_decode_scratch_bytes(1, q_heads);
+        const std::size_t sb4 = attn::mla::dual_branch_decode_scratch_bytes(k_slots, q_heads);
+        DeviceArray<uint8_t> d_sb1(sb1);
+        DeviceArray<uint8_t> d_sb4(sb4);
+        DeviceArray<uint16_t> d_out1(static_cast<std::size_t>(q_heads) * k_head_dim);
+        DeviceArray<uint16_t> d_out4(static_cast<std::size_t>(k_slots) * q_heads * k_head_dim);
+
+        for (const CaseSpec& cs : cases) {
+            const std::vector<int32_t> h_pos{cs.pos, cs.pos - 11, cs.pos - 5, cs.pos - 2};
+            const std::vector<int32_t> h_clen{cs.comp_rows, cs.comp_rows - 4, cs.comp_rows - 2,
+                                              cs.comp_rows - 1};
+            DeviceArray<int32_t> d_pos(h_pos);
+            DeviceArray<int32_t> d_clen(h_clen);
+
+            attn::mla::DualBranchArgs a1{};
+            a1.q_bf16 = d_q.get();
+            a1.window_cache = d_win_fp8.get();
+            a1.compressed_cache = d_comp_fp4.get();
+            a1.block_table = d_bt.get();
+            a1.attn_sink = d_sink.get();
+            a1.out_bf16 = d_out1.get();
+            a1.batch = 1;
+            a1.q_heads = q_heads;
+            a1.head_dim = k_head_dim;
+            a1.rope_dim = 64;
+            a1.window_size = k_window_size;
+            a1.ring_slots = k_ring_slots;
+            a1.page_tokens = k_page_tokens;
+            a1.compress_ratio = cs.compress_ratio;
+            a1.pos_base = cs.pos;
+            a1.pos_dev = d_pos.get();
+            a1.compress_len = cs.comp_rows;
+            a1.compress_len_dev = d_clen.get();
+            a1.batch_slot_ids = d_sids.get();
+            a1.window_slot_stride_bytes = win_slot_bytes;
+            a1.compressed_slot_stride_bytes = 0;
+            a1.block_table_stride = k_pages_per_slot;
+            a1.rope = attn::mla::RopeSpec{.theta = 160000.0f, .rotary_dim = 64};
+            a1.kv_format = attn::mla::LatentKvFormat::fp8_fp4;
+            a1.precision = attn::mla::PrecisionMode::fp16_tc;
+            a1.split_scratch = d_sb1.get();
+            a1.split_scratch_bytes = sb1;
+            a1.sms = ctx.facts.sms;
+
+            attn::mla::DualBranchArgs a4 = a1;
+            a4.out_bf16 = d_out4.get();
+            a4.batch = k_slots;
+            a4.split_scratch = d_sb4.get();
+            a4.split_scratch_bytes = sb4;
+
+            const int sp1 = attn::mla::dual_branch_decode_pick_splits(a1);
+            const int sp4 = attn::mla::dual_branch_decode_pick_splits(a4);
+            SEPPIA_TEST_EQ(sp1, sp4);
+            SEPPIA_TEST_CHECK(sp1 > 1);
+
+            attn::mla::dual_branch_decode(a1, ctx.stream.get());
+            attn::mla::dual_branch_decode(a4, ctx.stream.get());
+            ctx.sync();
+
+            const auto h1 = d_out1.download();
+            const auto h4 = d_out4.download();
+            SEPPIA_TEST_EQ(h1.size(), static_cast<std::size_t>(q_heads * k_head_dim));
+            for (std::size_t i = 0; i < h1.size(); ++i) {
+                SEPPIA_TEST_EQ(h4[i], h1[i]);
+            }
+            std::printf("PASS mla_batch_bit_identity pos=%d cr=%d splits=%d\n", cs.pos,
+                        cs.compress_ratio, sp1);
+        }
+    }
+    vram.check_clean("mla_batch_invariant_splits_and_bit_identity");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool fast = false;
+    bool fast = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
@@ -1252,6 +1414,7 @@ int main(int argc, char** argv) {
     test_nonfinite_inputs_and_scales(ctx);
     VramScope vram;
     test_mla_dynamic_splits_over_16(ctx, fast);
+    test_mla_batch_invariant_splits_and_bit_identity(ctx, fast);
     test_mla_wave_r6a_graph_and_splitk(ctx, fast);
     vram.check_clean("kernels_mla_dual_branch");
     std::printf("[PASS] kernels_mla_dual_branch\n");

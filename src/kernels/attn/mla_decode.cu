@@ -28,10 +28,13 @@ constexpr int k_tile_kv = 16;
 constexpr int k_head_grp = 16;
 
 constexpr int k_decode_split_budget = 256;
+constexpr int k_decode_invariant_batch = 8;
+constexpr int k_decode_invariant_max_splits = k_decode_split_budget / k_decode_invariant_batch;
 
 constexpr int dual_branch_decode_max_splits(int batch) noexcept {
     if (batch <= 0) return 1;
-    const int s = k_decode_split_budget / batch;
+    const int eff_batch = batch < k_decode_invariant_batch ? k_decode_invariant_batch : batch;
+    const int s = k_decode_split_budget / eff_batch;
     return s >= 1 ? (s > k_decode_max_splits ? k_decode_max_splits : s) : 1;
 }
 
@@ -473,8 +476,9 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
                 }
                 n_sel = __shfl_sync(0xFFFFFFFFu, n_sel, 0);
                 __syncthreads();
-                sel_beg = (n_sel * sp) / n_splits;
-                sel_end = (n_sel * (sp + 1)) / n_splits;
+                const int n_sel_tiles = (n_sel + k_tile_kv - 1) / k_tile_kv;
+                sel_beg = ((n_sel_tiles * sp) / n_splits) * k_tile_kv;
+                sel_end = min(n_sel, ((n_sel_tiles * (sp + 1)) / n_splits) * k_tile_kv);
             }
             int cur_pos = sel_beg;
             while (cur_pos < sel_end) {
@@ -765,9 +769,13 @@ int dual_branch_decode_pick_splits(const DualBranchArgs& args) noexcept {
     if (fit_sp <= 1) return 1;
 
     const int h_groups = (args.q_heads + k_head_grp - 1) / k_head_grp;
-    const int base_ctas = std::max(1, args.batch * h_groups);
+    const int row_groups = math::ceil_div(args.batch, k_decode_invariant_batch);
+    const int base_ctas = std::max(1, h_groups * 2 * row_groups);
+    const int max_sp = (args.batch <= k_decode_invariant_batch)
+                           ? std::min(fit_sp, k_decode_invariant_max_splits)
+                           : fit_sp;
     const int target_ctas = (args.sms > 0 ? args.sms : 128) * 2;
-    int want = std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, fit_sp);
+    int want = std::clamp(math::ceil_div(target_ctas, base_ctas), 1, max_sp);
     if (args.pos_dev == nullptr && args.compress_len_dev == nullptr) {
         const int win_len =
             (args.window_cache != nullptr && args.window_size > 0 && args.ring_slots > 0)
@@ -784,7 +792,7 @@ int dual_branch_decode_pick_splits(const DualBranchArgs& args) noexcept {
         const int comp_tiles = (comp_len + k_tile_kv - 1) / k_tile_kv;
         const int total_tiles = std::max(1, win_tiles + comp_tiles);
         if (total_tiles >= 64) want = std::max(want, total_tiles / 64);
-        want = std::clamp(want, 1, std::min(fit_sp, total_tiles));
+        want = std::clamp(want, 1, std::min(max_sp, total_tiles));
     }
     return want;
 }
