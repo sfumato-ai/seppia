@@ -46,11 +46,11 @@ struct PrunedHarness {
           hws_scratch(with_head ? head::workspace_bytes(max_m).scratch_bytes : 0),
           hws_cnt(DeviceArray<uint32_t>::zeroed(
               with_head ? head::workspace_bytes(max_m).counter_bytes / sizeof(uint32_t) : 0)),
-          ref_logits(with_head ? sz(max_m, rows_) : 0),
-          ref_out(with_head ? max_m : 0),
-          got_out(max_m),
-          got_topk_ids(sz(max_m, head::pruned::k_max_top_k)),
-          got_topk_vals(sz(max_m, head::pruned::k_max_top_k)),
+          ref_logits(DeviceArray<float>::zeroed(with_head ? sz(max_m, rows_) : 0)),
+          ref_out(DeviceArray<int32_t>::zeroed(with_head ? max_m : 0)),
+          got_out(DeviceArray<int32_t>::zeroed(max_m)),
+          got_topk_ids(DeviceArray<int32_t>::zeroed(sz(max_m, head::pruned::k_max_top_k))),
+          got_topk_vals(DeviceArray<float>::zeroed(sz(max_m, head::pruned::k_max_top_k))),
           stats_dev(1),
           rows(rows_),
           cols(cols_) {}
@@ -1474,7 +1474,7 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
             make_native_weights(w_bf16_dev, rows, cols, weights::QuantFormat::bf16, ctx.stream.get());
 
         PrunedHarness h(rows, cols, true, 16);
-        DeviceArray<float> got_probs(16);
+        auto got_probs = DeviceArray<float>::zeroed(16);
 
         for (head::pruned::MmaMode mode : modes) {
             auto idx = h.idx(ctx.facts.sms, mode);
@@ -1603,7 +1603,7 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
                 const auto eager_ids = h.ref_out.download();
                 const auto eager_probs = got_probs.download();
 
-                DeviceArray<float> graph_probs(16);
+                auto graph_probs = DeviceArray<float>::zeroed(16);
                 cuda::Graph graph;
                 graph.capture(ctx.stream.get(), [&] {
                     head::pruned::argmax(x_dev.get(), gm, wb.desc, idx, h.got_out.get(), h.ws(),
@@ -1760,6 +1760,63 @@ void test_pruned_chunked_rows_16_and_32(const GpuContext& ctx) {
     std::printf("PASS pruned_unembed chunked 8-row ws for m=16,32\n");
 }
 
+void test_pruned_non_mult4_batch_rows(const GpuContext& ctx) {
+    Rng rng(20261229);
+    constexpr int k_rows = 512;
+    constexpr int k_cols = 2048;
+    constexpr int k_max_m = 16;
+    constexpr int k_top_k = 8;
+
+    std::vector<float> w_f32(sz(k_rows, k_cols));
+    for (float& v : w_f32) v = 0.04f * static_cast<float>(rng.normal());
+    const auto w_bf16 = to_bf16(w_f32);
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = bf16_to_f32(w_bf16[i]);
+    DeviceArray<uint16_t> w_dev(w_bf16);
+    WeightBundle wb =
+        make_native_weights(w_dev, k_rows, k_cols, weights::QuantFormat::bf16, ctx.stream.get());
+
+    PrunedHarness h(k_rows, k_cols, false, k_max_m);
+    auto idx_s8 = h.idx(ctx.facts.sms, head::pruned::MmaMode::s8);
+    head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
+    auto idx_b1 = h.idx(ctx.facts.sms, head::pruned::MmaMode::b1_xor);
+    if (ctx.facts.cc_major < 10) head::pruned::build(wb.desc, idx_b1, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<const head::pruned::Index*> modes{&idx_s8};
+    if (ctx.facts.cc_major < 10) modes.push_back(&idx_b1);
+
+    for (int m : {2, 3, 5, 6, 7, 9, 10, 11}) {
+        const auto x_bf16 = to_bf16(
+            make_boosted_queries(rng, m, k_rows, k_cols, w_f32, 0.4, 12.0f, false, true, false));
+        DeviceArray<uint16_t> x_dev(x_bf16);
+        std::vector<float> ref_logits(sz(m, k_rows), 0.0f);
+        std::vector<int32_t> ref_argmax(sz(m), 0);
+        for (int mi = 0; mi < m; ++mi) {
+            float best_v = -1e30f;
+            int32_t best_r = 0;
+            for (int r = 0; r < k_rows; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < k_cols; ++c) {
+                    acc += static_cast<double>(w_f32[sz(r, k_cols) + sz(c)]) *
+                           static_cast<double>(bf16_to_f32(x_bf16[sz(mi, k_cols) + sz(c)]));
+                }
+                const float v = static_cast<float>(acc);
+                ref_logits[sz(mi, k_rows) + sz(r)] = v;
+                if (v > best_v || (v == best_v && r < best_r)) {
+                    best_v = v;
+                    best_r = r;
+                }
+            }
+            ref_argmax[sz(mi)] = best_r;
+        }
+        for (const head::pruned::Index* cur : modes) {
+            check_pruned_argmax_and_topk(ctx, x_dev, m, k_rows, wb.desc, *cur, h, ref_logits,
+                                         ref_argmax, {k_top_k}, 1e-4f);
+        }
+    }
+    std::printf("PASS pruned_unembed non-mult4 batch rows m=2,3,5,6,7,9,10,11 (b1_xor + s8)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1786,5 +1843,6 @@ int main(int argc, char** argv) {
         test_pruned_argmax_vocab_limit(ctx, fast);
         test_pruned_wide_cols_gt_8192(ctx);
         test_pruned_chunked_rows_16_and_32(ctx);
+        test_pruned_non_mult4_batch_rows(ctx);
     });
 }

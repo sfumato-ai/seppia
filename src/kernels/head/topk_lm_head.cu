@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "cuda/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/numerics.cuh"
@@ -21,7 +22,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <type_traits>
 
 namespace seppia::kernels::head {
@@ -913,9 +913,7 @@ void launch_q6k_topk_cpasync_g(dim3 grid, cudaStream_t stream, const uint8_t* w_
                                int32_t* stage_ids, int start_row = 0, int chunk_offset = 0,
                                int total_chunks = 0) {
     auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, Gather, seppia::kernels::l2::Evict::first>;
-    static const cudaError_t carve =
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    CUDA_CHECK(carve);
+    set_smem_carveout_once(fn, 100);
     CUDA_CHECK(pdl_launch(fn, grid, dim3(static_cast<unsigned>(Chunks * 128)), 0, stream,
                           false, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
                           q8_d_ws, stage_vals, stage_ids, start_row, chunk_offset, total_chunks,
@@ -941,18 +939,13 @@ void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_by
 }
 
 template <int MM>
-void prewarm_topk_m() noexcept {
-    (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(s8tc_q6k_hot_tail_topk_kernel<MM>),
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+void prewarm_topk_m() {
+    set_smem_carveout_once(s8tc_q6k_hot_tail_topk_kernel<MM>, 100);
     if constexpr (MM >= 2) {
-        (void)cudaFuncSetAttribute(
-            reinterpret_cast<const void*>(
-                q6k_topk_mma_cpasync_kernel<MM, 1, false, seppia::kernels::l2::Evict::first>),
-            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(
-            reinterpret_cast<const void*>(
-                q6k_topk_mma_cpasync_kernel<MM, 1, true, seppia::kernels::l2::Evict::first>),
-            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        set_smem_carveout_once(
+            q6k_topk_mma_cpasync_kernel<MM, 1, false, seppia::kernels::l2::Evict::first>, 100);
+        set_smem_carveout_once(
+            q6k_topk_mma_cpasync_kernel<MM, 1, true, seppia::kernels::l2::Evict::first>, 100);
     }
 }
 
@@ -968,18 +961,14 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
 }
 
 void prewarm_topk_attributes() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        prewarm_topk_m<1>();
-        prewarm_topk_m<2>();
-        prewarm_topk_m<3>();
-        prewarm_topk_m<4>();
-        prewarm_topk_m<5>();
-        prewarm_topk_m<6>();
-        prewarm_topk_m<7>();
-        prewarm_topk_m<8>();
-        (void)cudaGetLastError();
-    });
+    prewarm_topk_m<1>();
+    prewarm_topk_m<2>();
+    prewarm_topk_m<3>();
+    prewarm_topk_m<4>();
+    prewarm_topk_m<5>();
+    prewarm_topk_m<6>();
+    prewarm_topk_m<7>();
+    prewarm_topk_m<8>();
 }
 
 void q6k_lm_head_topk(const void* x_bf16, int m, int k, const weights::Dense& w,
@@ -1014,9 +1003,7 @@ void q6k_lm_head_topk(const void* x_bf16, int m, int k, const weights::Dense& w,
             constexpr int k_m = std::decay_t<decltype(mc)>::value;
             if (is_s8tc) {
                 auto hfn = s8tc_q6k_hot_tail_topk_kernel<k_m>;
-                static const cudaError_t hcarve =
-                    cudaFuncSetAttribute(hfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(hcarve);
+                set_smem_carveout_once(hfn, 100);
                 CUDA_CHECK(pdl_launch(
                     hfn, grid, dim3(256), 0, stream, pdl,
                     reinterpret_cast<const seppia::kernels::dense::detail::S8tcTileQ6_K*>(w_bytes),

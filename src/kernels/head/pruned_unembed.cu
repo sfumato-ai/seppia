@@ -1394,9 +1394,11 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ int32_t warp_r[k_m_cap][8];
     __shared__ LseState warp_lse[EmitProb ? k_m_cap : 1][8];
 
-    if (static_cast<int>(threadIdx.x) < m_count) {
-        delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
-        if constexpr (EmitProb) mu_h_s[threadIdx.x] = hdr->mu_dot_h[threadIdx.x];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < k_m_cap) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        if constexpr (EmitProb) mu_h_s[tid] = active ? hdr->mu_dot_h[tid] : 0.0f;
     }
     if constexpr (k_use_bsmem) {
         load_b_smem(hdr, m_count, htiles, b_smem);
@@ -1643,10 +1645,12 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ int32_t warp_r[k_m_cap][8];
     __shared__ LseState warp_lse[EmitProb ? k_m_cap : 1][8];
 
-    if (static_cast<int>(threadIdx.x) < m_count) {
-        delta_s[threadIdx.x] = hdr->h_delta[threadIdx.x];
-        sum_q_s[threadIdx.x] = hdr->h_sum_q[threadIdx.x];
-        if constexpr (EmitProb) mu_h_s[threadIdx.x] = hdr->mu_dot_h[threadIdx.x];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < k_m_cap) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        sum_q_s[tid] = active ? hdr->h_sum_q[tid] : 0;
+        if constexpr (EmitProb) mu_h_s[tid] = active ? hdr->mu_dot_h[tid] : 0.0f;
     }
     if constexpr (k_use_bsmem) {
         load_b_s8_smem<k_sm_t, k_sm_mg, 32>(hdr, htiles, b_smem);
@@ -1797,7 +1801,9 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ float delta_s[k_max_batch_rows];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < m_count) delta_s[tid] = hdr->h_delta[tid];
+    if (tid < k_max_batch_rows) {
+        delta_s[tid] = (tid < m_count) ? hdr->h_delta[tid] : 0.0f;
+    }
     __syncthreads();
 
     const int warp = tid >> 5;
@@ -1948,9 +1954,10 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     __shared__ int32_t sum_q_s[k_max_batch_rows];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < m_count) {
-        delta_s[tid] = hdr->h_delta[tid];
-        sum_q_s[tid] = hdr->h_sum_q[tid];
+    if (tid < k_max_batch_rows) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        sum_q_s[tid] = active ? hdr->h_sum_q[tid] : 0;
     }
     __syncthreads();
 
@@ -2166,10 +2173,12 @@ filter_kernel(const uint32_t* __restrict__ rad_w, const float* __restrict__ est_
     __shared__ float thr[k_max_batch_rows];
     __shared__ float hhn[k_max_batch_rows];
     __shared__ float heps[k_max_batch_rows];
-    if (static_cast<int>(threadIdx.x) < m_count) {
-        thr[threadIdx.x] = hdr->thresh_raw[threadIdx.x];
-        hhn[threadIdx.x] = hdr->h_hat_norm[threadIdx.x];
-        heps[threadIdx.x] = hdr->h_err_eps[threadIdx.x];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < k_max_batch_rows) {
+        const bool active = tid < m_count;
+        thr[tid] = active ? hdr->thresh_raw[tid] : 0.0f;
+        hhn[tid] = active ? hdr->h_hat_norm[tid] : 0.0f;
+        heps[tid] = active ? hdr->h_err_eps[tid] : 0.0f;
     }
     __syncthreads();
 
@@ -2298,12 +2307,13 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
     __shared__ float heps_s[k_m_cap];
     __shared__ float thr_s[k_m_cap];
 
-    if (static_cast<int>(threadIdx.x) < m_count) {
-        const int m = threadIdx.x;
-        delta_s[m] = hdr->h_delta[m];
-        hhn_s[m] = hdr->h_hat_norm[m];
-        heps_s[m] = hdr->h_err_eps[m];
-        thr_s[m] = hdr->thresh_raw[m];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < k_m_cap) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        hhn_s[tid] = active ? hdr->h_hat_norm[tid] : 0.0f;
+        heps_s[tid] = active ? hdr->h_err_eps[tid] : 0.0f;
+        thr_s[tid] = active ? hdr->thresh_raw[tid] : 0.0f;
     }
     if constexpr (k_use_bsmem) {
         load_b_smem(hdr, m_count, htiles, b_smem);
@@ -2494,13 +2504,14 @@ refine_plane3_s8_kernel(int m_count, const uint2* __restrict__ plane3,
     __shared__ float heps_s[k_m_cap];
     __shared__ float thr_s[k_m_cap];
 
-    if (static_cast<int>(threadIdx.x) < m_count) {
-        const int m = static_cast<int>(threadIdx.x);
-        delta_s[m] = hdr->h_delta[m];
-        sum_q_s[m] = hdr->h_sum_q[m];
-        hhn_s[m] = hdr->h_hat_norm[m];
-        heps_s[m] = hdr->h_err_eps[m];
-        thr_s[m] = hdr->thresh_raw[m];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < k_m_cap) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        sum_q_s[tid] = active ? hdr->h_sum_q[tid] : 0;
+        hhn_s[tid] = active ? hdr->h_hat_norm[tid] : 0.0f;
+        heps_s[tid] = active ? hdr->h_err_eps[tid] : 0.0f;
+        thr_s[tid] = active ? hdr->thresh_raw[tid] : 0.0f;
     }
     if constexpr (k_use_bsmem) {
         load_b_s8_smem<k_sm_t, k_sm_mg, k_b_lanes>(hdr, htiles, b_smem);
@@ -2620,11 +2631,12 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
     __shared__ float thr_s[k_max_batch_rows];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < m_count) {
-        delta_s[tid] = hdr->h_delta[tid];
-        hhn_s[tid] = hdr->h_hat_norm[tid];
-        heps_s[tid] = hdr->h_err_eps[tid];
-        thr_s[tid] = hdr->thresh_raw[tid];
+    if (tid < k_max_batch_rows) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        hhn_s[tid] = active ? hdr->h_hat_norm[tid] : 0.0f;
+        heps_s[tid] = active ? hdr->h_err_eps[tid] : 0.0f;
+        thr_s[tid] = active ? hdr->thresh_raw[tid] : 0.0f;
     }
     __syncthreads();
 
@@ -2739,12 +2751,13 @@ refine_plane3_s8_wide_kernel(int m_count, const uint2* __restrict__ plane3,
     __shared__ float thr_s[k_max_batch_rows];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < m_count) {
-        delta_s[tid] = hdr->h_delta[tid];
-        sum_q_s[tid] = hdr->h_sum_q[tid];
-        hhn_s[tid] = hdr->h_hat_norm[tid];
-        heps_s[tid] = hdr->h_err_eps[tid];
-        thr_s[tid] = hdr->thresh_raw[tid];
+    if (tid < k_max_batch_rows) {
+        const bool active = tid < m_count;
+        delta_s[tid] = active ? hdr->h_delta[tid] : 0.0f;
+        sum_q_s[tid] = active ? hdr->h_sum_q[tid] : 0;
+        hhn_s[tid] = active ? hdr->h_hat_norm[tid] : 0.0f;
+        heps_s[tid] = active ? hdr->h_err_eps[tid] : 0.0f;
+        thr_s[tid] = active ? hdr->thresh_raw[tid] : 0.0f;
     }
     __syncthreads();
 
@@ -2866,7 +2879,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
     __shared__ float s_acc[8][k_max_batch_rows];
     __shared__ bool is_last;
 
-    if (static_cast<int>(threadIdx.x) < m_count) cta_best[threadIdx.x] = 0ull;
+    if (static_cast<int>(threadIdx.x) < k_max_batch_rows) cta_best[threadIdx.x] = 0ull;
     __syncthreads();
 
     const uint32_t n4 = hdr->surv4_count;
@@ -3206,9 +3219,10 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             cta_ids[pm][pk] = 0x7FFFFFFF;
         }
     }
-    if (tid < m_count) {
-        floor_v[tid] = hdr->seed_topk_vals[tid][top_k - 1];
-        floor_id[tid] = hdr->seed_topk_ids[tid][top_k - 1];
+    if (tid < k_max_batch_rows) {
+        const bool active = tid < m_count;
+        floor_v[tid] = active ? hdr->seed_topk_vals[tid][top_k - 1] : -CUDART_INF_F;
+        floor_id[tid] = active ? hdr->seed_topk_ids[tid][top_k - 1] : 0x7FFFFFFF;
     }
     __syncthreads();
 

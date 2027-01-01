@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace seppia::kernels::dense::detail {
@@ -279,12 +280,13 @@ __device__ __forceinline__ void dsmem_mb_wait(uint32_t mb) {
 template <class... KArgs, class... Args>
 void launch_dense(void (*kernel)(KArgs...), dim3 grid, int block, std::size_t smem_bytes,
                   int cluster_dim, bool coop, bool use_pdl, cudaStream_t stream, Args&&... args) {
-    if (cluster_dim > 8) {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-    }
-    if (smem_bytes > 0) {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem_bytes)));
+    if (smem_bytes > 0 || cluster_dim > 8) {
+        SEPPIA_CHECK(smem_bytes <= static_cast<std::size_t>((std::numeric_limits<int>::max)()),
+                     "dense::launch_dense: smem_bytes exceeds int range");
+        seppia::kernels::detail::configure_kernel_attrs(
+            reinterpret_cast<const void*>(kernel),
+            smem_bytes > 0 ? static_cast<int>(smem_bytes) : -1,
+            seppia::kernels::detail::k_carveout_unset, cluster_dim > 8);
     }
     if (cluster_dim <= 1 && !coop) {
         CUDA_CHECK(sync::pdl_launch_safe(kernel, grid, dim3(static_cast<unsigned>(block)),
