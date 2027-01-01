@@ -1455,8 +1455,8 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     if (used_batch_tree) {
         window_plan.use_spec = true;
         window_plan.total_rows = active_decode_count * plan.batch_tree_nodes;
-        window_plan.verify_bucket_rows =
-            mem::pick_verify_bucket_rows(std::max(window_plan.total_rows, plan.bucket_slots));
+        window_plan.verify_bucket_rows = mem::pick_verify_bucket_rows(std::max(
+            window_plan.total_rows, plan.bucket_slots * spec::Timing::k_min_batch_tree_nodes));
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             chosen_draft_counts[didx] = plan.batch_tree_nodes - 1;

@@ -120,6 +120,7 @@ struct Timing {
     float scale_ms = 1.0f;
     float draft_pass_ms = 0.0f;
     float chain_step_ms = 0.0f;
+    float extra_overhead_ms = 0.0f;
     std::array<std::array<float, k_chance_bins>, 2> chance_ok{};
     std::array<std::array<float, k_chance_bins>, 2> chance_trials{};
     std::array<float, k_batch_tree_slots> tree_accept_ema{};
@@ -363,9 +364,11 @@ constexpr CanonicalBatchTreeWidths canonical_batch_tree_widths(int active_slots,
                                                                int max_nodes = 8) noexcept {
     CanonicalBatchTreeWidths out{};
     if (active_slots < 2 || verify_row_cap <= 0 || max_nodes < 4) return out;
+    const int min_bucket = mem::pick_slot_bucket(active_slots) * 4;
     for (const int k : {4, 5, 6, 8}) {
         if (k > max_nodes || active_slots * k > verify_row_cap) continue;
         const int b = mem::pick_verify_bucket_rows(active_slots * k);
+        if (b < min_bucket) continue;
         if (out.count > 0 && out.buckets[static_cast<std::size_t>(out.count - 1)] == b) {
             out.widths[static_cast<std::size_t>(out.count - 1)] = k;
         } else if (out.count == 0 || out.widths[static_cast<std::size_t>(out.count - 1)] != k) {

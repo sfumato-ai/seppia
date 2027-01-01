@@ -240,6 +240,10 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     } else if (!budget->timing->is_configured()) {
         budget->timing->configure(false, cfg.has_offloaded_experts);
     }
+    if (budget->stops.count == 0) {
+        budget->stops = make_default_stops(
+            SpecMode::auto_pick, std::max({cfg.max_wide_rows, cfg.max_decode_m, 16}));
+    }
     const core::ScopeExit restore_budget_timing([budget, &local_timing]() noexcept {
         if (budget->timing == &local_timing) budget->timing = nullptr;
     });

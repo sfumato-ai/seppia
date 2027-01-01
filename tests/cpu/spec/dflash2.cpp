@@ -1739,6 +1739,7 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
     {
         ClockSink sink;
         StubVerifyModel vm(sink);
+        vm.spec_ms = 5;
         FakeMtpDrafter drafter;
         drafter.plain_rounds_remaining = 4;
         const std::array<int32_t, 4> prompt{1, 2, 3, 4};
@@ -1811,9 +1812,9 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
             .use_decode_logits_for_m1 = true,
         };
         const spec::Stats st =
-            spec::run_verify(vm, vcfg, nullptr, 4, 24, sampling, {},
+            spec::run_verify(vm, vcfg, nullptr, 4, 26, sampling, {},
                              spec::Sources{.neural = &drafter}, {}, CancelToken{}, {}, &sink);
-        SEPPIA_TEST_EQ(st.generated_tokens, 24);
+        SEPPIA_TEST_EQ(st.generated_tokens, 26);
         SEPPIA_TEST_CHECK(timing.verify_ms(1, 4, false) < 15.0f);
         SEPPIA_TEST_EQ(static_cast<int>(drafter.kv_positions.size()), cur_pos - 1);
         for (int i = 0; i < cur_pos - 1; ++i) {

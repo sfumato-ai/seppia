@@ -18,11 +18,16 @@ constexpr float k_scale_alpha = 0.25f;
 constexpr float k_chance_decay = 0.98f;
 constexpr float k_chance_prior_trials = 8.0f;
 constexpr float k_tree_accept_alpha = 0.20f;
-constexpr float k_batch_breakeven_margin = 1.02f;
+constexpr float k_batch_breakeven_margin = 1.00f;
 constexpr int k_batch_breakeven_streak = 4;
 constexpr int k_batch_breakeven_cooldown = 32;
+constexpr int k_solo_breakeven_warmup_rounds = 2;
+constexpr int k_solo_breakeven_streak = 4;
 constexpr int k_solo_cooldown_rounds = 16;
-constexpr int k_solo_reprobe_cooldown_rounds = 64;
+constexpr int k_solo_reprobe_cooldown_rounds = 32;
+constexpr int k_resident_probe_min_rounds = 8;
+constexpr float k_resident_probe_max_accept = 2.2f;
+constexpr float k_overhead_spike_clamp = 1.75f;
 constexpr float k_prior_chain_step_frac = 0.15f;
 constexpr float k_prior_draft_pass_frac = 0.12f;
 constexpr float k_suffix_lookup_ms = 0.02f;
@@ -290,6 +295,7 @@ void Timing::reset() noexcept {
     scale_ms = 1.0f;
     draft_pass_ms = 0.0f;
     chain_step_ms = 0.0f;
+    extra_overhead_ms = 0.0f;
     for (auto& row : chance_ok) row.fill(0.0f);
     for (auto& row : chance_trials) row.fill(0.0f);
     tree_accept_ema.fill(0.0f);
@@ -416,7 +422,6 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcep
             return 0;
         }
     }
-    if (cap <= k_min_batch_tree_nodes) return cap;
 
     const CanonicalBatchTreeWidths canon =
         canonical_batch_tree_widths(active_slots, k_max_rows, k_max_batch_tree_nodes);
@@ -906,7 +911,11 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
     if (knobs.has_throughput && budget.timing != nullptr) {
         const bool off = budget.timing->has_offloaded_experts();
         if (!budget.timing->latency.is_measured({1, 1, false, off})) {
-            return plain;
+            const bool need_resident_probe =
+                !off && budget.spec_rounds >= k_resident_probe_min_rounds &&
+                budget.neural_accept_ema < k_resident_probe_max_accept &&
+                budget.timing->latency.round_count > 0;
+            if (off || need_resident_probe) return plain;
         }
     }
 
@@ -1043,7 +1052,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         const float plain_ms =
             budget.timing->verify_ms(active_slots, min_bucket_rows, false, spill);
         if (!(std::isfinite(plain_ms) && plain_ms > 0.0f)) return out;
-        float best_rate = (static_cast<float>(active_slots) / plain_ms) * knobs.throughput_margin;
+        float best_rate = static_cast<float>(active_slots) / plain_ms;
         for (int i = 0; i < eval_count; ++i) {
             const int bucket_rows = eval_buckets[static_cast<std::size_t>(i)];
             const int take = std::min(max_draft_rows, bucket_rows - active_slots);
@@ -1125,6 +1134,23 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         if (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) {
             budget.timing->observe_draft_ms(obs_rows, obs.is_tree, obs.draft_ms);
         }
+        if (obs.slots == 1 && obs.draft_tokens > 0 && std::isfinite(obs.round_ms) &&
+            std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f) {
+            if (obs.round_ms > obs.verify_ms) {
+                float extra = obs.round_ms - obs.verify_ms;
+                if (budget.timing->extra_overhead_ms > 0.0f) {
+                    extra = std::min(extra,
+                                     budget.timing->extra_overhead_ms * k_overhead_spike_clamp);
+                    budget.timing->extra_overhead_ms =
+                        (1.0f - k_latency_alpha) * budget.timing->extra_overhead_ms +
+                        k_latency_alpha * extra;
+                } else {
+                    budget.timing->extra_overhead_ms = extra;
+                }
+            } else if (budget.timing->extra_overhead_ms > 0.0f) {
+                budget.timing->extra_overhead_ms *= (1.0f - k_latency_alpha);
+            }
+        }
         if (!obs.chain_step_probs.empty()) {
             const float step_ms =
                 (std::isfinite(obs.draft_step_ms) && obs.draft_step_ms > 0.0f)
@@ -1163,7 +1189,8 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.neural_accept_ema = (1.0f - k_neural_accept_alpha) * budget.neural_accept_ema +
                                            k_neural_accept_alpha * acc_f;
             }
-            if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr) {
+            if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr &&
+                budget.spec_rounds > k_solo_breakeven_warmup_rounds) {
                 if (const StopKnobs knobs = stop_knobs(budget.stops);
                     knobs.valid && knobs.has_throughput) {
                     const bool off = budget.timing->has_offloaded_experts();
@@ -1172,28 +1199,42 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                         budget.timing->latency.lookup({1, obs_rows, obs.is_tree, off});
                     if (plain_ms > 0.0f && spec_v > 0.0f) {
                         const float eff_spec_v =
-                            (was_reprobe && std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f)
+                            (std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f)
                                 ? std::min(spec_v, obs.verify_ms)
                                 : spec_v;
-                        const float wall_extra =
+                        const float smoothed_draft =
+                            (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f &&
+                             std::isfinite(budget.timing->draft_pass_ms) &&
+                             budget.timing->draft_pass_ms > 0.0f)
+                                ? budget.timing->draft_pass_ms
+                                : 0.0f;
+                        const float smoothed_wall =
                             (std::isfinite(obs.round_ms) && std::isfinite(obs.verify_ms) &&
                              obs.round_ms > obs.verify_ms)
-                                ? (obs.round_ms - obs.verify_ms)
+                                ? budget.timing->extra_overhead_ms
                                 : 0.0f;
-                        const float explicit_draft =
-                            (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) ? obs.draft_ms
-                                                                                 : 0.0f;
-                        const float eff_draft = std::max(explicit_draft, wall_extra);
+                        const float eff_draft = std::max(smoothed_draft, smoothed_wall);
                         const float total_ms = eff_spec_v + eff_draft;
                         const float eff_exp = 1.0f + budget.neural_accept_ema;
                         if (std::isfinite(total_ms) && total_ms > 0.0f &&
                             (eff_exp / total_ms) < (1.0f / plain_ms)) {
-                            ++budget.breakeven_low_streak;
-                            if (budget.breakeven_low_streak >= 2 || was_reprobe) {
-                                budget.cooldown_rounds = was_reprobe
-                                                             ? k_solo_reprobe_cooldown_rounds
-                                                             : k_solo_cooldown_rounds;
-                                budget.breakeven_low_streak = 0;
+                            if (was_reprobe) {
+                                if (clamped_acc == 0) {
+                                    budget.cooldown_rounds = k_solo_reprobe_cooldown_rounds;
+                                    budget.breakeven_low_streak = 0;
+                                } else {
+                                    budget.breakeven_low_streak = k_solo_breakeven_streak - 1;
+                                }
+                            } else {
+                                ++budget.breakeven_low_streak;
+                                if (budget.breakeven_low_streak >= k_solo_breakeven_streak) {
+                                    budget.cooldown_rounds =
+                                        (budget.spec_rounds >
+                                         k_solo_breakeven_warmup_rounds + k_solo_breakeven_streak)
+                                            ? k_solo_reprobe_cooldown_rounds
+                                            : k_solo_cooldown_rounds;
+                                    budget.breakeven_low_streak = 0;
+                                }
                             }
                         } else {
                             budget.breakeven_low_streak = 0;
