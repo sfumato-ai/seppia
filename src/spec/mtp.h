@@ -136,7 +136,7 @@ class MtpBackend {
     virtual void on_reset(Stream /*s*/) noexcept {}
     virtual void on_clear_caches() noexcept {}
 
-    const MtpBuffers& buffers() const noexcept { return buffers_; }
+    virtual MtpBuffers buffers() const noexcept { return buffers_; }
     void bind_drafter(const MtpDrafter* d) noexcept { drafter_ = d; }
 
   protected:
@@ -247,8 +247,8 @@ class MtpDrafter final : public spec::Drafter {
     double last_draft_step_ms() const noexcept { return last_draft_step_ms_; }
 
   private:
-    const MtpBuffers& buf() const noexcept { return backend_->buffers(); }
-    const MtpConfig& cfg() const noexcept { return backend_->buffers().cfg; }
+    MtpBuffers buf() const noexcept { return backend_->buffers(); }
+    MtpConfig cfg() const noexcept { return backend_->buffers().cfg; }
     nn::Ctx scratch_ctx(Stream s) const noexcept;
     int32_t maybe_sanitize(int32_t tok, const MtpConfig& c) const noexcept;
     int64_t rope_delta_for(int32_t slot_id) const noexcept;

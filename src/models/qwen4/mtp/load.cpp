@@ -70,6 +70,23 @@ int32_t MtpBackend::image_token_id() const noexcept {
     return rt_.model_.ple_image_token_id > 0 ? rt_.model_.ple_image_token_id : 248056;
 }
 
+spec::MtpBuffers MtpBackend::buffers() const noexcept {
+    spec::MtpBuffers out = buffers_;
+    if (rt_.state_ != nullptr) {
+        out.slot_rope_deltas = std::span<const int64_t>(rt_.state_->rope_pos_delta.data(),
+                                                        rt_.state_->rope_pos_delta.size());
+        out.stable_taps_ptr = rt_.state_->dev_hc_mid;
+        out.q8_workspace = rt_.state_->q8_workspace.data();
+        out.q8_workspace_bytes = rt_.state_->q8_workspace.bytes();
+    } else {
+        out.slot_rope_deltas = {};
+        out.stable_taps_ptr = nullptr;
+        out.q8_workspace = nullptr;
+        out.q8_workspace_bytes = 0;
+    }
+    return out;
+}
+
 void MtpBackend::refresh_buffers() noexcept {
     buffers_.cfg = spec::MtpConfig{
         .hidden_row_elems = hc_dim(),
@@ -90,24 +107,14 @@ void MtpBackend::refresh_buffers() noexcept {
     };
     buffers_.vram_floor_bytes = rt_.cfg_.vram_floor_bytes;
     buffers_.extra_workspace_bytes = fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
-    buffers_.slot_rope_deltas =
-        rt_.state_ != nullptr
-            ? std::span<const int64_t>(rt_.state_->rope_pos_delta.data(),
-                                       rt_.state_->rope_pos_delta.size())
-            : std::span<const int64_t>{};
     buffers_.dev_draft_tokens = dev_draft_tokens_;
     buffers_.dev_sparse_ids = dev_sparse_ids_;
     buffers_.dev_sparse_probs = dev_sparse_probs_;
     buffers_.sparse_stride_elems = k_mtp_sparse_k;
     buffers_.dev_h_cur = reinterpret_cast<nn::TapScalar*>(dev_hc_cur_);
     buffers_.dev_embed_stage = reinterpret_cast<nn::TapScalar*>(dev_embed_stage_);
-    buffers_.stable_taps_ptr = rt_.state_ != nullptr ? rt_.state_->dev_hc_mid : nullptr;
     buffers_.scratch_base = scratch_arena_.data();
     buffers_.scratch_bytes = scratch_arena_.capacity_bytes();
-    if (rt_.state_ != nullptr) {
-        buffers_.q8_workspace = rt_.state_->q8_workspace.data();
-        buffers_.q8_workspace_bytes = rt_.state_->q8_workspace.bytes();
-    }
 }
 
 spec::MtpSlotPoolSpec MtpBackend::configure_pool(int slot0_ctx, std::size_t usable_vram_bytes,

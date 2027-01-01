@@ -566,6 +566,15 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
 }
 
 void Model::init_batch_pool(const mem::PoolConfig& cfg) {
+    if (state_->batch_pool_initialized && cfg == cfg_.memory_plan.pool) {
+        ensure_taps_buffers();
+        if (weights_->spill_moe == nullptr) {
+            const int chunk = cfg.prefill_chunk_tokens > 0 ? cfg.prefill_chunk_tokens
+                                                           : cfg_.profile.prefill_chunk_tokens;
+            ensure_prefill_taps_cap(chunk);
+        }
+        return;
+    }
     flush_pending_gdp_if_needed(stream_.get());
     invalidate_step_graphs();
     const int pt = seppia::kernels::attn::k_kv_page_tokens;
@@ -573,6 +582,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     allocate_state_core(bounds.reserved_ctx_tokens, std::max(1, cfg.max_slots),
                         bounds.reserved_kv_pages, bounds.initial_kv_pages, cfg.checkpoint_slots,
                         cfg.max_spec_verify_rows);
+    cfg_.memory_plan.pool = cfg;
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
     if (weights_->spill_moe == nullptr) {
@@ -637,6 +647,8 @@ models::ElasticKvArgs Model::make_elastic_kv_args() {
 }
 
 int Model::resize_kv(const KvResizeRequest& req) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     switch (req.mode) {
         case KvResizeMode::clamp_ctx:
             kv_.clamp_max_ctx(req.max_ctx_tokens, req.tail_pages);

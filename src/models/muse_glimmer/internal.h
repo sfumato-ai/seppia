@@ -56,7 +56,6 @@ namespace seppia::models::muse_glimmer {
 class VisionEncoder;
 class MuseGlimmerVerify;
 
-inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_step_graph_cache_cap = 320;
 
 struct StepOutDev {

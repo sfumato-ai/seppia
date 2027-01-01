@@ -179,8 +179,20 @@ class MtpBackend final : public spec::MtpBackend {
         }
     }
 
-    void refresh_buffers() noexcept {
+    spec::MtpBuffers buffers() const noexcept override {
+        spec::MtpBuffers out = buffers_;
         const State& st = rt.state();
+        out.dev_embed_stage = reinterpret_cast<nn::TapScalar*>(st.dev_embed_stage);
+        out.stable_taps_ptr = st.dev_y_final;
+        out.q8_workspace = st.q8_workspace.data();
+        out.q8_workspace_bytes = st.q8_workspace.bytes();
+        out.prev_chunk_last_h = reinterpret_cast<const uint16_t*>(st.prev_chunk_last_h);
+        out.prev_chunk_last_pos = st.prev_chunk_last_pos;
+        out.has_pruned_head = rt.pruned_head().ready;
+        return out;
+    }
+
+    void refresh_buffers() noexcept {
         const int idx_d = weights->cfg.dsa_head_dim > 0 ? weights->cfg.dsa_head_dim
                                                         : rt.config().indexer_head_dim;
         buffers_.cfg = spec::MtpConfig{
@@ -209,21 +221,14 @@ class MtpBackend final : public spec::MtpBackend {
         buffers_.dev_draft_tokens = dev_prop_tokens;
         buffers_.dev_logits = dev_logits;
         buffers_.dev_h_cur = reinterpret_cast<nn::TapScalar*>(dev_h_cur);
-        buffers_.dev_embed_stage = reinterpret_cast<nn::TapScalar*>(st.dev_embed_stage);
-        buffers_.stable_taps_ptr = st.dev_y_final;
         buffers_.scratch_base = scratch_arena.data();
         buffers_.scratch_bytes = scratch_arena.capacity_bytes();
-        buffers_.q8_workspace = st.q8_workspace.data();
-        buffers_.q8_workspace_bytes = st.q8_workspace.bytes();
         buffers_.spill_moe =
             (weights != nullptr && weights->moe.spill_index >= 0) ? rt.weights().spill_moe.get()
                                                                   : nullptr;
-        buffers_.prev_chunk_last_h = reinterpret_cast<const uint16_t*>(st.prev_chunk_last_h);
-        buffers_.prev_chunk_last_pos = st.prev_chunk_last_pos;
         buffers_.can_batch_observe =
             (weights->cfg.n_layers == 1) && (scratch_arena.capacity_bytes() > 0) &&
             (!weights->has_indexer || idx_d == seppia::kernels::attn::k_qsa_head_dim);
-        buffers_.has_pruned_head = rt.pruned_head().ready;
     }
 
     void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept {

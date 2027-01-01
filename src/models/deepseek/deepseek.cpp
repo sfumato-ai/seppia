@@ -112,7 +112,6 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     seppia::kernels::dense::init_q8_workspace(q8_workspace_.data(), q8_workspace_.bytes(),
                                               stream_.get());
     mapped_kv_pages_ = 0;
-    sampler_.init(weights_->cfg.vocab_size, 1, k_step_batch_tokens, stream_.get());
 
     std::vector<std::filesystem::path> hash_extras = cfg_.extra_weights;
     const bool has_table_override =

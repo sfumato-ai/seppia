@@ -374,7 +374,7 @@ void Model::bind_drafter(spec::Drafter* drafter) {
             }
         }
     }
-    if (state_ != nullptr) {
+    if (state_ != nullptr && state_->batch_pool_initialized) {
         state_->prefill_scratch_hwm = 0;
         ensure_taps_buffers();
         measure_and_alloc_decode_scratch();
@@ -383,6 +383,8 @@ void Model::bind_drafter(spec::Drafter* drafter) {
 }
 
 int Model::ensure_wide_verify_ready(int want_tokens) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     if (want_tokens <= k_max_decode_m) return k_max_decode_m;
     if (pruned_head_.ready) {
         return std::min(k_max_wide_verify_m, seppia::kernels::head::pruned::k_max_rows);
@@ -412,6 +414,8 @@ int Model::ensure_wide_verify_ready(int want_tokens) {
 
 spec::Stats Model::run_spec_decode(const SpecRequest& req,
                                    FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     SEPPIA_CHECK(req.drafter != nullptr, "nemochonk::run_spec_decode: null drafter");
     spec::Drafter& drafter = *req.drafter;
     sampler_.ensure_spec_rows(model_.vocab_size, std::max(1, slots_.max_slots),

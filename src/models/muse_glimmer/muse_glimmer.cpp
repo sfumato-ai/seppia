@@ -58,15 +58,10 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     }
 
     const int pt = seppia::kernels::attn::k_kv_page_tokens;
-    const int native_max = arch_.max_pos_tokens > 0 ? arch_.max_pos_tokens
-                                                    : std::max(cfg_.max_ctx_tokens, pt);
-    const int max_ctx = std::clamp(cfg_.max_ctx_tokens, pt, std::max(pt, native_max));
-    const int res_pages = math::ceil_div(max_ctx, pt);
-    const int init_tokens =
-        (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
-    const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
-    set_effective_prefill_chunk_tokens(std::max(1, cfg_.profile.prefill_chunk_tokens));
-    allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
+    kv_.format = cfg_.profile.precision.kv;
+    kv_.page_tokens = pt;
+    kv_.num_layers = arch_.num_full_layers();
+    num_swa_ = arch_.num_sliding_layers();
 
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
         const VisionConfig vcfg = parse_vision_config(*cfg_.vision_path, cfg_.model_path);
@@ -181,7 +176,9 @@ void Model::bind_drafter(spec::Drafter* drafter) {
         tap_slot_[static_cast<std::size_t>(lid)] = i;
     }
     num_taps_ = static_cast<int>(requested.size());
-    ensure_taps_buffers();
+    if (batch_pool_initialized_) {
+        ensure_taps_buffers();
+    }
     invalidate_step_graphs();
     sync_model_info();
 }

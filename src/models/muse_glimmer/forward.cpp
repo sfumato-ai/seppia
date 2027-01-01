@@ -614,6 +614,7 @@ cuda::GraphOutcome Model::run_or_replay_step(const nn::StepKey& key, bool allow_
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     const int m = static_cast<int>(tokens.size());
     SEPPIA_CHECK(m >= 1 && m <= k_max_step_rows, "muse_glimmer::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= kv_.max_ctx,
@@ -634,6 +635,7 @@ void Model::set_inputs(std::span<const int32_t> tokens, int position) {
 }
 
 const float* Model::run_step(int m) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::run_step: invalid width");
     Stream s = stream_.get();
     flush_pending_swa_if_needed(s);
@@ -671,6 +673,7 @@ const float* Model::run_step(int m) {
 }
 
 const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     set_inputs(tokens, pos);
     const float* logits = run_step(static_cast<int>(tokens.size()));
     if (tokens.size() == 1) {
@@ -689,6 +692,7 @@ void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> 
 }
 
 PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     PrefillOut out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;
@@ -858,6 +862,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
 
 void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
                         std::size_t vram_floor_bytes) {
+    if (!graphs_enabled_ || !batch_pool_initialized_) return;
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =

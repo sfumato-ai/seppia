@@ -77,6 +77,7 @@ class MtpBackend final : public spec::MtpBackend {
                              float top_p, Stream stream) override;
     void on_reset(Stream stream) noexcept override;
     void on_clear_caches() noexcept override;
+    spec::MtpBuffers buffers() const noexcept override;
 
     void set_fitted_ctx(int fitted_ctx_tokens) noexcept {
         fitted_ctx_tokens_ = std::max(16, fitted_ctx_tokens);

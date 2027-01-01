@@ -70,6 +70,7 @@ class MtpBackend final : public spec::MtpBackend {
     void stage_solo_sampling(float temperature, uint64_t seed, int steps, int32_t top_k,
                              float top_p, Stream stream) override;
     void on_reset(Stream stream) noexcept override;
+    spec::MtpBuffers buffers() const noexcept override;
 
   private:
     int32_t image_token_id() const noexcept;

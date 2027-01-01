@@ -297,7 +297,9 @@ void Model::bind_drafter(spec::Drafter* drafter) {
             tap_slot_[static_cast<std::size_t>(layer_id)] = static_cast<int>(i);
         }
         num_taps_ = static_cast<int>(ids.size());
-        ensure_taps_capacity(std::max(k_max_step_rows, batch_logits_rows_), num_taps_);
+        if (batch_pool_initialized_) {
+            ensure_taps_capacity(std::max(k_max_step_rows, batch_logits_rows_), num_taps_);
+        }
     }
     sync_model_info();
 }

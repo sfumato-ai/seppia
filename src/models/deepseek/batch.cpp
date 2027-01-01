@@ -120,6 +120,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
 
 nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     ensure_state();
+    SEPPIA_CHECK(sampler_.is_initialized(),
+                 "deepseek::sample_logits: init_batch_pool not called");
     const auto* logits = static_cast<const float*>(state_->logits_dev.data());
     return sampler_.sample_row({
         .slot_id = req.slot_id,

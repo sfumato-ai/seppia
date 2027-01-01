@@ -64,12 +64,11 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     }
 
     const int pt = seppia::kernels::attn::k_kv_page_tokens;
-    const int max_ctx = std::max(cfg_.max_ctx_tokens, pt);
-    const int res_pages = math::ceil_div(max_ctx, pt);
-    const int init_tokens =
-        (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
-    const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
-    allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
+    kv_.format = cfg_.profile.precision.kv;
+    kv_.page_tokens = pt;
+    kv_.num_layers = weights_->arch.schedule.num_dsa;
+    state_->num_dsa = weights_->arch.schedule.num_dsa;
+    state_->num_gdp = weights_->arch.schedule.num_gdp;
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }

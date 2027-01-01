@@ -835,12 +835,15 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
     const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
     const int max_resident = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
                                       seppia::kernels::dense::k_max_batch_decode_m);
+    const bool has_shared_stream = c.is_measuring() || (state_->shared_stream_.get() != nullptr);
+    const bool has_prefetch_stream =
+        c.is_measuring() ? (weights_->moe_host_layers > 0 && weights_->spill_moe == nullptr)
+                         : (state_->prefetch_stream_.get() != nullptr);
     const bool overlap_spill = use_spill_moe && rows <= moe::k_spill_max_decode_rows;
     const bool overlap_resident =
-        !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
-        state_->shared_stream_.get() != nullptr;
+        !use_spill_moe && !moe_w.cache.active() && rows <= max_resident && has_shared_stream;
     const bool overlap_prefetch =
-        !overlap_spill && !overlap_resident && state_->prefetch_stream_.get() != nullptr &&
+        !overlap_spill && !overlap_resident && has_prefetch_stream &&
         can_use_cached_decode(moe_w, rows, mshape);
     if (!overlap_spill && !overlap_resident && !overlap_prefetch) return;
 
@@ -868,7 +871,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
                     reinterpret_cast<const uint16_t*>(out.x_lat.data), c.stream, enable_pdl);
             }
         }
-        if (state_->shared_stream_.get() != nullptr) {
+        if (has_shared_stream) {
             out.lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
             const seppia::kernels::moe::Workspace mws{
                 state_->moe_scratch, state_->moe_scratch_bytes, state_->moe_counters,
@@ -973,9 +976,10 @@ void Model::run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
             : nn::SpillRoute{.run_decode = non_spill_decode, .run_prefill = !non_spill_decode};
     const bool spill_decode_path = use_spill_moe && route.run_decode;
     const bool spill_wave_decode = spill_decode_path && rows > moe::k_spill_max_decode_rows;
+    const bool has_shared_stream = c.is_measuring() || (state_->shared_stream_.get() != nullptr);
     const bool overlap_shared =
         !is_prefill && route.run_decode && !use_spill_moe && pre_lat_out_f32.empty() &&
-        state_->shared_stream_.get() != nullptr && is_side_stream_safe_dense(moe_w.shared_w1) &&
+        has_shared_stream && is_side_stream_safe_dense(moe_w.shared_w1) &&
         is_side_stream_safe_dense(moe_w.shared_w2);
 
     std::optional<cuda::StreamFork> shared_fork;
@@ -1565,6 +1569,8 @@ cuda::GraphOutcome Model::run_step_graphed(const nn::StepKey& key, bool allow_gr
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     const int m = static_cast<int>(tokens.size());
     SEPPIA_CHECK(m >= 1 && m <= k_max_wide_verify_m, "nemochonk::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= kv_.max_ctx,
@@ -1586,6 +1592,8 @@ void Model::set_inputs(std::span<const int32_t> tokens, int position) {
 }
 
 const float* Model::run_step(int m) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "nemochonk::run_step: invalid width");
     Stream s = stream_.get();
     flush_pending_gdp_if_needed(s);
@@ -1621,6 +1629,8 @@ const float* Model::run_step(int m) {
 }
 
 const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     set_inputs(tokens, pos);
     const float* logits = run_step(static_cast<int>(tokens.size()));
     if (tokens.size() == 1) {
@@ -1683,6 +1693,8 @@ void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> 
 }
 
 PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
+    SEPPIA_CHECK(state_ != nullptr && state_->batch_pool_initialized,
+                 "nemochonk: init_batch_pool must be called first");
     PrefillOut out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;

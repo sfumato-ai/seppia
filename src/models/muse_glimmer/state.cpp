@@ -428,9 +428,7 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         .packed_prefill_cap_tokens = 0,
         .has_offloaded_experts = false,
         .supports_device_drafts = !embed_on_host_,
-        .supports_batch_trees = (!embed_on_host_ && dev_batch_slot_trees_ != nullptr &&
-                                 (!kv::is_sealed(kv_.format) || kv_.num_layers == 0 ||
-                                  seal_kv_stash_[0] != nullptr)),
+        .supports_batch_trees = !embed_on_host_,
     };
 }
 
@@ -483,6 +481,7 @@ void Model::ensure_prefill_taps_cap(int rows) {
 }
 
 int Model::resize_kv(const KvResizeRequest& req) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     switch (req.mode) {
         case KvResizeMode::grow: {
             const std::array<Stream, 1> aux{stream_.get()};

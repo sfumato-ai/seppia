@@ -68,8 +68,6 @@ namespace seppia::models::nemochonk {
 
 class NemochonkVerify;
 
-inline constexpr int k_kv_grow_init_tokens = 16384;
-inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 

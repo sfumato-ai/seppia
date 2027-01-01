@@ -545,6 +545,20 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             auto rt_ref_ptr = std::make_unique<mg::Model>(make_cfg(ref_dir), weights::edit::Plan{});
             mg::Model& rt_mixed = *rt_mixed_ptr;
             mg::Model& rt_ref = *rt_ref_ptr;
+            const mem::PoolConfig pool_cfg{
+                .max_slots = 1,
+                .kv =
+                    {
+                        .ctx_tokens = 256,
+                        .page_tokens = seppia::kernels::attn::k_kv_page_tokens,
+                        .reserved_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                        .initial_mapped_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                        .floor_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                    },
+                .prefill_chunk_tokens = 64,
+            };
+            rt_mixed.init_batch_pool(pool_cfg);
+            rt_ref.init_batch_pool(pool_cfg);
 
             const weights::Policy pol = rt_mixed.resolved_policy();
             SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);

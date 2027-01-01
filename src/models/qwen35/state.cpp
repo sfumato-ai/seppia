@@ -651,7 +651,9 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     sampler_.init(model_.vocab_size, slots_.max_slots, batch_logits_rows_, stream, 0.0f,
                   kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
 
-    if (num_taps_ > 0) ensure_taps_capacity(batch_logits_rows_, num_taps_);
+    if (num_taps_ > 0) {
+        ensure_taps_capacity(std::max(k_max_step_rows, batch_logits_rows_), num_taps_);
+    }
     allocate_scratch();
     batch_pool_initialized_ = true;
     sync_model_info();

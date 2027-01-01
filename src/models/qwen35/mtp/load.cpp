@@ -61,6 +61,15 @@ int32_t MtpBackend::image_token_id() const noexcept {
                                                : k_image_placeholder_token_id;
 }
 
+spec::MtpBuffers MtpBackend::buffers() const noexcept {
+    spec::MtpBuffers out = buffers_;
+    out.slot_rope_deltas = rt_.rope_pos_delta();
+    out.stable_taps_ptr = rt_.final_hidden_dev();
+    out.q8_workspace = rt_.q8_workspace().data();
+    out.q8_workspace_bytes = rt_.q8_workspace().bytes();
+    return out;
+}
+
 void MtpBackend::refresh_buffers() noexcept {
     buffers_.cfg = spec::MtpConfig{
         .hidden_row_elems = rt_.config().hidden,
@@ -82,18 +91,14 @@ void MtpBackend::refresh_buffers() noexcept {
     buffers_.vram_floor_bytes = rt_.runtime_config().vram_floor_bytes;
     buffers_.extra_workspace_bytes =
         fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
-    buffers_.slot_rope_deltas = rt_.rope_pos_delta();
     buffers_.dev_draft_tokens = dev_draft_tokens_;
     buffers_.dev_sparse_ids = dev_sparse_ids_;
     buffers_.dev_sparse_probs = dev_sparse_probs_;
     buffers_.sparse_stride_elems = k_mtp_sparse_k;
     buffers_.dev_h_cur = reinterpret_cast<nn::TapScalar*>(dev_h_cur_);
     buffers_.dev_embed_stage = reinterpret_cast<nn::TapScalar*>(dev_embed_stage_);
-    buffers_.stable_taps_ptr = rt_.final_hidden_dev();
     buffers_.scratch_base = scratch_arena_.data();
     buffers_.scratch_bytes = scratch_arena_.capacity_bytes();
-    buffers_.q8_workspace = rt_.q8_workspace().data();
-    buffers_.q8_workspace_bytes = rt_.q8_workspace().bytes();
     buffers_.can_batch_observe = true;
 }
 

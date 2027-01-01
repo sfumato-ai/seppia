@@ -313,6 +313,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
 
 spec::Stats Model::run_spec_decode(const SpecRequest& req,
                                    FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(batch_pool_initialized_, "muse_glimmer: init_batch_pool must be called first");
     SEPPIA_CHECK(req.drafter != nullptr, "muse_glimmer::run_spec_decode: null drafter");
     spec::Drafter& drafter = *req.drafter;
     const bool is_nvfp4 =
