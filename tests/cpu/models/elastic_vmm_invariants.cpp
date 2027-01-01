@@ -11,7 +11,7 @@
 #include "mem/plan.h"
 #include "seppia/model_config.h"
 #include "seppia/mem.h"
-#include "spec/round.h"
+#include "spec/plan.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
@@ -1711,25 +1711,27 @@ void test_three_tier_vram_ram_disk_roundtrip() {
 
 class MockHybridDrafter final : public spec::Drafter {
   public:
-    spec::Kind kind() const noexcept override { return spec::Kind::hybrid; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return 4; }
-    uint64_t fingerprint_hash() const noexcept override { return 0x4630D4A7ULL; }
+    spec::Caps caps() const noexcept override {
+        spec::Caps c{};
+        c.kind = spec::Kind::mtp;
+        c.name = "mock-hybrid";
+        c.fingerprint_hash = 0x4630D4A7ULL;
+        c.max_tokens = 4;
+        return c;
+    }
     spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
-                            uint64_t, Stream) override {
+    spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                           const spec::DraftArgs&, Stream) override {
         return {};
     }
     void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                       Stream) override {}
     void save_checkpoint(Stream) override {}
     void restore_checkpoint(Stream) override {}
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    spec::CheckpointSpans checkpoint_spans() override { return {}; }
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 };
 

@@ -10,8 +10,7 @@
 #include "moe/isa.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
-#include "spec/gate.h"
-#include "spec/window.h"
+#include "spec/plan.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1024,7 +1023,15 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     }
     const weights::Policy policy =
         resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model);
-    return ResolvedOptions{options, profile, policy};
+    spec::SpecMode spec_mode = spec::SpecMode::auto_pick;
+    if (const std::string v = env::str("SEPPIA_SPEC_MODE"); !v.empty()) {
+        const auto parsed = spec::parse_spec_mode(v);
+        if (!parsed.has_value()) {
+            parse::fail("SEPPIA_SPEC_MODE", v, "must be one of auto, loopy, fixed");
+        }
+        spec_mode = *parsed;
+    }
+    return ResolvedOptions{options, profile, policy, spec_mode};
 }
 
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,

@@ -40,8 +40,8 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
-#include "spec/gate.h"
-#include "spec/pending_commits.h"
+#include "spec/plan.h"
+#include "models/common/pending_commits.h"
 #include "spec/verify.h"
 #include "vision/vit_merger.h"
 
@@ -62,7 +62,7 @@ namespace seppia::models::qwen35 {
 
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
-static_assert(k_evict_tree_m == spec::DraftCostModel::k_evict_tree_rows);
+static_assert(k_evict_tree_m == spec::Timing::k_evict_tree_rows);
 inline constexpr int k_step_graph_cache_cap = 256;
 
 struct StepInDev {
@@ -233,13 +233,13 @@ class Model final : public models::Model {
     void ensure_unpaged_kv_pages(int needed_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);
-    spec::GqaCommitTarget gqa_commit_target() const noexcept;
+    models::GqaCommitTarget gqa_commit_target() const noexcept;
     nn::BatchOut step_solo_linear_t1(const nn::BatchRequest& req);
     spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
     void reset_spec_session_state(spec::Drafter* d) noexcept;
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req,
-                                             spec::Drafter& drafter, int max_wide_rows);
-    void spec_commit_or_rollback(const spec::StateCommit& sc);
+                                             spec::Drafter* drafter);
+    void spec_commit_and_overlap(const spec::StateCommit& sc, FunctionRef<void()> overlap_fn);
     cuda::GraphOutcome run_step_graph(const nn::StepKey& key, bool allow_graph,
                                               const BatchStepSlots* bs,
                                               const nn::BatchRequest* sample_req);
@@ -313,7 +313,7 @@ class Model final : public models::Model {
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash_;
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash_;
     std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs_{nullptr, nullptr};
-    spec::PendingCommits pending_gdn_{};
+    models::PendingCommits pending_gdn_{};
     kernels::gdn::HeadMap gdn_head_map_ = kernels::gdn::HeadMap::grouped;
 
     cuda::Arena fixed_arena_;
@@ -412,7 +412,6 @@ class Model final : public models::Model {
     bool graphs_enabled_ = true;
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
-    spec::DraftCostModel solo_draft_cost_{};
 };
 
 }  // namespace seppia::models::qwen35

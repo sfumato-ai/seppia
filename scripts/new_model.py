@@ -359,7 +359,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     if spec.drafter in ("mtp", "dspark"):
         incs.append(f"models/{f}/{spec.drafter}.h")
     if spec.has_spec:
-        incs.extend(["spec/pending_commits.h", "spec/verify.h"])
+        incs.extend(["models/common/pending_commits.h", "spec/verify.h"])
     if spec.vision:
         incs.append(f"models/{f}/vision.h")
     incs.sort()
@@ -369,7 +369,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     if spec.is_moe:
         state_extra.append("    std::unique_ptr<SpillMoe> spill_moe;")
     if spec.has_spec:
-        state_extra.append("    spec::PendingCommits pending_commits{};")
+        state_extra.append("    models::PendingCommits pending_commits{};")
     if spec.drafter == "dspark":
         state_extra.append("    std::unique_ptr<Dspark> dspark;")
     if spec.vision:
@@ -536,8 +536,8 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             nn::BatchSpec s{{}};
             s.max_slots = 1;
             s.max_neural_spec_slots =
-                (drafter_ != nullptr)
-                    ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots)
+                (drafter_ != nullptr && drafter_->batch() != nullptr)
+                    ? std::min(s.max_slots, drafter_->batch()->slot_caps().max_neural_slots)
                     : 0;
             info_.batch_spec = s;
             kv_pool_ = &state_.kv;
@@ -689,7 +689,6 @@ def _drafter_h(spec: ScaffoldSpec, kind: str) -> str:
             "nn/ctx.h",
             "seppia/spec.h",
             "spec/mtp.h",
-            "spec/suffix_hybrid.h",
         ]
         body = (
             "class Model;\n\n"
@@ -704,8 +703,6 @@ def _drafter_h(spec: ScaffoldSpec, kind: str) -> str:
             "    void clear_caches() override {}\n"
             "};\n\n"
             "std::unique_ptr<spec::Drafter> make_mtp_drafter(\n"
-            "    Model& rt, const spec::Settings& settings, int max_ctx_tokens);\n"
-            "std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(\n"
             "    Model& rt, const spec::Settings& settings, int max_ctx_tokens);"
         )
         return _unit(incs, ["filesystem", "memory"], spec.family, body, header=True)
@@ -758,14 +755,6 @@ def _drafter_forward_cpp(spec: ScaffoldSpec, kind: str) -> str:
             "    Model& rt, const spec::Settings&, int max_ctx_tokens) {\n"
             "    return std::make_unique<spec::MtpDrafter>(\n"
             "        std::make_unique<MtpBackend>(), max_ctx_tokens, rt.stream());\n"
-            "}\n\n"
-            "std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(\n"
-            "    Model& rt, const spec::Settings& settings, int max_ctx_tokens) {\n"
-            "    constexpr spec::HybridConfig k_cfg{.use_cost_bypass = true};\n"
-            "    auto neural = make_mtp_drafter(rt, settings, max_ctx_tokens);\n"
-            "    return std::make_unique<spec::SuffixHybridDrafter>(\n"
-            f'        std::move(neural), "{f} MTP+Suffix", "{f}_mtp_hybrid", k_cfg, settings,\n'
-            "        max_ctx_tokens, 0);\n"
             "}"
         )
         return _unit([f"models/{f}/internal.h", f"models/{f}/mtp.h", "core/check.h"], ["memory", "utility"], f, body)
@@ -788,9 +777,7 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         init_body = "    (void)kind;\n    (void)settings;\n    (void)max_ctx_tokens;\n    return nullptr;"
     elif spec.drafter == "mtp":
         init_body = (
-            "    if (kind == spec::Kind::hybrid) {\n"
-            "        return make_mtp_hybrid_drafter(*this, settings, max_ctx_tokens);\n"
-            "    }\n"
+            "    (void)kind;\n"
             "    return make_mtp_drafter(*this, settings, max_ctx_tokens);"
         )
     else:
@@ -809,15 +796,17 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         "struct FamilyVerify final : spec::VerifyModel {\n"
         "    Model& rt;\n"
         "    explicit FamilyVerify(Model& m) noexcept : rt(m) {}\n"
-        "    spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {\n"
-        "        return {};\n"
+        "    spec::VerifyCaps caps(const Sampling&, bool) const noexcept override {\n"
+        "        return spec::VerifyCaps::none;\n"
         "    }\n"
         "    spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,\n"
-        "                                        spec::Drafter&) override {\n"
+        "                                        spec::Drafter*) override {\n"
         "        (void)rt.step_logits(req.tokens, req.pos);\n"
         "        return {};\n"
         "    }\n"
-        "    void commit_or_rollback(const spec::StateCommit&) override {}\n"
+        "    void commit_and_overlap(const spec::StateCommit&, FunctionRef<void()> overlap_fn) override {\n"
+        "        if (overlap_fn) overlap_fn();\n"
+        "    }\n"
         "};\n\n"
         "}  // namespace\n\n"
         "std::unique_ptr<spec::Drafter> Model::make_native_drafter(\n"
@@ -833,10 +822,10 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         "        .vocab_size = cfg_.model.vocab_size,\n"
         "        .max_ctx_tokens = state_.max_ctx_tokens,\n"
         "    };\n"
-        "    return spec::Verify::run(vm, cfg, req.first_logits_dev, req.start_pos,\n"
-        "                             req.max_new_tokens, req.sampling, req.stop_ids,\n"
-        "                             *req.drafter, on_tokens, req.cancel,\n"
-        "                             req.prompt_ids, req.sink);\n"
+        "    return spec::run_verify(vm, cfg, req.first_logits_dev, req.start_pos,\n"
+        "                            req.max_new_tokens, req.sampling, req.stop_ids,\n"
+        "                            spec::Sources{req.drafter, req.suffix}, on_tokens,\n"
+        "                            req.cancel, req.prompt_ids, req.sink);\n"
         "}"
     )
     return _unit(incs, ["memory", "span"], f, body)

@@ -9,7 +9,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/names.h"
 #include "nn/dispatch.h"
-#include "spec/window.h"
+#include "spec/plan.h"
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
@@ -1430,8 +1430,13 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_CHECK(q4::valid_solo_commit(128, 64));
     SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 96, 32));
 
-    SEPPIA_TEST_EQ(spec::mtp_slot_caps_bytes(100, 200, 0, 50, 256), std::size_t{768});
-    SEPPIA_TEST_EQ(spec::mtp_slot_caps_bytes(100, 200, 12, 50, 256), std::size_t{1024});
+    SEPPIA_TEST_EQ(
+        spec::mtp_plane_aligned_bytes(spec::MtpPlaneBytes{.k_bytes = 100, .v_bytes = 200}, 50, 256),
+        std::size_t{768});
+    SEPPIA_TEST_EQ(
+        spec::mtp_plane_aligned_bytes(
+            spec::MtpPlaneBytes{.k_bytes = 100, .v_bytes = 200, .aux_bytes = 12}, 50, 256),
+        std::size_t{1024});
 
     spec::MtpWindow w{.max_ctx = 64, .pos_base = 100};
     SEPPIA_TEST_EQ(w.remaining_from(99), 0);
@@ -2382,7 +2387,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
     for (int pos : {0, 2040}) {
         const bool sparse_qsa = (pos + q4::k_max_decode_m) > budget;
         SEPPIA_TEST_CHECK(!sparse_qsa);
-        const spec::VerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        const q4::SoloVerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
             .fast_greedy = true,
             .fast_topk = false,
@@ -2404,7 +2409,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
     for (int pos : {2041, 2048, 3920, 3923, 3924, 32768}) {
         const bool sparse_qsa = (pos + q4::k_max_decode_m) > budget;
         SEPPIA_TEST_CHECK(sparse_qsa);
-        const spec::VerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        const q4::SoloVerifyMode greedy_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
             .fast_greedy = true,
             .fast_topk = false,
@@ -2420,7 +2425,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(spec::has_cap(greedy_mode.caps, spec::VerifyCaps::wide_linear_verify));
         SEPPIA_TEST_EQ(greedy_mode.prepared_wide_rows, -1);
 
-        const spec::VerifyMode sampled_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        const q4::SoloVerifyMode sampled_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = true,
             .fast_greedy = false,
             .fast_topk = true,
@@ -2436,7 +2441,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(!spec::has_cap(sampled_mode.caps, spec::VerifyCaps::sealed_kv_wide));
         SEPPIA_TEST_EQ(sampled_mode.prepared_wide_rows, mem::k_max_pruned_batch_rows);
 
-        const spec::VerifyMode no_tree_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+        const q4::SoloVerifyMode no_tree_mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
             .supports_tree = false,
             .fast_greedy = true,
             .fast_topk = false,
@@ -2452,7 +2457,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
         SEPPIA_TEST_CHECK(spec::has_cap(no_tree_mode.caps, spec::VerifyCaps::wide_linear_verify));
     }
 
-    const spec::VerifyMode wide_ratio_far = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+    const q4::SoloVerifyMode wide_ratio_far = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
         .supports_tree = true,
         .fast_greedy = true,
         .fast_topk = false,
@@ -2464,7 +2469,7 @@ void test_solo_verify_mode_sparse_qsa_linear_guard() {
     });
     SEPPIA_TEST_CHECK(wide_ratio_far.allow_branching_tree);
 
-    const spec::VerifyMode wide_ratio_boundary = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+    const q4::SoloVerifyMode wide_ratio_boundary = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
         .supports_tree = true,
         .fast_greedy = true,
         .fast_topk = false,
@@ -2556,7 +2561,7 @@ void test_qwen4_solo_tree_capability_seam_and_embed_host_parity() {
             in.has_modifiers = has_modifiers;
             in.dense_tree = !has_modifiers;
             const bool can_tree = q4::can_solo_tree_verify(in);
-            const spec::VerifyMode mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
+            const q4::SoloVerifyMode mode = q4::plan_solo_verify_mode(q4::SoloVerifyModeInput{
                 .supports_tree = can_tree,
                 .fast_greedy = !has_modifiers,
                 .fast_topk = false,

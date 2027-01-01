@@ -26,9 +26,8 @@ using seppia::kernels::head::topk_merge;
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
-                float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0, int32_t vocab_size = 0,
-                int32_t tree_target_nodes = 0, int32_t tree_evict_nodes = 0);
+                spec::TreeCut tree_cut = {}, SuffixHint suffix_hint = {},
+                int64_t rope_pos_offset = 0, int32_t vocab_size = 0);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -36,11 +35,9 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
-                        uint64_t seed = 0ULL, float tree_temp = 0.0f,
-                        float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
+                        uint64_t seed = 0ULL, spec::TreeCut tree_cut = {},
                         SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0,
-                        int32_t vocab_size = 0, int32_t tree_target_nodes = 0,
-                        int32_t tree_evict_nodes = 0);
+                        int32_t vocab_size = 0);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -98,9 +95,6 @@ void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* 
 void gather_pred_rows_bf16(const __nv_bfloat16* h, __nv_bfloat16* out, int num_slots,
                            int block_size, int hidden, bool shift_label, Stream stream);
 
-void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
-                           Stream stream);
-
 void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv_bfloat16* base,
                   __nv_bfloat16* out, int tokens, int hidden, int block_size, int taps,
                   int group_size, int delta_row_stride, int delta_side_offset, bool add_to_out,
@@ -133,7 +127,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
                    float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f);
+                   float c0_ratio = 0.0f, const spec::TreeCut* tree_cut_dev = nullptr);
 
 void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,

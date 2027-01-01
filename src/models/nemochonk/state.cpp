@@ -556,8 +556,8 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         .slot_state_bytes = slot_b,
         .checkpoint_bytes = ckpt_b,
         .max_neural_spec_slots =
-            (drafter_ != nullptr)
-                ? std::min(reported_max_slots, drafter_->slot_caps().max_neural_slots)
+            (drafter_ != nullptr && drafter_->batch() != nullptr)
+                ? std::min(reported_max_slots, drafter_->batch()->slot_caps().max_neural_slots)
                 : 0,
         .max_suffix_spec_slots = reported_max_slots,
         .max_spec_verify_rows = reported_verify_rows,

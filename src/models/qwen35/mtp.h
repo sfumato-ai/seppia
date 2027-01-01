@@ -7,7 +7,6 @@
 #include "models/qwen35/internal.h"
 #include "seppia/spec.h"
 #include "spec/mtp.h"
-#include "spec/mtp_pool.h"
 
 #include <cuda_bf16.h>
 
@@ -57,9 +56,9 @@ class MtpBackend final : public spec::MtpBackend {
     MtpBackend(const MtpBackend&) = delete;
     MtpBackend& operator=(const MtpBackend&) = delete;
 
-    spec::MtpSlotPoolSpec configure_pool(int ctx_tokens, std::size_t usable_vram_bytes,
-                                         int target_slots,
-                                         const spec::MtpSlotPool* rebuilt) override;
+    spec::MtpSlotPoolSpec plan_pool(int ctx_tokens, std::size_t usable_vram_bytes,
+                                    int target_slots) const noexcept override;
+    void bind_pool(const spec::MtpSlotPool& rebuilt) override;
     void emit_kv_only(nn::Ctx& c, const spec::MtpKvArgs& args) override;
     void emit_step(nn::Ctx& c, const spec::MtpStepArgs& args) override;
 
@@ -100,6 +99,7 @@ class MtpBackend final : public spec::MtpBackend {
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
     int max_steps_ = k_default_mtp_steps;
+    int suffix_max_tokens_ = 0;
     int vocab_override_ = 0;
     bool graphs_enabled_ = true;
     uint64_t fingerprint_hash_ = 0;

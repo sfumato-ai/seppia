@@ -1439,7 +1439,7 @@ void Model::emit_step_body(nn::Ctx& c, const nn::StepKey& key, int rows, int pos
 
     if (!c.is_measuring() && kv::is_sealed(kv_.format) && !is_prefill && state_->num_dsa > 0 &&
         slots_dev == nullptr && (key.flags & (k_step_tree_verify | k_step_defer_gdp)) == 0) {
-        spec::commit_gqa_solo(make_gqa_commit_target(), pos0, pos_dev, rows, false, true, nullptr,
+        models::commit_gqa_solo(make_gqa_commit_target(), pos0, pos_dev, rows, false, true, nullptr,
                               block_table, max_pages, c.stream);
     }
 
@@ -1854,7 +1854,8 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
     }
 
     const bool capture_mtp_h =
-        !capture_dflash_taps && ((drafter != nullptr && drafter->has_taps()) || req.record_taps);
+        !capture_dflash_taps &&
+        ((drafter != nullptr && drafter->caps().has_taps) || req.record_taps);
     int32_t* const chunk_tok_dev = state_->prefill_tok_dev;
     __nv_bfloat16* const chunk_emb_dev = state_->prefill_emb_dev;
     __nv_bfloat16* const chunk_y_dev = state_->prefill_y_dev;

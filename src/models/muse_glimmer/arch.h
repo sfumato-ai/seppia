@@ -84,6 +84,14 @@ inline constexpr bool k_final_norm_is_centered = false;
 inline constexpr int k_default_checkpoint_slots = 16;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_max_step_rows = 128;
+inline constexpr int k_max_tree_nodes = seppia::kernels::k_max_tree_nodes;
+inline constexpr int k_max_seal_verify_nodes = kv::k_seal_max_exact_verify_rows;
+
+constexpr int max_solo_tree_nodes(kv::Format kv_fmt) noexcept {
+    return kv::is_sealed(kv_fmt)
+               ? std::min(k_max_tree_nodes, k_max_seal_verify_nodes)
+               : k_max_tree_nodes;
+}
 
 inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
     1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};

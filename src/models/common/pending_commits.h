@@ -17,7 +17,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace seppia::spec {
+namespace seppia::models {
 
 struct PendingSoloUpload {
     const kernels::TreeCommit* commit_dev = nullptr;
@@ -300,4 +300,4 @@ class PendingCommits {
     std::array<kernels::SlotTreeCommit, nn::k_max_active_slots> batch_commits_{};
 };
 
-}  // namespace seppia::spec
+}  // namespace seppia::models

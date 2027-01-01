@@ -290,13 +290,13 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
         if (bs != nullptr && !weights_->embed_on_host) {
             const bool tree_mode =
                 has_step_flag(key, k_step_flag_batch_tree) && bs->slot_trees_dev != nullptr;
-            spec::BatchStepPlan patch_plan{};
+            models::BatchStepPlan patch_plan{};
             patch_plan.exec_rows = tokens;
             patch_plan.capture_slots = bs->bucket_slots;
             patch_plan.use_batch_tree = tree_mode;
             patch_plan.use_device_trees = tree_mode;
             patch_plan.use_device_drafts = !tree_mode;
-            const spec::BatchStepStage patch_stage{
+            const models::BatchStepStage patch_stage{
                 .sampler = &sampler_,
                 .stream = c.stream,
                 .dev_tokens = dev_step_in_->tokens,
@@ -306,7 +306,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
                 .dev_src_trees_ptr = &dev_step_in_->dev_draft_slot_trees,
                 .dev_src_slot_idx = dev_step_in_->draft_src_idx,
             };
-            spec::emit_batch_step_patch(patch_plan, patch_stage);
+            models::emit_batch_step_patch(patch_plan, patch_stage);
         }
         if (weights_->embed_on_host) {
             CUDA_CHECK(cudaMemcpyAsync(
@@ -340,7 +340,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
     const int bg_proj_after_layer =
         (!c.is_measuring() && has_step_flag(key, k_step_flag_draft_ctx_proj) && num_taps_ > 0 &&
          dev_taps_ != nullptr && can_overlap_draft_ctx_proj(tokens))
-            ? (drafter_->last_tap_layer() + 1)
+            ? (drafter_->caps().last_tap_layer + 1)
             : -1;
     std::optional<cuda::StreamFork> draft_fork;
 
@@ -391,7 +391,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
     }
 
     if (!c.is_measuring() && bs == nullptr) {
-        spec::commit_gqa_solo(gqa_commit_target(), 0, dev_step_in_ ? dev_step_in_->pos : nullptr,
+        models::commit_gqa_solo(gqa_commit_target(), 0, dev_step_in_ ? dev_step_in_->pos : nullptr,
                               tokens, false, true, nullptr, dev_block_tables_,
                               slots_.max_pages_per_slot, c.stream);
     }
@@ -455,7 +455,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
         const kernels::SlotTreeCommit* const commits_dev =
             (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
         static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
-        spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
+        models::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
                                sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
                                commits_dev != nullptr, dev_block_tables_,
                                slots_.max_pages_per_slot, c.stream);
@@ -482,7 +482,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlot
                                                c.stream);
         }
         if (num_full_ > 0 && !kv::is_sealed(kv_.format)) {
-            spec::commit_gqa_solo(gqa_commit_target(), 0, &dev_step_in_->solo_args.commit_pos0, 0,
+            models::commit_gqa_solo(gqa_commit_target(), 0, &dev_step_in_->solo_args.commit_pos0, 0,
                                   true, false, &out_dev->tree_commit, dev_block_tables_,
                                   slots_.max_pages_per_slot, c.stream);
         }

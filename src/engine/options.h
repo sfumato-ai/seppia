@@ -5,7 +5,7 @@
 #include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "spec/dflash2/config.h"
-#include "spec/gate.h"
+#include "spec/plan.h"
 #include "weights/edit.h"
 
 #include <cstddef>
@@ -27,6 +27,7 @@ struct ResolvedOptions {
     Options options{};
     mem::Profile profile{};
     weights::Policy weight_policy{};
+    spec::SpecMode spec_mode = spec::SpecMode::auto_pick;
 };
 
 struct PathWithScale {

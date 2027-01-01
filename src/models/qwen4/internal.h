@@ -45,8 +45,8 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
-#include "spec/gate.h"
-#include "spec/pending_commits.h"
+#include "spec/plan.h"
+#include "models/common/pending_commits.h"
 #include "spec/verify.h"
 #include "vision/vit_merger.h"
 
@@ -63,13 +63,19 @@
 #include <variant>
 #include <vector>
 
+namespace seppia::spec {
+class MtpDrafter;
+}  // namespace seppia::spec
+
 namespace seppia::models::qwen4 {
+
+class MtpBackend;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_total_slots = nn::k_max_active_slots + nn::k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-static_assert(k_evict_tree_m == spec::DraftCostModel::k_evict_tree_rows);
+static_assert(k_evict_tree_m == spec::Timing::k_evict_tree_rows);
 inline constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_ple_prev_ring_slots = 64;
@@ -361,7 +367,7 @@ struct State {
     seppia::kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     seppia::kernels::SlotInput* dev_flush_gdn_slots = nullptr;
     int32_t* dev_flush_gdn_accepted = nullptr;
-    spec::PendingCommits pending_gdn{};
+    models::PendingCommits pending_gdn{};
 
     bool has_solo_stash(int rows) const noexcept {
         if (rows < 1 || rows > gdn_stash_max_rows || kv.num_layers < 1 ||
@@ -483,7 +489,6 @@ struct State {
     }
 
     cuda::PinnedHost io_pinned;
-    spec::TreeDraftMeta* host_tree_meta_pinned = nullptr;
     std::array<seppia::kernels::TreeSpec*, 2> host_tree_spec_ring = {nullptr, nullptr};
     PlePrevRing ple_prev_ring;
     int32_t* host_out_token_pinned = nullptr;
@@ -545,7 +550,7 @@ class Model final : public models::Model {
     nn::SlotSample sample_logits(const SampleRequest& req) override;
     nn::BatchOut step_batch(const nn::BatchRequest& req) override;
     nn::BatchOut step_solo_linear_t1(const nn::BatchRequest& req, bool use_uva_ple);
-    void stage_batch_ple(const spec::BatchStepPlan& plan, std::span<const nn::SlotInput> active_slots,
+    void stage_batch_ple(const models::BatchStepPlan& plan, std::span<const nn::SlotInput> active_slots,
                          bool use_uva_ple, Stream stream);
     void advance_batch_slots(const nn::BatchRequest& req, const nn::BatchOut& result);
     bool describe_state_bundle(std::span<const int32_t> page_ids,
@@ -569,6 +574,8 @@ class Model final : public models::Model {
   private:
     friend class MtpBackend;
     friend class Qwen4Verify;
+    friend std::unique_ptr<spec::Drafter> make_mtp_drafter(Model&, spec::Kind,
+                                                           const spec::Settings&, int);
 
     void sync_model_info() noexcept;
     SoloTreeVerifyInput solo_tree_verify_input(const spec::Drafter& drafter,
@@ -755,6 +762,17 @@ class Model final : public models::Model {
                                bool draft_ctx_proj = false) const noexcept;
     void set_l2_window_suspended(bool suspend) noexcept;
     void sync_pending_draft_prompt() noexcept;
+    void register_native_mtp(spec::MtpDrafter* mtp, MtpBackend* backend) noexcept {
+        native_mtp_ = mtp;
+        native_mtp_backend_ = backend;
+    }
+    void unregister_native_mtp(const MtpBackend* backend) noexcept {
+        if (native_mtp_backend_ == backend) {
+            native_mtp_ = nullptr;
+            native_mtp_backend_ = nullptr;
+        }
+    }
+    void resize_native_mtp_ctx(int fitted_ctx_tokens);
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -765,12 +783,13 @@ class Model final : public models::Model {
     std::unique_ptr<vision::VitMergerEncoder> vision_;
     mutable nn::SlotSampler sampler_;
     spec::Drafter* drafter_ = nullptr;
+    spec::MtpDrafter* native_mtp_ = nullptr;
+    MtpBackend* native_mtp_backend_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     models::MoeTier moe_tier_{};
     cuda::GraphCache<nn::StepKey> step_graphs_{2 * k_step_graph_cache_cap};
-    spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

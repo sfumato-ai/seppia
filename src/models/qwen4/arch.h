@@ -13,7 +13,7 @@
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
-#include "spec/round.h"
+#include "spec/plan.h"
 #include "weights/io/wire_type.h"
 
 #include <algorithm>
@@ -561,7 +561,13 @@ struct SoloVerifyModeInput {
     bool wants_sparse_qsa = false;
 };
 
-constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) noexcept {
+struct SoloVerifyMode {
+    spec::VerifyCaps caps = spec::VerifyCaps::none;
+    bool allow_branching_tree = false;
+    int prepared_wide_rows = -1;
+};
+
+constexpr SoloVerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) noexcept {
     spec::VerifyCaps caps = spec::VerifyCaps::none;
     if (in.supports_tree) {
         if (in.fast_greedy) caps = caps | spec::VerifyCaps::tree_greedy;
@@ -584,9 +590,9 @@ constexpr spec::VerifyMode plan_solo_verify_mode(const SoloVerifyModeInput& in) 
         }
     }
     const int wide_rows = (!in.fast_greedy && in.fast_topk) ? mem::k_max_pruned_batch_rows : -1;
-    return spec::VerifyMode{.caps = caps,
-                            .allow_branching_tree = allow_branch,
-                            .prepared_wide_rows = wide_rows};
+    return SoloVerifyMode{.caps = caps,
+                          .allow_branching_tree = allow_branch,
+                          .prepared_wide_rows = wide_rows};
 }
 
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {

@@ -198,10 +198,14 @@ class FixedStubDrafter final : public spec::Drafter {
                                    cudaMemcpyHostToDevice, stream));
     }
 
-    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return static_cast<int>(toks_.size()); }
-    uint64_t fingerprint_hash() const noexcept override { return 0xDEADBEEF1234ULL; }
+    spec::Caps caps() const noexcept override {
+        spec::Caps c{};
+        c.kind = spec::Kind::suffix;
+        c.name = "fixed-stub";
+        c.fingerprint_hash = 0xDEADBEEF1234ULL;
+        c.max_tokens = static_cast<int>(toks_.size());
+        return c;
+    }
     spec::Proposal proposal_buffers() const noexcept override {
         return spec::Proposal{
             .mode = spec::Mode::greedy_only,
@@ -212,20 +216,18 @@ class FixedStubDrafter final : public spec::Drafter {
     }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override {
+    spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override {
         return proposal_buffers();
     }
-    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
-                            uint64_t, Stream) override {
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                           const spec::DraftArgs&, Stream) override {
         return proposal_buffers();
     }
     void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                       Stream) override {}
     void save_checkpoint(Stream) override {}
     void restore_checkpoint(Stream) override {}
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    spec::CheckpointSpans checkpoint_spans() override { return {}; }
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
     void clear_caches() override {}
 

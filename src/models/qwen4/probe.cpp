@@ -9,7 +9,7 @@
 #include "models/qwen4/prompt.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
-#include "spec/window.h"
+#include "spec/plan.h"
 #include "vision/probe.h"
 
 #include <algorithm>

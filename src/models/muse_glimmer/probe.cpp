@@ -771,7 +771,7 @@ const Family& family() noexcept {
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,
-                .max_verify_nodes = 16,
+                .max_verify_nodes = k_max_tree_nodes,
                 .batch = {.max_slots = 32, .recommended_max_slots = 32,
                           .checkpoint_slots = 16, .max_spec_verify_rows = 128},
             },

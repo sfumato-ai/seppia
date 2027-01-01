@@ -38,7 +38,6 @@ inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 64;
 inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
-inline constexpr int k_max_batch_draft_graphs = 96;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr float k_slot_tau_slope = 0.02f;
@@ -379,21 +378,6 @@ struct CodebookLayout {
 
 CodebookLayout plan_codebook_layout(int rows, int cols, weights::QuantFormat fmt);
 
-constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
-                                         std::size_t avail_vram_bytes,
-                                         std::size_t vram_reserve_bytes,
-                                         std::size_t dflash_base_vram_bytes,
-                                         std::size_t codebook_bytes) noexcept {
-    if (explicit_pref.has_value()) return *explicit_pref;
-    std::size_t rem = avail_vram_bytes;
-    for (const std::size_t need :
-         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes}) {
-        if (rem < need) return true;
-        rem -= need;
-    }
-    return false;
-}
-
 struct WeightFormatSpec {
     weights::QuantFormat fc = weights::QuantFormat::bf16;
     weights::QuantFormat qkv = weights::QuantFormat::bf16;
@@ -498,8 +482,6 @@ std::optional<std::filesystem::path> discover_checkpoint(
 bool wants_hybrid_dflash2(spec::Kind kind, const spec::Settings& settings,
                           const std::filesystem::path& model_path);
 
-inline constexpr int k_suffix_hint_min_match_len = 6;
-inline constexpr int k_suffix_wide_min_match_len = 12;
 inline constexpr int k_max_suffix_hint_tokens = k_max_block_size - 1;
 
 struct SuffixHint {
@@ -509,17 +491,6 @@ struct SuffixHint {
 };
 
 static_assert(std::is_trivially_copyable_v<SuffixHint>);
-
-struct TreeSuffixPlan {
-    int wide_tokens = 0;
-    SuffixHint hint{};
-};
-
-static_assert(std::is_trivially_copyable_v<TreeSuffixPlan>);
-
-TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win, int wide_max_tokens,
-                                std::span<int32_t> out_tokens, int32_t placeholder_id = 0,
-                                int vocab_size = 0) noexcept;
 
 std::optional<spec::Footprint> probe_draft_footprint(
     const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,

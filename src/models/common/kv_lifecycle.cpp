@@ -325,9 +325,9 @@ void PagedKv::init_seal_buffers(int total_slots, int kv_heads, int head_dim, int
     }
 }
 
-spec::GqaCommitTarget PagedKv::gqa_commit_target(std::span<void* const> seal_stash,
-                                                 kernels::attn::GqaShape shape) const noexcept {
-    return spec::GqaCommitTarget{
+GqaCommitTarget PagedKv::gqa_commit_target(std::span<void* const> seal_stash,
+                                           kernels::attn::GqaShape shape) const noexcept {
+    return GqaCommitTarget{
         .format = format,
         .num_full_layers = num_layers,
         .shape = shape,

@@ -22,17 +22,25 @@ using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_sum;
 
 __device__ __forceinline__ void bellman_step(float step_prob, int slot, float step_cost_ratio,
-                                             float& cum_surv, float& exp_toks, float& best_rate,
-                                             int& best_k, int& sm_stop) {
+                                             float min_cum_prob, float& cum_surv, float& exp_toks,
+                                             float& best_rate, int& best_k, int& sm_stop) {
     cum_surv *= step_prob;
+    if (!(cum_surv >= 0.0f) || (min_cum_prob > 0.0f && cum_surv < min_cum_prob)) {
+        sm_stop = 1;
+        return;
+    }
     exp_toks += cum_surv;
     const int k = slot + 1;
-    const float rate = exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
-    if (rate > best_rate) {
-        best_rate = rate;
+    if (step_cost_ratio > 0.0f) {
+        const float rate = exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+        if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
+    } else if (min_cum_prob > 0.0f) {
         best_k = k;
     }
-    if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
 }
 
 __device__ __forceinline__ bool warp_argmax_scores(const float* sm_scores, int top_k, int lane,
@@ -80,7 +88,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      float conf_threshold, const int32_t* __restrict__ top_k_dev,
                      const float* __restrict__ top_p_dev, const uint64_t* __restrict__ seed_dev,
                      int32_t* __restrict__ sparse_ids_out, float* __restrict__ sparse_probs_out,
-                     float step_cost_ratio, float c0_ratio, uint32_t zero_opaque) {
+                     float step_cost_ratio, float c0_ratio,
+                     const spec::TreeCut* __restrict__ tree_cut_dev, uint32_t zero_opaque) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -91,12 +100,22 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ int32_t sm_pred_tok;
     __shared__ int sm_stop;
 
+    pdl_wait_fenced(zero_opaque);
+
+    const float eff_step_cost =
+        (tree_cut_dev != nullptr) ? pdl_ldg_dep_f32(&tree_cut_dev->walk_step_cost)
+                                  : step_cost_ratio;
+    const float eff_c0 =
+        (tree_cut_dev != nullptr) ? pdl_ldg_dep_f32(&tree_cut_dev->walk_c0) : c0_ratio;
+    const float eff_min_cum =
+        (tree_cut_dev != nullptr) ? pdl_ldg_dep_f32(&tree_cut_dev->walk_min_cum_prob) : 0.0f;
+
     float cum_surv = 1.0f;
     float exp_toks = 1.0f;
-    const bool adaptive = (step_cost_ratio > 0.0f);
-    int best_k = (adaptive && c0_ratio > 0.0f) ? 0 : slots;
-    float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
-    pdl_wait_fenced(zero_opaque);
+    const bool adaptive = (eff_step_cost > 0.0f) || (eff_min_cum > 0.0f);
+    int best_k = (eff_step_cost > 0.0f && eff_c0 > 0.0f) ? 0
+                                                         : ((eff_min_cum > 0.0f) ? 0 : slots);
+    float best_rate = (eff_step_cost > 0.0f && eff_c0 > 0.0f) ? (1.0f / eff_c0) : 0.0f;
 
     if (tid == 0) {
         sm_pred_tok = anchor_dev != nullptr ? pdl_ldg_dep_i32(anchor_dev) : anchor_scalar;
@@ -173,8 +192,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
                     if (adaptive) {
-                        bellman_step(0.90f * top_p0, slot, step_cost_ratio, cum_surv, exp_toks,
-                                     best_rate, best_k, sm_stop);
+                        bellman_step(0.90f * top_p0, slot, eff_step_cost, eff_min_cum, cum_surv,
+                                     exp_toks, best_rate, best_k, sm_stop);
                     }
                 }
             } else {
@@ -203,8 +222,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
                     if (adaptive) {
-                        bellman_step(max_prob, slot, step_cost_ratio, cum_surv, exp_toks, best_rate,
-                                     best_k, sm_stop);
+                        bellman_step(max_prob, slot, eff_step_cost, eff_min_cum, cum_surv, exp_toks,
+                                     best_rate, best_k, sm_stop);
                     }
                 }
             }
@@ -337,7 +356,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
                    int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
-                   float c0_ratio) {
+                   float c0_ratio, const spec::TreeCut* tree_cut_dev) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -356,7 +375,7 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                                   top_k, rank, post_softcap, draft_tokens_out, draft_count_out,
                                   draft_confidences_out, conf_threshold, top_k_dev, top_p_dev,
                                   seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio,
-                                  c0_ratio, 0u));
+                                  c0_ratio, tree_cut_dev, 0u));
         });
 }
 

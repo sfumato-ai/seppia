@@ -1,4 +1,4 @@
-#include "spec/gate.h"
+#include "spec/plan.h"
 #include "test_support.h"
 
 #include <algorithm>

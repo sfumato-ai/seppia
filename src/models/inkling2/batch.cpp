@@ -87,7 +87,9 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     s.slot_state_bytes =
         rec_b + bt_b + nn::SlotSampler::per_slot_state_bytes(arch_.vocab_unpadded);
     s.max_neural_spec_slots =
-        (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
+        (drafter_ != nullptr && drafter_->batch() != nullptr)
+            ? std::min(s.max_slots, drafter_->batch()->slot_caps().max_neural_slots)
+            : 0;
     s.max_suffix_spec_slots = nn::k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : nn::k_max_spec_verify_rows;
@@ -541,7 +543,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         plan_in.verify_bucket_rows = 0;
         plan_in.total_rows = 1;
     }
-    const spec::BatchStepPlan plan = spec::plan_batch_step(
+    const models::BatchStepPlan plan = models::plan_batch_step(
         plan_in, state_->slots.max_slots, state_->batch_logits_rows, false, false);
     const int exec_b = is_solo_c1 ? 1 : B;
     const int exec_r =
@@ -604,7 +606,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
 void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
                         std::size_t vram_floor_bytes) {
-    const bool taps = drafter_ && drafter_->has_taps();
+    const bool taps = drafter_ && drafter_->caps().has_taps;
     const bool fast_head =
         pruned_head_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
     static_assert(k_decode_widths.back() == seppia::kernels::control::k_max_decode_rows);
@@ -614,7 +616,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (fast_head) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
     if (state_->slots.max_slots > 1) warm_flags |= models::k_warm_second_slot;
-    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
     if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
     const int max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows);
     const models::WarmGraphPlan plan{
@@ -628,7 +630,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         .fast_head = fast_head,
         .has_drafter = cfg_.enable_spec,
         .record_taps = taps,
-        .use_trees = cfg_.enable_spec && drafter_ != nullptr && drafter_->supports_tree_mode(),
+        .use_trees = cfg_.enable_spec && drafter_ != nullptr && drafter_->caps().supports_tree,
         .graph_layers = arch_.visits,
     });
     const mem::PoolConfig warm_pool{

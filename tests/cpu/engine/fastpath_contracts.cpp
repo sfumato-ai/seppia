@@ -9,7 +9,8 @@
 #include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "spec/round.h"
+#include "spec/plan.h"
+#include "spec/suffix.h"
 #include "models/deepseek/probe.h"
 #include "serve/http.h"
 #include "serve_fixture.h"
@@ -84,7 +85,8 @@ void test_registered_model_family_contracts() {
             SEPPIA_TEST_CHECK(cfg.head_dim > 0);
             SEPPIA_TEST_CHECK(cfg.kv_heads <= cfg.q_heads);
             SEPPIA_TEST_EQ(cfg.q_heads % cfg.kv_heads, 0);
-            SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
+            SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 &&
+                              fam.caps.max_verify_nodes <= spec::k_max_tree_nodes);
             SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
             if (cfg.has_mtp) SEPPIA_TEST_CHECK(cfg.max_mtp_depth >= 3);
             if (fam.id == models::ArchFamily::nemochonk) {
@@ -680,25 +682,26 @@ void test_loop_startup_exposes_moe_cache_stats_before_first_step() {
 void test_loop_solo_spec_blocked_when_verify_rows_below_two() {
     class DummyDrafter final : public spec::Drafter {
       public:
-        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
-        bool has_taps() const noexcept override { return false; }
-        int max_tokens() const noexcept override { return 4; }
-        uint64_t fingerprint_hash() const noexcept override { return 1; }
+        spec::Caps caps() const noexcept override {
+            spec::Caps c{};
+            c.kind = spec::Kind::dflash2;
+            c.fingerprint_hash = 1;
+            c.max_tokens = 4;
+            return c;
+        }
         spec::Proposal proposal_buffers() const noexcept override { return {}; }
         void reset(Stream) override {}
         void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override { return {}; }
         spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                               float, uint64_t, Stream) override {
+                               const spec::DraftArgs&, Stream) override {
             return {};
         }
         void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                           Stream) override {}
         void save_checkpoint(Stream) override {}
         void restore_checkpoint(Stream) override {}
-        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        spec::CheckpointSpans checkpoint_spans() override { return {}; }
         bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
     };
 
@@ -775,25 +778,45 @@ void test_loop_solo_spec_blocked_when_verify_rows_below_two() {
 }
 
 void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly() {
-    class TrackingDrafter final : public spec::Drafter {
+    class TrackingDrafter final : public spec::Drafter, public spec::BatchDrafter {
       public:
         explicit TrackingDrafter(int suffix_slots = 4, int neural_slots = 4)
             : suffix_slots_(suffix_slots), neural_slots_(neural_slots) {}
 
-        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
-        bool has_taps() const noexcept override { return false; }
-        bool supports_tree_mode() const noexcept override { return true; }
-        int max_tokens() const noexcept override { return 4; }
+        spec::Caps caps() const noexcept override {
+            spec::Caps c{};
+            c.kind = spec::Kind::dflash2;
+            c.fingerprint_hash = 7;
+            c.max_tokens = 4;
+            c.supports_tree = true;
+            return c;
+        }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               const spec::DraftArgs&, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        spec::CheckpointSpans checkpoint_spans() override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+        spec::BatchDrafter* batch() noexcept override { return this; }
+
         spec::SlotCaps slot_caps() const noexcept override {
             return spec::SlotCaps{neural_slots_, suffix_slots_};
         }
-        uint64_t fingerprint_hash() const noexcept override { return 7; }
-        spec::Proposal proposal_buffers() const noexcept override { return {}; }
-        void reset(Stream) override {}
+        void init_slots(int, Stream) override {}
+        void warm_slots(std::span<const int>, int, Stream, std::size_t) override {}
         void reset_slot(int32_t slot_id, Stream) override {
             std::lock_guard lk(mu_);
             reset_slots_.push_back(slot_id);
         }
+        void retain_slot_prefix(int32_t, int, Stream) override {}
         void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
                           const uint16_t*, Stream) override {
             std::lock_guard lk(mu_);
@@ -803,20 +826,14 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
                 .tokens = std::vector<int32_t>(tokens.begin(), tokens.end()),
             });
         }
-        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                               float, uint64_t, Stream) override {
+        void observe_slots(std::span<const spec::ObserveSlot>, std::span<const int32_t>,
+                           const uint16_t*, int, Stream) override {}
+        spec::BatchProposeHandle propose_slots_begin(std::span<const spec::ProposeSlot>, int,
+                                                     Stream) override {
             return {};
         }
-        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                          Stream) override {}
-        void save_checkpoint(Stream) override {}
-        void restore_checkpoint(Stream) override {}
-        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
-        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+        void propose_slots_end(const spec::BatchProposeHandle&, std::span<int32_t>,
+                               std::span<float>, std::span<int32_t>, int, Stream) override {}
 
         struct ObservedCall {
             int32_t slot_id = -1;
@@ -1061,12 +1078,14 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
             cfg.default_tokens = {77};
             YieldProbeRuntime runtime(cfg, entered_solo, false);
             TrackingDrafter drafter;
+            spec::SuffixPool suffix;
+            suffix.init(4);
 
             engine::LoopConfig lcfg{};
             lcfg.prefill_chunk_tokens = 64;
             lcfg.idle_vmm_reclaim_ms = 0;
             lcfg.allow_solo_spec = true;
-            engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+            engine::Loop loop(runtime, &drafter, nullptr, lcfg, {}, &suffix);
 
             std::vector<int32_t> prompt1(16);
             std::vector<int32_t> prompt2(16);
@@ -1111,12 +1130,8 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
                 SEPPIA_TEST_EQ(runtime.max_observed_batch(), 2);
                 const std::vector<int32_t> resets = drafter.reset_slots();
                 SEPPIA_TEST_CHECK(std::ranges::count(resets, int32_t{0}) >= 2);
-                const auto observed = drafter.observed_calls();
-                const bool synced_anchor = std::ranges::any_of(observed, [&](const auto& c) {
-                    return c.slot_id == 0 && c.start_pos == 0 && c.tokens.size() == 17 &&
-                           c.tokens.back() == 42;
-                });
-                SEPPIA_TEST_CHECK(synced_anchor);
+                const std::span<const int32_t> slot0_toks = suffix.slot(0).tokens();
+                SEPPIA_TEST_CHECK(slot0_toks.size() >= std::size_t{17} && slot0_toks[16] == 42);
             } else {
                 SEPPIA_TEST_EQ(runtime.max_observed_batch(), 1);
             }

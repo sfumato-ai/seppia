@@ -3,6 +3,7 @@
 #include "cli/history.h"
 #include "core/os.h"
 #include "spec/dflash2/config.h"
+#include "spec/plan.h"
 #include "spec/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
@@ -1389,44 +1390,7 @@ void test_wide_lookup_tier1_and_tier2() {
     }
 }
 
-void test_suffix_aimd() {
-    seppia::spec::SuffixAimd aimd;
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
-
-    aimd.on_round(7, 7);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
-
-    aimd.on_round(16, 12);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 32);
-    aimd.on_round(32, 32);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 64);
-    aimd.on_round(64, 50);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
-    aimd.on_round(127, 127);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
-
-    aimd.on_round(100, 60);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
-
-    aimd.on_round(127, 40);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 63);
-    aimd.on_round(63, 10);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 31);
-    aimd.on_round(31, 0);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 15);
-    aimd.on_round(15, 0);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
-    aimd.on_round(8, 0);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
-
-    aimd.on_round(16, -5);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
-    aimd.on_round(16, 100);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
-
-    aimd.reset();
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
-
+void test_suffix_wide_pick_round() {
     SEPPIA_TEST_EQ(seppia::spec::wide_max_tokens(false, 4), seppia::spec::k_suffix_wide_max_tokens);
     SEPPIA_TEST_EQ(seppia::spec::wide_max_tokens(true, 4), 4);
     SEPPIA_TEST_EQ(seppia::spec::wide_max_tokens(true, 24), 24);
@@ -1440,33 +1404,38 @@ void test_suffix_aimd() {
     for (int i = 0; i < 8; ++i) stream.push_back(300 + i);
     idx.append(0, stream);
 
-    aimd.on_round(16, 16);
-    aimd.on_round(32, 32);
-    SEPPIA_TEST_EQ(aimd.window_tokens(), 64);
-
     std::array<int32_t, seppia::spec::k_suffix_wide_max_tokens> out{};
-    SEPPIA_TEST_EQ(seppia::spec::lookup_wide_suffix(idx, aimd, 64, out, 0.5f), 0);
-    SEPPIA_TEST_EQ(seppia::spec::lookup_wide_suffix(idx, aimd, 7, out, 0.0f), 0);
-    SEPPIA_TEST_EQ(seppia::spec::lookup_wide_suffix(idx, aimd, 24, out, 0.0f), 24);
+    const seppia::spec::SuffixWideMatch m = idx.lookup_wide(out);
+    SEPPIA_TEST_EQ(m.match_len, 8);
+    SEPPIA_TEST_EQ(m.count, 89);
     SEPPIA_TEST_EQ(out[0], 2000);
     SEPPIA_TEST_EQ(out[23], 2023);
-    SEPPIA_TEST_EQ(seppia::spec::lookup_wide_suffix(idx, aimd, seppia::spec::k_suffix_wide_max_tokens, out, 0.0f),
-                   64);
 
-    seppia::spec::SuffixIndex idx_long;
-    std::vector<int32_t> long_stream;
-    for (int i = 0; i < 12; ++i) long_stream.push_back(500 + i);
-    for (int i = 0; i < 140; ++i) long_stream.push_back(4000 + i);
-    long_stream.push_back(9997);
-    for (int i = 0; i < 12; ++i) long_stream.push_back(500 + i);
-    idx_long.append(0, long_stream);
-    seppia::spec::SuffixAimd fresh_aimd;
-    SEPPIA_TEST_EQ(
-        seppia::spec::lookup_wide_suffix(idx_long, fresh_aimd, seppia::spec::k_suffix_wide_max_tokens, out, 0.0f),
-        seppia::spec::k_suffix_wide_max_tokens);
-    SEPPIA_TEST_EQ(out[0], 4000);
-    SEPPIA_TEST_EQ(out[seppia::spec::k_suffix_wide_max_tokens - 1],
-                   4000 + seppia::spec::k_suffix_wide_max_tokens - 1);
+    seppia::spec::Timing timing{};
+    timing.configure(seppia::spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 64});
+    seppia::spec::DraftBudget budget{};
+    budget.timing = &timing;
+    budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
+    budget.deterministic = true;
+
+    seppia::spec::RoundInput in{
+        .has_neural = true,
+        .can_wide_verify = true,
+        .stochastic = false,
+        .max_decode_m = 8,
+        .max_wide_rows = 128,
+        .rem_ctx_tokens = 256,
+        .rem_gen_tokens = 256,
+        .suffix_match = m,
+    };
+    const seppia::spec::RoundPlan p_wide = seppia::spec::pick_round(budget, in);
+    SEPPIA_TEST_EQ(p_wide.choice, seppia::spec::RoundChoice::suffix_wide);
+    SEPPIA_TEST_CHECK(p_wide.draft_tokens >= 15 && p_wide.draft_tokens <= 63);
+    SEPPIA_TEST_CHECK(p_wide.commit_neural_only);
+
+    in.stochastic = true;
+    const seppia::spec::RoundPlan p_stoch = seppia::spec::pick_round(budget, in);
+    SEPPIA_TEST_CHECK(p_stoch.choice != seppia::spec::RoundChoice::suffix_wide);
 }
 
 void test_bind_verify_proposal() {
@@ -1518,7 +1487,7 @@ void test_bind_verify_proposal() {
 }
 
 void test_suffix_slot_forced_close_alignment() {
-    seppia::spec::SuffixSlotPool pool;
+    seppia::spec::SuffixPool pool;
     pool.init(4);
 
     const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
@@ -1546,162 +1515,65 @@ void test_suffix_slot_forced_close_alignment() {
     SEPPIA_TEST_EQ(m.tokens[3], 90);
 }
 
-void test_dflash2_tree_suffix_plan() {
-    using namespace seppia::spec::dflash2;
-    constexpr int32_t k_mask = 99999;
-    constexpr int k_vocab = 100000;
-    constexpr int k_hint_cap = k_max_suffix_hint_tokens;
-
-    auto make_long_history = [&](int match_len, int cont_len) {
-        seppia::spec::SuffixIndex idx;
-        std::vector<int32_t> stream;
-        stream.reserve(4300);
-        for (int i = 0; i < match_len; ++i) stream.push_back(500 + i);
-        for (int i = 0; i < cont_len; ++i) stream.push_back(7000 + i);
-        for (int i = 0; i < 4096; ++i) stream.push_back(20000 + (i % 15000));
-        for (int i = 0; i < match_len; ++i) stream.push_back(500 + i);
-        idx.append(0, stream);
-        return idx;
-    };
+void test_suffix_extreme_token_ids_and_empty_through_pick_round() {
+    seppia::spec::Timing timing{};
+    timing.configure(seppia::spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 64});
+    seppia::spec::DraftBudget budget{};
+    budget.timing = &timing;
+    budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
+    budget.deterministic = true;
 
     std::array<int32_t, seppia::spec::k_suffix_wide_max_tokens> probe{};
-
     {
-        const seppia::spec::SuffixIndex idx = make_long_history(5, 24);
-        const TreeSuffixPlan p =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p.wide_tokens, 0);
-        SEPPIA_TEST_EQ(p.hint.match_len, 0);
-        SEPPIA_TEST_EQ(p.hint.count, 0);
+        seppia::spec::SuffixIndex empty_idx;
+        const seppia::spec::SuffixWideMatch m = empty_idx.lookup_wide(probe);
+        SEPPIA_TEST_EQ(m.count, 0);
+        SEPPIA_TEST_EQ(m.match_len, 0);
+        const seppia::spec::RoundPlan rp = seppia::spec::pick_round(
+            budget, seppia::spec::RoundInput{.has_neural = false,
+                                             .can_wide_verify = true,
+                                             .max_decode_m = 8,
+                                             .max_wide_rows = 128,
+                                             .rem_ctx_tokens = 256,
+                                             .rem_gen_tokens = 256,
+                                             .suffix_match = m});
+        SEPPIA_TEST_EQ(rp.choice, seppia::spec::RoundChoice::plain);
     }
-
-    for (const int ml : {6, 8, 11}) {
-        const seppia::spec::SuffixIndex idx = make_long_history(ml, 24);
-        const TreeSuffixPlan p =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p.wide_tokens, 0);
-        SEPPIA_TEST_EQ(p.hint.match_len, ml);
-        SEPPIA_TEST_EQ(p.hint.count, k_hint_cap);
-        for (int i = 0; i < k_hint_cap; ++i) {
-            SEPPIA_TEST_EQ(p.hint.tokens[i], 7000 + i);
-        }
-
-        const TreeSuffixPlan streak =
-            plan_tree_suffix(idx, 16, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(streak.wide_tokens, 15);
-        SEPPIA_TEST_EQ(streak.hint.count, 0);
-    }
-
     {
-        const seppia::spec::SuffixIndex idx = make_long_history(12, 24);
-        const TreeSuffixPlan p =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_CHECK(p.wide_tokens >= 15);
-        SEPPIA_TEST_EQ(p.hint.count, 0);
-        SEPPIA_TEST_EQ(probe[0], 7000);
-        SEPPIA_TEST_EQ(probe[7], 7007);
+        seppia::spec::SuffixIndex single_idx;
+        const std::array<int32_t, 1> one{42};
+        single_idx.append(0, one);
+        const seppia::spec::SuffixWideMatch m = single_idx.lookup_wide(probe);
+        SEPPIA_TEST_EQ(m.count, 0);
+        const seppia::spec::RoundPlan rp = seppia::spec::pick_round(
+            budget, seppia::spec::RoundInput{.has_neural = false,
+                                             .max_decode_m = 8,
+                                             .rem_ctx_tokens = 256,
+                                             .rem_gen_tokens = 256,
+                                             .suffix_match = m});
+        SEPPIA_TEST_EQ(rp.choice, seppia::spec::RoundChoice::plain);
     }
-
     {
-        seppia::spec::SuffixIndex idx64;
-        std::vector<int32_t> stream64;
-        for (int i = 0; i < 12; ++i) stream64.push_back(500 + i);
-        for (int i = 0; i < 36; ++i) stream64.push_back(7000 + i);
-        for (int i = 0; i < 12; ++i) stream64.push_back(500 + i);
-        idx64.append(0, stream64);
-
-        const TreeSuffixPlan p64 =
-            plan_tree_suffix(idx64, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p64.wide_tokens, 63);
-        SEPPIA_TEST_EQ(p64.hint.count, 0);
-        SEPPIA_TEST_EQ(probe[0], 7000);
-        SEPPIA_TEST_EQ(probe[35], 7035);
-
-        const TreeSuffixPlan p64_cap32 =
-            plan_tree_suffix(idx64, 8, 31, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p64_cap32.wide_tokens, 31);
-
-        const seppia::spec::SuffixIndex idx128 = make_long_history(12, 130);
-        const TreeSuffixPlan p128 =
-            plan_tree_suffix(idx128, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p128.wide_tokens, 127);
-        SEPPIA_TEST_EQ(p128.hint.count, 0);
-        SEPPIA_TEST_EQ(probe[0], 7000);
-        SEPPIA_TEST_EQ(probe[126], 7126);
-
-        const TreeSuffixPlan p128_cap64 =
-            plan_tree_suffix(idx128, 8, 63, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p128_cap64.wide_tokens, 63);
-
-        const TreeSuffixPlan p128_cap32 =
-            plan_tree_suffix(idx128, 8, 31, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p128_cap32.wide_tokens, 31);
-    }
-
-    {
-        seppia::test::TempDir tmp("seppia_df2_tree_short_cont");
-        const auto corpus_path = tmp.child("short.bin");
-        std::vector<int32_t> corpus;
-        for (int i = 0; i < 12; ++i) corpus.push_back(600 + i);
-        for (int i = 0; i < 5; ++i) corpus.push_back(8100 + i);
-        corpus.push_back(-1);
-        seppia::spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
-
-        seppia::spec::SuffixIndex idx;
-        idx.load_corpus(corpus_path);
-        std::vector<int32_t> q12(corpus.begin(), corpus.begin() + 12);
-        idx.append(0, q12);
-        const TreeSuffixPlan p =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(p.wide_tokens, 0);
-        SEPPIA_TEST_EQ(p.hint.match_len, 12);
-        SEPPIA_TEST_EQ(p.hint.count, 5);
-        for (int i = 0; i < 5; ++i) SEPPIA_TEST_EQ(p.hint.tokens[i], 8100 + i);
-    }
-
-    {
-        const seppia::spec::SuffixIndex idx = make_long_history(9, 24);
-        const TreeSuffixPlan capped = plan_tree_suffix(idx, 8, 7, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(capped.wide_tokens, 0);
-        SEPPIA_TEST_EQ(capped.hint.match_len, 9);
-        SEPPIA_TEST_EQ(capped.hint.count, k_hint_cap);
-        for (int i = 0; i < k_hint_cap; ++i) SEPPIA_TEST_EQ(capped.hint.tokens[i], 7000 + i);
-
-        const TreeSuffixPlan oob_clamped =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, 7002);
-        SEPPIA_TEST_EQ(oob_clamped.wide_tokens, 0);
-        SEPPIA_TEST_EQ(oob_clamped.hint.tokens[0], 7000);
-        SEPPIA_TEST_EQ(oob_clamped.hint.tokens[1], 7001);
-        SEPPIA_TEST_EQ(oob_clamped.hint.tokens[2], k_mask);
-    }
-
-    {
-        seppia::test::TempDir tmp("seppia_df2_tree_corpus");
-        const auto corpus_path = tmp.child("corpus.bin");
-        std::vector<int32_t> corpus;
-        for (int i = 0; i < 12; ++i) corpus.push_back(900 + i);
-        for (int i = 0; i < 24; ++i) corpus.push_back(9100 + i);
-        seppia::spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
-
-        seppia::spec::SuffixIndex idx;
-        idx.load_corpus(corpus_path);
-        std::vector<int32_t> q10(corpus.begin() + 2, corpus.begin() + 12);
-        idx.append(0, q10);
-        const TreeSuffixPlan c10 =
-            plan_tree_suffix(idx, 16, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_EQ(c10.wide_tokens, 0);
-        SEPPIA_TEST_EQ(c10.hint.match_len, 10);
-        SEPPIA_TEST_EQ(c10.hint.count, k_hint_cap);
-        SEPPIA_TEST_EQ(c10.hint.tokens[0], 9100);
-
-        idx.reset();
-        std::vector<int32_t> q12(corpus.begin(), corpus.begin() + 12);
-        idx.append(0, q12);
-        const TreeSuffixPlan c12 =
-            plan_tree_suffix(idx, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
-        SEPPIA_TEST_CHECK(c12.wide_tokens >= 15);
-        SEPPIA_TEST_EQ(c12.hint.count, 0);
-        SEPPIA_TEST_EQ(probe[0], 9100);
+        constexpr int32_t k_max_id = std::numeric_limits<int32_t>::max();
+        constexpr int32_t k_min_id = std::numeric_limits<int32_t>::min();
+        seppia::spec::SuffixIndex extreme_idx;
+        std::vector<int32_t> stream = {
+            -1, -42, k_min_id, k_max_id, k_max_id - 1, 0,
+            1001, 1002, 1003, 1004,
+            -1, -42, k_min_id, k_max_id, k_max_id - 1, 0,
+        };
+        extreme_idx.append(0, stream);
+        const seppia::spec::SuffixWideMatch m = extreme_idx.lookup_wide(probe);
+        SEPPIA_TEST_CHECK(m.match_len >= 0 && m.count >= 0);
+        const seppia::spec::RoundPlan rp = seppia::spec::pick_round(
+            budget, seppia::spec::RoundInput{.has_neural = false,
+                                             .can_wide_verify = true,
+                                             .max_decode_m = 8,
+                                             .max_wide_rows = 128,
+                                             .rem_ctx_tokens = 256,
+                                             .rem_gen_tokens = 256,
+                                             .suffix_match = m});
+        SEPPIA_TEST_CHECK(rp.draft_tokens >= 0 && rp.verify_rows >= 1);
     }
 }
 
@@ -1782,7 +1654,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
     }
 
     {
-        seppia::spec::SuffixSlotPool pool;
+        seppia::spec::SuffixPool pool;
         SEPPIA_TEST_EQ(pool.init(4), 4);
         const std::vector<int32_t> pat = {
             10, 200, 300, 400, 401, 402, 1001,
@@ -1909,7 +1781,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
     }
 
     {
-        seppia::spec::SuffixSlotPool pool;
+        seppia::spec::SuffixPool pool;
         SEPPIA_TEST_EQ(pool.init(8), 8);
         const std::vector<int32_t> seed_seq = {
             10, 200, 300, 400, 401, 402, 1001,
@@ -1960,7 +1832,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
 }
 
 void test_suffix_retain_slot_prefix_drops_tail() {
-    seppia::spec::SuffixSlotPool pool(seppia::spec::k_suffix_placeholder_sentinel, 1024);
+    seppia::spec::SuffixPool pool(seppia::spec::k_suffix_placeholder_sentinel, 1024);
     SEPPIA_TEST_EQ(pool.init(2), 2);
     const std::array<int32_t, 16> req1 = {
         10, 20, 30, 40, 50, 60, 70, 80,
@@ -2007,11 +1879,11 @@ int main() {
         test_tier2_mmap_and_validation();
         test_consensus_suffix_tier0_tier1_tier2();
         test_wide_lookup_tier1_and_tier2();
-        test_suffix_aimd();
+        test_suffix_wide_pick_round();
         test_bind_verify_proposal();
         test_suffix_slot_forced_close_alignment();
         test_tree_graft_topology();
-        test_dflash2_tree_suffix_plan();
+        test_suffix_extreme_token_ids_and_empty_through_pick_round();
         test_lookup_latency_budget();
         test_suffix_128k_append_lookup_budget();
         test_suffix_retain_slot_prefix_drops_tail();

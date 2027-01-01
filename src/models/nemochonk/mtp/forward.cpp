@@ -17,9 +17,6 @@
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/control/spec.h"
 #include "spec/mtp.h"
-#include "spec/mtp_pool.h"
-#include "spec/suffix.h"
-#include "spec/suffix_hybrid.h"
 #include "weights/layout.h"
 #include "models/nemochonk/kernels.h"
 #include "seppia/mem.h"
@@ -204,6 +201,7 @@ class MtpBackend final : public spec::MtpBackend {
             .enable_calibrated_chain = !is_offloaded_mtp(),
             .max_tokens_explicit = max_tokens_explicit,
             .min_confidence_explicit = min_confidence_explicit,
+            .suffix_max_tokens = k_max_decode_m - 1,
             .min_confidence = min_confidence,
             .default_confidence = 0.75f,
             .display_name = "NemoChonk MTP drafter",
@@ -890,15 +888,12 @@ class MtpBackend final : public spec::MtpBackend {
         refresh_buffers();
     }
 
-    spec::MtpSlotPoolSpec configure_pool(int ctx_tokens, std::size_t usable_vram_bytes,
-                                         int target_slots,
-                                         const spec::MtpSlotPool* rebuilt) override {
-        if (rebuilt != nullptr) {
-            on_pool_rebuilt(*rebuilt);
-            return {};
-        }
+    spec::MtpSlotPoolSpec plan_pool(int ctx_tokens, std::size_t usable_vram_bytes,
+                                    int target_slots) const noexcept override {
         return make_pool_spec(ctx_tokens, usable_vram_bytes, target_slots);
     }
+
+    void bind_pool(const spec::MtpSlotPool& rebuilt) override { on_pool_rebuilt(rebuilt); }
 
     void emit_kv_only(nn::Ctx& c, const spec::MtpKvArgs& args) override {
         if (args.slots_dev != nullptr) {
@@ -1018,18 +1013,6 @@ std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, const spec::Settings&
                                            rt.stream());
     raw->bind_drafter(drafter.get());
     return drafter;
-}
-
-std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(Model& rt, const spec::Settings& settings,
-                                                        int max_ctx_tokens) {
-    constexpr spec::HybridConfig k_hybrid_cfg{
-        .use_cost_bypass = true,
-        .suffix_max_tokens = k_max_decode_m - 1,
-    };
-    auto inner = make_mtp_drafter(rt, settings, max_ctx_tokens);
-    return std::make_unique<spec::SuffixHybridDrafter>(
-        std::move(inner), "NemoChonk MTP+Suffix hybrid drafter", "nemochonk_mtp_hybrid",
-        k_hybrid_cfg, settings, std::max(max_ctx_tokens, 64), 0);
 }
 
 }  // namespace seppia::models::nemochonk

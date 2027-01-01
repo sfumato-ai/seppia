@@ -210,10 +210,184 @@ void attach_batch_taps(nn::BatchOut& res, bool record_taps, const void* dev_taps
     }
 }
 
+void commit_gqa_solo(const GqaCommitTarget& tgt, int64_t pos0, const int64_t* pos_dev,
+                     int keep_rows, bool compact_tree, bool seal_step,
+                     const kernels::TreeCommit* tc_dev, const int32_t* bt_dev, int max_pages,
+                     Stream stream) {
+    if (tgt.num_full_layers <= 0) return;
+    SEPPIA_CHECK(tgt.num_full_layers <= kv::k_max_full_visits,
+                 "models::commit_gqa_solo: num_full_layers exceeds k_max_full_visits");
+    const int n = tgt.num_full_layers;
+    if (compact_tree && tc_dev != nullptr) {
+        kernels::attn::GqaCompactKv ck{};
+        ck.format = tgt.format;
+        ck.pos0 = pos0;
+        ck.pos_dev = pos_dev;
+        ck.layers = n;
+        ck.block_table = bt_dev;
+        ck.max_pages = max_pages;
+        ck.shape = tgt.shape;
+        if (tgt.kv_k != nullptr) std::copy_n(tgt.kv_k, n, ck.k_cache);
+        if (tgt.kv_v != nullptr) std::copy_n(tgt.kv_v, n, ck.v_cache);
+        if (tgt.kv_aux != nullptr) std::copy_n(tgt.kv_aux, n, ck.aux_cache);
+        if (tgt.kv_k_sink != nullptr) std::copy_n(tgt.kv_k_sink, n, ck.k_sink);
+        if (tgt.kv_v_sink != nullptr) std::copy_n(tgt.kv_v_sink, n, ck.v_sink);
+        if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, ck.k_win);
+        if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, ck.v_win);
+        kernels::attn::gqa_compact_kv(ck, tc_dev, stream);
+    }
+    if ((seal_step || compact_tree) && kv::is_sealed(tgt.format) && keep_rows > 0) {
+        kernels::attn::GqaSealStep ss{};
+        ss.format = tgt.format;
+        ss.pos = pos_dev;
+        ss.m = keep_rows;
+        ss.layers = n;
+        ss.block_table = bt_dev;
+        ss.max_pages = max_pages;
+        ss.shape = tgt.shape;
+        if (tgt.kv_k != nullptr) std::copy_n(tgt.kv_k, n, ss.k_cache);
+        if (tgt.kv_v != nullptr) std::copy_n(tgt.kv_v, n, ss.v_cache);
+        if (tgt.kv_aux != nullptr) std::copy_n(tgt.kv_aux, n, ss.aux_cache);
+        if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, ss.k_win);
+        if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, ss.v_win);
+        kernels::attn::gqa_seal_step(ss, stream);
+    }
+}
+
+void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slots_dev,
+                      const int32_t* accepted_dev, const kernels::SlotTreeCommit* commits_dev,
+                      int bucket_slots, bool use_batch_tree, const int32_t* bt_dev, int max_pages,
+                      Stream stream) {
+    if (tgt.num_full_layers <= 0 || bucket_slots <= 0) return;
+    SEPPIA_CHECK(tgt.num_full_layers <= kv::k_max_full_visits,
+                 "models::commit_gqa_batch: num_full_layers exceeds k_max_full_visits");
+    const int n = tgt.num_full_layers;
+    if (use_batch_tree && !kv::is_sealed(tgt.format) && commits_dev != nullptr) {
+        kernels::attn::GqaCompactKvSlots ck{};
+        ck.format = tgt.format;
+        ck.layers = n;
+        ck.slots_dev = slots_dev;
+        ck.slot_commits_dev = commits_dev;
+        ck.bucket_slots = bucket_slots;
+        ck.block_tables = bt_dev;
+        ck.max_pages_per_slot = max_pages;
+        ck.k_page_stride_bytes = tgt.k_page_stride_bytes;
+        ck.v_page_stride_bytes = tgt.v_page_stride_bytes;
+        ck.aux_page_stride_bytes = tgt.aux_page_stride_bytes;
+        ck.shape = tgt.shape;
+        if (tgt.kv_k != nullptr) std::copy_n(tgt.kv_k, n, ck.k_cache);
+        if (tgt.kv_v != nullptr) std::copy_n(tgt.kv_v, n, ck.v_cache);
+        if (tgt.kv_aux != nullptr) std::copy_n(tgt.kv_aux, n, ck.aux_cache);
+        kernels::attn::gqa_compact_kv_slots(ck, stream);
+    }
+    if (kv::is_sealed(tgt.format) && accepted_dev != nullptr) {
+        kernels::attn::GqaSealStepSlots ss{};
+        ss.format = tgt.format;
+        ss.layers = n;
+        ss.slots_dev = slots_dev;
+        ss.slot_accepted_dev = accepted_dev;
+        ss.bucket_slots = bucket_slots;
+        ss.block_tables = bt_dev;
+        ss.max_pages_per_slot = max_pages;
+        ss.k_page_stride_bytes = tgt.k_page_stride_bytes;
+        ss.v_page_stride_bytes = tgt.v_page_stride_bytes;
+        ss.aux_page_stride_bytes = tgt.aux_page_stride_bytes;
+        ss.win_slot_stride_bytes = tgt.win_slot_stride_bytes;
+        ss.shape = tgt.shape;
+        if (tgt.kv_k != nullptr) std::copy_n(tgt.kv_k, n, ss.k_cache);
+        if (tgt.kv_v != nullptr) std::copy_n(tgt.kv_v, n, ss.v_cache);
+        if (tgt.kv_aux != nullptr) std::copy_n(tgt.kv_aux, n, ss.aux_cache);
+        if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, ss.k_win_base);
+        if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, ss.v_win_base);
+        kernels::attn::gqa_seal_step_slots(ss, stream);
+
+        if (tgt.seal_kv_stash != nullptr) {
+            kernels::attn::GqaSealCommitSlots sc{};
+            sc.layers = n;
+            sc.slots_dev = slots_dev;
+            sc.slot_accepted_dev = accepted_dev;
+            sc.slot_commits_dev = use_batch_tree ? commits_dev : nullptr;
+            sc.bucket_slots = bucket_slots;
+            sc.sink_slot_stride_bytes = tgt.sink_slot_stride_bytes;
+            sc.win_slot_stride_bytes = tgt.win_slot_stride_bytes;
+            sc.shape = tgt.shape;
+            std::copy_n(tgt.seal_kv_stash, n, sc.seal_kv_stash);
+            if (tgt.kv_k_sink != nullptr) std::copy_n(tgt.kv_k_sink, n, sc.k_sink_base);
+            if (tgt.kv_v_sink != nullptr) std::copy_n(tgt.kv_v_sink, n, sc.v_sink_base);
+            if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, sc.k_win_base);
+            if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, sc.v_win_base);
+            kernels::attn::gqa_seal_commit_slots(sc, stream);
+        }
+    }
+}
+
+void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage) {
+    auto s = static_cast<cudaStream_t>(stage.stream);
+    const bool upload_trees = fill_batch_step_host_inputs(
+        plan, stage.host_tokens_pinned, stage.host_trees_pinned, stage.max_tree_nodes);
+    if (stage.host_tokens_pinned != nullptr && stage.dev_tokens != nullptr && plan.exec_rows > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(stage.dev_tokens, stage.host_tokens_pinned,
+                                   static_cast<std::size_t>(plan.exec_rows) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s));
+    }
+    if (upload_trees && stage.host_trees_pinned != nullptr && stage.dev_trees != nullptr &&
+        plan.capture_slots > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            stage.dev_trees, stage.host_trees_pinned,
+            static_cast<std::size_t>(plan.capture_slots) * sizeof(kernels::TreeSpec),
+            cudaMemcpyHostToDevice, s));
+    }
+}
+
+void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stage) {
+    SEPPIA_CHECK(stage.sampler != nullptr, "models::emit_batch_step_patch: missing sampler");
+    auto s = static_cast<cudaStream_t>(stage.stream);
+    if (plan.use_device_trees && stage.dev_tokens != nullptr && stage.dev_trees != nullptr &&
+        stage.dev_src_trees_ptr != nullptr && stage.dev_src_slot_idx != nullptr) {
+        kernels::control::patch_batch_tree_specs(
+            stage.dev_tokens, stage.dev_trees, stage.sampler->slot_inputs_dev(), plan.capture_slots,
+            stage.dev_src_trees_ptr, stage.dev_src_slot_idx, plan.exec_rows, s);
+    } else if (plan.use_device_drafts && stage.dev_tokens != nullptr &&
+               stage.dev_src_tokens_ptr != nullptr && stage.dev_src_stride != nullptr &&
+               stage.dev_src_slot_idx != nullptr) {
+        kernels::control::patch_batch_draft_tokens(
+            stage.dev_tokens, stage.sampler->draft_token_ids_dev_mut(),
+            stage.sampler->slot_inputs_dev(), plan.capture_slots, stage.dev_src_tokens_ptr,
+            stage.dev_src_stride, stage.dev_src_slot_idx, plan.exec_rows, s);
+    }
+}
+
+nn::BatchOut finalize_batch_step(const BatchStepPlan& plan, nn::SlotSampler& sampler,
+                                 nn::HeadSamplePath head_path, const int32_t* argmax_dev,
+                                 const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                                 float* logits_dev, int64_t logits_stride_elems, bool has_modifiers,
+                                 const kernels::TreeSpec* slot_trees_dev, Stream stream) {
+    const kernels::TreeSpec* const trees = plan.use_batch_tree ? slot_trees_dev : nullptr;
+    switch (head_path) {
+        case nn::HeadSamplePath::pruned_argmax:
+            sampler.emit_sample_argmax(argmax_dev, plan.effective_req, stream, trees);
+            return sampler.download_and_commit(plan.effective_req, stream);
+        case nn::HeadSamplePath::pruned_topk:
+        case nn::HeadSamplePath::s8tc_q6k_topk:
+        case nn::HeadSamplePath::exl3_gemv_topk:
+        case nn::HeadSamplePath::gemv_topk:
+            sampler.emit_sample_topk(topk_ids_dev, topk_vals_dev, top_k, plan.effective_req, stream,
+                                     trees);
+            return sampler.download_and_commit(plan.effective_req, stream);
+        case nn::HeadSamplePath::dense_logits:
+            sampler.emit_apply_and_sample(logits_dev, logits_stride_elems, plan.effective_req,
+                                          stream, has_modifiers, trees);
+            return sampler.download_and_commit(plan.effective_req, stream, logits_dev,
+                                               logits_stride_elems);
+    }
+    SEPPIA_CHECK(false, "models::finalize_batch_step: unhandled HeadSamplePath");
+    return {};
+}
+
 int ModelVerify::max_ctx_tokens() const noexcept { return model_.max_ctx_tokens(); }
 
 bool ModelVerify::prefill_forced(std::span<const int32_t> tokens, int start_pos, bool record_taps,
-                                 CancelToken cancel, spec::Drafter& drafter,
+                                 CancelToken cancel, spec::Drafter* drafter,
                                  const float** last_logits_dev_out) {
     const std::vector<int32_t> slot0_pages_copy =
         slot0_pages_ != nullptr ? *slot0_pages_ : std::vector<int32_t>{};
@@ -228,7 +402,7 @@ bool ModelVerify::prefill_forced(std::span<const int32_t> tokens, int start_pos,
             .total_seq_tokens = start_pos + static_cast<int>(tokens.size()),
             .wants_logits = last_logits_dev_out != nullptr,
         },
-        &drafter);
+        drafter);
     if (last_logits_dev_out != nullptr) *last_logits_dev_out = pr.last_logits_dev;
     return !pr.cancelled;
 }

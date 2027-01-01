@@ -221,6 +221,7 @@ struct Summary {
     int generated_tokens = 0;
     int spec_rounds = 0;
     int spec_accepted_tokens = 0;
+    float spec_cal = 1.0f;
     double prefill_s = 0.0;
     double decode_s = 0.0;
     double ttft_s = 0.0;

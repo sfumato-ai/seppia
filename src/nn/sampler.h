@@ -174,6 +174,35 @@ class SlotSampler {
                                     const uint32_t* bitmask_host, int bitmask_stride_words,
                                     Stream stream);
 
+    int32_t sample_solo_single(const float* logits_dev, int64_t logits_stride_elems,
+                               const kernels::head::SamplingParams& sampling,
+                               kernels::head::SamplerRng& rng, TokenConstraint* constraint,
+                               bool has_modifiers, Stream stream);
+
+    struct SoloVerifyArgs {
+        float* logits_dev = nullptr;
+        int64_t logits_stride_elems = 0;
+        int pos = 0;
+        int rows = 1;
+        std::span<const int32_t> tokens{};
+        kernels::head::SamplingParams sampling{};
+        kernels::head::SamplerRng rng{};
+        bool has_modifiers = false;
+        TokenConstraint* constraint = nullptr;
+        BitmaskBuf bitmask{};
+        Stream stream = nullptr;
+    };
+
+    struct SoloVerifyOut {
+        int accepted = 0;
+        int emitted_count = 1;
+        int32_t next_token = 0;
+        std::array<int32_t, k_max_spec_verify_rows> emitted{};
+        uint64_t rng_counter_after = 0;
+    };
+
+    SoloVerifyOut verify_solo(const SoloVerifyArgs& args);
+
     struct SampleRowArgs {
         int32_t slot_id = 0;
         int max_slots = 0;

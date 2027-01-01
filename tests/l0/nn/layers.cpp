@@ -3,6 +3,7 @@
 #include "cuda/buffer.h"
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
+#include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "l0_harness.h"
@@ -16,6 +17,7 @@
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
+#include "nn/pruned_head.h"
 #include "nn/tensor.h"
 #include "kernels/moe/nvfp4_decode.h"
 
@@ -28,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -2153,6 +2156,269 @@ void test_linear_honest_measure_nvfp4_no_block_scaled_mma(Rng& rng, const GpuCon
     }
 }
 
+void test_lm_head_topk_all_modes_and_prob_out(Rng& rng, const GpuContext& gpu,
+                                              weights::Q8WorkspaceView q8_ws) {
+    constexpr int k_m = 4;
+    constexpr int k_vocab = 512;
+    constexpr int k_hidden = 2048;
+    constexpr int k_topk = 8;
+
+    const auto x_h = rand_bf16(rng, std::size_t(k_m) * k_hidden, 0.35);
+    const auto w_h = rand_bf16(rng, std::size_t(k_vocab) * k_hidden, 0.35);
+    DeviceArray<__nv_bfloat16> d_x(x_h);
+    DeviceArray<__nv_bfloat16> d_w(w_h);
+    const weights::Dense w_bf16{d_w.get(), nullptr, nullptr, nullptr, k_vocab, k_hidden, 0,
+                                weights::QuantFormat::bf16};
+
+    auto oracle_topk = [](const std::vector<double>& logits, int m, int vocab, int limit, int k,
+                          float mult, float cap, const std::vector<int32_t>* row_map,
+                          std::vector<int32_t>& out_ids, std::vector<double>& out_vals,
+                          std::vector<double>* out_prob0 = nullptr) {
+        out_ids.resize(std::size_t(m) * k);
+        out_vals.resize(std::size_t(m) * k);
+        if (out_prob0 != nullptr) out_prob0->resize(static_cast<std::size_t>(m));
+        const int eff = std::min(vocab, limit);
+        for (int r = 0; r < m; ++r) {
+            std::vector<std::pair<double, int32_t>> scored;
+            scored.reserve(static_cast<std::size_t>(eff));
+            for (int v = 0; v < eff; ++v) {
+                const int32_t mapped =
+                    row_map != nullptr ? (*row_map)[static_cast<std::size_t>(v)] : v;
+                double val = logits[std::size_t(r) * vocab + static_cast<std::size_t>(mapped)] *
+                             mult;
+                if (cap > 0.0f) val = static_cast<double>(cap) * std::tanh(val / cap);
+                scored.emplace_back(val, mapped);
+            }
+            std::partial_sort(scored.begin(), scored.begin() + k, scored.end(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first != b.first ? a.first > b.first : a.second < b.second;
+                              });
+            for (int j = 0; j < k; ++j) {
+                out_ids[std::size_t(r) * k + std::size_t(j)] = scored[static_cast<std::size_t>(j)].second;
+                out_vals[std::size_t(r) * k + std::size_t(j)] = scored[static_cast<std::size_t>(j)].first;
+            }
+            if (out_prob0 != nullptr) {
+                const double mx = scored[0].first;
+                double z = 0.0;
+                for (const auto& s : scored) z += std::exp(s.first - mx);
+                (*out_prob0)[static_cast<std::size_t>(r)] = 1.0 / z;
+            }
+        }
+    };
+
+    auto run_measured_topk = [&](const nn::LmHead& head, const nn::HeadTopkArgs& args) {
+        nn::Ctx mc = nn::Ctx::measure();
+        head.topk(mc, {d_x.get(), k_m, k_hidden}, args);
+        const std::size_t need = std::max<std::size_t>(mc.total_bytes(), 256u);
+        cuda::Arena arena(need);
+        nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+        head.topk(c, {d_x.get(), k_m, k_hidden}, args);
+        SEPPIA_TEST_CHECK(c.total_bytes() <= need);
+        gpu.sync();
+    };
+
+    DeviceArray<int32_t> d_ids(std::size_t(k_m) * k_topk);
+    DeviceArray<float> d_vals(std::size_t(k_m) * k_topk);
+    DeviceArray<float> d_prob(k_m);
+
+    const std::vector<double> ref_bf16 = cpu_gemm_ref(x_h, w_h, k_m, k_vocab, k_hidden);
+    std::vector<int32_t> h_row_map(k_vocab);
+    for (int i = 0; i < k_vocab; ++i) h_row_map[static_cast<std::size_t>(i)] = (i * 13 + 7) % k_vocab;
+    DeviceArray<int32_t> d_row_map(h_row_map);
+
+    {
+        const nn::LmHead head{w_bf16, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 0.85f, 25.0f,
+                              k_vocab};
+        const nn::HeadTopkArgs args{
+            .mode = nn::FastHeadMode::gemv_topk,
+            .top_k = k_topk,
+            .ids_out = d_ids.get(),
+            .vals_out = d_vals.get(),
+            .row_map = d_row_map.get(),
+            .mask_limit = 400,
+        };
+        run_measured_topk(head, args);
+        std::vector<int32_t> want_ids;
+        std::vector<double> want_vals;
+        oracle_topk(ref_bf16, k_m, k_vocab, 400, k_topk, 0.85f, 25.0f, &h_row_map, want_ids,
+                    want_vals);
+        const auto got_ids = d_ids.download();
+        const auto got_vals = d_vals.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_ids[std::size_t(r) * k_topk], want_ids[std::size_t(r) * k_topk]);
+            SEPPIA_TEST_NEAR(got_vals[std::size_t(r) * k_topk], want_vals[std::size_t(r) * k_topk],
+                             2e-2);
+        }
+    }
+
+    {
+        nn::PrunedHead ph;
+        SEPPIA_TEST_CHECK(ph.try_init(true, w_bf16, k_vocab, gpu.facts, gpu.stream.get()));
+        const auto ph_handle = ph.handle();
+
+        const nn::LmHead head_arg{w_bf16, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 1.0f, 30.0f,
+                                  k_vocab};
+        run_measured_topk(head_arg, nn::HeadTopkArgs{
+                                        .mode = nn::FastHeadMode::pruned_argmax,
+                                        .top_k = 1,
+                                        .ids_out = d_ids.get(),
+                                        .pruned = &ph_handle,
+                                        .mask_limit = 384,
+                                        .prob_out = d_prob.get(),
+                                    });
+        std::vector<int32_t> want_ids;
+        std::vector<double> want_vals;
+        std::vector<double> want_prob;
+        oracle_topk(ref_bf16, k_m, k_vocab, 384, 1, 1.0f, 30.0f, nullptr, want_ids, want_vals,
+                    &want_prob);
+        const auto got_arg = d_ids.download();
+        const auto got_prob = d_prob.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_arg[static_cast<std::size_t>(r)], want_ids[static_cast<std::size_t>(r)]);
+            SEPPIA_TEST_NEAR(got_prob[static_cast<std::size_t>(r)],
+                             want_prob[static_cast<std::size_t>(r)], 5e-2);
+        }
+
+        const nn::LmHead head_tk{w_bf16, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 1.0f, 20.0f,
+                                 k_vocab};
+        run_measured_topk(head_tk, nn::HeadTopkArgs{
+                                       .mode = nn::FastHeadMode::pruned_topk,
+                                       .top_k = k_topk,
+                                       .ids_out = d_ids.get(),
+                                       .vals_out = d_vals.get(),
+                                       .pruned = &ph_handle,
+                                   });
+        oracle_topk(ref_bf16, k_m, k_vocab, k_vocab, k_topk, 1.0f, 20.0f, nullptr, want_ids,
+                    want_vals);
+        const auto got_tk_ids = d_ids.download();
+        const auto got_tk_vals = d_vals.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_tk_ids[std::size_t(r) * k_topk], want_ids[std::size_t(r) * k_topk]);
+            SEPPIA_TEST_NEAR(got_tk_vals[std::size_t(r) * k_topk],
+                             want_vals[std::size_t(r) * k_topk], 2e-2);
+        }
+    }
+
+    {
+        const int nchunks = k_hidden / 256;
+        std::vector<uint8_t> raw_q6(
+            std::size_t(k_vocab) * static_cast<std::size_t>(nchunks) * sizeof(kernels::BlockQ6_K));
+        for (int r = 0; r < k_vocab; ++r) {
+            uint8_t* rp = raw_q6.data() +
+                          std::size_t(r) * static_cast<std::size_t>(nchunks) *
+                              sizeof(kernels::BlockQ6_K);
+            for (int b = 0; b < nchunks; ++b) {
+                kernels::BlockQ6_K blk{};
+                blk.d = f32_to_f16(static_cast<float>(0.002 * rng.uniform(0.5, 1.5)));
+                for (uint8_t& v : blk.ql) v = static_cast<uint8_t>(rng.next() & 0xFFu);
+                for (uint8_t& v : blk.qh) v = static_cast<uint8_t>(rng.next() & 0xFFu);
+                for (int8_t& s : blk.scales) {
+                    s = static_cast<int8_t>(static_cast<int>(rng.next() % 127) - 63);
+                }
+                std::memcpy(rp + std::size_t(b) * sizeof(kernels::BlockQ6_K), &blk, sizeof(blk));
+            }
+        }
+        DeviceArray<uint8_t> d_q6(raw_q6);
+        const weights::Dense w_q6{d_q6.get(), nullptr, nullptr, nullptr, k_vocab, k_hidden, 0,
+                                  weights::QuantFormat::q6_k};
+        DeviceArray<__nv_bfloat16> d_q6_deq(std::size_t(k_vocab) * k_hidden);
+        kernels::dense::dequant_rows(w_q6, d_q6_deq.get(), gpu.stream.get());
+        gpu.sync();
+        const auto ref_q6 = cpu_gemm_ref(x_h, d_q6_deq.download(), k_m, k_vocab, k_hidden);
+
+        const nn::LmHead head_q6{w_q6, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 1.0f, 30.0f,
+                                 k_vocab};
+        run_measured_topk(head_q6, nn::HeadTopkArgs{
+                                       .mode = nn::FastHeadMode::q6k_topk,
+                                       .top_k = k_topk,
+                                       .ids_out = d_ids.get(),
+                                       .vals_out = d_vals.get(),
+                                       .mask_limit = 448,
+                                   });
+        std::vector<int32_t> want_ids;
+        std::vector<double> want_vals;
+        oracle_topk(ref_q6, k_m, k_vocab, 448, k_topk, 1.0f, 30.0f, nullptr, want_ids, want_vals);
+        const auto got_q6_ids = d_ids.download();
+        const auto got_q6_vals = d_vals.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_q6_ids[std::size_t(r) * k_topk], want_ids[std::size_t(r) * k_topk]);
+            SEPPIA_TEST_NEAR(got_q6_vals[std::size_t(r) * k_topk],
+                             want_vals[std::size_t(r) * k_topk], 5e-2);
+        }
+
+        const std::size_t s8_bytes =
+            kernels::dense::s8tc_matrix_bytes(weights::QuantFormat::q6_k, k_vocab, k_hidden);
+        SEPPIA_TEST_CHECK(s8_bytes > 0);
+        DeviceArray<uint8_t> d_s8(s8_bytes);
+        kernels::dense::repack_to_s8tc(w_q6.data, weights::QuantFormat::q6_k, k_vocab, k_hidden,
+                                       d_s8.get(), gpu.stream.get());
+        gpu.sync();
+        weights::Dense w_s8 = w_q6;
+        w_s8.data = d_s8.get();
+        w_s8.layout = weights::DenseLayout::s8tc_16x32;
+        SEPPIA_TEST_CHECK(kernels::dense::supports_s8tc_q6k_topk(w_s8, k_m, k_topk));
+        const nn::LmHead head_s8{w_s8, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 1.0f, 30.0f,
+                                 k_vocab};
+        run_measured_topk(head_s8, nn::HeadTopkArgs{
+                                       .mode = nn::FastHeadMode::s8tc_q6k_topk,
+                                       .top_k = k_topk,
+                                       .ids_out = d_ids.get(),
+                                       .vals_out = d_vals.get(),
+                                       .mask_limit = 448,
+                                   });
+        const auto got_s8_ids = d_ids.download();
+        const auto got_s8_vals = d_vals.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_s8_ids[std::size_t(r) * k_topk], want_ids[std::size_t(r) * k_topk]);
+            SEPPIA_TEST_NEAR(got_s8_vals[std::size_t(r) * k_topk],
+                             want_vals[std::size_t(r) * k_topk], 8e-2);
+        }
+    }
+
+    {
+        constexpr int k_bits = 4;
+        const std::size_t words =
+            std::size_t(k_hidden / 16) * std::size_t(k_vocab / 16) * std::size_t(8 * k_bits);
+        std::vector<uint32_t> h_tr(words);
+        for (uint32_t& u : h_tr) u = static_cast<uint32_t>(rng.next());
+        std::vector<uint16_t> h_suh(k_hidden), h_svh(k_vocab);
+        for (uint16_t& u : h_suh) u = f32_to_f16(static_cast<float>(0.25 * rng.uniform(-1.0, 1.0)));
+        for (uint16_t& u : h_svh) u = f32_to_f16(static_cast<float>(0.25 * rng.uniform(-1.0, 1.0)));
+        DeviceArray<uint32_t> d_tr(h_tr), d_strip(words);
+        DeviceArray<uint16_t> d_suh(h_suh), d_svh(h_svh);
+        kernels::dense::exl3_repack_strips(d_tr.get(), d_strip.get(), k_vocab, k_hidden, k_bits,
+                                           gpu.stream.get());
+        weights::Dense w_exl3{d_strip.get(), d_suh.get(), d_svh.get(), nullptr, k_vocab, k_hidden,
+                              128, weights::QuantFormat::exl3, static_cast<uint8_t>(k_bits),
+                              static_cast<uint8_t>(weights::Exl3Codebook::mcg),
+                              weights::k_exl3_flag_strips};
+        DeviceArray<__nv_bfloat16> d_ex_deq(std::size_t(k_vocab) * k_hidden);
+        kernels::dense::exl3_dequant_rows_bf16(w_exl3, d_ex_deq.get(), gpu.stream.get());
+        gpu.sync();
+        const auto ref_ex = cpu_gemm_ref(x_h, d_ex_deq.download(), k_m, k_vocab, k_hidden);
+
+        const nn::LmHead head_ex{w_exl3, &gpu.facts, &gpu.paths, std::size_t{4} << 20, 1.0f, 30.0f,
+                                 k_vocab};
+        run_measured_topk(head_ex, nn::HeadTopkArgs{
+                                       .mode = nn::FastHeadMode::exl3_gemv_topk,
+                                       .top_k = k_topk,
+                                       .ids_out = d_ids.get(),
+                                       .vals_out = d_vals.get(),
+                                       .mask_limit = 448,
+                                   });
+        std::vector<int32_t> want_ids;
+        std::vector<double> want_vals;
+        oracle_topk(ref_ex, k_m, k_vocab, 448, k_topk, 1.0f, 30.0f, nullptr, want_ids, want_vals);
+        const auto got_ex_ids = d_ids.download();
+        const auto got_ex_vals = d_vals.download();
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_ex_ids[std::size_t(r) * k_topk], want_ids[std::size_t(r) * k_topk]);
+            SEPPIA_TEST_NEAR(got_ex_vals[std::size_t(r) * k_topk],
+                             want_vals[std::size_t(r) * k_topk], 5e-2);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -2182,5 +2448,6 @@ int main() {
         test_concurrent_side_stream_q8_workspace_isolation(rng, gpu, q8_ws.view());
         test_lm_head_measure_and_unaligned_x(rng, gpu, q8_ws.view());
         test_linear_honest_measure_nvfp4_no_block_scaled_mma(rng, gpu, q8_ws.view());
+        test_lm_head_topk_all_modes_and_prob_out(rng, gpu, q8_ws.view());
     });
 }

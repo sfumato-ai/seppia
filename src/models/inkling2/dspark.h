@@ -21,6 +21,18 @@
 
 namespace seppia::models::inkling2 {
 
+inline constexpr int k_max_round_widths = 4;
+
+struct RoundBinding {
+    const uint16_t* taps_bf16[k_max_round_widths] = {};
+    int widths[k_max_round_widths] = {};
+    int num_widths = 0;
+    const int32_t* width_dev = nullptr;
+    const int32_t* accepted_dev = nullptr;
+    const int32_t* next_greedy_dev = nullptr;
+    const int32_t* next_sampled_dev = nullptr;
+};
+
 class Dspark final : public spec::Drafter {
   public:
     static constexpr int k_hidden = seppia::models::inkling2::k_hidden;
@@ -40,48 +52,38 @@ class Dspark final : public spec::Drafter {
     Dspark(const Dspark&) = delete;
     Dspark& operator=(const Dspark&) = delete;
 
-    spec::Kind kind() const noexcept override { return spec::Kind::dspark; }
-    bool has_taps() const noexcept override { return true; }
-    int max_tokens() const noexcept override { return max_tokens_; }
-    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
+    spec::Caps caps() const noexcept override;
     spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
+    void clear_caches() override;
+
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
-                            Stream stream) override;
+    spec::Proposal propose(int32_t anchor_token, int token_pos, const spec::DraftArgs& args,
+                           Stream stream) override;
     spec::Proposal advance(std::span<const int32_t> verified_tokens,
-                            const int32_t* verified_tokens_dev,
-                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                            float temperature, uint64_t seed, Stream stream) override;
+                           const int32_t* verified_tokens_dev,
+                           const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                           const spec::DraftArgs& args, Stream stream) override;
     void finish_round(std::span<const int32_t> accepted_tokens, const int32_t* accepted_tokens_dev,
                       const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                       Stream stream) override;
 
     void save_checkpoint(Stream stream) override;
     void restore_checkpoint(Stream stream) override;
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
-    std::vector<DeviceSpan> checkpoint_write_spans() override;
-    std::span<const int32_t> context_tokens() const noexcept override;
+    spec::CheckpointSpans checkpoint_spans() override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
-    spec::SlotCaps slot_caps() const noexcept override {
-        return spec::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
-    }
-    void clear_caches() override;
 
-    bool supports_device_overlap() const noexcept override { return true; }
-    const void* native_tree_proposal_dev() const noexcept override { return tree_prop_; }
-    bool graft_suffix(std::span<const int32_t> tokens, int match_len, Stream stream) override;
-    bool native_tree_enabled_at(int pos) const noexcept override {
-        return max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos);
+    const void* native_tree_proposal_dev() const noexcept { return tree_prop_; }
+    bool native_tree_enabled_at(int pos) const noexcept {
+        return last_grafted_ || (max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos));
     }
-    bool has_round_binding(const spec::RoundBinding& in) const noexcept override;
-    void bind_round(const spec::RoundBinding& in, Stream stream) override;
-    spec::Proposal advance_device(int round_start_pos, Stream stream) override;
-    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
-                           Stream stream) override;
+    bool has_round_binding(const RoundBinding& in) const noexcept;
+    void bind_round(const RoundBinding& in, Stream stream);
+    spec::Proposal advance_device(int round_start_pos, Stream stream);
+    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream);
+    bool graft_suffix(std::span<const int32_t> tokens, int match_len, Stream stream);
 
     kernels::TreeProposal* mutable_tree_proposal_dev() noexcept { return tree_prop_; }
     int length() const noexcept { return length_; }
@@ -301,6 +303,7 @@ class Dspark final : public spec::Drafter {
     };
     std::vector<BucketGraphs> bucket_graphs_;
     bool tree_opt_in_ = false;
+    bool last_grafted_ = false;
     seppia::models::inkling2::kernels::TreeProposal* tree_prop_ = nullptr;
     void* tree_ws_ = nullptr;
     cuda::Graph commit_graph_;

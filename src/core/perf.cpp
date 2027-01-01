@@ -114,7 +114,12 @@ std::string format_summary_line(const Summary& s,
     line += std::to_string(s.generated_tokens);
     line += " accept=";
     line += fmt_fixed(2, accept);
-    line += "/rnd prefill=";
+    line += "/rnd";
+    if (s.spec_rounds > 0) {
+        line += " spec_cal=";
+        line += fmt_fixed(2, static_cast<double>(s.spec_cal));
+    }
+    line += " prefill=";
     line += fmt_fixed(3, s.prefill_s);
     line += "s decode=";
     line += fmt_fixed(3, s.decode_s);

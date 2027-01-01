@@ -70,7 +70,7 @@ void Model::flush_pending_swa_if_needed(Stream s) {
     }
 }
 
-spec::GqaCommitTarget Model::make_gqa_commit_target() const noexcept {
+models::GqaCommitTarget Model::make_gqa_commit_target() const noexcept {
     return kv_.gqa_commit_target(seal_kv_stash_, {arch_.q_heads, arch_.kv_heads, arch_.head_dim});
 }
 
@@ -337,8 +337,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             weights::bump_offset(pb, sizeof(int32_t) * seppia::kernels::k_max_commit_tokens);
         const std::size_t h_btrees_off =
             weights::bump_offset(pb, sizeof(seppia::kernels::TreeSpec) * seppia::kernels::k_max_batch_tree_slots);
-        const std::size_t h_solo_acc_off = weights::bump_offset(pb, sizeof(int32_t));
-        const std::size_t h_solo_err_off = weights::bump_offset(pb, sizeof(nn::SlotError));
         const std::size_t h_bm_off =
             weights::bump_offset(pb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(bitmask_stride_words_) *
@@ -357,8 +355,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         host_tree_commit_pinned_ = reinterpret_cast<seppia::kernels::TreeCommit*>(hp + h_tcom_off);
         host_tree_emitted_pinned_ = reinterpret_cast<int32_t*>(hp + h_temit_off);
         host_batch_slot_trees_pinned_ = reinterpret_cast<seppia::kernels::TreeSpec*>(hp + h_btrees_off);
-        host_solo_accepted_pinned_ = reinterpret_cast<int32_t*>(hp + h_solo_acc_off);
-        host_solo_error_pinned_ = reinterpret_cast<nn::SlotError*>(hp + h_solo_err_off);
         host_bitmask_pinned_ = reinterpret_cast<uint32_t*>(hp + h_bm_off);
         prefill_tok_ring_.init(std::max(effective_prefill_chunk_tokens(), 4096),
                                "muse_glimmer: prefill token ring fell back to pageable");
@@ -421,7 +417,9 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
         .slot_state_bytes = slot_b,
         .checkpoint_bytes = ckpt_b,
         .max_neural_spec_slots =
-            (drafter_ != nullptr) ? drafter_->slot_caps().max_neural_slots : 0,
+            (drafter_ != nullptr && drafter_->batch() != nullptr)
+                ? drafter_->batch()->slot_caps().max_neural_slots
+                : 0,
         .max_suffix_spec_slots = reported_max_slots,
         .max_spec_verify_rows = reported_verify_rows,
         .spec_verify_row_bytes = nn::SlotSampler::per_verify_row_bytes(model_.vocab_size),

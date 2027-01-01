@@ -21,6 +21,10 @@ namespace seppia::models {
 class Model;
 }
 
+namespace seppia::spec {
+class SuffixPool;
+}
+
 namespace seppia::engine {
 
 mem::PoolConfig target_pool(const nn::BatchSpec& limits, const spec::SlotCaps& draft,
@@ -28,9 +32,10 @@ mem::PoolConfig target_pool(const nn::BatchSpec& limits, const spec::SlotCaps& d
                                int prefill_chunk_tokens,
                                FunctionRef<bool(const mem::PoolConfig&)> accepts = {},
                                bool prepare_only = false);
-void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool);
+void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool,
+               spec::SuffixPool* suffix = nullptr);
 void validate_bound_pool(const models::Model& runtime, const spec::Drafter* drafter,
-                         const mem::PoolConfig& pool);
+                         const mem::PoolConfig& pool, const spec::SuffixPool* suffix = nullptr);
 
 constexpr int max_prompt_tokens(int admissible_ctx_tokens, int reserved_kv_pages, int page_tokens,
                                 kv::Format kv_fmt, bool has_checkpoints) noexcept {

@@ -187,7 +187,9 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     s.checkpoint_bytes =
         s.slot_state_bytes > (sampler_b + bt_b) ? (s.slot_state_bytes - sampler_b - bt_b) : 0;
     s.max_neural_spec_slots =
-        (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
+        (drafter_ != nullptr && drafter_->batch() != nullptr)
+            ? std::min(s.max_slots, drafter_->batch()->slot_caps().max_neural_slots)
+            : 0;
     s.max_suffix_spec_slots = nn::k_max_active_slots;
     s.max_spec_verify_rows =
         batch_pool_initialized_ ? fitted_spec_verify_rows_ : nn::k_max_spec_verify_rows;
@@ -342,7 +344,7 @@ void Model::upload_gdn_commit_descs(Stream stream) {
     cuda::sync_setup(stream);
 }
 
-spec::GqaCommitTarget Model::gqa_commit_target() const noexcept {
+models::GqaCommitTarget Model::gqa_commit_target() const noexcept {
     return kv_.gqa_commit_target(seal_kv_stash_, {model_.q_heads, model_.kv_heads, model_.head_dim});
 }
 

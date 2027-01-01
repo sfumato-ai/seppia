@@ -2539,14 +2539,6 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
             mem::usable_above_floor(free_bytes, free_bytes, false, draft_reserve);
         SEPPIA_TEST_EQ(free_above_floor, free_bytes - draft_reserve);
         for (const auto bytes : {free_above_floor - 1, free_above_floor, free_above_floor + 1}) {
-            const auto codebooks = 300 * k_mib;
-            SEPPIA_TEST_EQ(spec::dflash2::should_use_host_codebooks(std::nullopt, free_above_floor, 0,
-                                                             bytes - codebooks, codebooks),
-                           bytes > free_above_floor);
-            SEPPIA_TEST_EQ(spec::dflash2::should_use_host_codebooks(std::nullopt, free_bytes,
-                                                             draft_reserve, bytes - codebooks,
-                                                             codebooks),
-                           bytes > free_above_floor);
             SEPPIA_TEST_EQ(spec::dflash2::should_build_compact_q4(free_bytes, draft_reserve, bytes),
                            bytes <= free_above_floor);
         }
@@ -2895,7 +2887,8 @@ void test_combined_host_pin_and_kv_ctx_drafter_matrix() {
                     SEPPIA_TEST_EQ(spec.max_verify_nodes, 1);
                     SEPPIA_TEST_CHECK(spec.summary_label.starts_with("off ("));
                 } else {
-                    SEPPIA_TEST_CHECK(spec.max_verify_nodes >= 2 && spec.max_verify_nodes <= 16);
+                    SEPPIA_TEST_CHECK(spec.max_verify_nodes >= 2 &&
+                                      spec.max_verify_nodes <= spec::k_max_tree_nodes);
                     SEPPIA_TEST_CHECK(!spec.summary_label.empty());
                 }
             }

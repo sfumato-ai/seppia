@@ -2359,7 +2359,7 @@ def test_c1b_spec_drafter_rules() -> None:
         assert len(r1) == 2, f"expected 2 deferred-flush-unpinned-h2d findings, got {r1}"
         p1_ok = write_case(
             root,
-            "src/spec/pending_commits.cpp",
+            "src/models/common/pending_commits.cpp",
             "void flush(cudaStream_t s) {\n"
             "    cudaMemcpyAsync(dst, &pending_staging_, sizeof(int), cudaMemcpyHostToDevice, s);\n"
             "}\n",
@@ -2413,7 +2413,7 @@ def test_wave5f2_pillar5_ratchets() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_w5_spec_") as td:
         root = Path(td)
         bad = write_case(root, "src/spec/verify.cpp", '#include "models/common/model.h"\n')
-        good = write_case(root, "src/spec/gate.cpp", '#include "nn/tensor.h"\n')
+        good = write_case(root, "src/spec/plan.cpp", '#include "nn/tensor.h"\n')
         assert [f.rule for f in perf_lint.scan_file(bad, root=root) if f.rule == "spec-upward-include"] == [
             "spec-upward-include"
         ]

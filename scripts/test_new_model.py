@@ -177,11 +177,11 @@ def assert_template_invariants(
         mtp_load = (fam_dir / "mtp" / "load.cpp").read_text(encoding="utf-8")
         assert "spec::mtp_kv_scratch_probe_tokens(" in mtp_load
         mtp_fwd = (fam_dir / "mtp" / "forward.cpp").read_text(encoding="utf-8")
-        assert "spec::MtpDrafter" in mtp_fwd and "spec::SuffixHybridDrafter" in mtp_fwd
+        assert "spec::MtpDrafter" in mtp_fwd
     if drafter != "none":
-        assert "spec::PendingCommits" in internal_h
+        assert "models::PendingCommits" in internal_h
         spec_cpp = (fam_dir / "spec.cpp").read_text(encoding="utf-8")
-        assert "spec::Verify::run(" in spec_cpp and "spec::VerifyModel" in spec_cpp
+        assert "spec::run_verify(" in spec_cpp and "spec::VerifyModel" in spec_cpp
 
 
 def test_scaffold_combinations_and_linters() -> None:

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/function_ref.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/sampling.h"
 #include "seppia/types.h"
@@ -20,7 +21,6 @@
 namespace seppia::spec {
 
 inline constexpr int k_max_tree_nodes = 64;
-inline constexpr int k_max_tree_probes = 4;
 
 enum class TreeMode : uint8_t {
     auto_pick = 0,
@@ -28,15 +28,52 @@ enum class TreeMode : uint8_t {
     fixed = 2,
 };
 
-struct TreeConfig {
-    bool enabled = false;
-    int target_nodes = 0;
-    int evict_nodes = 0;
-    float temp = 1.25f;
+struct TreeCut {
+    int32_t target_nodes = 0;
+    int32_t alt_nodes = 0;
+    int32_t max_width = 4;
+    float temperature = 1.25f;
     float depth_decay = 0.95f;
-    int max_width = 4;
+    float min_node_prob = 0.0f;
+    float walk_min_cum_prob = 0.0f;
+    float walk_step_cost = 0.0f;
+    float walk_c0 = 0.0f;
 };
-static_assert(std::is_trivially_copyable_v<TreeConfig>);
+static_assert(std::is_trivially_copyable_v<TreeCut>);
+
+struct TreeNodeStats {
+    int32_t actual_nodes = 0;
+    int32_t spine_len = 0;
+    float node_true_prob[k_max_tree_nodes]{};
+    int8_t node_depth[k_max_tree_nodes]{};
+    int32_t spine_tokens[k_max_tree_nodes]{};
+};
+static_assert(std::is_trivially_copyable_v<TreeNodeStats>);
+
+struct PassStats {
+    int pass_idx = 0;
+    int nodes = 0;
+    float tail_prob = 0.0f;
+    float exp_tokens = 0.0f;
+    float draft_ms = 0.0f;
+    float draft_step_ms = 0.0f;
+    int step_prob_count = 0;
+    std::array<float, 16> step_probs{};
+};
+
+using ContinueDraftFn = FunctionRef<bool(const PassStats&)>;
+
+struct DraftArgs {
+    float temperature = 0.0f;
+    int32_t top_k = 0;
+    float top_p = 1.0f;
+    uint64_t seed = 0;
+    TreeCut tree_cut{};
+    int suffix_hint_len = 0;
+    std::span<const int32_t> suffix_hint_tokens{};
+    ContinueDraftFn should_continue{};
+    bool commit_only = false;
+};
 
 enum class Kind : uint8_t {
     none,
@@ -172,17 +209,6 @@ struct Settings {
     int vocab_override = 0;
 };
 
-struct TreeDraftMeta {
-    int32_t probe_count = 0;
-    int8_t probe_nodes[k_max_tree_probes]{};
-    float probe_exp_tokens[k_max_tree_probes]{};
-    float exp_spine = 0.0f;
-    float deep_prob = 0.0f;
-    int32_t spine_len = 0;
-    int32_t spine_tokens[k_max_tree_nodes]{};
-};
-static_assert(std::is_trivially_copyable_v<TreeDraftMeta>);
-
 struct Proposal {
     Mode mode = Mode::greedy_only;
     const int32_t* tokens_dev = nullptr;
@@ -198,7 +224,8 @@ struct Proposal {
     int sparse_k_elems = 0;
     const void* tree_spec_dev = nullptr;
     const void* tree_spec_evict_dev = nullptr;
-    const TreeDraftMeta* tree_meta_dev = nullptr;
+    const TreeNodeStats* tree_stats_dev = nullptr;
+    PassStats pass_stats{};
 };
 
 struct SharedWeights {
@@ -210,18 +237,6 @@ struct SharedWeights {
     bool embed_on_host = false;
     void* q8_workspace_dev = nullptr;
     std::size_t q8_workspace_bytes = 0;
-};
-
-inline constexpr int k_max_round_widths = 4;
-
-struct RoundBinding {
-    const uint16_t* taps_bf16[k_max_round_widths] = {};
-    int widths[k_max_round_widths] = {};
-    int num_widths = 0;
-    const int32_t* width_dev = nullptr;
-    const int32_t* accepted_dev = nullptr;
-    const int32_t* next_greedy_dev = nullptr;
-    const int32_t* next_sampled_dev = nullptr;
 };
 
 struct GraphStepIo {
@@ -239,94 +254,57 @@ struct GraphStepIo {
 };
 static_assert(std::is_trivially_copyable_v<GraphStepIo>);
 
-class Drafter {
+struct Caps {
+    Kind kind = Kind::none;
+    std::string_view name{};
+    std::span<const int> tap_layers{};
+    int last_tap_layer = -1;
+    int max_tokens = 0;
+    int max_verify_nodes = 0;
+    int bg_ctx_proj_max_rows = 0;
+    int32_t placeholder_token_id = 0;
+    int vocab_size = 0;
+    uint64_t fingerprint_hash = 0;
+    std::size_t workspace_bytes = 0;
+    bool has_taps = false;
+    bool supports_tree = false;
+    bool supports_cascade = false;
+    bool supports_device_overlap = false;
+    bool supports_graft_suffix = false;
+    bool suffix_by_default = false;
+    bool allow_stochastic_suffix = false;
+    bool supports_calibrated_chain = false;
+    int min_stochastic_suffix_len = 14;
+    int suffix_max_tokens = 7;
+    int max_suffix_hint_tokens = 15;
+
+    constexpr bool supports_bg_ctx_proj(int rows) const noexcept {
+        return rows > 0 && rows <= bg_ctx_proj_max_rows;
+    }
+
+    constexpr int effective_verify_nodes() const noexcept {
+        return max_verify_nodes > 0 ? max_verify_nodes : (max_tokens + 1);
+    }
+};
+
+struct CheckpointSpans {
+    std::vector<ConstDeviceSpan> read;
+    std::vector<DeviceSpan> write;
+    std::span<const int32_t> context_tokens{};
+};
+
+class BatchDrafter {
   public:
-    virtual ~Drafter() = default;
+    virtual ~BatchDrafter() = default;
 
-    virtual Kind kind() const noexcept = 0;
-    virtual std::string_view display_name() const noexcept { return {}; }
-    virtual bool has_taps() const noexcept = 0;
-    virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
-    virtual int last_tap_layer() const noexcept { return -1; }
-    virtual bool supports_bg_context_proj(int /*rows*/) const noexcept { return false; }
-    virtual void emit_graph_context_proj(const uint16_t* /*taps_dev*/, int /*rows*/,
-                                         Stream /*bg_stream*/) {}
-    virtual void note_context_preprojected(const uint16_t* /*taps_dev*/, int /*rows*/,
-                                           std::span<const int16_t> /*row_indices*/ = {}) noexcept {}
-    virtual bool emit_graph_draft_step(const GraphStepIo& /*io*/, Stream /*stream*/) {
-        return false;
-    }
-    virtual int max_tokens() const noexcept = 0;
-    virtual int max_verify_nodes() const noexcept { return max_tokens() + 1; }
-    virtual uint64_t fingerprint_hash() const noexcept = 0;
-    virtual Proposal proposal_buffers() const noexcept = 0;
-
-    virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
-    virtual bool supports_tree_mode() const noexcept { return false; }
-    virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
-    virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}
-    virtual void set_suffix_hint(int /*match_len*/,
-                                 std::span<const int32_t> /*tokens*/) noexcept {}
-    virtual bool supports_device_overlap() const noexcept { return false; }
-    virtual const void* native_tree_proposal_dev() const noexcept { return nullptr; }
-    virtual bool native_tree_enabled_at(int /*pos*/) const noexcept { return false; }
-    virtual bool has_round_binding(const RoundBinding& /*in*/) const noexcept { return false; }
-    virtual void bind_round(const RoundBinding& /*in*/, Stream /*stream*/) {}
-    virtual Proposal advance_device(int /*round_start_pos*/, Stream /*stream*/) { return {}; }
-    virtual void finish_overlapped(std::span<const int32_t> /*tokens*/, int /*committed_rows*/,
-                                   Stream /*stream*/) {}
-    virtual void reset(Stream stream) = 0;
-
-    virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                             int start_token_pos, Stream stream) = 0;
-
-    virtual Proposal propose(int32_t anchor_token, int token_pos, float temperature,
-                             uint64_t seed, Stream stream) = 0;
-
-    virtual Proposal advance(std::span<const int32_t> verified_tokens,
-                             const int32_t* verified_tokens_dev,
-                             const uint16_t* verified_taps_bf16_dev,
-                             int first_verified_pos, float temperature,
-                             uint64_t seed, Stream stream) = 0;
-
-    virtual void finish_round(std::span<const int32_t> accepted_tokens,
-                              const int32_t* accepted_tokens_dev,
-                              const uint16_t* verified_taps_bf16_dev,
-                              int first_accepted_pos, Stream stream) = 0;
-
-    virtual int wide_draft_tokens(std::span<int32_t>, float) const noexcept { return 0; }
-    virtual void on_wide_round(int, int) noexcept {}
-    virtual Proposal override_proposal(std::span<const int32_t> /*tokens*/, Stream /*stream*/) {
-        return {};
-    }
-    virtual void commit_pending_kv(int32_t /*anchor_token*/, int /*abs_pos0*/, Stream /*stream*/) {}
-    virtual void commit_verified_kv(std::span<const int32_t> /*verified_tokens*/,
-                                    const uint16_t* /*verified_taps_bf16_dev*/, int /*abs_pos0*/,
-                                    Stream /*stream*/) {}
-    virtual void commit_taps_only(const uint16_t* /*taps_bf16_dev*/, int /*rows*/,
-                                  int /*start_pos*/, Stream /*stream*/) {}
-    virtual bool graft_suffix(std::span<const int32_t> /*tokens*/, int /*match_len*/,
-                              Stream /*stream*/) {
-        return false;
-    }
-    virtual int draft_length() const noexcept { return 0; }
-    virtual int cascade_draft_tokens(int32_t /*anchor_token*/, int /*base_pos*/,
-                                     int /*rope_offset*/, float /*temperature*/, uint64_t /*seed*/,
-                                     std::span<int32_t> /*out_tokens*/,
-                                     std::span<float> /*out_confs*/, Stream /*stream*/) {
-        return 0;
-    }
-
-    virtual SlotCaps slot_caps() const noexcept { return {}; }
-    virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
+    virtual SlotCaps slot_caps() const noexcept = 0;
+    virtual void init_slots(int neural_slots, Stream stream) = 0;
     virtual void warm_slots(std::span<const int> /*slot_counts*/, int /*verify_row_cap*/,
                             Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
-    virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
-    virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
-    virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
-                              std::span<const int32_t> /*tokens*/,
-                              const uint16_t* /*taps_bf16_dev*/ = nullptr,
-                              Stream /*stream*/ = nullptr) {}
+    virtual void reset_slot(int32_t slot_id, Stream stream) = 0;
+    virtual void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) = 0;
+    virtual void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                              const uint16_t* taps_bf16_dev, Stream stream) = 0;
     virtual void observe_slots(std::span<const ObserveSlot> slots,
                                std::span<const int32_t> accepted_token_ids,
                                const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
@@ -345,53 +323,73 @@ class Drafter {
                          stream);
         }
     }
-    virtual BatchProposeHandle propose_slots_begin(Source /*source*/,
-                                                   std::span<const ProposeSlot> /*slots*/,
-                                                   int /*verify_row_cap*/, Stream /*stream*/) {
-        return {};
-    }
-    virtual void propose_slots_end(const BatchProposeHandle& /*handle*/,
-                                   std::span<int32_t> /*out_tokens*/,
-                                   std::span<float> /*out_confs*/,
-                                   std::span<int32_t> out_counts, int /*slot_stride_tokens*/,
-                                   Stream /*stream*/) {
-        for (int32_t& c : out_counts) c = 0;
-    }
+    virtual BatchProposeHandle propose_slots_begin(std::span<const ProposeSlot> slots,
+                                                   int verify_row_cap, Stream stream) = 0;
+    virtual void propose_slots_end(const BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                                   std::span<float> out_confs, std::span<int32_t> out_counts,
+                                   int slot_stride_tokens, Stream stream) = 0;
     virtual void consume_pending_device_draft(const BatchProposeHandle& /*handle*/,
                                               Stream /*stream*/) {}
-    virtual void propose_slots(Source source, std::span<const ProposeSlot> slots,
-                               std::span<int32_t> out_tokens, std::span<float> out_confs,
-                               std::span<int32_t> out_counts, int slot_stride_tokens,
-                               Stream stream) {
-        const BatchProposeHandle h = propose_slots_begin(source, slots, 0, stream);
+    virtual void propose_slots(std::span<const ProposeSlot> slots, std::span<int32_t> out_tokens,
+                               std::span<float> out_confs, std::span<int32_t> out_counts,
+                               int slot_stride_tokens, Stream stream) {
+        const BatchProposeHandle h = propose_slots_begin(slots, 0, stream);
         if (h.pending) {
             propose_slots_end(h, out_tokens, out_confs, out_counts, slot_stride_tokens, stream);
         } else {
             for (int32_t& c : out_counts) c = 0;
         }
     }
-    virtual int extend_slot_suffix(int32_t /*slot_id*/, std::span<const int32_t> /*neural_draft*/,
-                                   std::span<int32_t> /*out_extra*/,
-                                   std::span<float> /*out_confs*/) const noexcept {
+};
+
+class Drafter {
+  public:
+    virtual ~Drafter() = default;
+
+    virtual Caps caps() const noexcept = 0;
+    virtual Proposal proposal_buffers() const noexcept = 0;
+
+    virtual void reset(Stream stream) = 0;
+    virtual void clear_caches() {}
+
+    virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                             int start_token_pos, Stream stream) = 0;
+
+    virtual Proposal propose(int32_t anchor_token, int token_pos, const DraftArgs& args,
+                             Stream stream) = 0;
+
+    virtual Proposal advance(std::span<const int32_t> verified_tokens,
+                             const int32_t* verified_tokens_dev,
+                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                             const DraftArgs& args, Stream stream) = 0;
+
+    virtual void finish_round(std::span<const int32_t> accepted_tokens,
+                              const int32_t* accepted_tokens_dev,
+                              const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                              Stream stream) = 0;
+
+    virtual void emit_graph_context_proj(const uint16_t* /*taps_dev*/, int /*rows*/,
+                                         Stream /*bg_stream*/) {}
+    virtual void note_context_preprojected(const uint16_t* /*taps_dev*/, int /*rows*/,
+                                           std::span<const int16_t> /*row_indices*/ = {}) noexcept {}
+    virtual bool emit_graph_draft_step(const GraphStepIo& /*io*/, Stream /*stream*/) {
+        return false;
+    }
+
+    virtual int cascade_draft_tokens(int32_t /*anchor_token*/, int /*base_pos*/,
+                                     int /*rope_offset*/, const DraftArgs& /*args*/,
+                                     std::span<int32_t> /*out_tokens*/,
+                                     std::span<float> /*out_confs*/, Stream /*stream*/) {
         return 0;
     }
 
     virtual void save_checkpoint(Stream stream) = 0;
     virtual void restore_checkpoint(Stream stream) = 0;
-    virtual std::vector<ConstDeviceSpan> checkpoint_read_spans() const = 0;
-    virtual std::vector<DeviceSpan> checkpoint_write_spans() = 0;
-    virtual std::span<const int32_t> context_tokens() const noexcept = 0;
-    virtual bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept {
-        (void)ctx_tokens;
-        return true;
-    }
+    virtual CheckpointSpans checkpoint_spans() = 0;
     virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
 
-    virtual bool can_sleep_to_ram() const noexcept { return false; }
-    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
-    virtual bool wake_from_ram() { return false; }
-    virtual void clear_caches() {}
-    virtual std::size_t workspace_bytes() const noexcept { return 0; }
+    virtual BatchDrafter* batch() noexcept { return nullptr; }
+    const BatchDrafter* batch() const noexcept { return const_cast<Drafter*>(this)->batch(); }
 };
 
 struct Footprint {
@@ -414,7 +412,8 @@ struct Stats {
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
-constexpr std::optional<Kind> parse(std::string_view s) noexcept { return lookup_value(k_kind_names, s); }
-
+constexpr std::optional<Kind> parse(std::string_view s) noexcept {
+    return lookup_value(k_kind_names, s);
+}
 
 }  // namespace seppia::spec

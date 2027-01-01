@@ -264,6 +264,9 @@ seppia::kernels::head::pruned::Handle Model::pruned_unembed() const noexcept {
 
 void Model::bind_drafter(spec::Drafter* drafter) {
     drafter_ = drafter;
+    dspark_ = (drafter != nullptr && drafter->caps().supports_device_overlap)
+                  ? static_cast<Dspark*>(drafter)
+                  : nullptr;
     if (state_ != nullptr && state_->kv.mapped_ctx > 0) {
         bind_single_stream(cfg_.max_ctx_tokens, state_->kv.mapped_ctx);
     }
@@ -319,7 +322,7 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
 }
 
 void Model::prepare_single_stream_graphs() {
-    const bool record_taps = drafter_ && drafter_->has_taps();
+    const bool record_taps = drafter_ && drafter_->caps().has_taps;
     const std::array<int32_t, 8> zero_toks{};
     for (int slot = 0; slot < static_cast<int>(k_decode_widths.size()); ++slot) {
         const auto su = static_cast<std::size_t>(slot);
@@ -401,7 +404,8 @@ void Model::prepare_single_stream_graphs() {
                 auto* mapped_dev = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
                                       scratch_->pos_dev, stream_.get());
-                const auto proposal = drafter_->propose(0, 0, 0.0f, 0, stream_.get());
+                const auto proposal =
+                    drafter_->propose(0, 0, spec::DraftArgs{}, stream_.get());
                 if (proposal.tokens_dev != fixed_prop.tokens_dev) {
                     throw std::logic_error("drafter proposal changed its token binding");
                 }
@@ -423,10 +427,10 @@ void Model::prepare_single_stream_graphs() {
                 has_verify_switch_ = true;
                 perf::state().spec_graph().hit(true);
 
-                if (drafter_->supports_device_overlap() && has_width(2) && has_width(4) &&
+                if (dspark_ != nullptr && has_width(2) && has_width(4) &&
                     has_width(8) && tree_spec_.record_host.data() != nullptr) {
                     const auto* tprop = static_cast<const seppia::models::inkling2::kernels::TreeProposal*>(
-                        drafter_->native_tree_proposal_dev());
+                        dspark_->native_tree_proposal_dev());
                     if (tprop != nullptr) {
                         for (int wm : {4, 8}) {
                             ctrl::set_step_inputs(zero_toks.data(), wm, 0, scratch_->token_dev,
@@ -474,7 +478,7 @@ void Model::prepare_single_stream_graphs() {
 #else
         perf::state().spec_graph().hit(false, "built without CUDA 12.8 headers", false);
 #endif
-        if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
+        if (drafter_ != nullptr && drafter_->caps().supports_tree &&
             has_width(k_inkling2_max_tree_nodes)) {
             ensure_dflash_tree(stream_.get());
             const seppia::kernels::TreeSpec linear_ts =

@@ -24,6 +24,8 @@
 
 namespace seppia::spec::dflash2 {
 
+inline constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
+
 struct LayerWeights {
     nn::RmsNorm<Bf16> input_norm{};
     nn::RmsNorm<Bf16> post_attn_norm{};
@@ -72,13 +74,9 @@ struct DeviceParams {
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
     seppia::kernels::TreeSpec tree_spec_evict;
-    spec::TreeDraftMeta tree_meta;
+    spec::TreeNodeStats tree_stats;
     SuffixHint suffix_hint;
-    float tree_temp;
-    float tree_depth_decay;
-    int32_t tree_max_width;
-    int32_t tree_target_nodes;
-    int32_t tree_evict_nodes;
+    spec::TreeCut tree_cut;
     int32_t tree_exhausted;
 };
 
@@ -159,18 +157,17 @@ struct DFlashGraphKey {
 
 inline constexpr std::size_t k_max_dflash_graphs = 128;
 
-std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
-                                        const weights::Dense& unembed, int valid_vocab = 0,
-                                        bool with_strip_map = false, int map_strips = 0,
-                                        int batch_num_slots = 0, int batch_block_size = 0,
-                                        bool with_compact_q4 = false,
-                                        const WeightFormatSpec* format_spec = nullptr);
+struct Scratch {
+    std::size_t draft = 0;
+    std::size_t commit = 0;
 
-std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::QuantFormat weight_format,
-                                         int max_chunk_rows = k_ctx_chunk_rows,
-                                         const WeightFormatSpec* format_spec = nullptr);
+    constexpr std::size_t peak() const noexcept { return std::max(draft, commit); }
+};
 
-class DFlash2 final : public spec::Drafter {
+Scratch measure_scratch(const Config& cfg, const WeightSet& weights, const PlacementInput& in,
+                        const ShortlistTierPlan& plan, CompactQ4 compact);
+
+class DFlash2 final : public spec::Drafter, public spec::BatchDrafter {
   public:
     DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
             const std::filesystem::path& model_path, const spec::SharedWeights& shared_weights,
@@ -180,77 +177,42 @@ class DFlash2 final : public spec::Drafter {
     DFlash2(const DFlash2&) = delete;
     DFlash2& operator=(const DFlash2&) = delete;
 
-    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
-    bool has_taps() const noexcept override { return true; }
-    std::span<const int> requested_tap_layers() const noexcept override {
-        return cfg_.target_layer_ids;
-    }
-    int last_tap_layer() const noexcept override;
-    bool supports_bg_context_proj(int rows) const noexcept override;
-    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
-    void note_context_preprojected(const uint16_t* taps_dev, int rows,
-                                   std::span<const int16_t> row_indices = {}) noexcept override;
-    bool emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) override;
-    int max_tokens() const noexcept override { return max_tokens_; }
-    int max_verify_nodes() const noexcept override {
-        return max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1);
-    }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
+    spec::Caps caps() const noexcept override;
     spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
+    void clear_caches() override;
+
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
-                            Stream stream) override;
+    spec::Proposal propose(int32_t anchor_token, int token_pos, const spec::DraftArgs& args,
+                           Stream stream) override;
     spec::Proposal advance(std::span<const int32_t> verified_tokens,
-                            const int32_t* verified_tokens_dev,
-                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                            float temperature, uint64_t seed, Stream stream) override;
+                           const int32_t* verified_tokens_dev,
+                           const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                           const spec::DraftArgs& args, Stream stream) override;
     void finish_round(std::span<const int32_t> accepted_tokens,
                       const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
                       int first_accepted_pos, Stream stream) override;
 
-    void save_checkpoint(Stream stream) override;
-    void restore_checkpoint(Stream stream) override;
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
-    std::vector<DeviceSpan> checkpoint_write_spans() override;
-    std::span<const int32_t> context_tokens() const noexcept override;
-    bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
-    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
+    void note_context_preprojected(const uint16_t* taps_dev, int rows,
+                                   std::span<const int16_t> row_indices = {}) noexcept override;
+    bool emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) override;
 
-    const Config& config() const noexcept { return cfg_; }
-    std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
-    std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
-    bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
-    std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
-    std::size_t heap_bytes() const noexcept { return arena_.bytes(); }
-    std::size_t workspace_bytes() const noexcept override {
-        return arena_.bytes() + compact_q4_buf_.bytes();
-    }
-    int length() const noexcept { return length_; }
-    int slot_length(int32_t slot_id) const noexcept {
-        return (slot_id >= 0 && slot_id < k_max_batch_draft_slots)
-                   ? slot_lengths_[static_cast<std::size_t>(slot_id)]
-                   : 0;
-    }
-    int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
-    int num_shortlist_tiers() const noexcept { return num_tiers_; }
-
-    void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
-                          Stream stream) override;
-    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
-    void set_sampling(int32_t top_k, float top_p) noexcept override;
-    bool supports_tree_mode() const noexcept override { return cfg_.supports_tree_mode(); }
-    void set_tree_config(const spec::TreeConfig& cfg) noexcept override;
-    void set_max_verify_nodes(int max_nodes) noexcept override;
-    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
-    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
-                             uint64_t seed, std::span<int32_t> out_tokens,
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset,
+                             const spec::DraftArgs& args, std::span<int32_t> out_tokens,
                              std::span<float> out_confs, Stream stream) override;
 
+    void save_checkpoint(Stream stream) override;
+    void restore_checkpoint(Stream stream) override;
+    spec::CheckpointSpans checkpoint_spans() override;
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+
+    spec::BatchDrafter* batch() noexcept override { return this; }
+
     spec::SlotCaps slot_caps() const noexcept override;
-    void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void init_slots(int neural_slots, Stream stream) override;
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
@@ -261,15 +223,35 @@ class DFlash2 final : public spec::Drafter {
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
-    spec::BatchProposeHandle propose_slots_begin(spec::Source source,
-                                                  std::span<const spec::ProposeSlot> slots,
-                                                  int verify_row_cap, Stream stream) override;
+    spec::BatchProposeHandle propose_slots_begin(std::span<const spec::ProposeSlot> slots,
+                                                 int verify_row_cap, Stream stream) override;
     void propose_slots_end(const spec::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override;
     void consume_pending_device_draft(const spec::BatchProposeHandle& handle,
                                       Stream stream) override;
-    void clear_caches() override;
+
+    const Config& config() const noexcept { return cfg_; }
+    std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
+    std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
+    std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
+    std::size_t heap_bytes() const noexcept { return arena_.bytes(); }
+    int length() const noexcept { return length_; }
+    int slot_length(int32_t slot_id) const noexcept {
+        return (slot_id >= 0 && slot_id < k_max_batch_draft_slots)
+                   ? slot_lengths_[static_cast<std::size_t>(slot_id)]
+                   : 0;
+    }
+    int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
+    int num_shortlist_tiers() const noexcept { return num_tiers_; }
+    bool supports_tree_mode() const noexcept {
+        return cfg_.block_size >= 4 && cfg_.selector_rank > 0 &&
+               cfg_.selector_top_k <= k_max_top_k;
+    }
+    int last_tap_layer() const noexcept;
+    bool supports_bg_context_proj(int rows) const noexcept;
+    void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
 
   private:
     struct ShortlistTier {
@@ -315,15 +297,18 @@ class DFlash2 final : public spec::Drafter {
         }
         return min_slots;
     }
+    nn::Ctx scratch_ctx(Stream stream) const noexcept;
+    void stage_host_anchor(int32_t anchor_token, Stream stream);
     void reset_staged_embed_anchors(Stream stream);
     std::byte* slot_ring_base(int32_t slot_id) const noexcept;
     __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
     __nv_bfloat16* slot_layer_v_ring(int32_t slot_id, int layer) const noexcept;
-    spec::Proposal make_proposal(bool stochastic) const noexcept;
+    spec::Proposal make_proposal(bool stochastic, bool is_tree = false) const noexcept;
+    void apply_draft_args(const spec::DraftArgs& args) noexcept;
     int resolved_tree_target_nodes() const noexcept;
     int resolved_tree_evict_nodes(int target_nodes) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
-                      float temperature, uint64_t seed, Stream stream);
+                      const spec::DraftArgs& args, Stream stream);
     void prepare_draft_buckets(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                                std::size_t vram_floor_bytes);
     void prepare_commit_buckets(int verify_row_cap, Stream stream);
@@ -332,6 +317,9 @@ class DFlash2 final : public spec::Drafter {
     void launch_commit_graph(int rows, Stream stream);
     void launch_draft_graph(Stream stream);
     void launch_tree_graph(int max_nodes_tier, int target_nodes, Stream stream);
+    void harvest_draft_timing();
+    template <class Fn>
+    void run_timed_draft(bool is_tree64, Stream stream, Fn&& fn);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -339,8 +327,6 @@ class DFlash2 final : public spec::Drafter {
     bool use_cuda_graphs_ = true;
     weights::QuantFormat weight_format_ = weights::QuantFormat::bf16;
     float min_confidence_ = 0.0f;
-    float step_cost_ratio_ = 0.0f;
-    float c0_ratio_ = 0.0f;
     int ring_slots_ = 0;
     int full_ring_cap_ = 0;
     std::vector<int> layer_ring_slots_;
@@ -354,10 +340,16 @@ class DFlash2 final : public spec::Drafter {
     bool has_checkpoint_ = false;
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
+    bool suffix_by_default_ = true;
     uint64_t fingerprint_hash_ = 0;
     cuda::OwnedStream trim_stream_;
     cuda::Event activity_done_;
     bool activity_armed_ = false;
+    cuda::Event draft_start_ev_;
+    cuda::Event draft_end_ev_;
+    bool draft_timing_armed_ = false;
+    bool draft_timing_tree64_ = false;
+    std::array<float, 2> last_draft_ms_{};
 
     cuda::DeviceBuffer arena_;
     cuda::DeviceBuffer q8_workspace_owned_;
@@ -428,11 +420,7 @@ class DFlash2 final : public spec::Drafter {
     std::array<bool, 2> tree_graph_ready_{};
 
     bool tree_mode_ = false;
-    float tree_temp_ = 0.0f;
-    float tree_depth_decay_ = 0.95f;
-    int32_t tree_max_width_ = 4;
-    int32_t tree_target_nodes_ = 0;
-    int32_t tree_evict_nodes_ = 0;
+    spec::TreeCut tree_cut_{};
     SuffixHint suffix_hint_{};
 
     cuda::DeviceBuffer compact_q4_buf_;
@@ -461,15 +449,9 @@ class DFlash2 final : public spec::Drafter {
 };
 
 std::unique_ptr<spec::Drafter> make_dflash2(const spec::Settings& settings,
-                                             const gpu::Facts& facts, bool use_cuda_graphs,
-                                             const std::filesystem::path& model_path,
-                                             const spec::SharedWeights& shared_weights,
-                                             int max_ctx_tokens, Stream stream);
-
-std::unique_ptr<spec::Drafter> make_hybrid_dflash2(const spec::Settings& settings,
-                                                    const gpu::Facts& facts, bool use_cuda_graphs,
-                                                    const std::filesystem::path& model_path,
-                                                    const spec::SharedWeights& shared_weights,
-                                                    int max_ctx_tokens, Stream stream);
+                                            const gpu::Facts& facts, bool use_cuda_graphs,
+                                            const std::filesystem::path& model_path,
+                                            const spec::SharedWeights& shared_weights,
+                                            int max_ctx_tokens, Stream stream);
 
 }  // namespace seppia::spec::dflash2

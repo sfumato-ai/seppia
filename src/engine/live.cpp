@@ -32,7 +32,8 @@
 #include "seppia/engine.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
-#include "spec/gate.h"
+#include "spec/plan.h"
+#include "spec/suffix.h"
 #include "spec/verify.h"
 #include "vision/image.h"
 #include "weights/edit.h"
@@ -260,6 +261,7 @@ class LiveEngine final : public Engine {
             }
             try {
                 drafter_.reset();
+                suffix_pool_.reset();
             } catch (...) {
             }
             try {
@@ -336,6 +338,7 @@ class LiveEngine final : public Engine {
         const DrafterResolution drafter_res = validate_runtime_drafter(
             selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const spec::Kind drafter_kind = drafter_res.kind;
+        planned_drafter_kind_ = drafter_kind;
         spec::Settings draft_settings = resolved.options.drafter;
         const int draft_ctx = plan.pool.kv.ctx_tokens;
         if (drafter_kind != spec::Kind::none && !draft_settings.placement) {
@@ -357,16 +360,34 @@ class LiveEngine final : public Engine {
         }
         if (drafter_res.uses_native_loader(selection.has_dflash2_path)) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
-        } else if (drafter_kind != spec::Kind::none) {
+        } else if (drafter_kind != spec::Kind::none && drafter_kind != spec::Kind::suffix) {
             drafter_ = spec::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
         }
         drafter_off_reason_ = drafter_res.off_reason;
-        if (drafter_ && drafter_->kind() != drafter_kind) {
-            throw std::runtime_error("loaded drafter differs from the planned kind");
+        if (drafter_) {
+            const spec::Kind loaded_kind = drafter_->caps().kind;
+            const bool kind_ok =
+                (drafter_kind == spec::Kind::hybrid)
+                    ? (loaded_kind != spec::Kind::none && loaded_kind != spec::Kind::suffix &&
+                       loaded_kind != spec::Kind::hybrid)
+                    : (loaded_kind == drafter_kind);
+            if (!kind_ok) {
+                throw std::runtime_error("loaded drafter differs from the planned kind");
+            }
         }
-        if (drafter_kind != spec::Kind::none && !drafter_) {
+        if (drafter_kind == spec::Kind::suffix) {
+            suffix_pool_ = spec::make_suffix_pool(draft_settings, draft_ctx,
+                                                  shared_weights.image_placeholder_token_id,
+                                                  runtime_->vocab_size());
+        } else if (drafter_ != nullptr &&
+                   (drafter_kind == spec::Kind::hybrid || drafter_->caps().suffix_by_default)) {
+            suffix_pool_ = spec::make_suffix_pool(draft_settings, draft_ctx,
+                                                  shared_weights.image_placeholder_token_id,
+                                                  runtime_->vocab_size());
+        }
+        if (drafter_kind != spec::Kind::none && !drafter_ && !suffix_pool_) {
             if (selection.drafter_required) {
                 throw std::runtime_error("requested drafter unavailable");
             }
@@ -395,7 +416,7 @@ class LiveEngine final : public Engine {
         ledger.verify();
         phase = mem::Phase::prepare;
         const auto& pool = plan.pool;
-        bind_pool(*runtime_, drafter_.get(), pool);
+        bind_pool(*runtime_, drafter_.get(), pool, suffix_pool_.get());
         log::info("engine: batch pool slots=" + std::to_string(pool.max_slots) +
                   " ckpt=" + std::to_string(pool.checkpoint_slots) +
                   " verify_rows=" + std::to_string(pool.max_spec_verify_rows) +
@@ -418,7 +439,13 @@ class LiveEngine final : public Engine {
         fp.model_hash = runtime_->model_hash();
         fp.policy_hash = weights::hash(resolved_policy);
         fp.edit_hash = runtime_->edit_plan().hash;
-        fp.drafter_hash = drafter_ ? drafter_->fingerprint_hash() : 0;
+        fp.drafter_hash = drafter_ ? drafter_->caps().fingerprint_hash : 0;
+        if (suffix_pool_ != nullptr) {
+            fp.drafter_hash = fp.drafter_hash != 0
+                                  ? math::hash_combine(fp.drafter_hash,
+                                                       suffix_pool_->corpus_fingerprint())
+                                  : suffix_pool_->corpus_fingerprint();
+        }
         fp.kv_format = kv_format_;
         fp.kv_page_tokens = static_cast<uint32_t>(bspec.page_tokens > 0 ? bspec.page_tokens : 16);
         fp.recurrent_state_dtype = runtime_->recurrent_state_dtype();
@@ -467,6 +494,18 @@ class LiveEngine final : public Engine {
             !pooled_verify || mem::floor_verify_bucket_rows(pool.max_spec_verify_rows) > 1;
         loop_cfg.is_wddm = selection.facts.is_wddm;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
+        loop_cfg.spec_mode = resolved.spec_mode;
+        float offloaded_frac = 0.0f;
+        if (plan.total_layers > 0 && plan.resident_layers < plan.total_layers) {
+            offloaded_frac = static_cast<float>(plan.total_layers - plan.resident_layers) /
+                             static_cast<float>(plan.total_layers);
+        } else if (bspec.has_offloaded_experts) {
+            offloaded_frac = 1.0f;
+        }
+        loop_cfg.arch_prior = spec::make_arch_prior(cfg.model, selection.facts, offloaded_frac);
+        loop_cfg.spec_min_confidence = resolved.options.drafter.min_confidence_explicit
+                                           ? resolved.options.drafter.min_confidence
+                                           : 0.0f;
         loop_cfg.kv_layout = plan.kv_layout;
         loop_cfg.uses_kv_resident = plan.uses_kv_resident();
 
@@ -494,10 +533,13 @@ class LiveEngine final : public Engine {
             init_park_stage(park_chunk_bytes);
         }
 
+        const spec::Kind active_kind =
+            drafter_ != nullptr ? drafter_->caps().kind
+                                : (suffix_pool_ != nullptr ? spec::Kind::suffix : spec::Kind::none);
         const mem::SoloWideMode solo_wide =
-            drafter_ != nullptr
+            active_kind != spec::Kind::none
                 ? mem::plan_solo_wide_mode(
-                      drafter_->kind(), drafter_->slot_caps().max_suffix_slots > 0,
+                      active_kind, suffix_pool_ != nullptr,
                       fam != nullptr ? fam->caps.max_dflash2_cascade_passes : 1)
                 : mem::SoloWideMode::none;
         return std::make_unique<CudaLoopDevice>(
@@ -531,7 +573,8 @@ class LiveEngine final : public Engine {
         auto* cache = runtime_->expert_cache();
         const auto observe = [&](std::string_view stage) {
             cuda::sync_setup(runtime_->stream());
-            validate_bound_pool(*runtime_, drafter_.get(), committed_plan_.pool);
+            validate_bound_pool(*runtime_, drafter_.get(), committed_plan_.pool,
+                                suffix_pool_.get());
             auto& charges = cuda::memory_ledger();
             charges.refresh(cuda::observe_memory);
             charges.verify();
@@ -1083,7 +1126,7 @@ class LiveEngine final : public Engine {
         const auto& spec = plan.spec_plan.value();
 
         loop_ = std::make_unique<Loop>(*runtime_, drafter_.get(), store_.get(), loop_cfg,
-                                       std::move(loop_device));
+                                       std::move(loop_device), suffix_pool_.get());
 
         auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory);
@@ -1157,12 +1200,15 @@ class LiveEngine final : public Engine {
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
-        st.drafter = drafter_ ? drafter_->kind() : spec::Kind::none;
+        st.drafter = (drafter_ || suffix_pool_) ? planned_drafter_kind_ : spec::Kind::none;
         st.drafter_is_auto = spec.is_auto;
         st.drafter_label = spec.label;
         if (drafter_) {
-            if (st.drafter_label.empty()) st.drafter_label = drafter_->display_name();
-            st.drafter_workspace_bytes = drafter_->workspace_bytes();
+            const spec::Caps dc = drafter_->caps();
+            if (st.drafter_label.empty()) st.drafter_label = std::string(dc.name);
+            st.drafter_workspace_bytes = dc.workspace_bytes;
+        } else if (suffix_pool_) {
+            if (st.drafter_label.empty()) st.drafter_label = "suffix";
         } else if (!drafter_off_reason_.empty()) {
             st.drafter_label = "off (" + drafter_off_reason_ + ")";
         }
@@ -1231,8 +1277,7 @@ class LiveEngine final : public Engine {
     }
 
     bool can_sleep_to_ram() const noexcept override {
-        return runtime_ != nullptr && runtime_->can_sleep_to_ram() &&
-               (!drafter_ || drafter_->can_sleep_to_ram());
+        return runtime_ != nullptr && runtime_->can_sleep_to_ram() && drafter_ == nullptr;
     }
 
     bool sleep_to_ram(std::size_t ram_floor_bytes) override {
@@ -1245,7 +1290,7 @@ class LiveEngine final : public Engine {
                                "model runtime does not support VMM RAM parking");
             return false;
         }
-        if (drafter_ && !drafter_->can_sleep_to_ram()) {
+        if (drafter_ != nullptr) {
             perf::state().note("ram_park_unsupported",
                                "drafter does not support VMM RAM parking");
             return false;
@@ -1259,12 +1304,6 @@ class LiveEngine final : public Engine {
         if (!runtime_->sleep_to_ram(ram_floor_bytes)) {
             perf::state().note("ram_park_unsupported",
                                "model runtime failed VMM RAM parking");
-            return false;
-        }
-        if (drafter_ && !drafter_->sleep_to_ram(ram_floor_bytes)) {
-            (void)runtime_->wake_from_ram();
-            perf::state().note("ram_park_unsupported",
-                               "drafter failed VMM RAM parking");
             return false;
         }
         {
@@ -1282,10 +1321,6 @@ class LiveEngine final : public Engine {
         }
         cuda::DeviceScope guard(device_index_);
         if (!runtime_ || !runtime_->wake_from_ram()) return false;
-        if (drafter_ && !drafter_->wake_from_ram()) {
-            (void)runtime_->sleep_to_ram(0);
-            return false;
-        }
         {
             std::lock_guard lock(stats_mu_);
             parked_ = false;
@@ -1477,8 +1512,11 @@ class LiveEngine final : public Engine {
                 runtime_->reset_slot(0);
                 if (drafter_) {
                     drafter_->reset(runtime_->stream());
-                    drafter_->reset_slot(0, runtime_->stream());
+                    if (spec::BatchDrafter* bd = drafter_->batch(); bd != nullptr) {
+                        bd->reset_slot(0, runtime_->stream());
+                    }
                 }
+                if (suffix_pool_) suffix_pool_->reset_slot(0);
                 runtime_->set_slot_pages(0, {});
                 cuda::sync_setup(runtime_->stream());
             };
@@ -1497,7 +1535,8 @@ class LiveEngine final : public Engine {
         if (use_graphs) {
             const int max_verify_rows =
                 mem::floor_verify_bucket_rows(pool.max_spec_verify_rows);
-            if (drafter_ != nullptr && pool.neural_slots > 0 && max_verify_rows > 1) {
+            if (drafter_ != nullptr && drafter_->batch() != nullptr && pool.neural_slots > 0 &&
+                max_verify_rows > 1) {
                 for (int count : {4, 3, 2, 1, 8}) {
                     if (count > pool.neural_slots) continue;
                     const int eff_cap = spec::effective_verify_row_cap(
@@ -1505,7 +1544,8 @@ class LiveEngine final : public Engine {
                     const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
                     if (neural_cap <= count) continue;
                     const std::array<int, 1> one_slot{count};
-                    drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
+                    drafter_->batch()->warm_slots(one_slot, neural_cap, runtime_->stream(),
+                                                  vram_floor);
                 }
             }
             std::size_t pre_runtime_graphs_used = 0;
@@ -1580,7 +1620,7 @@ class LiveEngine final : public Engine {
             const std::size_t total_bytes = *reading->cap_bytes;
             const models::KvMemoryStats kv_mem =
                 runtime_ ? runtime_->kv_memory_stats() : models::KvMemoryStats{};
-            const std::size_t draft_ws = drafter_ ? drafter_->workspace_bytes() : 0;
+            const std::size_t draft_ws = drafter_ ? drafter_->caps().workspace_bytes : 0;
             std::lock_guard lock(stats_mu_);
             cached_stats_.vram_used_bytes =
                 total_bytes > reading->free_bytes ? total_bytes - reading->free_bytes : 0;
@@ -1631,6 +1671,7 @@ class LiveEngine final : public Engine {
             .generated_tokens = stats.generated_tokens,
             .spec_rounds = stats.spec_rounds,
             .spec_accepted_tokens = stats.spec_accepted_tokens,
+            .spec_cal = stats.spec_cal,
             .prefill_s = stats.prefill_s,
             .decode_s = stats.decode_s,
             .ttft_s = stats.ttft_s,
@@ -1660,6 +1701,8 @@ class LiveEngine final : public Engine {
     std::unique_ptr<mem::CeilingScope> budget_;
     std::unique_ptr<models::Model> runtime_;
     std::unique_ptr<spec::Drafter> drafter_;
+    std::unique_ptr<spec::SuffixPool> suffix_pool_;
+    spec::Kind planned_drafter_kind_ = spec::Kind::none;
     std::unique_ptr<tier::Store> store_;
     cuda::OwnedStream aux_park_stream_;
     cuda::Event park_src_ready_ev_;

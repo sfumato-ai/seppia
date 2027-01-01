@@ -303,7 +303,7 @@ models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path&
     return cfg;
 }
 
-void run_round(q4::Model& rt, spec::Drafter& drafter, DeviceArray<float>& first,
+void run_round(q4::Model& rt, spec::SuffixPool& suffix, DeviceArray<float>& first,
                const Trial& t, bool graph, bool repeat, bool stop) {
     const auto stream = rt.stream();
     std::vector<int32_t> pages(32);
@@ -322,10 +322,8 @@ void run_round(q4::Model& rt, spec::Drafter& drafter, DeviceArray<float>& first,
     first.upload(logits);
     std::vector<int32_t> prompt(t.pos);
     std::iota(prompt.end() - 12, prompt.end(), 300 + t.anchor - k_anchor);
-    drafter.reset(stream);
-    drafter.note_prompt(prompt, nullptr, 0, stream);
-    drafter.on_wide_round(15, 15);
-    drafter.on_wide_round(31, 31);
+    suffix.reset_slot(0);
+    suffix.slot(0).append(0, prompt);
     perf::state().reset();
     Sampling sample{};
     sample.temperature = 0;
@@ -343,7 +341,7 @@ void run_round(q4::Model& rt, spec::Drafter& drafter, DeviceArray<float>& first,
             .max_new_tokens = t.live + 1,
             .sampling = sample,
             .stop_ids = std::span(stops).first(stop ? 1 : 0),
-            .drafter = &drafter,
+            .suffix = &suffix,
         },
         collect_ids);
     cuda::sync_download(stream);
@@ -376,7 +374,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
     SEPPIA_TEST_CHECK(rt.pruned_unembed_active());
     spec::Settings settings{};
     settings.suffix_corpus_path = corpus;
-    auto drafter = spec::make_suffix_drafter(settings, 1024, rt.stream(), k_vocab);
+    auto suffix = spec::make_suffix_pool(settings, 1024, spec::k_suffix_placeholder_sentinel, k_vocab);
     DeviceArray<float> first(k_vocab);
     for (int width : {16, 32, 7, 8}) {
         int count = 0;
@@ -387,7 +385,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
                           static_cast<uint8_t>(0x30 + count % 12)};
             const bool sparse = pos + width > k_indexer_budget;
             try {
-                run_round(rt, *drafter, first, t, graph, seen[sparse], stop);
+                run_round(rt, *suffix, first, t, graph, seen[sparse], stop);
                 seen[sparse] = true;
             } catch (const std::exception&) {
                 t.print(fmt, graph);
@@ -418,10 +416,8 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
         first.upload(logits);
         std::vector<int32_t> prompt(t.pos);
         std::iota(prompt.end() - 12, prompt.end(), 300 + t.anchor - k_anchor);
-        drafter->reset(stream);
-        drafter->note_prompt(prompt, nullptr, 0, stream);
-        drafter->on_wide_round(15, 15);
-        drafter->on_wide_round(31, 31);
+        suffix->reset_slot(0);
+        suffix->slot(0).append(0, prompt);
         Sampling sample{};
         sample.temperature = 0;
         sample.seed = 1;
@@ -436,7 +432,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
                 .start_pos = t.pos,
                 .max_new_tokens = 65,
                 .sampling = sample,
-                .drafter = drafter.get(),
+                .suffix = suffix.get(),
             },
             on_tok);
         cuda::sync_download(stream);

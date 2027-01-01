@@ -50,7 +50,9 @@ class SlotSampler;
 }
 
 namespace seppia::spec {
+struct DraftBudget;
 struct RoundSink;
+class SuffixPool;
 }  // namespace seppia::spec
 
 namespace seppia::moe {
@@ -270,6 +272,8 @@ struct SpecRequest {
     Sampling sampling{};
     std::span<const int32_t> stop_ids{};
     spec::Drafter* drafter = nullptr;
+    spec::SuffixPool* suffix = nullptr;
+    spec::DraftBudget* budget = nullptr;
     CancelToken cancel{};
     std::span<const int32_t> prompt_ids{};
     spec::RoundSink* sink = nullptr;

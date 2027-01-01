@@ -534,6 +534,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         math::align_up(static_cast<std::size_t>(max_topk) * sizeof(int32_t), k_align_bytes) +
         math::align_up(static_cast<std::size_t>(max_topk) * sizeof(float), k_align_bytes) +
         math::align_up(sizeof(int32_t), k_align_bytes) +
+        math::align_up(8 * sizeof(int32_t), k_align_bytes) +
         math::align_up(sizeof(seppia::kernels::head::Acceptance), k_align_bytes) +
         2 * undo_bytes(arch) + (enable_spec ? backup_bytes(arch) : 0);
 
@@ -630,6 +631,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         sc->topk_ids_dev = b.alloc<int32_t>(static_cast<std::size_t>(max_topk));
         sc->topk_vals_dev = b.alloc<float>(static_cast<std::size_t>(max_topk));
         sc->verify_width_dev = b.alloc<int32_t>(1);
+        sc->host_draft_tokens_dev = b.alloc<int32_t>(8);
         sc->accept_result_dev = b.alloc<seppia::kernels::head::Acceptance>(1);
         const std::size_t conv_row_floats = 2u * static_cast<std::size_t>(arch.kv_dim()) +
                                             2u * static_cast<std::size_t>(arch.hidden);

@@ -4,7 +4,8 @@
 #include "mem/plan.h"
 #include "mem/fit.h"
 #include "models/common/model.h"
-#include "spec/gate.h"
+#include "spec/plan.h"
+#include "spec/suffix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -52,10 +53,26 @@ mem::PoolConfig target_pool(const nn::BatchSpec& limits, const spec::SlotCaps& c
     return mem::pick_pool(pool_limits, layout, prefill_chunk_tokens, accepts, prepare_only);
 }
 
+namespace {
+
+spec::SlotCaps combined_slot_caps(const spec::Drafter* drafter,
+                                  const spec::SuffixPool* suffix) noexcept {
+    spec::SlotCaps out{};
+    if (drafter != nullptr) {
+        if (const spec::BatchDrafter* bd = drafter->batch(); bd != nullptr) {
+            out.max_neural_slots = bd->slot_caps().max_neural_slots;
+        }
+    }
+    if (suffix != nullptr) out.max_suffix_slots = suffix->max_suffix_slots();
+    return out;
+}
+
+}  // namespace
+
 void validate_bound_pool(const models::Model& runtime, const spec::Drafter* drafter,
-                         const mem::PoolConfig& pool) {
+                         const mem::PoolConfig& pool, const spec::SuffixPool* suffix) {
     const auto bound = runtime.batch_spec();
-    const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
+    const auto draft = combined_slot_caps(drafter, suffix);
     const int chunk = runtime.effective_prefill_chunk_tokens();
     if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.kv.reserved_pages ||
         bound.mapped_kv_pages != pool.kv.initial_mapped_pages ||
@@ -82,12 +99,13 @@ void validate_bound_pool(const models::Model& runtime, const spec::Drafter* draf
     }
 }
 
-void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool) {
+void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool,
+               spec::SuffixPool* suffix) {
     const auto limits = runtime.batch_spec();
     if (const char* reason = nn::validate_batch_spec(limits)) {
         throw std::invalid_argument(reason);
     }
-    const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
+    const auto draft = combined_slot_caps(drafter, suffix);
     mem::PoolGeometry geom = pool.kv;
     geom.page_tokens = limits.page_tokens;
     const int tail_pages =
@@ -102,8 +120,13 @@ void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolCo
         throw std::logic_error("selected pool exceeds owner capacity");
     }
     runtime.init_batch_pool(pool);
-    if (drafter) drafter->init_slots(pool.neural_slots, pool.suffix_slots, runtime.stream());
-    validate_bound_pool(runtime, drafter, pool);
+    if (drafter != nullptr) {
+        if (spec::BatchDrafter* bd = drafter->batch(); bd != nullptr) {
+            bd->init_slots(pool.neural_slots, runtime.stream());
+        }
+    }
+    if (suffix != nullptr) suffix->init(pool.suffix_slots);
+    validate_bound_pool(runtime, drafter, pool, suffix);
 }
 
 void validate_prompt(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

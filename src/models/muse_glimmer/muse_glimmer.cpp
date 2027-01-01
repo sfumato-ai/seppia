@@ -163,12 +163,13 @@ void Model::bind_drafter(spec::Drafter* drafter) {
         sync_model_info();
         return;
     }
-    if (embed_on_host_ && drafter_->kind() == spec::Kind::dflash2) {
+    const spec::Caps dc = drafter_->caps();
+    if (embed_on_host_ && dc.kind == spec::Kind::dflash2) {
         SEPPIA_CHECK(embed_.format == weights::QuantFormat::bf16,
                      "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
                      "BF16 or UVA-mapped embed_tokens");
     }
-    const std::span<const int> requested = drafter_->requested_tap_layers();
+    const std::span<const int> requested = dc.tap_layers;
     for (int i = 0; i < static_cast<int>(requested.size()); ++i) {
         const int lid = requested[static_cast<std::size_t>(i)];
         SEPPIA_CHECK(lid >= 0 && lid < arch_.num_layers,

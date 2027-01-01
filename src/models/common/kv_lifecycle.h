@@ -11,11 +11,11 @@
 #include "models/common/elastic.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
+#include "models/common/step.h"
 #include "moe/spill.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
-#include "spec/verify.h"
 
 #include <array>
 #include <cstddef>
@@ -98,8 +98,8 @@ struct PagedKv {
                            cuda::Arena& seal_arena, Stream stream,
                            cuda::Arena* seal_stash_arena = nullptr,
                            std::span<void*> seal_kv_stash = {});
-    spec::GqaCommitTarget gqa_commit_target(std::span<void* const> seal_stash,
-                                            kernels::attn::GqaShape shape) const noexcept;
+    GqaCommitTarget gqa_commit_target(std::span<void* const> seal_stash,
+                                      kernels::attn::GqaShape shape) const noexcept;
     void reset_seal_slot(int phys_slot_id, Stream stream) const;
     void copy_seal_slot(int dst_phys_slot, int src_phys_slot, Stream stream) const;
     KvMemoryStats kv_memory_stats(std::size_t extra_committed_bytes = 0,

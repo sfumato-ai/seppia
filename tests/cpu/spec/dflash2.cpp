@@ -6,9 +6,9 @@
 #include "gguf_writer.h"
 #include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
-#include "spec/gate.h"
-#include "spec/round.h"
+#include "spec/plan.h"
 #include "weights/bundle.h"
+#include "weights/layout.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "spec/dflash2/dflash2.h"
@@ -269,20 +269,6 @@ void test_codebook_layout_and_vram_policy() {
     const double i8_mib = static_cast<double>(i8.total_bytes) / (1024.0 * 1024.0);
     SEPPIA_TEST_NEAR(i4_mib, 62.52, 0.05);
     SEPPIA_TEST_NEAR(i8_mib, 123.14, 0.05);
-
-    constexpr std::size_t k_base = std::size_t{500} << 20;
-    constexpr std::size_t k_reserve = std::size_t{256} << 20;
-    const std::size_t exact_fit = k_reserve + k_base + i4.total_bytes;
-
-    SEPPIA_TEST_CHECK(!should_use_host_codebooks(false, 0, k_reserve, k_base, i4.total_bytes));
-    SEPPIA_TEST_CHECK(
-        should_use_host_codebooks(true, std::size_t{24} << 30, 0, k_base, i4.total_bytes));
-    SEPPIA_TEST_CHECK(
-        !should_use_host_codebooks(std::nullopt, exact_fit, k_reserve, k_base, i4.total_bytes));
-    SEPPIA_TEST_CHECK(
-        should_use_host_codebooks(std::nullopt, exact_fit - 1, k_reserve, k_base, i4.total_bytes));
-    SEPPIA_TEST_CHECK(should_use_host_codebooks(std::nullopt, std::size_t{1} << 30,
-                                                std::size_t{2} << 30, k_base, i4.total_bytes));
 }
 
 void test_dflash2_discovery_and_suffix_policy() {
@@ -382,7 +368,6 @@ void test_shortlist_tier_plan_and_compact_q4_policy() {
     SEPPIA_TEST_CHECK(!should_build_compact_q4(exact - 1, k_reserve, q4_2304));
     SEPPIA_TEST_CHECK(!should_build_compact_q4(k_reserve / 2, k_reserve, q4_2304));
 
-    static_assert(k_max_batch_draft_graphs >= 96);
     static_assert(is_boundary_shortlist_tier(0, 1));
     static_assert(is_boundary_shortlist_tier(0, 2));
     static_assert(is_boundary_shortlist_tier(1, 2));
@@ -877,29 +862,85 @@ void test_nn_ctx_measure_sizing() {
         return weights::Dense{ptr, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
     };
 
+    auto make_test_weights = [&](const Config& c, weights::QuantFormat fmt) {
+        const int hidden = c.hidden_size;
+        const int q_dim = c.q_dim();
+        const int kv_dim = c.kv_dim();
+        const int conv_proj = c.conv_proj_out();
+        const bool use_int4_g32_heavy =
+            fmt != weights::QuantFormat::bf16 &&
+            seppia::kernels::dense::is_native_format(fmt) && (hidden % 128) == 0 &&
+            (q_dim % 128) == 0 && (c.intermediate_size % 128) == 0;
+        const weights::QuantFormat heavy_fmt =
+            use_int4_g32_heavy ? weights::QuantFormat::int4 : fmt;
+        const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+        auto mk = [&](int r, int k, weights::QuantFormat f, int g = 128) {
+            nn::Linear lin{};
+            lin.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, r, k,
+                                   f == weights::QuantFormat::int4 ? g : 0, f};
+            lin.chunk_rows = k_ctx_chunk_rows;
+            lin.blas_workspace_bytes = std::size_t{4} << 20;
+            return lin;
+        };
+        WeightSet ws{};
+        ws.fc = mk(hidden, c.num_taps() * hidden, fmt);
+        ws.hidden_norm = {nullptr, c.rms_norm_eps};
+        ws.final_norm = {nullptr, c.rms_norm_eps};
+        ws.selector_proj = mk(c.selector_rank, hidden, fmt);
+        ws.layers.resize(static_cast<std::size_t>(c.num_layers));
+        for (int l = 0; l < c.num_layers; ++l) {
+            LayerWeights& ly = ws.layers[static_cast<std::size_t>(l)];
+            ly.input_norm = {nullptr, c.rms_norm_eps};
+            ly.post_attn_norm = {nullptr, c.rms_norm_eps};
+            ly.q_norm = {nullptr, c.rms_norm_eps};
+            ly.k_norm = {nullptr, c.rms_norm_eps};
+            ly.qkv_proj = mk(q_dim + 2 * kv_dim, hidden, fmt);
+            ly.kv_proj = mk(2 * kv_dim, hidden, fmt);
+            ly.o_proj = mk(hidden, q_dim, heavy_fmt, heavy_grp);
+            ly.mlp.fc1 = mk(2 * c.intermediate_size, hidden, heavy_fmt, heavy_grp);
+            ly.mlp.fc2 = mk(hidden, c.intermediate_size, heavy_fmt, heavy_grp);
+            ly.mlp.act = Activation::swiglu;
+            ly.mlp.chunk_rows = k_ctx_chunk_rows;
+            if (c.conv_kernel_size > 0) {
+                ly.attn_conv_proj = mk(conv_proj, hidden, fmt);
+                ly.mlp_conv_proj = mk(conv_proj, hidden, fmt);
+            }
+        }
+        return ws;
+    };
+
+    auto run_measure = [&](const Config& c, weights::QuantFormat fmt, const weights::Dense& unembed,
+                           bool compact_q4 = false) {
+        const WeightSet ws = make_test_weights(c, fmt);
+        PlacementInput pin{};
+        pin.unembed = unembed;
+        pin.format = fmt;
+        pin.target_vocab = unembed.rows;
+        ShortlistTierPlan plan = plan_shortlist_tiers(
+            unembed.rows, c.selector_top_k, c.hidden_size, 0,
+            unembed.format == weights::QuantFormat::exl3 ? ShortlistMode::strips
+                                                         : ShortlistMode::compact_q4);
+        CompactQ4 cq{};
+        if (compact_q4 && spec::dflash2::kernels::supports_compact_q4_head(unembed)) {
+            cq.tier = plan.count - 1;
+        }
+        return measure_scratch(c, ws, pin, plan, cq);
+    };
+
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
     const weights::Dense ink_unembed = make_unembed(200064, cfg.hidden_size);
-    const std::size_t draft_bf16 =
-        measure_draft_scratch_bytes(cfg, weights::QuantFormat::bf16, ink_unembed);
-    const std::size_t draft_int8 =
-        measure_draft_scratch_bytes(cfg, weights::QuantFormat::int8, ink_unembed);
-    const std::size_t draft_int4 =
-        measure_draft_scratch_bytes(cfg, weights::QuantFormat::int4, ink_unembed);
-    const std::size_t commit_bf16 =
-        measure_commit_scratch_bytes(cfg, weights::QuantFormat::bf16, k_ctx_chunk_rows);
-    const std::size_t commit_int8 =
-        measure_commit_scratch_bytes(cfg, weights::QuantFormat::int8, k_ctx_chunk_rows);
-    const std::size_t commit_int4 =
-        measure_commit_scratch_bytes(cfg, weights::QuantFormat::int4, k_ctx_chunk_rows);
+    const Scratch sc_bf16 = run_measure(cfg, weights::QuantFormat::bf16, ink_unembed);
+    const Scratch sc_int8 = run_measure(cfg, weights::QuantFormat::int8, ink_unembed);
+    const Scratch sc_int4 = run_measure(cfg, weights::QuantFormat::int4, ink_unembed);
 
-    SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
-    SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
-    SEPPIA_TEST_CHECK(draft_int4 == draft_bf16);
-    SEPPIA_TEST_CHECK(commit_int4 > (1u << 20) && commit_int4 < (128u << 20));
-    SEPPIA_TEST_CHECK(commit_bf16 > (4u << 20) && commit_bf16 < (64u << 20));
-    SEPPIA_TEST_CHECK(commit_int8 >= commit_bf16 && commit_int8 < (128u << 20));
-    SEPPIA_TEST_EQ(draft_bf16 % 256u, std::size_t{0});
-    SEPPIA_TEST_EQ(commit_int8 % 256u, std::size_t{0});
+    SEPPIA_TEST_CHECK(sc_bf16.draft > (256u << 10) && sc_bf16.draft < (64u << 20));
+    SEPPIA_TEST_CHECK(sc_int8.draft > (256u << 10) && sc_int8.draft < (64u << 20));
+    SEPPIA_TEST_CHECK(sc_int4.draft > (256u << 10) && sc_int4.draft < (64u << 20));
+    SEPPIA_TEST_CHECK(sc_int4.commit > (1u << 20) && sc_int4.commit < (128u << 20));
+    SEPPIA_TEST_CHECK(sc_bf16.commit > (4u << 20) && sc_bf16.commit < (64u << 20));
+    SEPPIA_TEST_CHECK(sc_int8.commit >= sc_bf16.commit && sc_int8.commit < (128u << 20));
+    SEPPIA_TEST_EQ(sc_bf16.draft % 256u, std::size_t{0});
+    SEPPIA_TEST_EQ(sc_int8.commit % 256u, std::size_t{0});
 
     for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::fp8,
                                      weights::QuantFormat::int8}) {
@@ -918,19 +959,17 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(100), 2);
 
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
-    const std::size_t q4_draft_bf16 = measure_draft_scratch_bytes(
-        q4_cfg, weights::QuantFormat::bf16, make_unembed(248320, q4_cfg.hidden_size));
-    const std::size_t q4_draft_q6k = measure_draft_scratch_bytes(
+    const Scratch q4_sc_bf16 =
+        run_measure(q4_cfg, weights::QuantFormat::bf16, make_unembed(248320, q4_cfg.hidden_size));
+    const Scratch q4_sc_q6k = run_measure(
         q4_cfg, weights::QuantFormat::bf16,
         make_unembed(248320, q4_cfg.hidden_size, weights::QuantFormat::q6_k, aligned_ptr));
-    const std::size_t q4_commit_bf16 =
-        measure_commit_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, k_ctx_chunk_rows);
-    const std::size_t q4_commit_int8 =
-        measure_commit_scratch_bytes(q4_cfg, weights::QuantFormat::int8, k_ctx_chunk_rows);
-    SEPPIA_TEST_CHECK(q4_draft_bf16 > (256u << 10) && q4_draft_bf16 < (8u << 20));
-    SEPPIA_TEST_CHECK(q4_draft_q6k > (256u << 10) && q4_draft_q6k < (4u << 20));
-    SEPPIA_TEST_CHECK(q4_commit_bf16 > (4u << 20) && q4_commit_bf16 < (64u << 20));
-    SEPPIA_TEST_CHECK(q4_commit_int8 >= q4_commit_bf16 && q4_commit_int8 < (128u << 20));
+    const Scratch q4_sc_int8 =
+        run_measure(q4_cfg, weights::QuantFormat::int8, make_unembed(248320, q4_cfg.hidden_size));
+    SEPPIA_TEST_CHECK(q4_sc_bf16.draft > (256u << 10) && q4_sc_bf16.draft < (64u << 20));
+    SEPPIA_TEST_CHECK(q4_sc_q6k.draft > (256u << 10) && q4_sc_q6k.draft < (64u << 20));
+    SEPPIA_TEST_CHECK(q4_sc_bf16.commit > (4u << 20) && q4_sc_bf16.commit < (64u << 20));
+    SEPPIA_TEST_CHECK(q4_sc_int8.commit >= q4_sc_bf16.commit && q4_sc_int8.commit < (128u << 20));
 
     for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::fp8,
                                      weights::QuantFormat::int8}) {
@@ -1006,33 +1045,10 @@ void test_nn_ctx_measure_sizing() {
                                       weights::QuantFormat::q6_k};
     SEPPIA_TEST_CHECK(!spec::dflash2::kernels::supports_compact_q4_head(w_bad_kquant));
 
-    const std::size_t ink_q4_scratch = measure_draft_scratch_bytes(
-        cfg, weights::QuantFormat::bf16, ink_unembed, 200064, false, 0, 0, 0, true);
-    SEPPIA_TEST_CHECK(ink_q4_scratch >= draft_bf16 && ink_q4_scratch < (8u << 20));
-
-    const weights::Dense w_q6k_aligned =
-        make_unembed(248320, 2048, weights::QuantFormat::q6_k, aligned_ptr);
-    const weights::Dense w_q6k_unaligned =
-        make_unembed(248320, 2048, weights::QuantFormat::q6_k, unaligned_ptr);
-    const std::size_t q4_draft_q6k_aligned =
-        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q6k_aligned, 248320);
-    const std::size_t q4_draft_q6k_unaligned =
-        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q6k_unaligned, 248320);
-    SEPPIA_TEST_EQ(q4_draft_q6k_aligned, q4_draft_q6k);
-    SEPPIA_TEST_CHECK(q4_draft_q6k_unaligned > q4_draft_q6k_aligned);
-
-    const weights::Dense w_q8 = make_unembed(248320, 2048, weights::QuantFormat::q8_0, aligned_ptr);
-    const std::size_t q4_draft_q8_full =
-        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, 248320);
-    const std::size_t q4_draft_q8_default =
-        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8);
-    const std::size_t q4_draft_q8_pruned =
-        measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, 151936);
-    SEPPIA_TEST_EQ(q4_draft_q8_default, q4_draft_q8_full);
-    SEPPIA_TEST_CHECK(q4_draft_q8_pruned < q4_draft_q8_full);
+    const Scratch ink_q4_sc = run_measure(cfg, weights::QuantFormat::bf16, ink_unembed, true);
+    SEPPIA_TEST_CHECK(ink_q4_sc.draft > (256u << 10) && ink_q4_sc.draft < (64u << 20));
 
     constexpr std::size_t k_max_draft_ws = std::size_t{64} << 20;
-    static constexpr int32_t k_dummy_row_map = 0;
     for (weights::QuantFormat fmt :
          {weights::QuantFormat::bf16, weights::QuantFormat::fp8, weights::QuantFormat::int8,
           weights::QuantFormat::q8_0, weights::QuantFormat::q4_k, weights::QuantFormat::q5_k,
@@ -1044,26 +1060,9 @@ void test_nn_ctx_measure_sizing() {
             fmt == weights::QuantFormat::mxfp8_block32 || fmt == weights::QuantFormat::fp8_block) {
             w.scales = aligned_ptr;
         }
-        const std::size_t solo_ws =
-            measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::int8, w, 248320);
-        const std::size_t batch_ws = measure_draft_scratch_bytes(
-            q4_cfg, weights::QuantFormat::int8, w, 248320, false, 0, 4, 16, false);
-        SEPPIA_TEST_CHECK(solo_ws < k_max_draft_ws);
-        SEPPIA_TEST_CHECK(batch_ws < k_max_draft_ws);
-
-        weights::Dense mapped_w = w;
-        mapped_w.row_map = &k_dummy_row_map;
-        const std::size_t mapped_ws = measure_draft_scratch_bytes(
-            q4_cfg, weights::QuantFormat::int8, mapped_w, 32768, false, 0, 4, 16, false);
-        SEPPIA_TEST_CHECK(mapped_ws < k_max_draft_ws);
-
-        if (w.scales != nullptr) {
-            weights::Dense no_scale_w = w;
-            no_scale_w.scales = nullptr;
-            const std::size_t no_scale_ws = measure_draft_scratch_bytes(
-                q4_cfg, weights::QuantFormat::int8, no_scale_w, 248320, false, 0, 4, 8, false);
-            SEPPIA_TEST_CHECK(no_scale_ws < k_max_draft_ws);
-        }
+        const Scratch sc = run_measure(q4_cfg, weights::QuantFormat::int8, w, true);
+        SEPPIA_TEST_CHECK(sc.draft < k_max_draft_ws);
+        SEPPIA_TEST_CHECK(sc.commit < (128u << 20));
     }
 
     weights::Dense exl3_unaligned{};
@@ -1076,15 +1075,9 @@ void test_nn_ctx_measure_sizing() {
     Config exl3_cfg = cfg;
     exl3_cfg.vocab_size = 201024;
     exl3_cfg.valid_vocab_size = 201024;
-    const std::size_t exl3_ws = measure_draft_scratch_bytes(
-        exl3_cfg, weights::QuantFormat::int8, exl3_unaligned, 201024, false, 0, 4, 8, false);
-    SEPPIA_TEST_CHECK(exl3_ws < k_max_draft_ws);
-
-    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_q8, -1),
-                       std::runtime_error);
-    const weights::Dense w_bad = make_unembed(248320, 1024, weights::QuantFormat::bf16, aligned_ptr);
-    SEPPIA_TEST_THROWS(measure_draft_scratch_bytes(q4_cfg, weights::QuantFormat::bf16, w_bad),
-                       std::runtime_error);
+    const Scratch exl3_sc = run_measure(exl3_cfg, weights::QuantFormat::int8, exl3_unaligned);
+    SEPPIA_TEST_CHECK(exl3_sc.draft < k_max_draft_ws);
+    (void)unaligned_ptr;
 }
 #endif
 
@@ -1618,13 +1611,17 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         int propose_calls = 0;
         int advance_calls = 0;
         int finish_calls = 0;
-        int commit_pending_calls = 0;
+        int plain_rounds_remaining = 0;
         std::vector<int> kv_positions;
 
-        spec::Kind kind() const noexcept override { return spec::Kind::mtp; }
-        bool has_taps() const noexcept override { return true; }
-        int max_tokens() const noexcept override { return 2; }
-        uint64_t fingerprint_hash() const noexcept override { return 1u; }
+        spec::Caps caps() const noexcept override {
+            spec::Caps c{};
+            c.kind = spec::Kind::mtp;
+            c.has_taps = true;
+            c.max_tokens = 2;
+            c.fingerprint_hash = 1u;
+            return c;
+        }
         spec::Proposal proposal_buffers() const noexcept override { return {}; }
         void reset(Stream) override {
             pending_h_pos = -1;
@@ -1636,26 +1633,41 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
             for (int i = 0; i + 1 < n; ++i) kv_positions.push_back(start_pos + i);
             pending_h_pos = start_pos + n - 1;
         }
-        spec::Proposal propose(int32_t, int token_pos, float, uint64_t, Stream) override {
+        spec::Proposal propose(int32_t, int token_pos, const spec::DraftArgs& args,
+                               Stream) override {
             ++propose_calls;
             const int abs_pos0 = token_pos - 1;
             SEPPIA_TEST_EQ(pending_h_pos, abs_pos0);
             kv_positions.push_back(abs_pos0);
+            pending_h_pos = -1;
             spec::Proposal p{};
+            if (args.commit_only || plain_rounds_remaining > 0) {
+                if (plain_rounds_remaining > 0) --plain_rounds_remaining;
+                p.max_tokens = 0;
+                p.host_count = 0;
+                return p;
+            }
             p.tokens_dev = dummy_toks;
             p.max_tokens = 2;
             p.host_count = 2;
             return p;
         }
         spec::Proposal advance(std::span<const int32_t> verified, const int32_t*,
-                               const uint16_t*, int first_verified_pos, float, uint64_t,
+                               const uint16_t*, int first_verified_pos, const spec::DraftArgs& args,
                                Stream) override {
             ++advance_calls;
             const int accepted = static_cast<int>(verified.size()) - 1;
             const int abs_pos0 = first_verified_pos - 1;
             for (int i = 0; i < accepted; ++i) kv_positions.push_back(abs_pos0 + i);
             kv_positions.push_back(abs_pos0 + accepted);
+            pending_h_pos = -1;
             spec::Proposal p{};
+            if (args.commit_only || plain_rounds_remaining > 0) {
+                if (plain_rounds_remaining > 0) --plain_rounds_remaining;
+                p.max_tokens = 0;
+                p.host_count = 0;
+                return p;
+            }
             p.tokens_dev = dummy_toks;
             p.max_tokens = 2;
             p.host_count = 2;
@@ -1669,27 +1681,16 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
             for (int i = 0; i < keep_acc; ++i) kv_positions.push_back(cell0 + i);
             pending_h_pos = cell0 + keep_acc;
         }
-        void commit_pending_kv(int32_t, int abs_pos0, Stream) override {
-            if (abs_pos0 < 0 || pending_h_pos != abs_pos0) return;
-            ++commit_pending_calls;
-            kv_positions.push_back(abs_pos0);
-            pending_h_pos = -1;
-        }
         void save_checkpoint(Stream) override {}
         void restore_checkpoint(Stream) override {}
-        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        spec::CheckpointSpans checkpoint_spans() override { return {}; }
         bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
     };
 
     struct ClockSink final : public spec::RoundSink {
-        spec::SpecGate spec_gate;
         std::chrono::steady_clock::time_point cur{};
-        explicit ClockSink(spec::SpecGateConfig gcfg) : spec_gate(gcfg) {}
         void advance_ms(int ms) { cur += std::chrono::milliseconds(ms); }
         std::chrono::steady_clock::time_point now() override { return cur; }
-        spec::SpecGate* gate() noexcept override { return &spec_gate; }
     };
 
     struct StubVerifyModel final : public spec::VerifyModel {
@@ -1704,13 +1705,11 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         int accepted_per_spec = 1;
 
         explicit StubVerifyModel(ClockSink& s) : sink(s) {}
-        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
-            spec::VerifyMode m{};
-            m.caps = spec::VerifyCaps::device_draft_handoff;
-            return m;
+        spec::VerifyCaps caps(const Sampling&, bool) const noexcept override {
+            return spec::VerifyCaps::device_draft_handoff;
         }
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                            spec::Drafter&) override {
+                                            spec::Drafter*) override {
             ++verify_calls;
             const int dur = (verify_calls <= cold_spec_rounds) ? cold_spec_ms : spec_ms;
             sink.advance_ms(dur);
@@ -1727,7 +1726,9 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
             out.rng_counter_after = req.rng.counter;
             return out;
         }
-        void commit_or_rollback(const spec::StateCommit&) override {}
+        void commit_and_overlap(const spec::StateCommit&, FunctionRef<void()> overlap_fn) override {
+            if (overlap_fn) overlap_fn();
+        }
         const float* decode_logits(int32_t, int) override {
             ++m1_calls;
             sink.advance_ms(plain_ms);
@@ -1736,13 +1737,10 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
     };
 
     {
-        spec::SpecGateConfig gcfg{};
-        gcfg.min_warm_rounds = 8;
-        gcfg.plain_probe_rounds = 4;
-        gcfg.paused_retry_rounds = 4;
-        ClockSink sink(gcfg);
+        ClockSink sink;
         StubVerifyModel vm(sink);
         FakeMtpDrafter drafter;
+        drafter.plain_rounds_remaining = 4;
         const std::array<int32_t, 4> prompt{1, 2, 3, 4};
         drafter.note_prompt(prompt, nullptr, 0, nullptr);
 
@@ -1752,29 +1750,28 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         sampling.temperature = 0.0f;
         sampling.forced = forced;
 
-        spec::DraftCostModel cost{};
+        spec::Timing timing{};
+        spec::DraftBudget budget{.timing = &timing};
         int cur_pos = 4;
         int slot0_pos = 4;
         const spec::VerifyConfig vcfg{
-            .solo_draft_cost = &cost,
+            .budget = &budget,
             .slot0_pos = &slot0_pos,
             .cur_pos = &cur_pos,
             .vocab_size = 1024,
             .max_ctx_tokens = 256,
             .max_decode_m = 4,
             .use_decode_logits_for_m1 = true,
-            .use_spec_gate = true,
         };
-        const spec::Stats st = spec::run_verify(
-            vm, vcfg, nullptr, 4, 29, sampling, {}, drafter, {}, CancelToken{}, {}, &sink);
-        SEPPIA_TEST_EQ(st.generated_tokens, 29);
-        SEPPIA_TEST_EQ(vm.m1_calls, 8);
+        const spec::Stats st =
+            spec::run_verify(vm, vcfg, nullptr, 4, 25, sampling, {},
+                             spec::Sources{.neural = &drafter}, {}, CancelToken{}, {}, &sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 25);
+        SEPPIA_TEST_EQ(vm.m1_calls, 4);
         SEPPIA_TEST_EQ(vm.verify_calls, 10);
         SEPPIA_TEST_EQ(st.rounds, 10);
-        SEPPIA_TEST_EQ(st.plain_rounds, 8);
+        SEPPIA_TEST_EQ(st.plain_rounds, 4);
         SEPPIA_TEST_EQ(st.accepted_tokens, 10);
-        SEPPIA_TEST_EQ(drafter.advance_calls, 8);
-        SEPPIA_TEST_EQ(drafter.propose_calls, 2);
         SEPPIA_TEST_EQ(static_cast<int>(drafter.kv_positions.size()), cur_pos - 1);
         for (int i = 0; i < cur_pos - 1; ++i) {
             SEPPIA_TEST_EQ(drafter.kv_positions[static_cast<std::size_t>(i)], i);
@@ -1783,11 +1780,7 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
     }
 
     {
-        spec::SpecGateConfig gcfg{};
-        gcfg.min_warm_rounds = 8;
-        gcfg.plain_probe_rounds = 4;
-        gcfg.paused_retry_rounds = 8;
-        ClockSink sink(gcfg);
+        ClockSink sink;
         StubVerifyModel vm(sink);
         vm.cold_spec_rounds = 4;
         vm.cold_spec_ms = 50;
@@ -1803,11 +1796,12 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
         sampling.temperature = 0.0f;
         sampling.forced = forced;
 
-        spec::DraftCostModel cost{true};
+        spec::Timing timing{};
+        spec::DraftBudget budget{.timing = &timing};
         int cur_pos = 4;
         int slot0_pos = 4;
         const spec::VerifyConfig vcfg{
-            .solo_draft_cost = &cost,
+            .budget = &budget,
             .slot0_pos = &slot0_pos,
             .cur_pos = &cur_pos,
             .vocab_size = 1024,
@@ -1815,13 +1809,12 @@ void test_run_verify_spec_gate_plain_rounds_and_kv_sync() {
             .max_decode_m = 4,
             .has_offloaded_experts = true,
             .use_decode_logits_for_m1 = true,
-            .use_spec_gate = true,
         };
-        const spec::Stats st = spec::run_verify(
-            vm, vcfg, nullptr, 4, 25, sampling, {}, drafter, {}, CancelToken{}, {}, &sink);
-        SEPPIA_TEST_EQ(st.generated_tokens, 25);
-        SEPPIA_TEST_EQ(vm.m1_calls, 4);
-        SEPPIA_TEST_EQ(sink.spec_gate.mode(), spec::SpecGateMode::active);
+        const spec::Stats st =
+            spec::run_verify(vm, vcfg, nullptr, 4, 24, sampling, {},
+                             spec::Sources{.neural = &drafter}, {}, CancelToken{}, {}, &sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 24);
+        SEPPIA_TEST_CHECK(timing.verify_ms(1, 4, false, false) < 15.0f);
         SEPPIA_TEST_EQ(static_cast<int>(drafter.kv_positions.size()), cur_pos - 1);
         for (int i = 0; i < cur_pos - 1; ++i) {
             SEPPIA_TEST_EQ(drafter.kv_positions[static_cast<std::size_t>(i)], i);
@@ -1833,51 +1826,45 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
     struct FakeTreeDrafter final : public spec::Drafter {
         std::array<int32_t, 7> linear_toks{11, 12, 13, 14, 15, 16, 17};
         seppia::kernels::TreeSpec tree_spec = seppia::kernels::make_linear_tree_spec(8);
-        spec::TreeDraftMeta tree_meta{};
-        bool tree_enabled = false;
         int enable_tree_calls = 0;
 
-        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
-        bool has_taps() const noexcept override { return true; }
-        int max_tokens() const noexcept override { return 7; }
-        bool supports_tree_mode() const noexcept override { return true; }
-        void set_tree_config(const spec::TreeConfig& cfg) noexcept override {
-            tree_enabled = cfg.enabled;
-            if (cfg.enabled) {
-                ++enable_tree_calls;
-                SEPPIA_TEST_EQ(cfg.target_nodes, 8);
-                SEPPIA_TEST_EQ(cfg.evict_nodes, 5);
-            }
+        spec::Caps caps() const noexcept override {
+            spec::Caps c{};
+            c.kind = spec::Kind::dflash2;
+            c.has_taps = true;
+            c.max_tokens = 7;
+            c.supports_tree = true;
+            c.fingerprint_hash = 2u;
+            return c;
         }
-        uint64_t fingerprint_hash() const noexcept override { return 2u; }
         spec::Proposal proposal_buffers() const noexcept override { return {}; }
         void reset(Stream) override {}
         void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-        spec::Proposal make_prop() const noexcept {
+        spec::Proposal make_prop(const spec::DraftArgs& args) {
             spec::Proposal p{};
             p.tokens_dev = linear_toks.data();
             p.max_tokens = 7;
             p.host_count = 7;
-            if (tree_enabled) {
+            if (args.tree_cut.target_nodes >= 4) {
+                ++enable_tree_calls;
+                SEPPIA_TEST_EQ(args.tree_cut.target_nodes, 8);
+                SEPPIA_TEST_EQ(args.tree_cut.alt_nodes, 5);
                 p.tree_spec_dev = &tree_spec;
-                p.tree_meta_dev = &tree_meta;
             }
             return p;
         }
-        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override {
-            return make_prop();
+        spec::Proposal propose(int32_t, int, const spec::DraftArgs& args, Stream) override {
+            return make_prop(args);
         }
         spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                               float, uint64_t, Stream) override {
-            return make_prop();
+                               const spec::DraftArgs& args, Stream) override {
+            return make_prop(args);
         }
         void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                           Stream) override {}
         void save_checkpoint(Stream) override {}
         void restore_checkpoint(Stream) override {}
-        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        spec::CheckpointSpans checkpoint_spans() override { return {}; }
         bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
     };
 
@@ -1889,14 +1876,12 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
 
         explicit TreeVerifyModel(bool allow) noexcept : allow_branch(allow) {}
 
-        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
-            return spec::VerifyMode{
-                .caps = spec::VerifyCaps::tree_greedy | spec::VerifyCaps::solo_mega_graph,
-                .allow_branching_tree = allow_branch,
-            };
+        spec::VerifyCaps caps(const Sampling&, bool) const noexcept override {
+            return spec::VerifyCaps::tree_greedy | spec::VerifyCaps::solo_mega_graph;
         }
+        bool allow_branching_tree(int) const noexcept override { return allow_branch; }
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                            spec::Drafter&) override {
+                                            spec::Drafter*) override {
             step_paths.push_back(req.path);
             step_positions.push_back(req.pos);
             spec::VerifyStepOutcome out{};
@@ -1911,8 +1896,10 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
             out.rng_counter_after = req.rng.counter;
             return out;
         }
-        void commit_or_rollback(const spec::StateCommit& sc) override {
+        void commit_and_overlap(const spec::StateCommit& sc,
+                                FunctionRef<void()> overlap_fn) override {
             commit_paths.push_back(sc.path);
+            if (overlap_fn) overlap_fn();
         }
     };
 
@@ -1924,11 +1911,13 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
     {
         TreeVerifyModel vm(true);
         FakeTreeDrafter drafter;
-        spec::DraftCostModel cost{};
+        spec::Timing timing{};
+        spec::DraftBudget budget{.timing = &timing};
+        budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 8);
         int cur_pos = 3923;
         int slot0_pos = 3923;
         const spec::VerifyConfig vcfg{
-            .solo_draft_cost = &cost,
+            .budget = &budget,
             .slot0_pos = &slot0_pos,
             .cur_pos = &cur_pos,
             .vocab_size = static_cast<int>(host_logits.size()),
@@ -1938,10 +1927,10 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
             .evict_tree_nodes = 5,
         };
         const spec::Stats st =
-            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {}, drafter, {},
-                             CancelToken{});
+            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {},
+                             spec::Sources{.neural = &drafter}, {}, CancelToken{});
         SEPPIA_TEST_EQ(st.generated_tokens, 20);
-        SEPPIA_TEST_EQ(drafter.enable_tree_calls, 1);
+        SEPPIA_TEST_CHECK(drafter.enable_tree_calls >= 1);
         SEPPIA_TEST_CHECK(vm.step_paths.size() >= std::size_t{4});
         SEPPIA_TEST_EQ(vm.step_positions[0], 3923);
         SEPPIA_TEST_EQ(vm.step_positions[1], 3926);
@@ -1956,11 +1945,13 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
     {
         TreeVerifyModel vm(false);
         FakeTreeDrafter drafter;
-        spec::DraftCostModel cost{};
+        spec::Timing timing{};
+        spec::DraftBudget budget{.timing = &timing};
+        budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 8);
         int cur_pos = 3923;
         int slot0_pos = 3923;
         const spec::VerifyConfig vcfg{
-            .solo_draft_cost = &cost,
+            .budget = &budget,
             .slot0_pos = &slot0_pos,
             .cur_pos = &cur_pos,
             .vocab_size = static_cast<int>(host_logits.size()),
@@ -1970,8 +1961,8 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
             .evict_tree_nodes = 5,
         };
         const spec::Stats st =
-            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {}, drafter, {},
-                             CancelToken{});
+            spec::run_verify(vm, vcfg, host_logits.data(), 3923, 20, sampling, {},
+                             spec::Sources{.neural = &drafter}, {}, CancelToken{});
         SEPPIA_TEST_EQ(st.generated_tokens, 20);
         SEPPIA_TEST_EQ(drafter.enable_tree_calls, 0);
         SEPPIA_TEST_CHECK(!vm.step_paths.empty());

@@ -3,7 +3,7 @@
 #include "cuda/check.h"
 #include "cuda/stream.h"
 #include "kernels/control/spec.h"
-#include "spec/mtp_pool.h"
+#include "spec/mtp.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -243,7 +243,7 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
         std::vector<int32_t> out_counts(static_cast<std::size_t>(b_req), -1);
 
         MtpBatchStaging::dispatch_propose_slots(
-            spec::Source::neural, reqs, out_toks, out_confs, out_counts, stride,
+            reqs, out_toks, out_confs, out_counts, stride,
             "test: chunking",
             [&](std::span<const spec::ProposeSlot> chunk) -> spec::BatchProposeHandle {
                 moved.drain_in_flight();

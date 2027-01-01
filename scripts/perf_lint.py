@@ -3389,8 +3389,8 @@ C1A_PREPARE_ALLOWED_FILES: frozenset[str] = frozenset({
     "src/models/common/step.cpp",
     "src/models/common/warm.h",
     "src/models/common/warm.cpp",
-    "src/spec/dflash2/slots.cpp",
-    "src/spec/mtp_pool.h",
+    "src/spec/dflash2/forward.cpp",
+    "src/spec/mtp.h",
 })
 
 
@@ -3541,7 +3541,7 @@ def find_c1b_spec_drafter_hazards(
         return []
     findings: list[Finding] = []
 
-    if rel != "src/spec/pending_commits.cpp":
+    if rel != "src/models/common/pending_commits.cpp":
         for m in C1B_DEFERRED_UNPINNED_H2D_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if not is_allowed(raw_lines, ln - 1):
@@ -3550,7 +3550,7 @@ def find_c1b_spec_drafter_hazards(
                         rel,
                         ln,
                         "deferred-flush-unpinned-h2d",
-                        "async H2D from pageable pending_* storage; route through spec::PendingCommits pinned staging",
+                        "async H2D from pageable pending_* storage; route through models::PendingCommits pinned staging",
                     )
                 )
 

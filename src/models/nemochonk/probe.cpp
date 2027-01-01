@@ -9,7 +9,7 @@
 #include "weights/exl3.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "spec/window.h"
+#include "spec/plan.h"
 #include "vision/probe.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/prompt.h"

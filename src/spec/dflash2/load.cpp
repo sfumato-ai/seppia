@@ -1,4 +1,4 @@
-#include "spec/dflash2/internal.h"
+#include "spec/dflash2/dflash2.h"
 
 #include "core/bump.h"
 #include "cuda/probe.h"
@@ -36,6 +36,8 @@
 
 namespace seppia::spec::dflash2 {
 namespace {
+
+constexpr int k_min_selector_top_k = 16;
 
 std::optional<weights::Nvfp4DenseNames> detect_nvfp4_module(const weights::checkpoint::Bundle& bundle,
                                                           std::string_view weight_name) {
@@ -906,11 +908,7 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
       min_confidence_((settings.min_confidence_explicit ||
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
-                          : 0.0f),
-      step_cost_ratio_((settings.min_confidence_explicit && settings.min_confidence <= 0.0f)
-                           ? 0.0f
-                           : k_default_step_cost_ratio),
-      c0_ratio_(k_default_c0_ratio) {
+                          : 0.0f) {
     paths_ = draft_paths(facts_);
     const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
@@ -937,6 +935,7 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
         weight_format_ = weights::QuantFormat::int8;
         perf::state().note("dflash2_int4_align_fallback", "unaligned drafter dims; fell back to int8");
     }
+    suffix_by_default_ = settings.has_dflash2_suffix;
     base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != spec::Settings{}.max_tokens)
                            ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                            : cfg_.num_draft_tokens();
@@ -1000,6 +999,8 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     SEPPIA_CHECK(kv_ring_bytes_ == choice.neural_slot_bytes, "dflash2: ring capacity changed");
     trim_stream_ = cuda::OwnedStream::create();
     activity_done_ = cuda::Event::create(cudaEventDisableTiming);
+    draft_start_ev_ = cuda::Event::create(cudaEventDefault);
+    draft_end_ev_ = cuda::Event::create(cudaEventDefault);
     arena_ = cuda::DeviceBuffer(selected->arena_bytes);
     cuda::Uploader uploader;
     cuda::DeviceBuffer stage(selected->stage_bytes);
@@ -1071,7 +1072,8 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     batch_draft_h2d_done_ = cuda::Event::create();
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);
-    SEPPIA_CHECK(workspace_bytes() == choice.device_bytes, "dflash2: retained placement mismatch");
+    SEPPIA_CHECK(caps().workspace_bytes == choice.device_bytes,
+                 "dflash2: retained placement mismatch");
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));

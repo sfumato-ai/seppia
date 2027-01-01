@@ -14,7 +14,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "spec/gate.h"
+#include "spec/plan.h"
 #include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
@@ -262,8 +262,8 @@ void Model::bind_drafter(spec::Drafter* drafter) {
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
     wants_raw_hc_ = false;
-    if (drafter_ != nullptr && drafter_->has_taps()) {
-        const std::span<const int> ids = drafter_->requested_tap_layers();
+    if (drafter_ != nullptr && drafter_->caps().has_taps) {
+        const std::span<const int> ids = drafter_->caps().tap_layers;
         if (ids.empty()) {
             wants_raw_hc_ = true;
             sync_model_info();
@@ -666,7 +666,6 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
                                      static_cast<std::size_t>(state_->bitmask_stride_words);
         int32_t* host_ple_prev_ring = nullptr;
         auto layout_io = [&](Bump& b) {
-            state_->host_tree_meta_pinned = b.alloc<spec::TreeDraftMeta>(1, k_align_bytes);
             state_->host_tree_spec_ring[0] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_tree_spec_ring[1] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);

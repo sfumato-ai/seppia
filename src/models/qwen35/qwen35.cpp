@@ -281,8 +281,8 @@ void Model::bind_drafter(spec::Drafter* drafter) {
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
     wants_final_h_ = false;
-    if (drafter_ != nullptr && drafter_->has_taps()) {
-        const std::span<const int> ids = drafter_->requested_tap_layers();
+    if (drafter_ != nullptr && drafter_->caps().has_taps) {
+        const std::span<const int> ids = drafter_->caps().tap_layers;
         if (ids.empty()) {
             wants_final_h_ = true;
             sync_model_info();
@@ -315,9 +315,9 @@ int Model::prefill_chunk_cap() const noexcept {
 
 bool Model::can_overlap_draft_ctx_proj(int rows) const noexcept {
     if (drafter_ == nullptr || num_taps_ <= 0 || !draft_bg_stream_) return false;
-    const int last_tap = drafter_->last_tap_layer();
-    return last_tap >= 0 && last_tap + 1 < model_.num_layers &&
-           drafter_->supports_bg_context_proj(rows);
+    const spec::Caps dc = drafter_->caps();
+    return dc.last_tap_layer >= 0 && dc.last_tap_layer + 1 < model_.num_layers &&
+           dc.supports_bg_ctx_proj(rows);
 }
 
 uint8_t Model::current_step_flags(bool paged, bool draft_ctx_proj) const noexcept {
