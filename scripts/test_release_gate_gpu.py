@@ -2973,6 +2973,19 @@ while True:
                 (a6_spec, "deepseek_checkpoint", ds_model),
                 (a7_spec, "muse_glimmer_checkpoint", mg_model),
             ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "refusing silent self-determinism downgrade under --tier release"
+                ):
+                    gate._run_case(
+                        spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={slot_key: model_p},
+                        port=19995,
+                        with_nsys=False,
+                        with_truetok=False,
+                        tier="release",
+                    )
+
                 with mock.patch.object(gate.subprocess, "run", side_effect=make_self_val_runner()):
                     res_ok = gate._run_case(
                         spec,
@@ -2981,11 +2994,14 @@ while True:
                         port=19995,
                         with_nsys=False,
                         with_truetok=False,
+                        tier="pr",
                     )
                 self.assertEqual(res_ok["logit_oracle_mode"], "self_validate_no_external_ref")
                 self.assertEqual(res_ok["reference_oracle"], "self_validate_no_external_ref")
                 self.assertTrue(res_ok["self_validate_determinism_ok"])
                 self.assertEqual(res_ok["logit_non_finite_stages"], 0)
+                self.assertNotIn("logit_kl_max", res_ok)
+                self.assertNotIn("logit_top1_rate", res_ok)
                 self.assertEqual(gate.evaluate_case_floors(spec["id"], res_ok), [])
 
             for label, kwargs, expected_substr in (
@@ -3002,6 +3018,7 @@ while True:
                         port=19994,
                         with_nsys=False,
                         with_truetok=False,
+                        tier="pr",
                     )
                 fails = "\n".join(gate.evaluate_case_floors("A6_deepseek_golden", res_bad))
                 self.assertIn(expected_substr, fails, f"expected failure for {label}, got: {fails}")
@@ -3018,7 +3035,8 @@ while True:
         def fake_validate(_bin: Path, model_path: Path, golden_path: Path, *, extra_args=None):
             self.assertTrue(model_path.is_file(), f"missing model {model_path}")
             self.assertTrue(golden_path.is_file(), f"missing golden {golden_path}")
-            self.assertIn("--drafter", extra_args or [])
+            if golden_path.stem.startswith("tiny_"):
+                self.assertIn("--drafter", extra_args or [])
             validated[golden_path.stem] = (model_path.read_bytes()[:4], golden_path)
             return {
                 "pass": True,
@@ -3041,6 +3059,18 @@ while True:
                 fake_hf[fid] = p
             ink_ckpt = tmp / "Inkling-2-Mini-Q4_K_M.gguf"
             ink_ckpt.write_bytes(b"GGUF_INK2")
+            ink_ref = tmp / "inkling2_mini_ref.json"
+            ink_ref.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "inkling2",
+                        "checkpoint_id": "inkling2_mini_bf16",
+                        "cases": [{"name": "p", "prompt_ids": [1, 2], "prefill": {"top_ids": [3]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             def fake_self_validate(_bin: Path, model_path: Path, **_kw):
                 self.assertEqual(model_path, ink_ckpt)
@@ -3063,6 +3093,7 @@ while True:
                 mock.patch.object(gate, "run_validate_logits_json", side_effect=fake_validate),
                 mock.patch.object(gate, "run_self_validate_checkpoint", side_effect=fake_self_validate),
             ):
+                # Non-release tier allows self-validate without fabricating max_kl/top1_rate/pass.
                 res = gate._run_case(
                     f1_spec,
                     seppia_bin=Path("seppia"),
@@ -3070,7 +3101,45 @@ while True:
                     port=19993,
                     with_nsys=False,
                     with_truetok=False,
+                    tier="quick",
                 )
+                ink_sub = res["sub_cases"]["inkling2_real_validate"]
+                self.assertEqual(ink_sub["logit_oracle_mode"], "self_validate_no_external_ref")
+                self.assertTrue(ink_sub["self_validate_determinism_ok"])
+                self.assertNotIn("max_kl", ink_sub)
+                self.assertNotIn("mean_kl", ink_sub)
+                self.assertNotIn("top1_rate", ink_sub)
+                self.assertNotIn("pass", ink_sub)
+                self.assertTrue(res["self_validate_determinism_ok"])
+                self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
+
+                # Release tier MUST fail closed when inkling2 external golden ref is missing.
+                with self.assertRaisesRegex(
+                    RuntimeError, "refusing silent self-determinism downgrade"
+                ):
+                    gate._run_case(
+                        f1_spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={"inkling2_q4km": ink_ckpt},
+                        port=19993,
+                        with_nsys=False,
+                        with_truetok=False,
+                        tier="release",
+                    )
+
+                # Release tier PASSES when inkling2 external golden ref is supplied.
+                res_rel = gate._run_case(
+                    f1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"inkling2_q4km": ink_ckpt, "inkling2_logits_ref": ink_ref},
+                    port=19993,
+                    with_nsys=False,
+                    with_truetok=False,
+                    tier="release",
+                )
+                self.assertTrue(res_rel["sub_cases"]["inkling2_real_validate"]["pass"])
+                self.assertNotIn("self_validate_determinism_ok", res_rel)
+                self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res_rel), [])
 
                 # Release tier MUST fail closed if inkling2 checkpoint is omitted (no silent skip!)
                 with self.assertRaisesRegex(RuntimeError, "refusing to skip live seppia validate"):
@@ -3097,7 +3166,8 @@ while True:
         )
         for fid, (magic, gpath) in validated.items():
             self.assertEqual(magic, b"GGUF", f"{fid}: generated/fetched model missing GGUF magic")
-            self.assertTrue(gpath.name.startswith("tiny_"))
+            if fid != "inkling2_mini_ref":
+                self.assertTrue(gpath.name.startswith("tiny_"))
         self.assertNotIn("fixed_dim_schema_only_families", res)
         self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
 
@@ -3837,11 +3907,61 @@ while True:
         self.assertIn("--admin-port", seen_m7_args)
         self.assertIn("--kv-disk", seen_m7_args)
         self.assertNotIn("--kv-disk-dir", seen_m7_args)
+        self.assertNotIn("--mmproj", seen_m7_args)
+        self.assertNotIn("--vision-path", seen_m7_args)
         self.assertEqual(seen_m7_args[seen_m7_args.index("--admin-port") + 1], "19981")
         self.assertEqual(m7_soak_mock.call_args.kwargs["admin_url"], "http://127.0.0.1:19981")
         self.assertTrue(m7_soak_mock.call_args.kwargs["exercise_admin_controls"])
         self.assertIsNotNone(m7_soak_mock.call_args.kwargs["vision_fixture"])
         self.assertEqual(gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", m7_res), [])
+
+        with tempfile.TemporaryDirectory(prefix="seppia_m7_mmproj_") as td:
+            existing_mmproj = Path(td) / "mmproj-BF16.gguf"
+            existing_mmproj.write_bytes(b"GGUF")
+            missing_mmproj = Path(td) / "missing-mmproj.gguf"
+
+            for mmproj_p, expect_present in ((existing_mmproj, True), (missing_mmproj, False)):
+                seen_m7_args.clear()
+                with (
+                    mock.patch.object(gate, "managed_server", fake_m7_server),
+                    mock.patch.object(gate.profile_mem, "discover_tree", return_value=(set(), {})),
+                    mock.patch.object(
+                        soak_test,
+                        "run_soak",
+                        return_value={
+                            "passed": True,
+                            "failures": [],
+                            "admin_control_cycles": 10,
+                            "disk_tmp_files_remaining": 0,
+                            "vram_delta_mib": 0.0,
+                            "fd_delta": 0,
+                            "decode_graph_off_count": 0,
+                            "decode_graph_on_count": 10,
+                            "perf_lines_seen": 10,
+                            "forbidden_warns": [],
+                        },
+                    ),
+                ):
+                    gate._run_case(
+                        by_id["M7_mixed_soak_vision_abort_diskfull"],
+                        seppia_bin=Path("seppia"),
+                        manifest={
+                            "qwen4_iq4xs": Path("q4.gguf"),
+                            "qwen4_dflash2": Path("df"),
+                            "qwen4_mmproj": mmproj_p,
+                        },
+                        port=19980,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+                self.assertNotIn("--mmproj", seen_m7_args)
+                if expect_present:
+                    self.assertIn("--vision-path", seen_m7_args)
+                    self.assertEqual(
+                        seen_m7_args[seen_m7_args.index("--vision-path") + 1], str(mmproj_p)
+                    )
+                else:
+                    self.assertNotIn("--vision-path", seen_m7_args)
 
         # M8_wddm_wsl2_native_parity GREEN & RED checks
         good_m8 = {

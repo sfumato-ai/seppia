@@ -4769,7 +4769,7 @@ def _run_case(
 
     if cid in ("A6_deepseek_golden", "A7_muse_glimmer_golden"):
         family = "deepseek" if cid == "A6_deepseek_golden" else "muse_glimmer"
-        slot_name = FAMILY_MANIFEST_SLOTS[family][0]
+        slot_name, ref_slot = FAMILY_MANIFEST_SLOTS[family]
         model_path = manifest[slot_name]
         golden_path = resolve_family_golden_path(family, manifest, model_path=model_path)
         if golden_path is not None:
@@ -4787,6 +4787,13 @@ def _run_case(
                 "reference_oracle": val["reference_oracle"],
                 "perf_warns": val.get("perf_warns", []),
             }
+        if tier == "release":
+            raise RuntimeError(
+                f"{cid}: refusing silent self-determinism downgrade under --tier release "
+                f"(no external golden logits reference found for family={family!r}; "
+                f"provide manifest slot {ref_slot!r} or a compatible non-tiny golden JSON "
+                f"under tests/golden/logits/{family}/)"
+            )
         sv = run_self_validate_checkpoint(seppia_bin, model_path)
         return {
             "model_id": slot_name,
@@ -4904,14 +4911,19 @@ def _run_case(
                     worst_kl = max(worst_kl, float(val["max_kl"]))
                     all_warns.extend(val.get("perf_warns", []))
                 else:
+                    if tier == "release":
+                        ref_slot = FAMILY_MANIFEST_SLOTS.get(fam, ("", f"{fam}_logits_ref"))[1]
+                        raise RuntimeError(
+                            f"F1: refusing silent self-determinism downgrade for fixed-dim "
+                            f"family={fam!r} under --tier release (no external golden logits "
+                            f"reference found; provide manifest slot {ref_slot!r} or a compatible "
+                            f"non-tiny golden JSON under tests/golden/logits/{fam}/)"
+                        )
                     sv = run_self_validate_checkpoint(seppia_bin, ckpt_path)
                     sub_results[f"{fam}_real_validate"] = {
-                        "pass": bool(sv["self_validate_determinism_ok"]),
-                        "max_kl": 0.0,
-                        "mean_kl": 0.0,
-                        "top1_rate": 1.0 if sv["self_validate_determinism_ok"] else 0.0,
+                        "logit_oracle_mode": sv["logit_oracle_mode"],
+                        "self_validate_determinism_ok": bool(sv["self_validate_determinism_ok"]),
                         "non_finite_stages": int(sv["logit_non_finite_stages"]),
-                        "prompt_ids_match": True,
                         "reference_oracle": sv["reference_oracle"],
                         "decode_graph": sv["decode_graph"],
                     }
@@ -4925,15 +4937,21 @@ def _run_case(
                 "(provide checkpoint in manifest)"
             )
 
+        golden_sub_results = [v for v in sub_results.values() if "pass" in v]
+        self_val_sub_results = [v for v in sub_results.values() if "self_validate_determinism_ok" in v]
         out_f1: dict[str, Any] = {
             "model_id": "tiny_fixtures_all6",
-            "logit_validate_pass": all(v["pass"] for v in sub_results.values()),
+            "logit_validate_pass": all(bool(v["pass"]) for v in golden_sub_results),
             "logit_kl_max": worst_kl,
             "logit_non_finite_stages": sum(int(v["non_finite_stages"]) for v in sub_results.values()),
-            "logit_prompt_ids_match": all(v["prompt_ids_match"] for v in sub_results.values()),
+            "logit_prompt_ids_match": all(bool(v["prompt_ids_match"]) for v in golden_sub_results),
             "sub_cases": sub_results,
             "perf_warns": all_warns,
         }
+        if self_val_sub_results:
+            out_f1["self_validate_determinism_ok"] = all(
+                bool(v["self_validate_determinism_ok"]) for v in self_val_sub_results
+            )
         if missing_fixed_dim:
             out_f1["missing_fixed_dim_checkpoints"] = missing_fixed_dim
         return out_f1
@@ -5978,8 +5996,9 @@ def _run_case(
                 "--kv-disk", str(disk_dir),
                 "--kv-disk-budget", "256mb",
             ]
-            if manifest.get("qwen4_mmproj") is not None:
-                extra_args.extend(["--mmproj", str(manifest["qwen4_mmproj"])])
+            mmproj = manifest.get("qwen4_mmproj")
+            if mmproj is not None and Path(mmproj).exists():
+                extra_args.extend(["--vision-path", str(mmproj)])
             pid_box: list[int] = []
             known_start: dict[int, int] = {}
             with managed_server(

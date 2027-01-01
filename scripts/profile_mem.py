@@ -21,11 +21,13 @@ GATES: tuple[tuple[str, str, type, str, bool], ...] = (
     ("warm-max-wall-s", "wall_s", float, "s", True), ("warm-max-major-faults", "major_faults", int, "", True),
     ("warm-max-read-mb", "read_mb", float, "MB", True), ("warm-max-rss-mb", "peak_rss_mb", float, "MB", True),
 )
-# systemd 255 destroys scope cgroups on exit; trap TERM and snapshot before shell returns.
+# systemd 255+ destroys scope cgroups on exit; disable group-kill, trap TERM, snapshot before return.
 CG_SNAP_SH = (
-    'out=$1; hint=$2; shift 2; dump_cg() { cg=""; if [ -r "$hint/memory.events" ]; then cg="$hint"; else '
+    'out=$1; hint=$2; shift 2; resolve_cg() { if [ -r "$hint/memory.events" ]; then printf "%s" "$hint"; return; fi; '
     'rel=""; while IFS= read -r l; do case "$l" in 0::*) rel=${l#0::};; esac; done < /proc/self/cgroup; '
-    '[ -n "$rel" ] && [ "$rel" != "/" ] && [ -r "/sys/fs/cgroup${rel}/memory.events" ] && cg="/sys/fs/cgroup${rel}"; fi; '
+    '[ -n "$rel" ] && [ "$rel" != "/" ] && [ -r "/sys/fs/cgroup${rel}/memory.events" ] && printf "/sys/fs/cgroup%s" "$rel"; }; '
+    'cg=$(resolve_cg); [ -n "$cg" ] && [ -w "$cg/memory.oom.group" ] && printf "0\\n" > "$cg/memory.oom.group" 2>/dev/null || true; '
+    'dump_cg() { [ -z "$cg" ] && cg=$(resolve_cg); '
     '[ -n "$cg" ] && { for f in memory.peak memory.swap.peak memory.events memory.events.local io.stat; do '
     '[ -r "$cg/$f" ] && { printf "@@@%s\\n" "$f"; while IFS= read -r ln || [ -n "$ln" ]; do printf "%s\\n" "$ln"; done < "$cg/$f"; }; '
     'done; } > "$out" 2>/dev/null; }; trap \'dump_cg; exit 143\' TERM; "$@"; rc=$?; dump_cg; exit $rc'
@@ -172,9 +174,36 @@ def detect_systemd_mode() -> str | None:
         return "user"
     return "sudo-system" if shutil.which("sudo") and subprocess.run(["sudo", "-n", "systemd-run", f"--uid={os.getuid()}", f"--gid={os.getgid()}", *base], capture_output=True, timeout=10.0).returncode == 0 else None
 
+_OPTIONAL_SYSTEMD_PROPS_CACHE: dict[str, tuple[str, ...]] = {}
+
+def _optional_systemd_props(mode: str) -> tuple[str, ...]:
+    cached = _OPTIONAL_SYSTEMD_PROPS_CACHE.get(mode)
+    if cached is not None:
+        return cached
+    prefix = (
+        ["systemd-run", "--user", "--scope", "--quiet"]
+        if mode == "user"
+        else ["sudo", "-n", "systemd-run", "--scope", "--quiet", f"--uid={os.getuid()}", f"--gid={os.getgid()}"]
+    )
+    supported: list[str] = []
+    for prop in ("MemoryOOMGroup=no", "ManagedOOMPreference=omit"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if subprocess.run([*prefix, "-p", prop, "--", "/bin/true"], capture_output=True, timeout=10.0).returncode == 0:
+                supported.extend(["-p", prop])
+    res = tuple(supported)
+    _OPTIONAL_SYSTEMD_PROPS_CACHE[mode] = res
+    return res
+
 def wrap_ram_cap(cmd: list[str], ram_cap: str, mode: str, unit: str, snap_path: Path) -> tuple[list[str], Path]:
     uid = os.getuid()
-    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
+    props = [
+        "-p", "MemoryAccounting=yes",
+        "-p", "IOAccounting=yes",
+        "-p", f"MemoryMax={ram_cap}",
+        "-p", "MemorySwapMax=0",
+        "-p", "OOMPolicy=continue",
+        *_optional_systemd_props(mode),
+    ]
     cg_hint = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}" if mode == "user" else f"/sys/fs/cgroup/system.slice/{unit}")
     prefix = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"] if mode == "user" else ["sudo", "-n", "systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--uid={uid}", f"--gid={os.getgid()}"]
     return [*prefix, *props, "--", "/bin/sh", "-c", CG_SNAP_SH, "profmem_cg", str(snap_path), str(cg_hint), *cmd], cg_hint
@@ -383,7 +412,9 @@ def _poll_until_exit(
             kill_pids(root_pid, live | discover_tree(root_pid, known_start, cg_dir)[0], signal.SIGKILL)
             _, st_val, ru = os.wait4(root_pid, 0)
             return acc, known_start, cg_dir, cg_stats, (peak_pid_vram, peak_gpu_tot, peak_gpu_delta), True, st_val, ru
-        time.sleep(0.002 if (now - t0) < 0.04 else poll_s)
+        elapsed = now - t0
+        fast_poll = elapsed < 0.04 or (cg_hint is not None and cg_dir is None and elapsed < 0.25)
+        time.sleep(0.002 if fast_poll else poll_s)
 
 def run_once(cmd: list[str], run_index: int, label: str, args: argparse.Namespace, gpu: GpuMonitor, systemd_mode: str | None) -> dict[str, Any]:
     cg_unit = cg_hint = cg_snap_dir = cg_snap = None

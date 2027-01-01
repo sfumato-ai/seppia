@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
+from unittest import mock
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,7 +248,12 @@ def build_host_cases(d: Path) -> list[Case]:
              f"import os, tempfile, time\nfs=[]\nfor i in range(150):\n f=tempfile.NamedTemporaryFile(dir={str(d)!r},prefix='d30_',delete=False)\n if i<16: f.write(b'H'*(1<<20)); f.flush(); os.fsync(f.fileno())\n fs.append(f)\ntime.sleep(0.12)\nfor f in fs: n=f.name; f.close(); os.unlink(n)",
              ("max-fds", "max-write-mb"), check=lambda x: f"fds={x['runs'][0]['peak_fds']} write={x['runs'][0]['write_mb']} MB"),
         Case("E31", "E.Cgroup", "Parent allocation exceeding --ram-cap OOM kill", ["--ram-cap", "64M", "--forbid-oom"],
-             "import time; time.sleep(0.04); b=bytearray(128<<20)\nfor i in range(0,len(b),4096): b[i]=1",
+             "import pathlib, time\n"
+             "dl=time.monotonic()+0.5\n"
+             "while time.monotonic()<dl and 'profmem-' not in pathlib.Path('/proc/self/cgroup').read_text(): time.sleep(0.002)\n"
+             "time.sleep(0.12)\n"
+             "b=bytearray(128<<20)\n"
+             "for i in range(0,len(b),4096): b[i]=1",
              ("forbid-oom",), check=lambda x: chk_oom(x, True)),
         Case("E32", "E.Cgroup", "Child process exceeding --ram-cap OOM kill", ["--ram-cap", "64M", "--forbid-oom"],
              f"import subprocess, sys, time; time.sleep(0.04); subprocess.run([sys.executable,'-c',{e32_ch!r}]); sys.exit(0)",
@@ -427,6 +434,67 @@ def run_case(c: Case, d: Path) -> str:
         return c.check(data) if c.check else "ok"
     finally:
         (d / f"{c.cid}.bin").unlink(missing_ok=True)
+
+
+class ProfileMemCgroupTests(unittest.TestCase):
+    def test_wrap_ram_cap_adds_supported_oom_properties(self) -> None:
+        pm._OPTIONAL_SYSTEMD_PROPS_CACHE.clear()
+        try:
+            def fake_run(cmd: list[str], **_kw: Any) -> Any:
+                if "MemoryOOMGroup=no" in cmd or "ManagedOOMPreference=omit" in cmd:
+                    return mock.Mock(returncode=0)
+                return mock.Mock(returncode=1)
+
+            with mock.patch.object(pm.subprocess, "run", side_effect=fake_run):
+                wrapped, _hint = pm.wrap_ram_cap(["true"], "64M", "user", "profmem-test.scope", Path("/tmp/snap"))
+            self.assertIn("MemoryOOMGroup=no", wrapped)
+            self.assertIn("ManagedOOMPreference=omit", wrapped)
+            self.assertIn("memory.oom.group", pm.CG_SNAP_SH)
+        finally:
+            pm._OPTIONAL_SYSTEMD_PROPS_CACHE.clear()
+
+    def test_poll_until_exit_keeps_2ms_poll_until_cgroup_attached_up_to_250ms(self) -> None:
+        sleeps: list[float] = []
+        now_vals = iter([100.05, 100.12, 100.30, 100.35])
+        discover_calls = 0
+
+        def fake_discover(_pid: int, _unit: str, hint: Path) -> Path | None:
+            nonlocal discover_calls
+            discover_calls += 1
+            return hint if discover_calls >= 3 else None
+
+        wait_calls = 0
+
+        def fake_wait4(pid: int, _flags: int) -> tuple[int, int, Any]:
+            nonlocal wait_calls
+            wait_calls += 1
+            return (pid, 0, None) if wait_calls >= 4 else (0, 0, None)
+
+        args = pm.build_parser().parse_args(["--poll-ms", "20", "--", "true"])
+        gpu = mock.Mock(available=False, _nvml=None)
+        with (
+            mock.patch.object(pm, "discover_cgroup_dir", side_effect=fake_discover),
+            mock.patch.object(pm, "discover_tree", return_value=(set(), {})),
+            mock.patch.object(pm, "sample_tree"),
+            mock.patch.object(pm, "merge_cgroup"),
+            mock.patch.object(pm.os, "wait4", side_effect=fake_wait4),
+            mock.patch.object(pm.time, "monotonic", side_effect=lambda: next(now_vals)),
+            mock.patch.object(pm.time, "sleep", side_effect=sleeps.append),
+        ):
+            pm._poll_until_exit(12345, "profmem-u.scope", Path("/sys/fs/cgroup/profmem-u.scope"), args, gpu, None, 100.0)
+        self.assertEqual(sleeps, [0.002, 0.002, 0.02])
+
+    def test_e31_e32_cgroup_oom_detection(self) -> None:
+        if pm.detect_systemd_mode() is None:
+            self.skipTest("systemd-run unavailable")
+        work_dir = Path(tempfile.mkdtemp(prefix="test_profile_mem_ut_", dir=str(pick_disk_tmp())))
+        try:
+            by_id = {c.cid: c for c in build_host_cases(work_dir)}
+            for cid in ("E31", "E32"):
+                detail = run_case(by_id[cid], work_dir)
+                self.assertIn("oom_kills=", detail)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
