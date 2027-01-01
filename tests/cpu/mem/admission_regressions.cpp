@@ -1,10 +1,17 @@
 #include "cli/args.h"
 #include "engine/options.h"
-#include "weights/io/safetensors.h"
+#include "mem/graph_cost.h"
+#include "models/common/elastic_plan.h"
 #include "models/common/registry.h"
+#include "models/inkling2/arch.h"
+#include "models/inkling2/kernels/draft/draft.h"
+#include "models/muse_glimmer/arch.h"
+#include "models/nemochonk/arch.h"
 #include "plan_fixtures.h"
 #include "seppia/mem.h"
+#include "spec/window.h"
 #include "test_support.h"
+#include "weights/io/safetensors.h"
 
 #include <nlohmann/json.hpp>
 
@@ -151,6 +158,272 @@ void check_suffix(const engine::PlanHardware& hw) {
     SEPPIA_TEST_EQ(suffix.cards.front().expert_vram_bytes, plain.cards.front().expert_vram_bytes);
 }
 
+void check_inkling2_dspark_and_batch_scratch() {
+    test::TempDir tmp("inkling2_dspark_probe");
+    const auto model_dir = tmp.child("inkling2_model");
+    std::filesystem::create_directories(model_dir);
+    test::write_text_file(
+        model_dir / "config.json",
+        R"({"model_type":"inkling2","hidden_size":2304,"num_hidden_layers":24,)"
+        R"("num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,)"
+        R"("intermediate_size":1152,"num_experts":128,"num_experts_per_tok":8,)"
+        R"("vocab_size":201024,"sliding_window":1024,"loop_start":6,"loop_end":18,)"
+        R"("loop_passes":3,"max_position_embeddings":512000})");
+    std::vector<std::byte> dummy(256 * 256 * 2, std::byte{0});
+    const weights::safetensors::WriteTensor model_t{
+        "model.llm.embed.weight", weights::Storage::bf16, {16, 256},
+        std::span(dummy).first(16u * 256u * 2u)};
+    weights::safetensors::write_file(model_dir / "model.safetensors", std::span(&model_t, 1));
+
+    const auto dspark_path = model_dir / "mtp.safetensors";
+    const std::array<weights::safetensors::WriteTensor, 2> dspark_ts{{
+        {"fuse_weight", weights::Storage::bf16, {4, 4}, std::span(dummy).first(4u * 4u * 2u)},
+        {"layers.0.mlp.gate_proj.weight", weights::Storage::bf16, {64, 256},
+         std::span(dummy).first(64u * 256u * 2u)},
+    }};
+    weights::safetensors::write_file(dspark_path, dspark_ts);
+
+    const auto arch = models::inkling2::ArchParams::production();
+    const std::size_t rt_4k = models::inkling2::estimate_dspark_runtime_bytes(arch, 4096);
+    const std::size_t rt_32k = models::inkling2::estimate_dspark_runtime_bytes(arch, 32768);
+    const std::size_t rt_auto = models::inkling2::estimate_dspark_runtime_bytes(arch, 0);
+    const std::size_t rt_auto_clamped =
+        models::inkling2::estimate_dspark_runtime_bytes(arch, 0, 512 * k_mib);
+    SEPPIA_TEST_CHECK(rt_4k > 0);
+    SEPPIA_TEST_CHECK(rt_32k > rt_4k);
+    SEPPIA_TEST_CHECK(rt_auto > rt_32k);
+    SEPPIA_TEST_CHECK(rt_auto_clamped > 0 && rt_auto_clamped < rt_auto);
+
+    const std::size_t batch_sm0 = models::inkling2::estimate_batch_scratch_base_bytes(arch, 0);
+    const std::size_t batch_sm24 = models::inkling2::estimate_batch_scratch_base_bytes(arch, 24);
+    const std::size_t batch_sm128 = models::inkling2::estimate_batch_scratch_base_bytes(arch, 128);
+    const std::size_t batch_sm170 = models::inkling2::estimate_batch_scratch_base_bytes(arch, 170);
+    SEPPIA_TEST_CHECK(batch_sm24 > 0);
+    SEPPIA_TEST_CHECK(batch_sm128 >= batch_sm24);
+    SEPPIA_TEST_CHECK(batch_sm170 >= batch_sm128);
+    SEPPIA_TEST_CHECK(batch_sm0 >= batch_sm170);
+
+    const auto detected = models::detect_model(model_dir);
+    for (int sms : {0, 24, 128, 170}) {
+        const std::size_t expected_base =
+            models::inkling2::estimate_batch_scratch_base_bytes(arch, sms);
+        for (int ctx : {0, 4096, 32768}) {
+            for (kv::Format kv_fmt : {kv::Format::int8, kv::Format::seal4}) {
+                models::FootprintProbeInput base_in{};
+                base_in.model_path = model_dir;
+                base_in.config = detected.config;
+                base_in.facts = test_fixtures::make_gpu_by_vram(24).facts;
+                base_in.facts.sms = sms;
+                base_in.profile = mem::pick(base_in.facts, mem::Preset::auto_pick, {}, base_in.config);
+                base_in.profile.precision.kv = kv_fmt;
+                base_in.profile.ctx = ctx > 0 ? mem::CtxLimit{mem::CtxMode::fixed, ctx}
+                                              : mem::CtxLimit{mem::CtxMode::auto_fit, 0};
+
+                models::FootprintProbeInput no_draft = base_in;
+                no_draft.has_drafter = false;
+                no_draft.profile.drafter = spec::Kind::none;
+                const auto fp_none = models::probe_footprint(detected, no_draft);
+
+                models::FootprintProbeInput with_dspark = base_in;
+                with_dspark.has_drafter = true;
+                with_dspark.drafter_path = dspark_path;
+                with_dspark.profile.drafter = spec::Kind::dspark;
+                const auto fp_auto = models::probe_footprint(detected, with_dspark);
+
+                models::FootprintProbeInput with_hybrid = with_dspark;
+                with_hybrid.profile.drafter = spec::Kind::hybrid;
+                const auto fp_hybrid = models::probe_footprint(detected, with_hybrid);
+                SEPPIA_TEST_EQ(fp_hybrid.drafter.storage.minimum_bytes,
+                               fp_auto.drafter.storage.minimum_bytes);
+
+                models::FootprintProbeInput forced_none = with_dspark;
+                forced_none.profile.drafter = spec::Kind::none;
+                const auto fp_forced_none = models::probe_footprint(detected, forced_none);
+
+                models::FootprintProbeInput forced_dflash = with_dspark;
+                forced_dflash.profile.drafter = spec::Kind::dflash2;
+                const auto fp_forced_dflash = models::probe_footprint(detected, forced_dflash);
+
+                const auto& kv_fp = fp_auto.kv_by_format[static_cast<std::size_t>(kv_fmt)];
+                SEPPIA_TEST_CHECK(kv_fp.fixed_bytes >= expected_base);
+                SEPPIA_TEST_EQ(fp_auto.drafter.native, spec::Kind::dspark);
+                SEPPIA_TEST_CHECK(fp_auto.drafter.storage.minimum_bytes >
+                                  fp_forced_none.drafter.storage.minimum_bytes);
+                SEPPIA_TEST_CHECK(fp_auto.drafter.storage.minimum_bytes <=
+                                  fp_auto.drafter.storage.preferred_bytes);
+                SEPPIA_TEST_EQ(fp_auto.decode_scratch_bytes, fp_none.decode_scratch_bytes);
+                SEPPIA_TEST_EQ(fp_forced_none.drafter.storage.minimum_bytes,
+                               fp_forced_dflash.drafter.storage.minimum_bytes);
+            }
+        }
+    }
+}
+
+void check_elastic_fill_deferred_working_and_nemochonk_probe() {
+    const std::size_t deferred = 160 * k_mib;
+    const std::size_t kv_grow_res = 64 * k_mib;
+    const std::size_t fill_reserve = mem::sat_add(kv_grow_res, deferred);
+    SEPPIA_TEST_EQ(fill_reserve, 224 * k_mib);
+    SEPPIA_TEST_EQ(mem::sat_add(mem::k_size_max - 16u, deferred), mem::k_size_max);
+
+    models::StartupElasticFillInput tight{};
+    tight.use_cuda_graphs = true;
+    tight.can_become_direct = true;
+    tight.num_layers = 40;
+    tight.has_drafter = true;
+    tight.pool.max_slots = 4;
+    tight.pool.max_spec_verify_rows = 32;
+    tight.pool.neural_slots = 4;
+    tight.bytes_to_full_direct = 8 * k_gib;
+    tight.steady_primary_floor_bytes = 512 * k_mib;
+    tight.cur_free_bytes = 3 * k_gib;
+    tight.cur_owned_bytes = 9 * k_gib;
+    tight.budget_cap_bytes = 12 * k_gib;
+    tight.reserved_vram_grow_bytes = fill_reserve;
+    const auto tight_plan = models::plan_startup_elastic_fill(tight);
+    SEPPIA_TEST_CHECK(tight_plan.should_fill);
+    SEPPIA_TEST_CHECK(!tight_plan.allow_direct);
+    SEPPIA_TEST_CHECK(tight_plan.fill_ceilings.floor_bytes >=
+                      tight.steady_primary_floor_bytes + fill_reserve);
+    SEPPIA_TEST_CHECK(tight_plan.fill_ceilings.cap_bytes.has_value());
+    SEPPIA_TEST_CHECK(*tight_plan.fill_ceilings.cap_bytes <= 12 * k_gib - fill_reserve);
+
+    const mem::ElasticFillHeadroom retry_hr = mem::plan_elastic_fill_headroom({
+        .use_cuda_graphs = true,
+        .graphs_captured = true,
+        .reserved_vram_grow_bytes = fill_reserve,
+    });
+    SEPPIA_TEST_EQ(retry_hr.floor_bytes, fill_reserve);
+    const auto retry_ceilings = models::compute_elastic_fill_ceilings(
+        tight.steady_primary_floor_bytes, 12 * k_gib, tight.cur_free_bytes, tight.cur_owned_bytes,
+        retry_hr);
+    SEPPIA_TEST_EQ(retry_ceilings.floor_bytes, tight.steady_primary_floor_bytes + fill_reserve);
+    SEPPIA_TEST_CHECK(retry_ceilings.cap_bytes.has_value());
+    SEPPIA_TEST_CHECK(*retry_ceilings.cap_bytes <= 12 * k_gib - fill_reserve);
+
+    models::StartupElasticFillInput high_vram = tight;
+    high_vram.bytes_to_full_direct = 16 * k_gib;
+    high_vram.cur_free_bytes = 36 * k_gib;
+    high_vram.cur_owned_bytes = 56 * k_gib;
+    high_vram.budget_cap_bytes = 92 * k_gib;
+    const auto high_plan = models::plan_startup_elastic_fill(high_vram);
+    SEPPIA_TEST_CHECK(high_plan.should_fill);
+    SEPPIA_TEST_CHECK(high_plan.allow_direct);
+
+    models::DetectedModel nc_det{};
+    nc_det.family = models::ArchFamily::nemochonk;
+    nc_det.config = models::nemochonk::default_nano_model_config();
+    models::FootprintProbeInput nc_in{};
+    nc_in.config = nc_det.config;
+    nc_in.facts = test_fixtures::make_gpu_by_vram(24).facts;
+    nc_in.facts.sms = 0;
+    nc_in.profile = mem::pick(nc_in.facts, mem::Preset::auto_pick, {}, nc_in.config);
+    nc_in.has_drafter = true;
+    const auto fp_sm0 = models::probe_footprint(nc_det, nc_in);
+    nc_in.facts.sms = 128;
+    const auto fp_sm128 = models::probe_footprint(nc_det, nc_in);
+    SEPPIA_TEST_CHECK(fp_sm0.decode_scratch_bytes > 0);
+    SEPPIA_TEST_CHECK(fp_sm128.decode_scratch_bytes > fp_sm0.decode_scratch_bytes);
+    SEPPIA_TEST_CHECK(fp_sm128.prefill.minimum_bytes <= fp_sm128.prefill.preferred_bytes);
+    SEPPIA_TEST_CHECK(fp_sm128.prefill.minimum_bytes < 512 * k_mib);
+    const std::size_t io_floor =
+        models::nemochonk::layout_prefill_io(moe::k_spill_max_decode_rows, nc_det.config.hidden)
+            .total_bytes;
+    SEPPIA_TEST_CHECK(fp_sm128.prefill.minimum_bytes > io_floor);
+}
+
+void check_muse_glimmer_prefill_chunks_and_24g_batch4() {
+    models::DetectedModel mg_det{};
+    mg_det.family = models::ArchFamily::muse_glimmer;
+    mg_det.config = models::muse_glimmer::default_model_config();
+
+    std::size_t decode_ref = 0;
+    for (int chunk : {0, 256, 512, 4096}) {
+        models::FootprintProbeInput in{};
+        in.config = mg_det.config;
+        in.facts = test_fixtures::make_gpu_by_vram(24).facts;
+        in.profile = mem::pick(in.facts, mem::Preset::auto_pick, {}, in.config);
+        in.profile.prefill_chunk_tokens = chunk;
+        in.has_drafter = true;
+        in.drafter_tap_count = 5;
+        const auto fp = models::probe_footprint(mg_det, in);
+        const int want_max = chunk > 0 ? chunk : mem::Profile{}.prefill_chunk_tokens;
+        const int want_min = std::min(want_max, 512);
+        SEPPIA_TEST_EQ(fp.max_prefill_chunk_tokens, want_max);
+        SEPPIA_TEST_EQ(fp.min_prefill_chunk_tokens, want_min);
+        SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes <= fp.prefill.preferred_bytes);
+        if (chunk == 4096) {
+            SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes < fp.prefill.preferred_bytes);
+        }
+        if (decode_ref == 0) {
+            decode_ref = fp.decode_scratch_bytes;
+        } else {
+            SEPPIA_TEST_EQ(fp.decode_scratch_bytes, decode_ref);
+        }
+    }
+
+    models::FootprintProbeInput in24{};
+    in24.config = mg_det.config;
+    in24.facts = test_fixtures::make_gpu_by_vram(24).facts;
+    in24.profile = mem::pick(in24.facts, mem::Preset::auto_pick, {}, in24.config);
+    in24.profile.prefill_chunk_tokens = 4096;
+    in24.has_drafter = true;
+    in24.drafter_tap_count = 5;
+    auto fp24 = models::probe_footprint(mg_det, in24);
+    fp24.static_dense_bytes = 18 * k_gib;
+    fp24.embed_bytes = 512 * k_mib;
+    fp24.lm_head_bytes = 512 * k_mib;
+    fp24.drafter.storage = mem::WorkingSet{384 * k_mib};
+
+    const auto hw = hardware();
+    mem::PlanRequest req{};
+    req.ctx = {mem::CtxMode::fixed, 32768};
+    req.kv_format = kv::Format::fp8;
+    req.kv_grow = true;
+    req.max_batch_slots = 4;
+    req.is_max_batch_explicit = true;
+    req.has_drafter = true;
+    req.use_cuda_graphs = true;
+    req.vram_reserve_bytes = 0;
+    const auto planned = mem::plan(hw.devices, hw.host, fp24, req);
+    SEPPIA_TEST_CHECK(planned.is_feasible);
+    SEPPIA_TEST_CHECK(planned.pool.max_slots >= 4);
+    SEPPIA_TEST_CHECK(planned.pool.kv.ctx_tokens >= 32768);
+}
+
+void check_mtp_warm_plan_dedup() {
+    const std::array<spec::MtpGraphPlan, 7> sparse_in{{
+        {.flags = 0u, .draft_vocab = 131072, .extra_bucket = 0u},
+        {.flags = 1u | (0u << 8), .draft_vocab = 131072, .extra_bucket = 0u},
+        {.flags = 1u | (1u << 8), .draft_vocab = 131072, .extra_bucket = 1u},
+        {.flags = 1u | (1u << 8), .draft_vocab = 131072, .extra_bucket = 1u},
+        {.flags = 1u | (2u << 8), .draft_vocab = 131072, .extra_bucket = 2u},
+        {.flags = 0u, .draft_vocab = 131072, .extra_bucket = 0u},
+        {.flags = 1u | (3u << 8), .draft_vocab = 131072, .extra_bucket = 3u},
+    }};
+    std::array<spec::MtpGraphPlan, spec::k_mtp_max_warm_graph_plans> sparse_out{};
+    const std::size_t n_sparse = spec::dedup_mtp_warm_plans(sparse_in, 3, false, sparse_out);
+    SEPPIA_TEST_EQ(n_sparse, std::size_t{5});
+    SEPPIA_TEST_EQ(sparse_out[0].flags, uint64_t{0});
+    SEPPIA_TEST_EQ(sparse_out[1].extra_bucket, uint8_t{0});
+    SEPPIA_TEST_EQ(sparse_out[2].extra_bucket, uint8_t{1});
+    SEPPIA_TEST_EQ(sparse_out[3].extra_bucket, uint8_t{2});
+    SEPPIA_TEST_EQ(sparse_out[4].extra_bucket, uint8_t{3});
+
+    const std::array<spec::MtpGraphPlan, 3> dense_in{{
+        {.flags = 0u, .draft_vocab = 151936, .extra_bucket = 0u},
+        {.flags = 0u, .draft_vocab = 151936, .extra_bucket = 0u},
+        {.flags = uint64_t{1} << 20, .draft_vocab = 151936, .extra_bucket = 0u},
+    }};
+    std::array<spec::MtpGraphPlan, 2> dense_out{};
+    const std::size_t n_dense = spec::dedup_mtp_warm_plans(dense_in, 3, false, dense_out);
+    SEPPIA_TEST_EQ(n_dense, std::size_t{1});
+
+    std::array<spec::MtpGraphPlan, 2> trunc_out{};
+    const std::size_t n_trunc = spec::dedup_mtp_warm_plans(sparse_in, 3, false, trunc_out);
+    SEPPIA_TEST_EQ(n_trunc, std::size_t{2});
+}
+
 void admission_regressions() {
     test::TempDir tmp("admission");
     const auto target = tmp.child("target");
@@ -261,6 +534,12 @@ void admission_regressions() {
     });
     check("suffix_has_no_device_charge", [&] { check_suffix(hw); });
     check("auto_page_boundaries", [&] { check_auto_boundary(hw); });
+    check("inkling2_dspark_and_batch_scratch", check_inkling2_dspark_and_batch_scratch);
+    check("elastic_fill_deferred_working_and_nemochonk_probe",
+          check_elastic_fill_deferred_working_and_nemochonk_probe);
+    check("muse_glimmer_prefill_chunks_and_24g_batch4",
+          check_muse_glimmer_prefill_chunks_and_24g_batch4);
+    check("mtp_warm_plan_dedup", check_mtp_warm_plan_dedup);
     SEPPIA_TEST_EQ(failures, 0);
 }
 
