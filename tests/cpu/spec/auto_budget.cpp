@@ -1,4 +1,4 @@
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "test_support.h"
 
 #include <algorithm>

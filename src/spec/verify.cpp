@@ -86,6 +86,301 @@ void commit_slot0_modifiers(const VerifyConfig& cfg, std::span<const int32_t> to
     }
 }
 
+enum class PhaseStep : uint8_t {
+    none = 0,
+    continue_loop = 1,
+    break_loop = 2,
+};
+
+PhaseStep run_pending_forced_step(
+    VerifyModel& vm, const VerifyConfig& cfg, Drafter* neural, SuffixPool* suffix,
+    int32_t suffix_placeholder, TokenConstraint* constraint,
+    const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng, bool has_modifiers,
+    std::span<const int32_t> stop_ids, int max_new_tokens, int round_pos, int rem_gen, int rem_ctx,
+    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel, RoundSink* sink,
+    FunctionRef<void(int32_t, int)> propose_round, int& pos, int32_t& anchor,
+    int& high_accept_streak, Stats& stats) {
+    if (constraint == nullptr || constraint->pending_forced_tokens().empty()) {
+        return PhaseStep::none;
+    }
+    const std::span<const int32_t> forced_view = constraint->pending_forced_tokens();
+    const int raw_pending = static_cast<int>(forced_view.size());
+    const int take = std::min({raw_pending, rem_gen, rem_ctx});
+    if (take <= 0) return PhaseStep::none;
+
+    int emit_force = 0;
+    bool force_hit_stop = false;
+    for (int i = 0; i < take; ++i) {
+        ++emit_force;
+        if (is_stop_token(forced_view[static_cast<std::size_t>(i)], stop_ids)) {
+            force_hit_stop = true;
+            break;
+        }
+    }
+    const bool sample_post = !force_hit_stop && emit_force == raw_pending && rem_gen > emit_force &&
+                             rem_ctx > emit_force && !cancel.is_requested() &&
+                             cfg.sampler != nullptr;
+    const int round_budget = sample_post ? (emit_force + 1) : emit_force;
+    if (sink != nullptr && !sink->before_round(round_pos, round_budget)) {
+        stats.drafter_synced = false;
+        stats.finish = FinishReason::cancelled;
+        return PhaseStep::break_loop;
+    }
+    const int c_mark = constraint->checkpoint();
+    bool forced_prefill_ok = false;
+    const core::ScopeExit rollback_forced{[&]() noexcept {
+        if (!forced_prefill_ok) {
+            try {
+                constraint->rollback_to(c_mark);
+            } catch (...) {
+            }
+        }
+    }};
+    const PendingForcedStep pf =
+        take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+    if (pf.emitted.empty()) return PhaseStep::none;
+
+    const int n_f = static_cast<int>(pf.emitted.size());
+    std::vector<int32_t> prefill_tokens;
+    if (sample_post) {
+        prefill_tokens.reserve(static_cast<std::size_t>(n_f + 1));
+        prefill_tokens.push_back(anchor);
+        prefill_tokens.insert(prefill_tokens.end(), pf.emitted.begin(), pf.emitted.end());
+    }
+    const std::span<const int32_t> feed_span =
+        sample_post ? std::span<const int32_t>(prefill_tokens) : std::span<const int32_t>(pf.feed);
+    const float* prefill_last_logits_dev = nullptr;
+    if (!vm.prefill_forced(feed_span, round_pos, cfg.has_taps, cancel, neural,
+                           sample_post ? &prefill_last_logits_dev : nullptr)) {
+        stats.drafter_synced = false;
+        stats.finish = FinishReason::cancelled;
+        return PhaseStep::break_loop;
+    }
+    forced_prefill_ok = true;
+    commit_slot0_modifiers(cfg, pf.emitted);
+    std::vector<int32_t> emitted_forced = pf.emitted;
+    bool hit_stop = pf.hit_stop;
+    int n_emitted = n_f;
+    if (sample_post) {
+        SEPPIA_CHECK(prefill_last_logits_dev != nullptr,
+                     "spec::run_verify: prefill returned null logits for sample_post");
+        const int32_t post_tok =
+            sample_single_slot0(cfg, prefill_last_logits_dev, sp, rng, constraint, has_modifiers);
+        validate_sampled_token(post_tok, cfg.vocab_size);
+        constraint->accept(post_tok);
+        constraint->commit();
+        emitted_forced.push_back(post_tok);
+        hit_stop = is_stop_token(post_tok, stop_ids);
+        n_emitted = n_f + 1;
+    }
+    vm.sync_pending_draft_prompt();
+    if (suffix != nullptr && n_emitted > 1) {
+        suffix->slot(0).append(
+            round_pos + 1,
+            std::span<const int32_t>(emitted_forced.data(),
+                                     static_cast<std::size_t>(n_emitted - 1)));
+    }
+    pos = round_pos + n_emitted;
+    update_slot0_positions(cfg, pos);
+    anchor = emitted_forced.back();
+    stats.generated_tokens += n_emitted;
+    ++stats.rounds;
+    const bool hit_len = stats.generated_tokens >= max_new_tokens;
+    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
+    const bool pre_cancel = cancel.is_requested();
+    if (pre_cancel || hit_stop || hit_len || hit_ctx) {
+        if (suffix != nullptr) {
+            const int32_t safe_anchor = sanitize_token_id(anchor, suffix_placeholder);
+            suffix->slot(0).append(pos, std::span<const int32_t>(&safe_anchor, 1));
+        }
+        const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(emitted_forced));
+        stats.drafter_synced = !hit_cancel;
+        stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+        return PhaseStep::break_loop;
+    }
+    propose_round(anchor, pos);
+    high_accept_streak = 0;
+    if ((on_tokens && !on_tokens(emitted_forced)) ||
+        (sink != nullptr && !sink->after_round(pos, emitted_forced))) {
+        stats.drafter_synced = false;
+        stats.finish = FinishReason::cancelled;
+        return PhaseStep::break_loop;
+    }
+    return PhaseStep::continue_loop;
+}
+
+int try_wide_suffix_draft(VerifyModel& vm, const VerifyConfig& cfg,
+                          std::span<const int32_t> host_suffix_draft, int host_suffix_k,
+                          int post_hook_rem_ctx, int rem_spec, TokenConstraint* constraint,
+                          std::span<int32_t> draft_host) {
+    const int max_wide_rows = cfg.max_wide_rows;
+    const int max_wide_draft = std::min(max_wide_rows - 1, k_max_spec_step_rows - 1);
+    const int avail =
+        std::min({host_suffix_k, max_wide_draft, post_hook_rem_ctx - 1, rem_spec - 1});
+    if (avail < k_min_wide_draft_tokens) return 0;
+    std::copy_n(host_suffix_draft.data(), avail, draft_host.data());
+    int raw_k = avail;
+    if (constraint != nullptr) {
+        raw_k = clip_constrained_draft(
+            constraint, std::span<const int32_t>(draft_host.data(), static_cast<std::size_t>(avail)));
+    }
+    int wide_k = bucket_wide_draft_tokens(raw_k, max_wide_rows);
+    if (wide_k >= k_min_wide_draft_tokens) {
+        const int prepared_rows = vm.prepare_wide(wide_k + 1);
+        if (prepared_rows >= 0) {
+            wide_k = (prepared_rows > cfg.max_decode_m)
+                         ? bucket_wide_draft_tokens(wide_k, prepared_rows)
+                         : 0;
+        }
+    }
+    return wide_k >= k_min_wide_draft_tokens ? wide_k : 0;
+}
+
+bool try_cascade_draft(const VerifyConfig& cfg, Drafter* neural, const DraftBudget& budget,
+                       DraftHostIo& io, TreeMetaEma& tree_meta, bool& tree_stats_queued,
+                       const kernels::head::SamplingParams& sp, uint64_t draft_seed,
+                       int round_pos, int active_full_tree, int evict_tree_nodes, int cascade_cap,
+                       int post_hook_rem_ctx, int rem_spec, std::span<int32_t> draft_host,
+                       int& out_cascade_k, int& out_pass1_depth) {
+    constexpr int k_cascade_bucket = Timing::k_cascade_bucket_rows;
+    const bool stochastic = (sp.temperature > 0.0f);
+    spec::TreeNodeStats fresh{};
+    if (io.sync_and_read_tree_stats(fresh, cfg.stream)) {
+        tree_stats_queued = false;
+        tree_meta.harvest(fresh, evict_tree_nodes);
+    }
+    const spec::TreeNodeStats& ts = tree_meta.last;
+    const float meta_full = TreeMetaEma::meta_full_exp(ts);
+    const float deep_p = tree_deep_prob(ts);
+    const int pass1_depth = ts.spine_len - 1;
+    if (ts.spine_len < 6 || ts.spine_len > cfg.max_decode_m ||
+        !should_try_cascade(budget, deep_p, meta_full, active_full_tree, k_cascade_bucket,
+                            stochastic)) {
+        return false;
+    }
+    std::array<int32_t, 16> pass2_toks{};
+    std::array<float, 16> pass2_confs{};
+    const int pass2_cap = std::min<int>(static_cast<int>(pass2_toks.size()), cfg.max_decode_m);
+    const DraftArgs cascade_args{
+        .temperature = sp.temperature,
+        .top_k = sp.top_k,
+        .top_p = sp.top_p,
+        .seed = draft_seed,
+    };
+    const int k2 = neural->cascade_draft_tokens(
+        ts.spine_tokens[pass1_depth], round_pos, pass1_depth, cascade_args,
+        std::span<int32_t>(pass2_toks.data(), static_cast<std::size_t>(pass2_cap)),
+        std::span<float>(pass2_confs.data(), static_cast<std::size_t>(pass2_cap)), cfg.stream);
+    const int max_k2 =
+        std::min({k2, cascade_cap - ts.spine_len, post_hook_rem_ctx - ts.spine_len,
+                  rem_spec - ts.spine_len});
+    const int total_draft_k = pass1_depth + max_k2;
+    if (max_k2 < 2 || total_draft_k < cfg.max_decode_m) return false;
+    float cum_p2 = 1.0f;
+    float sum_p2 = 0.0f;
+    for (int i = 0; i < max_k2; ++i) {
+        cum_p2 *= k_cascade_pass2_discount *
+                  std::clamp(pass2_confs[static_cast<std::size_t>(i)], 0.0f, 1.0f);
+        sum_p2 += cum_p2;
+    }
+    const float spine_e = tree_exp_spine(ts);
+    const float base_spine_e = spine_e > 0.0f ? spine_e : meta_full;
+    const float exp_cascade = base_spine_e + deep_p * sum_p2;
+    if (!should_commit_cascade(budget, meta_full, exp_cascade, active_full_tree,
+                               k_cascade_bucket)) {
+        return false;
+    }
+    out_cascade_k = total_draft_k;
+    out_pass1_depth = pass1_depth;
+    for (int i = 0; i < pass1_depth; ++i) {
+        draft_host[static_cast<std::size_t>(i)] =
+            ts.spine_tokens[static_cast<std::size_t>(i + 1)];
+    }
+    for (int i = 0; i < max_k2; ++i) {
+        draft_host[static_cast<std::size_t>(pass1_depth + i)] =
+            pass2_toks[static_cast<std::size_t>(i)];
+    }
+    return true;
+}
+
+PhaseStep run_m1_decode_step(
+    VerifyModel& vm, const VerifyConfig& cfg, Drafter* neural, const float* m1_logits,
+    bool forced_mode, const Sampling& sampling, const kernels::head::SamplingParams& sp,
+    kernels::head::SamplerRng& rng, TokenConstraint* constraint, bool has_modifiers,
+    std::span<const int32_t> stop_ids, int max_new_tokens, int round_pos,
+    std::chrono::steady_clock::time_point round_t0,
+    std::chrono::steady_clock::time_point& prev_round_end, double& non_compute_ms,
+    DraftBudget& budget, FunctionRef<std::chrono::steady_clock::time_point()> clock_now,
+    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel, RoundSink* sink,
+    FunctionRef<void(std::span<const int32_t>, const uint16_t*, int, int)> advance_round,
+    int& pos, int32_t& anchor, int& high_accept_streak, Stats& stats) {
+    const int32_t single_tok =
+        forced_mode ? sampling.forced[static_cast<std::size_t>(stats.generated_tokens)]
+                    : sample_single_slot0(cfg, m1_logits, sp, rng, constraint, has_modifiers);
+    validate_sampled_token(single_tok, cfg.vocab_size);
+    if (constraint != nullptr) {
+        constraint->accept(single_tok);
+        constraint->commit();
+    }
+    if (forced_mode) {
+        commit_slot0_modifiers(cfg, std::span<const int32_t>(&single_tok, 1));
+    }
+    const auto round_t1 = clock_now();
+    const double raw_ms =
+        std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+    prev_round_end = round_t1;
+    non_compute_ms = 0.0;
+    const float plain_ms = raw_ms >= k_min_gate_timing_ms ? static_cast<float>(raw_ms) : 0.0f;
+    observe_round(budget, RoundObs{
+                              .slots = 1,
+                              .verify_rows = 1,
+                              .draft_tokens = 0,
+                              .accepted_tokens = 0,
+                              .round_ms = plain_ms,
+                              .verify_ms = plain_ms,
+                              .kind = RoundKind::plain,
+                              .stochastic = sp.temperature > 0.0f,
+                          });
+
+    pos = round_pos + 1;
+    update_slot0_positions(cfg, pos);
+    ++stats.generated_tokens;
+    ++stats.plain_rounds;
+
+    const std::array<int32_t, 1> verified{single_tok};
+    const bool hit_stop = is_stop_token(single_tok, stop_ids);
+    const bool forced_done =
+        forced_mode &&
+        static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
+    const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
+    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
+    const bool pre_cancel = cancel.is_requested();
+    const uint16_t* const taps = cfg.taps_dev;
+    if (pre_cancel || hit_stop || hit_len || hit_ctx) {
+        if (neural != nullptr) {
+            neural->finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
+        }
+        const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
+        stats.drafter_synced = !hit_cancel;
+        stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+        return PhaseStep::break_loop;
+    }
+    anchor = single_tok;
+    advance_round(verified, taps, round_pos + 1, pos);
+    high_accept_streak = 0;
+    const auto cb_t0 = clock_now();
+    const bool keep = (!on_tokens || on_tokens(verified)) &&
+                      (sink == nullptr || sink->after_round(pos, verified));
+    non_compute_ms +=
+        std::max(0.0, std::chrono::duration<double, std::milli>(clock_now() - cb_t0).count());
+    if (!keep) {
+        stats.drafter_synced = false;
+        stats.finish = FinishReason::cancelled;
+        return PhaseStep::break_loop;
+    }
+    return PhaseStep::continue_loop;
+}
+
 }  // namespace
 
 void DraftHostIo::ensure_pinned() {
@@ -232,7 +527,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         local_timing.configure(false, cfg.has_offloaded_experts);
         local_budget.timing = &local_timing;
         local_budget.stops =
-            make_default_stops(SpecMode::auto_pick, std::max({cfg.max_wide_rows, cfg.max_decode_m, 16}));
+            make_stop_config(SpecMode::auto_pick, std::max({cfg.max_wide_rows, cfg.max_decode_m, 16}));
         budget = &local_budget;
     } else if (budget->timing == nullptr) {
         local_timing.configure(false, cfg.has_offloaded_experts);
@@ -240,8 +535,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     } else if (!budget->timing->is_configured()) {
         budget->timing->configure(false, cfg.has_offloaded_experts);
     }
-    if (budget->stops.count == 0) {
-        budget->stops = make_default_stops(
+    if (!budget->stops.valid()) {
+        budget->stops = make_stop_config(
             SpecMode::auto_pick, std::max({cfg.max_wide_rows, cfg.max_decode_m, 16}));
     }
     const core::ScopeExit restore_budget_timing([budget, &local_timing]() noexcept {
@@ -301,6 +596,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     vm.prepare_session(sampling, neural);
     const VerifyCaps caps = vm.caps(sampling, has_modifiers);
     const bool greedy_det = (sp.temperature <= 0.0f);
+    const bool stochastic = !greedy_det;
     const bool supports_tree =
         neural != nullptr && ncaps.supports_tree &&
         (has_cap(caps, VerifyCaps::tree_greedy) || has_cap(caps, VerifyCaps::tree_topk) ||
@@ -330,8 +626,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         float run_prob = 1.0f;
         float exp_tok = 1.0f;
         for (int i = 0; i < ps.step_prob_count; ++i) {
-            run_prob *=
-                budget->timing->chain_chance_rate(i, ps.step_probs[static_cast<std::size_t>(i)]);
+            run_prob *= budget->timing->chain_chance_rate(
+                i, ps.step_probs[static_cast<std::size_t>(i)], stochastic);
             exp_tok += run_prob;
         }
         if (ps.step_prob_count >= ncaps.max_tokens) return false;
@@ -344,7 +640,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         };
         const NextStep next{
             .add_rows = 1,
-            .marginal_prob = run_prob * budget->timing->best_chained_rate(),
+            .marginal_prob = run_prob * budget->timing->best_chained_rate(stochastic),
             .step_prob = run_prob,
             .extra_draft_ms = budget->timing->chain_step_cost_ms(),
             .is_tree = false,
@@ -572,115 +868,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         const int rem_ctx = live_max_ctx - pos;
         const int round_pos = pos;
 
-        if (!forced_mode && constraint != nullptr && !constraint->pending_forced_tokens().empty()) {
-            const std::span<const int32_t> forced_view = constraint->pending_forced_tokens();
-            const int raw_pending = static_cast<int>(forced_view.size());
-            const int take = std::min({raw_pending, rem_gen, rem_ctx});
-            if (take > 0) {
-                int emit_force = 0;
-                bool force_hit_stop = false;
-                for (int i = 0; i < take; ++i) {
-                    ++emit_force;
-                    if (is_stop_token(forced_view[static_cast<std::size_t>(i)], stop_ids)) {
-                        force_hit_stop = true;
-                        break;
-                    }
-                }
-                const bool sample_post =
-                    !force_hit_stop && emit_force == raw_pending && rem_gen > emit_force &&
-                    rem_ctx > emit_force && !cancel.is_requested() && cfg.sampler != nullptr;
-                const int round_budget = sample_post ? (emit_force + 1) : emit_force;
-                if (sink != nullptr && !sink->before_round(round_pos, round_budget)) {
-                    stats.drafter_synced = false;
-                    stats.finish = FinishReason::cancelled;
-                    break;
-                }
-                const int c_mark = constraint->checkpoint();
-                bool forced_prefill_ok = false;
-                const core::ScopeExit rollback_forced{[&]() noexcept {
-                    if (!forced_prefill_ok) {
-                        try {
-                            constraint->rollback_to(c_mark);
-                        } catch (...) {
-                        }
-                    }
-                }};
-                const PendingForcedStep pf =
-                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
-                if (!pf.emitted.empty()) {
-                    const int n_f = static_cast<int>(pf.emitted.size());
-                    std::vector<int32_t> prefill_tokens;
-                    if (sample_post) {
-                        prefill_tokens.reserve(static_cast<std::size_t>(n_f + 1));
-                        prefill_tokens.push_back(anchor);
-                        prefill_tokens.insert(prefill_tokens.end(), pf.emitted.begin(),
-                                              pf.emitted.end());
-                    }
-                    const std::span<const int32_t> feed_span =
-                        sample_post ? std::span<const int32_t>(prefill_tokens)
-                                    : std::span<const int32_t>(pf.feed);
-                    const float* prefill_last_logits_dev = nullptr;
-                    if (!vm.prefill_forced(feed_span, round_pos, cfg.has_taps, cancel, neural,
-                                           sample_post ? &prefill_last_logits_dev : nullptr)) {
-                        stats.drafter_synced = false;
-                        stats.finish = FinishReason::cancelled;
-                        break;
-                    }
-                    forced_prefill_ok = true;
-                    commit_slot0_modifiers(cfg, pf.emitted);
-                    std::vector<int32_t> emitted_forced = pf.emitted;
-                    bool hit_stop = pf.hit_stop;
-                    int n_emitted = n_f;
-                    if (sample_post) {
-                        SEPPIA_CHECK(prefill_last_logits_dev != nullptr,
-                                     "spec::run_verify: prefill returned null logits for sample_post");
-                        const int32_t post_tok = sample_single_slot0(
-                            cfg, prefill_last_logits_dev, sp, rng, constraint, has_modifiers);
-                        validate_sampled_token(post_tok, cfg.vocab_size);
-                        constraint->accept(post_tok);
-                        constraint->commit();
-                        emitted_forced.push_back(post_tok);
-                        hit_stop = is_stop_token(post_tok, stop_ids);
-                        n_emitted = n_f + 1;
-                    }
-                    vm.sync_pending_draft_prompt();
-                    if (suffix != nullptr && n_emitted > 1) {
-                        suffix->slot(0).append(
-                            round_pos + 1,
-                            std::span<const int32_t>(emitted_forced.data(),
-                                                     static_cast<std::size_t>(n_emitted - 1)));
-                    }
-                    pos = round_pos + n_emitted;
-                    update_slot0_positions(cfg, pos);
-                    anchor = emitted_forced.back();
-                    stats.generated_tokens += n_emitted;
-                    ++stats.rounds;
-                    const bool hit_len = stats.generated_tokens >= max_new_tokens;
-                    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
-                    const bool pre_cancel = cancel.is_requested();
-                    if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-                        if (suffix != nullptr) {
-                            const int32_t safe_anchor = sanitize_token_id(anchor, suffix_placeholder);
-                            suffix->slot(0).append(pos, std::span<const int32_t>(&safe_anchor, 1));
-                        }
-                        const bool hit_cancel =
-                            pre_cancel || (on_tokens && !on_tokens(emitted_forced));
-                        stats.drafter_synced = !hit_cancel;
-                        stats.finish =
-                            finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
-                        break;
-                    }
-                    propose_round(anchor, pos);
-                    high_accept_streak = 0;
-                    if ((on_tokens && !on_tokens(emitted_forced)) ||
-                        (sink != nullptr && !sink->after_round(pos, emitted_forced))) {
-                        stats.drafter_synced = false;
-                        stats.finish = FinishReason::cancelled;
-                        break;
-                    }
-                    continue;
-                }
-            }
+        if (!forced_mode) {
+            const PhaseStep pf_step = run_pending_forced_step(
+                vm, cfg, neural, suffix, suffix_placeholder, constraint, sp, rng, has_modifiers,
+                stop_ids, max_new_tokens, round_pos, rem_gen, rem_ctx, on_tokens, cancel, sink,
+                propose_round, pos, anchor, high_accept_streak, stats);
+            if (pf_step == PhaseStep::break_loop) break;
+            if (pf_step == PhaseStep::continue_loop) continue;
         }
 
         if (sink != nullptr &&
@@ -713,30 +907,9 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             has_cap(caps, VerifyCaps::wide_linear_verify) && pre_gate.allow_wide &&
             cfg.seal_wide_ready && max_wide_rows > cfg.max_decode_m;
         if (can_wide && planned_wide_suffix && host_suffix_k >= k_min_wide_draft_tokens) {
-            const int max_wide_draft =
-                std::min(max_wide_rows - 1, k_max_spec_step_rows - 1);
-            const int avail = std::min({host_suffix_k, max_wide_draft,
-                                        post_hook_rem_ctx - 1, pre_gate.rem_spec - 1});
-            if (avail >= k_min_wide_draft_tokens) {
-                std::copy_n(host_suffix_draft.data(), avail, draft_host.data());
-                int raw_k = avail;
-                if (constraint != nullptr) {
-                    raw_k = clip_constrained_draft(
-                        constraint,
-                        std::span<const int32_t>(draft_host.data(), static_cast<std::size_t>(avail)));
-                }
-                wide_k = bucket_wide_draft_tokens(raw_k, max_wide_rows);
-                if (wide_k >= k_min_wide_draft_tokens) {
-                    const int prepared_rows = vm.prepare_wide(wide_k + 1);
-                    if (prepared_rows >= 0) {
-                        if (prepared_rows > cfg.max_decode_m) {
-                            wide_k = bucket_wide_draft_tokens(wide_k, prepared_rows);
-                        } else {
-                            wide_k = 0;
-                        }
-                    }
-                }
-            }
+            wide_k = try_wide_suffix_draft(vm, cfg, host_suffix_draft, host_suffix_k,
+                                           post_hook_rem_ctx, pre_gate.rem_spec, constraint,
+                                           draft_host);
         }
         const bool is_wide = (wide_k >= k_min_wide_draft_tokens);
 
@@ -767,67 +940,14 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             post_hook_rem_ctx >= cascade_cap && prop.tree_stats_dev != nullptr &&
             budget->timing != nullptr && high_accept_streak >= 2 && tree_meta.has_meta &&
             should_try_cascade(*budget, tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
-                               active_full_tree, k_cascade_bucket);
-        if (want_cascade_probe) {
-            spec::TreeNodeStats fresh{};
-            if (io.sync_and_read_tree_stats(fresh, cfg.stream)) {
-                tree_stats_queued = false;
-                tree_meta.harvest(fresh, evict_tree_nodes);
-            }
-            const spec::TreeNodeStats& ts = tree_meta.last;
-            const float meta_full = TreeMetaEma::meta_full_exp(ts);
-            const float deep_p = tree_deep_prob(ts);
-            const int pass1_depth = ts.spine_len - 1;
-            if (ts.spine_len >= 6 && ts.spine_len <= cfg.max_decode_m &&
-                should_try_cascade(*budget, deep_p, meta_full, active_full_tree,
-                                   k_cascade_bucket)) {
-                std::array<int32_t, 16> pass2_toks{};
-                std::array<float, 16> pass2_confs{};
-                const int pass2_cap =
-                    std::min<int>(static_cast<int>(pass2_toks.size()), cfg.max_decode_m);
-                const DraftArgs cascade_args{
-                    .temperature = sp.temperature,
-                    .top_k = sp.top_k,
-                    .top_p = sp.top_p,
-                    .seed = next_draft_seed(),
-                };
-                const int k2 = neural->cascade_draft_tokens(
-                    ts.spine_tokens[pass1_depth], round_pos, pass1_depth, cascade_args,
-                    std::span<int32_t>(pass2_toks.data(), static_cast<std::size_t>(pass2_cap)),
-                    std::span<float>(pass2_confs.data(), static_cast<std::size_t>(pass2_cap)),
-                    cfg.stream);
-                const int max_k2 = std::min({k2, cascade_cap - ts.spine_len,
-                                             post_hook_rem_ctx - ts.spine_len,
-                                             pre_gate.rem_spec - ts.spine_len});
-                const int total_draft_k = pass1_depth + max_k2;
-                if (max_k2 >= 2 && total_draft_k >= cfg.max_decode_m) {
-                    float cum_p2 = 1.0f;
-                    float sum_p2 = 0.0f;
-                    for (int i = 0; i < max_k2; ++i) {
-                        cum_p2 *= k_cascade_pass2_discount *
-                                  std::clamp(pass2_confs[static_cast<std::size_t>(i)], 0.0f, 1.0f);
-                        sum_p2 += cum_p2;
-                    }
-                    const float spine_e = tree_exp_spine(ts);
-                    const float base_spine_e = spine_e > 0.0f ? spine_e : meta_full;
-                    const float exp_cascade = base_spine_e + deep_p * sum_p2;
-                    if (should_commit_cascade(*budget, meta_full, exp_cascade, active_full_tree,
-                                              k_cascade_bucket)) {
-                        is_tree = false;
-                        is_cascade = true;
-                        cascade_k = total_draft_k;
-                        cascade_pass1_depth = pass1_depth;
-                        for (int i = 0; i < pass1_depth; ++i) {
-                            draft_host[static_cast<std::size_t>(i)] =
-                                ts.spine_tokens[static_cast<std::size_t>(i + 1)];
-                        }
-                        for (int i = 0; i < max_k2; ++i) {
-                            draft_host[static_cast<std::size_t>(pass1_depth + i)] =
-                                pass2_toks[static_cast<std::size_t>(i)];
-                        }
-                    }
-                }
-            }
+                               active_full_tree, k_cascade_bucket, stochastic);
+        if (want_cascade_probe &&
+            try_cascade_draft(cfg, neural, *budget, io, tree_meta, tree_stats_queued, sp,
+                              next_draft_seed(), round_pos, active_full_tree, evict_tree_nodes,
+                              cascade_cap, post_hook_rem_ctx, pre_gate.rem_spec, draft_host,
+                              cascade_k, cascade_pass1_depth)) {
+            is_tree = false;
+            is_cascade = true;
         }
 
         const SoloConstraintGate mega_gate =
@@ -901,71 +1021,12 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                 ? vm.decode_logits(anchor, round_pos)
                 : nullptr;
         if (m1_logits != nullptr) {
-            const float* logits = m1_logits;
-            int32_t single_tok = 0;
-            if (forced_mode) {
-                single_tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
-            } else {
-                single_tok = sample_single_slot0(cfg, logits, sp, rng, constraint, has_modifiers);
-            }
-            validate_sampled_token(single_tok, cfg.vocab_size);
-            if (constraint != nullptr) {
-                constraint->accept(single_tok);
-                constraint->commit();
-            }
-            if (forced_mode) {
-                commit_slot0_modifiers(cfg, std::span<const int32_t>(&single_tok, 1));
-            }
-            const auto round_t1 = clock_now();
-            const double raw_ms =
-                std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
-            prev_round_end = round_t1;
-            non_compute_ms = 0.0;
-            const float plain_ms =
-                raw_ms >= k_min_gate_timing_ms ? static_cast<float>(raw_ms) : 0.0f;
-            observe_round(*budget, RoundObs{
-                                       .slots = 1,
-                                       .verify_rows = 1,
-                                       .draft_tokens = 0,
-                                       .accepted_tokens = 0,
-                                       .round_ms = plain_ms,
-                                       .verify_ms = plain_ms,
-                                   });
-
-            pos = round_pos + 1;
-            update_slot0_positions(cfg, pos);
-            ++stats.generated_tokens;
-            ++stats.plain_rounds;
-
-            const std::array<int32_t, 1> verified{single_tok};
-            const bool hit_stop = is_stop_token(single_tok, stop_ids);
-            const bool forced_done =
-                forced_mode &&
-                static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
-            const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
-            const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
-            const bool pre_cancel = cancel.is_requested();
-            const uint16_t* const taps = cfg.taps_dev;
-            if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-                if (neural != nullptr) {
-                    neural->finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
-                }
-                const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
-                stats.drafter_synced = !hit_cancel;
-                stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
-                break;
-            }
-            anchor = single_tok;
-            advance_round(verified, taps, round_pos + 1, pos);
-            high_accept_streak = 0;
-            if (!time_non_compute([&] {
-                    return (!on_tokens || on_tokens(verified)) &&
-                           (sink == nullptr || sink->after_round(pos, verified));
-                })) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
+            const PhaseStep m1_step = run_m1_decode_step(
+                vm, cfg, neural, m1_logits, forced_mode, sampling, sp, rng, constraint,
+                has_modifiers, stop_ids, max_new_tokens, round_pos, round_t0, prev_round_end,
+                non_compute_ms, *budget, clock_now, on_tokens, cancel, sink, advance_round, pos,
+                anchor, high_accept_streak, stats);
+            if (m1_step == PhaseStep::break_loop) break;
             continue;
         }
 
@@ -1008,12 +1069,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                                             ? VerifyPath::cascade
                                             : (forced_mode ? VerifyPath::forced
                                                            : VerifyPath::linear))));
-        req.is_device_handoff = use_device_handoff;
-        req.is_device_overlap = use_device_overlap;
+        req.delivery = use_device_overlap
+                           ? DraftDelivery::device_overlap
+                           : (use_device_handoff ? DraftDelivery::device_handoff
+                                                 : DraftDelivery::host);
         req.record_taps = cfg.has_taps;
         req.allow_bg_ctx_proj = cfg.has_taps;
         req.snap_mega_rollback = snap_mega_rollback;
-        req.constrain_round = constrain_round;
         req.has_modifiers = has_modifiers;
         req.head_path =
             is_tree ? pick_tree_head_path(caps, sp.temperature) : nn::HeadSamplePath::dense_logits;
@@ -1156,13 +1218,22 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                 static_cast<std::size_t>(prop.pass_stats.step_prob_count));
         }
         if (is_cascade && budget->timing != nullptr) {
-            budget->timing->observe_cascade_gain(std::max(0, accepted - cascade_pass1_depth));
+            budget->timing->observe_cascade_gain(std::max(0, accepted - cascade_pass1_depth),
+                                                 stochastic);
         }
         const int obs_verify_rows =
             (is_tree || out.is_tree_actual)
                 ? std::max(exec_rows, verified_rows)
                 : ((verified_rows > exec_rows) ? mem::pick_verify_bucket_rows(verified_rows)
                                                : exec_rows);
+        const RoundKind obs_kind =
+            (round_draft_tokens <= 0)
+                ? RoundKind::plain
+                : ((is_tree || out.is_tree_actual)
+                       ? RoundKind::neural_tree
+                       : (is_wide ? RoundKind::suffix_wide
+                                  : (has_host_suffix ? RoundKind::suffix_short
+                                                     : RoundKind::neural_linear)));
         observe_round(*budget, RoundObs{
                                    .slots = 1,
                                    .verify_rows = obs_verify_rows,
@@ -1175,9 +1246,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                                                    : prop.pass_stats.draft_ms,
                                    .draft_step_ms = prop.pass_stats.draft_step_ms,
                                    .spill_miss_rate = obs_spill_miss,
-                                   .is_tree = is_tree || out.is_tree_actual,
-                                   .is_suffix = has_host_suffix || is_wide,
-                                   .is_wide_suffix = is_wide,
+                                   .kind = obs_kind,
+                                   .stochastic = stochastic,
                                    .was_graph_capture = out.was_graph_capture,
                                    .chain_step_probs = chain_probs,
                                });

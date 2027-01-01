@@ -1,6 +1,6 @@
 #include "core/log.h"
 #include "core/perf.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "models/deepseek/prompt.h"
 #include "models/muse_glimmer/prompt.h"
 #include "models/nemochonk/prompt.h"
@@ -990,7 +990,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         const auto g7_m8 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g7_m8.rem_force, 7);
-        SEPPIA_TEST_CHECK(!g7_m8.allow_wide && !g7_m8.allow_mega && g7_m8.may_activate_mega);
+        SEPPIA_TEST_CHECK(!g7_m8.allow_wide && !g7_m8.allow_mega);
         const auto g7_m5 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(!g7_m5.allow_wide && g7_m5.allow_mega);
@@ -1001,7 +1001,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         const auto g4_m5 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 220, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g4_m5.rem_force, 4);
-        SEPPIA_TEST_CHECK(!g4_m5.allow_mega && g4_m5.may_activate_mega);
+        SEPPIA_TEST_CHECK(!g4_m5.allow_mega);
 
         for (int i = 0; i < 4; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(10 + i)]));

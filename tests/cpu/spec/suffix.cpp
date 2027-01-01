@@ -3,7 +3,7 @@
 #include "cli/history.h"
 #include "core/os.h"
 #include "spec/dflash2/config.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
@@ -1415,7 +1415,7 @@ void test_suffix_wide_pick_round() {
     timing.configure(false, false);
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
-    budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
+    budget.stops = seppia::spec::make_stop_config(seppia::spec::SpecMode::auto_pick, 128);
 
     seppia::spec::RoundInput in{
         .has_neural = true,
@@ -1519,7 +1519,7 @@ void test_suffix_extreme_token_ids_and_empty_through_pick_round() {
     timing.configure(false, false);
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
-    budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
+    budget.stops = seppia::spec::make_stop_config(seppia::spec::SpecMode::auto_pick, 128);
 
     std::array<int32_t, seppia::spec::k_suffix_wide_max_tokens> probe{};
     {

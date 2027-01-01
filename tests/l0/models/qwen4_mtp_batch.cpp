@@ -4,7 +4,7 @@
 #include "cuda/check.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "spec/plan.h"
+#include "spec/plan/mtp.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"

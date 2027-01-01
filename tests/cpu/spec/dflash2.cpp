@@ -6,7 +6,7 @@
 #include "gguf_writer.h"
 #include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "weights/bundle.h"
 #include "weights/layout.h"
 #ifdef SEPPIA_HAS_CUDA
@@ -1914,7 +1914,7 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
         FakeTreeDrafter drafter;
         spec::Timing timing{};
         spec::DraftBudget budget{.timing = &timing};
-        budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 8);
+        budget.stops = spec::make_stop_config(spec::SpecMode::auto_pick, 8);
         int cur_pos = 3923;
         int slot0_pos = 3923;
         const spec::VerifyConfig vcfg{
@@ -1948,7 +1948,7 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
         FakeTreeDrafter drafter;
         spec::Timing timing{};
         spec::DraftBudget budget{.timing = &timing};
-        budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 8);
+        budget.stops = spec::make_stop_config(spec::SpecMode::auto_pick, 8);
         int cur_pos = 3923;
         int slot0_pos = 3923;
         const spec::VerifyConfig vcfg{
@@ -2143,6 +2143,14 @@ void test_bg_ctx_proj_max_rows_matrix() {
 }
 
 }
+
+static_assert(spec::dflash2::pick_commit_proj_bucket(1, 128) == 4);
+static_assert(spec::dflash2::pick_commit_proj_bucket(4, 128) == 4);
+static_assert(spec::dflash2::pick_commit_proj_bucket(5, 128) == 8);
+static_assert(spec::dflash2::pick_commit_proj_bucket(13, 128) == 16);
+static_assert(spec::dflash2::pick_commit_proj_bucket(17, 16) == 16);
+static_assert(spec::dflash2::pick_commit_proj_bucket(128, 128) == 128);
+static_assert(spec::dflash2::pick_commit_proj_bucket(200, 96) == 96);
 
 int main() {
     return seppia::test::run("models_dflash2", [] {

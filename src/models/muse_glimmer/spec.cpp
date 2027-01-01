@@ -75,14 +75,15 @@ class MuseGlimmerVerify final : public models::ModelVerify {
         const bool is_forced = (req.path == spec::VerifyPath::forced);
         if (req.path == spec::VerifyPath::wide) perf::state().record_wide_suffix(true);
 
-        const bool use_step_io = !req.is_device_handoff;
+        const bool is_device_handoff = (req.delivery == spec::DraftDelivery::device_handoff);
+        const bool use_step_io = !is_device_handoff;
         if (is_tree) {
             CUDA_CHECK(cudaMemcpyAsync(m_.dev_tree_spec_, req.tree_spec_dev,
                                        sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                        s));
             m_.set_inputs(req.tokens.first(1), req.pos);
             m_.step_io_.in_host()->active_rows = m;
-        } else if (req.is_device_handoff) {
+        } else if (is_device_handoff) {
             m_.set_inputs(req.tokens.first(1), req.pos);
             m_.step_io_.in_host()->active_rows = m;
             m_.stage_step_in(s);
@@ -104,7 +105,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
         const int max_pages = bt != nullptr ? m_.slots_.max_pages_per_slot : 0;
         const bool defer_swa = (m > 1);
         const bool fast_greedy = (req.sampling.temperature <= 0.0f) && !req.has_modifiers &&
-                                 !req.constrain_round && !is_forced &&
+                                 !req.constrain_round() && !is_forced &&
                                  m_.pruned_head_.ready;
         const nn::HeadSamplePath head_path = (is_tree || fast_greedy)
                                                  ? nn::HeadSamplePath::pruned_argmax
@@ -113,7 +114,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                      "muse_glimmer::verify_step: wide dense_logits exceeds dev_logits_ rows");
         const uint8_t flags = make_solo_step_flags(bt != nullptr, m_.edit_plan_.is_active(), m,
                                                    req.record_taps, is_tree,
-                                                   req.is_device_handoff);
+                                                   is_device_handoff);
         const nn::StepKey key = m_.make_step_key(
             m, 1, head_path,
             m > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
@@ -184,19 +185,19 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                 CUDA_CHECK(cudaMemcpyAsync(m_.host_out_token_pinned_, m_.dev_argmax_,
                                            static_cast<std::size_t>(m) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
-                if (req.is_device_handoff) {
+                if (is_device_handoff) {
                     CUDA_CHECK(cudaMemcpyAsync(m_.host_batch_tokens_pinned_, req.dev_draft_tokens,
                                                static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, s));
                 }
                 cuda::sync_download(s);
-                const int32_t* const drafts = req.is_device_handoff ? m_.host_batch_tokens_pinned_
-                                                                    : (req.tokens.data() + 1);
+                const int32_t* const drafts = is_device_handoff ? m_.host_batch_tokens_pinned_
+                                                                : (req.tokens.data() + 1);
                 int acc = 0;
                 while (acc < k_draft && m_.host_out_token_pinned_[acc] == drafts[acc]) ++acc;
                 out.accepted = acc;
                 out.next_token = m_.host_out_token_pinned_[acc];
-                if (req.is_device_handoff) {
+                if (is_device_handoff) {
                     out.emitted_filled = true;
                     for (int i = 0; i < acc; ++i) {
                         out.emitted[static_cast<std::size_t>(i)] = drafts[i];
@@ -206,7 +207,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
             } else {
                 spec::Proposal ver_prop{};
                 ver_prop.tokens_dev =
-                    req.is_device_handoff ? req.dev_draft_tokens : (m_.step_in_dev_->tokens + 1);
+                    is_device_handoff ? req.dev_draft_tokens : (m_.step_in_dev_->tokens + 1);
                 ver_prop.max_tokens = k_draft;
                 ver_prop.host_count = k_draft;
                 seppia::kernels::head::verify_accept_greedy(m_.dev_argmax_, m, ver_prop,
@@ -214,7 +215,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                 CUDA_CHECK(cudaMemcpyAsync(m_.host_accept_pinned_, m_.dev_accept_,
                                            sizeof(seppia::kernels::head::Acceptance),
                                            cudaMemcpyDeviceToHost, s));
-                if (req.is_device_handoff) {
+                if (is_device_handoff) {
                     CUDA_CHECK(cudaMemcpyAsync(m_.host_batch_tokens_pinned_, req.dev_draft_tokens,
                                                static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, s));
@@ -222,7 +223,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                 cuda::sync_download(s);
                 out.accepted = std::clamp(m_.host_accept_pinned_->accepted, 0, k_draft);
                 out.next_token = m_.host_accept_pinned_->next;
-                if (req.is_device_handoff) {
+                if (is_device_handoff) {
                     out.emitted_filled = true;
                     for (int i = 0; i < out.accepted; ++i) {
                         out.emitted[static_cast<std::size_t>(i)] = m_.host_batch_tokens_pinned_[i];

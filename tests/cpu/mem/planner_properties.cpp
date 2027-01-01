@@ -5,7 +5,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/registry.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "mem/plan.h"

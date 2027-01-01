@@ -9,7 +9,7 @@
 #include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 #include "models/deepseek/probe.h"
 #include "serve/http.h"

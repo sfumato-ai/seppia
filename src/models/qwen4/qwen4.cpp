@@ -14,7 +14,7 @@
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"

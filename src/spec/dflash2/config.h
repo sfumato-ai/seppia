@@ -48,6 +48,14 @@ constexpr float solo_linear_step_cost_ratio(bool supports_tree_mode,
                                             float configured_ratio) noexcept {
     return supports_tree_mode ? 0.0f : configured_ratio;
 }
+
+constexpr int pick_commit_proj_bucket(int rows, int max_rows) noexcept {
+    constexpr std::array<int, 11> k_buckets = {4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128};
+    for (int b : k_buckets) {
+        if (rows <= b && b <= max_rows) return b;
+    }
+    return max_rows;
+}
 inline constexpr int k_max_top_k = seppia::kernels::head::k_topk_max_k;
 inline constexpr int k_max_selector_rank = 1024;
 inline constexpr int k_max_conv_taps = 4;

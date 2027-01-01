@@ -11,7 +11,7 @@
 #include "mem/plan.h"
 #include "seppia/model_config.h"
 #include "seppia/mem.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"

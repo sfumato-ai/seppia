@@ -10,7 +10,7 @@
 #include "models/common/footprint.h"
 #include "models/common/model.h"
 #include "nn/ctx.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "weights/layout.h"
 
 #include <algorithm>

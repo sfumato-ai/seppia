@@ -7,7 +7,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "mem/pool.h"
 #include "nn/dispatch.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 
 #include <cuda_runtime.h>
 

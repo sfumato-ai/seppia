@@ -13,7 +13,7 @@
 #include "seppia/sampling.h"
 #include "seppia/spec.h"
 #include "seppia/types.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 
 #include <cstddef>

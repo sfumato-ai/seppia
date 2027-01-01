@@ -1,5 +1,5 @@
 #include "engine/grammar_async.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"

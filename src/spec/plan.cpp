@@ -1,4 +1,4 @@
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 
 #include "core/parse.h"
 
@@ -93,39 +93,6 @@ std::string_view short_format_name(weights::QuantFormat fmt, bool is_mtp) noexce
 constexpr bool is_plain_baseline(const LatencyKey& key) noexcept {
     return !key.is_tree &&
            (key.rows == key.slots || key.rows == mem::pick_slot_bucket(key.slots));
-}
-
-struct StopKnobs {
-    int max_width = k_max_spec_step_rows;
-    float min_prob = 0.0f;
-    float throughput_margin = 0.0f;
-    bool has_min_prob = false;
-    bool has_throughput = false;
-    bool valid = false;
-};
-
-StopKnobs stop_knobs(const StopList& stops) noexcept {
-    StopKnobs out{};
-    if (stops.count == 0 || stops.count > StopList::k_max_rules) return out;
-    for (const StopRule& rule : stops.span()) {
-        if (const auto* mw = std::get_if<MaxWidthStop>(&rule)) {
-            out.max_width = std::min(out.max_width, mw->max_width);
-        } else if (const auto* mp = std::get_if<MinProbStop>(&rule)) {
-            if (!(std::isfinite(mp->min_prob) && mp->min_prob >= 0.0f && mp->min_prob <= 1.0f)) {
-                return out;
-            }
-            out.min_prob = mp->min_prob;
-            out.has_min_prob = true;
-        } else if (const auto* ts = std::get_if<ThroughputStop>(&rule)) {
-            if (!(std::isfinite(ts->margin) && ts->margin >= 1.0f)) {
-                return out;
-            }
-            out.throughput_margin = ts->margin;
-            out.has_throughput = true;
-        }
-    }
-    out.valid = true;
-    return out;
 }
 
 }  // namespace
@@ -296,12 +263,16 @@ void Timing::reset() noexcept {
     draft_pass_ms = 0.0f;
     chain_step_ms = 0.0f;
     extra_overhead_ms = 0.0f;
-    for (auto& row : chance_ok) row.fill(0.0f);
-    for (auto& row : chance_trials) row.fill(0.0f);
-    tree_accept_ema.fill(0.0f);
-    tree_accept_samples.fill(0.0f);
-    cascade_gain_sum = 0.0f;
-    cascade_trials = 0.0f;
+    for (auto& regime : chance_ok) {
+        for (auto& row : regime) row.fill(0.0f);
+    }
+    for (auto& regime : chance_trials) {
+        for (auto& row : regime) row.fill(0.0f);
+    }
+    for (auto& row : tree_accept_ema) row.fill(0.0f);
+    for (auto& row : tree_accept_samples) row.fill(0.0f);
+    cascade_gain_sum.fill(0.0f);
+    cascade_trials.fill(0.0f);
     batch_low_breakeven_streak = 0;
     batch_plain_cooldown_rounds = 0;
 }
@@ -346,25 +317,27 @@ float Timing::extra_ms(const RoundState& cur, const NextStep& next,
     return delta_v + delta_d;
 }
 
-float Timing::chain_chance_rate(int depth, float prob) const noexcept {
+float Timing::chain_chance_rate(int depth, float prob, bool stochastic) const noexcept {
     const float clamped_f =
         (std::isfinite(prob) && prob >= 0.0f) ? std::min(prob, 1.0f) : 0.0f;
+    const std::size_t regime = stochastic ? 1u : 0u;
     const std::size_t bucket = (depth > 0) ? 1u : 0u;
     const auto bi = static_cast<std::size_t>(chance_bin(clamped_f));
-    return (chance_ok[bucket][bi] + k_chance_prior_trials * clamped_f) /
-           (chance_trials[bucket][bi] + k_chance_prior_trials);
+    return (chance_ok[regime][bucket][bi] + k_chance_prior_trials * clamped_f) /
+           (chance_trials[regime][bucket][bi] + k_chance_prior_trials);
 }
 
-float Timing::best_chained_rate() const noexcept {
+float Timing::best_chained_rate(bool stochastic) const noexcept {
+    const std::size_t regime = stochastic ? 1u : 0u;
     float total_trials = 0.0f;
     float best_obs = 0.0f;
     for (int b = 0; b < k_chance_bins; ++b) {
         const auto bi = static_cast<std::size_t>(b);
-        if (chance_trials[1][bi] > 0.0f) {
-            total_trials += chance_trials[1][bi];
+        if (chance_trials[regime][1][bi] > 0.0f) {
+            total_trials += chance_trials[regime][1][bi];
             const float rate =
-                (chance_ok[1][bi] + k_chance_prior_trials * k_chance_bin_priors[bi]) /
-                (chance_trials[1][bi] + k_chance_prior_trials);
+                (chance_ok[regime][1][bi] + k_chance_prior_trials * k_chance_bin_priors[bi]) /
+                (chance_trials[regime][1][bi] + k_chance_prior_trials);
             best_obs = std::max(best_obs, rate);
         }
     }
@@ -374,17 +347,20 @@ float Timing::best_chained_rate() const noexcept {
     return (total_trials * best_obs + prior_weight * prior_rate) / (total_trials + prior_weight);
 }
 
-float Timing::cascade_expected_gain(float exp_tokens_base) const noexcept {
+float Timing::cascade_expected_gain(float exp_tokens_base, bool stochastic) const noexcept {
+    const std::size_t regime = stochastic ? 1u : 0u;
     const float prior =
         std::isfinite(exp_tokens_base) ? std::clamp(exp_tokens_base - 1.0f, 0.5f, 8.0f) : 0.5f;
-    return (cascade_gain_sum + k_cascade_prior_w * prior) / (cascade_trials + k_cascade_prior_w);
+    return (cascade_gain_sum[regime] + k_cascade_prior_w * prior) /
+           (cascade_trials[regime] + k_cascade_prior_w);
 }
 
-void Timing::observe_cascade_gain(int extra_accepted) noexcept {
+void Timing::observe_cascade_gain(int extra_accepted, bool stochastic) noexcept {
     if (extra_accepted < 0) return;
+    const std::size_t regime = stochastic ? 1u : 0u;
     const float clamped = static_cast<float>(std::min(extra_accepted, 16));
-    cascade_gain_sum = k_cascade_gain_decay * cascade_gain_sum + clamped;
-    cascade_trials = k_cascade_gain_decay * cascade_trials + 1.0f;
+    cascade_gain_sum[regime] = k_cascade_gain_decay * cascade_gain_sum[regime] + clamped;
+    cascade_trials[regime] = k_cascade_gain_decay * cascade_trials[regime] + 1.0f;
 }
 
 int Timing::pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int alt_nodes,
@@ -411,7 +387,7 @@ int Timing::pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int
     return (e_alt * c_full > e_full * c_alt * k_evict_hysteresis) ? eff_alt : eff_full;
 }
 
-int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcept {
+int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes, bool stochastic) const noexcept {
     if (is_batch_spec_paused()) return 0;
     const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
     if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
@@ -442,13 +418,14 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcep
     if (cap_k == 0) return 0;
     if (min_k == cap_k) return cap_k;
 
+    const std::size_t regime = stochastic ? 1u : 0u;
     const std::array<int, 2> pair_k{min_k, cap_k};
     const std::array<int, 2> pair_b{min_b, cap_b};
     for (int i = 0; i < 2; ++i) {
         const int k = pair_k[static_cast<std::size_t>(i)];
         const int b = pair_b[static_cast<std::size_t>(i)];
         const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
-        if (tree_accept_samples[ti] < 1.0f ||
+        if (tree_accept_samples[regime][ti] < 1.0f ||
             !latency.is_measured({active_slots, b, true, offloaded_experts})) {
             return k;
         }
@@ -456,8 +433,8 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcep
 
     const auto lo_i = static_cast<std::size_t>(min_k - k_min_batch_tree_nodes);
     const auto hi_i = static_cast<std::size_t>(cap_k - k_min_batch_tree_nodes);
-    const float lo_acc = tree_accept_ema[lo_i];
-    const float hi_acc = std::max(lo_acc, tree_accept_ema[hi_i]);
+    const float lo_acc = tree_accept_ema[regime][lo_i];
+    const float hi_acc = std::max(lo_acc, tree_accept_ema[regime][hi_i]);
     const float lo_rate = (1.0f + lo_acc) / verify_ms(active_slots, min_b, true, 0.0f);
     const float hi_rate = (1.0f + hi_acc) / verify_ms(active_slots, cap_b, true, 0.0f);
     return hi_rate >= lo_rate ? cap_k : min_k;
@@ -492,9 +469,10 @@ void Timing::observe_draft_ms(int /*rows*/, bool /*is_tree*/, float draft_ms) no
 }
 
 void Timing::observe_chain(std::span<const float> step_probs, int accepted_drafts,
-                              float draft_step_ms) noexcept {
+                           float draft_step_ms, bool stochastic) noexcept {
     const int n = static_cast<int>(step_probs.size());
     if (n <= 0) return;
+    const std::size_t regime = stochastic ? 1u : 0u;
     const int clamped_acc = std::clamp(accepted_drafts, 0, n);
     const int tested = std::min(n, clamped_acc + 1);
     for (int i = 0; i < tested; ++i) {
@@ -503,9 +481,9 @@ void Timing::observe_chain(std::span<const float> step_probs, int accepted_draft
         const float clamped_p = std::clamp(p, 0.0f, 1.0f);
         const std::size_t bucket = (i > 0) ? 1u : 0u;
         const auto bi = static_cast<std::size_t>(chance_bin(clamped_p));
-        chance_ok[bucket][bi] =
-            k_chance_decay * chance_ok[bucket][bi] + (i < clamped_acc ? 1.0f : 0.0f);
-        chance_trials[bucket][bi] = k_chance_decay * chance_trials[bucket][bi] + 1.0f;
+        chance_ok[regime][bucket][bi] =
+            k_chance_decay * chance_ok[regime][bucket][bi] + (i < clamped_acc ? 1.0f : 0.0f);
+        chance_trials[regime][bucket][bi] = k_chance_decay * chance_trials[regime][bucket][bi] + 1.0f;
     }
     if (std::isfinite(draft_step_ms) && draft_step_ms > 0.0f) {
         chain_step_ms =
@@ -515,23 +493,25 @@ void Timing::observe_chain(std::span<const float> step_probs, int accepted_draft
     }
 }
 
-void Timing::observe_batch_tree_accept(int tree_nodes,
-                                       float mean_accepted_drafts_per_slot) noexcept {
+void Timing::observe_batch_tree_accept(int tree_nodes, float mean_accepted_drafts_per_slot,
+                                       bool stochastic) noexcept {
     if (tree_nodes < k_min_batch_tree_nodes || tree_nodes > k_max_batch_tree_nodes ||
         !std::isfinite(mean_accepted_drafts_per_slot)) {
         return;
     }
+    const std::size_t regime = stochastic ? 1u : 0u;
     const auto ti = static_cast<std::size_t>(tree_nodes - k_min_batch_tree_nodes);
     const float clamped =
         std::clamp(mean_accepted_drafts_per_slot, 0.0f, static_cast<float>(tree_nodes - 1));
-    const float samples = tree_accept_samples[ti];
+    const float samples = tree_accept_samples[regime][ti];
     if (samples <= 0.0f) {
-        tree_accept_ema[ti] = clamped;
+        tree_accept_ema[regime][ti] = clamped;
     } else {
         const float weight = std::max(k_tree_accept_alpha, 1.0f / (samples + 1.0f));
-        tree_accept_ema[ti] = (1.0f - weight) * tree_accept_ema[ti] + weight * clamped;
+        tree_accept_ema[regime][ti] =
+            (1.0f - weight) * tree_accept_ema[regime][ti] + weight * clamped;
     }
-    tree_accept_samples[ti] = samples + 1.0f;
+    tree_accept_samples[regime][ti] = samples + 1.0f;
 }
 
 void Timing::observe_batch_round(int active_slots, int committed_tokens, bool used_spec,
@@ -565,38 +545,25 @@ void Timing::observe_batch_round(int active_slots, int committed_tokens, bool us
     }
 }
 
-void StopList::set(StopRule rule) noexcept {
-    const std::size_t idx = rule.index();
-    for (uint8_t i = 0; i < count && i < k_max_rules; ++i) {
-        if (items[i].index() == idx) {
-            items[i] = rule;
-            return;
-        }
-    }
-    if (count < k_max_rules) {
-        items[count++] = rule;
-    }
-}
-
-StopList make_default_stops(SpecMode mode, int max_width, float min_prob, float margin) noexcept {
-    StopList out{};
-    out.set(MaxWidthStop{std::clamp(max_width, 1, k_max_spec_step_rows)});
-    if (mode == SpecMode::loopy) {
-        const float eff_p =
-            (std::isfinite(min_prob) && min_prob >= 0.0f && min_prob <= 1.0f) ? min_prob : 0.05f;
-        out.set(MinProbStop{eff_p});
-    } else if (mode == SpecMode::auto_pick) {
-        const float eff_p =
-            (std::isfinite(min_prob) && min_prob >= 0.0f && min_prob <= 1.0f) ? min_prob : 0.05f;
-        const float eff_m = (std::isfinite(margin) && margin >= 1.0f) ? margin : 1.05f;
-        out.set(MinProbStop{eff_p});
-        out.set(ThroughputStop{eff_m});
-    }
-    return out;
+StopConfig make_stop_config(SpecMode mode, int max_width, float min_prob, float margin) noexcept {
+    const bool mode_ok =
+        mode == SpecMode::auto_pick || mode == SpecMode::loopy || mode == SpecMode::fixed;
+    const SpecMode eff_mode = mode_ok ? mode : SpecMode::auto_pick;
+    const int eff_w = std::clamp(max_width, 1, k_max_spec_step_rows);
+    const float eff_p =
+        (std::isfinite(min_prob) && min_prob >= 0.0f && min_prob <= 1.0f) ? min_prob : 0.05f;
+    const float eff_m =
+        (std::isfinite(margin) && margin >= 1.0f && margin < 1e9f) ? margin : 1.05f;
+    return StopConfig{
+        .mode = eff_mode,
+        .max_width = eff_w,
+        .min_prob = eff_p,
+        .throughput_margin = eff_m,
+    };
 }
 
 void DraftBudget::reset_slot(SpecMode mode, int max_width, float min_prob) noexcept {
-    stops = make_default_stops(mode, max_width, min_prob);
+    stops = make_stop_config(mode, max_width, min_prob);
     neural_accept_ema = 1.5f;
     wide_suffix_cap = k_suffix_wide_max_tokens;
     low_accept_streak = 0;
@@ -606,28 +573,23 @@ void DraftBudget::reset_slot(SpecMode mode, int max_width, float min_prob) noexc
     reprobe_neural = false;
 }
 
-bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep& next,
-                const RoundState& cur) noexcept {
+bool should_continue(const DraftBudget& budget, const NextStep& next,
+                     const RoundState& cur) noexcept {
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid()) return false;
     if (cur.width < 1 || cur.width >= k_max_spec_step_rows || next.add_rows < 1 ||
         next.add_rows > k_max_spec_step_rows - cur.width) {
         return false;
     }
-    if (const auto* mw = std::get_if<MaxWidthStop>(&rule)) {
-        return mw->max_width >= 2 &&
-               (cur.width + next.add_rows) <= std::min(mw->max_width, k_max_spec_step_rows);
-    }
-    if (const auto* mp = std::get_if<MinProbStop>(&rule)) {
-        if (!(std::isfinite(mp->min_prob) && mp->min_prob >= 0.0f && mp->min_prob <= 1.0f)) {
-            return false;
-        }
+    if (stops.max_width < 2 || (cur.width + next.add_rows) > stops.max_width) return false;
+    if (stops.use_min_prob()) {
         if (!(std::isfinite(next.step_prob) && next.step_prob >= 0.0f && next.step_prob <= 1.0f)) {
             return false;
         }
-        return next.step_prob >= mp->min_prob;
+        if (next.step_prob < stops.min_prob) return false;
     }
-    if (const auto* ts = std::get_if<ThroughputStop>(&rule)) {
+    if (stops.use_throughput_policy()) {
         if (budget.timing == nullptr) return false;
-        if (!(std::isfinite(ts->margin) && ts->margin >= 1.0f)) return false;
         if (!(std::isfinite(cur.exp_tokens) && cur.exp_tokens > 0.0f)) return false;
         if (!(std::isfinite(next.marginal_prob) && next.marginal_prob > 0.0f)) return false;
         const float spill = budget.spill_miss_rate;
@@ -644,33 +606,23 @@ bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep&
         const double lhs =
             static_cast<double>(cur.exp_tokens + next.marginal_prob) * static_cast<double>(cur_ms);
         const double rhs = static_cast<double>(cur.exp_tokens) * static_cast<double>(next_ms) *
-                           static_cast<double>(ts->margin);
-        return std::isfinite(lhs) && std::isfinite(rhs) && lhs >= rhs;
-    }
-    return false;
-}
-
-bool should_continue(const DraftBudget& budget, const NextStep& next,
-                     const RoundState& cur) noexcept {
-    if (budget.stops.count == 0 || budget.stops.count > StopList::k_max_rules) return false;
-    if (cur.width < 1 || cur.width >= k_max_spec_step_rows) return false;
-    for (const StopRule& rule : budget.stops.span()) {
-        if (!allow_step(rule, budget, next, cur)) return false;
+                           static_cast<double>(stops.throughput_margin);
+        if (!(std::isfinite(lhs) && std::isfinite(rhs) && lhs >= rhs)) return false;
     }
     return true;
 }
 
 bool should_try_cascade(const DraftBudget& budget, float depth_prob, float exp_tokens_base,
-                        int base_nodes, int cascade_nodes) noexcept {
+                        int base_nodes, int cascade_nodes, bool stochastic) noexcept {
     if (budget.timing == nullptr ||
         !(std::isfinite(depth_prob) && depth_prob > 0.0f && depth_prob <= 1.0f) ||
         !(std::isfinite(exp_tokens_base) && exp_tokens_base > 1.0f) || base_nodes < 1 ||
         cascade_nodes <= base_nodes || cascade_nodes > k_max_spec_step_rows) {
         return false;
     }
-    const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid || cascade_nodes > knobs.max_width) return false;
-    if (knobs.has_min_prob && depth_prob < knobs.min_prob) return false;
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid() || cascade_nodes > stops.max_width) return false;
+    if (stops.use_min_prob() && depth_prob < stops.min_prob) return false;
     if (!budget.timing->latency.is_measured(
             {1, cascade_nodes, false, budget.timing->offloaded_experts})) {
         return true;
@@ -685,7 +637,8 @@ bool should_try_cascade(const DraftBudget& budget, float depth_prob, float exp_t
     };
     const NextStep next{
         .add_rows = cascade_nodes - base_nodes,
-        .marginal_prob = depth_prob * budget.timing->cascade_expected_gain(exp_tokens_base),
+        .marginal_prob =
+            depth_prob * budget.timing->cascade_expected_gain(exp_tokens_base, stochastic),
         .step_prob = depth_prob,
         .extra_draft_ms = pass_ms,
         .is_tree = false,
@@ -701,8 +654,8 @@ bool should_commit_cascade(const DraftBudget& budget, float exp_tokens_base,
         base_nodes < 1 || cascade_nodes <= base_nodes || cascade_nodes > k_max_spec_step_rows) {
         return false;
     }
-    const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid || cascade_nodes > knobs.max_width) return false;
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid() || cascade_nodes > stops.max_width) return false;
     if (!budget.timing->latency.is_measured(
             {1, cascade_nodes, false, budget.timing->offloaded_experts})) {
         return true;
@@ -728,13 +681,13 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
                       int max_tree_nodes, int alt_tree_nodes, int max_width,
                       float tree_temp_greedy, float tree_temp_sampled,
                       float depth_decay) noexcept {
-    const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid || budget.cooldown_rounds > 0) return {};
-    if (knobs.has_throughput && budget.timing == nullptr) return {};
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid() || budget.cooldown_rounds > 0) return {};
+    if (stops.use_throughput_policy() && budget.timing == nullptr) return {};
 
     float walk_step_cost = 0.0f;
     float walk_c0 = 0.0f;
-    if (knobs.has_throughput && budget.timing != nullptr) {
+    if (stops.use_throughput_policy() && budget.timing != nullptr) {
         const float spill = budget.spill_miss_rate;
         const float v1 = budget.timing->verify_ms(1, 1, false, spill);
         const float v2 = budget.timing->verify_ms(1, 2, false, spill);
@@ -760,7 +713,7 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
         };
     }
 
-    const int cap_nodes = std::min({max_tree_nodes, k_max_tree_nodes, knobs.max_width});
+    const int cap_nodes = std::min({max_tree_nodes, k_max_tree_nodes, stops.max_width});
     if (cap_nodes < 4) return {};
 
     const float raw_temp = greedy ? tree_temp_greedy : tree_temp_sampled;
@@ -788,18 +741,18 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
                     .draft_tokens = 0,
                     .verify_rows = 1,
                     .commit_neural_only = in.has_neural};
-    const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid) return plain;
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid()) return plain;
     if (in.rem_ctx_tokens <= 1 || in.rem_gen_tokens <= 1) return plain;
     if (budget.cooldown_rounds > 0) return plain;
-    if (knobs.has_throughput && budget.timing == nullptr) return plain;
+    if (stops.use_throughput_policy() && budget.timing == nullptr) return plain;
 
     const int hard_max_rows =
-        std::min({k_max_spec_step_rows, in.rem_ctx_tokens, in.rem_gen_tokens, knobs.max_width});
+        std::min({k_max_spec_step_rows, in.rem_ctx_tokens, in.rem_gen_tokens, stops.max_width});
     if (hard_max_rows < 2) return plain;
 
     const float spill = budget.spill_miss_rate;
-    const float margin = knobs.has_throughput ? knobs.throughput_margin : 1.0f;
+    const float margin = stops.use_throughput_policy() ? stops.throughput_margin : 1.0f;
 
     auto verify_cost = [&](int rows, bool is_tree) noexcept -> float {
         if (budget.timing != nullptr) {
@@ -845,7 +798,7 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
                               (sm.match_len >= 6 && sm.count >= 32));
         if (strong_wide && wide_cap_k >= k_min_wide_draft_tokens) {
             const float p = suffix_step_prob(sm);
-            if (!knobs.has_min_prob || p >= knobs.min_prob) {
+            if (!stops.use_min_prob() || p >= stops.min_prob) {
                 int best_k = 0;
                 float best_rate = incumbent_rate * margin;
                 for (int k : {15, 31, 63, 127}) {
@@ -881,12 +834,14 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
             int best_k = 0;
             float best_rate = plain_rate * margin;
             for (int k = 1; k <= cap_k; ++k) {
-                if (knobs.has_min_prob && std::pow(p, static_cast<float>(k)) < knobs.min_prob) break;
+                if (stops.use_min_prob() && std::pow(p, static_cast<float>(k)) < stops.min_prob) {
+                    break;
+                }
                 const float e_suf = suffix_expected_tokens(sm, k);
                 const float c_suf = verify_cost(1 + k, false) + k_suffix_lookup_ms;
                 if (!(std::isfinite(c_suf) && c_suf > 0.0f)) continue;
                 const float rate = e_suf / c_suf;
-                if (!knobs.has_throughput) {
+                if (!stops.use_throughput_policy()) {
                     best_k = k;
                 } else if (std::isfinite(rate) && rate >= best_rate) {
                     best_rate = rate;
@@ -908,7 +863,7 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
 
     if (max_decode_k <= 0) return plain;
 
-    if (knobs.has_throughput && budget.timing != nullptr) {
+    if (stops.use_breakeven_guard() && budget.timing != nullptr) {
         const bool off = budget.timing->has_offloaded_experts();
         if (!budget.timing->latency.is_measured({1, 1, false, off})) {
             const bool need_resident_probe =
@@ -958,17 +913,17 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         std::min(static_cast<int>(slots.size()), kernels::k_max_active_slots);
     out.total_rows = active_slots;
     if (active_slots <= 0) return out;
-    const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid) return out;
+    const StopConfig& stops = budget.stops;
+    if (!stops.valid()) return out;
     if (budget.cooldown_rounds > 0) return out;
-    if (knobs.max_width <= active_slots) return out;
-    if (knobs.has_throughput && budget.timing == nullptr) return out;
+    if (stops.max_width <= active_slots) return out;
+    if (stops.use_throughput_policy() && budget.timing == nullptr) return out;
 
     const bool has_offloaded =
         budget.timing != nullptr && budget.timing->has_offloaded_experts();
     const int eff_cap = std::min(
         effective_verify_row_cap(active_slots, row_cap, has_offloaded),
-        mem::floor_verify_bucket_rows(knobs.max_width));
+        mem::floor_verify_bucket_rows(stops.max_width));
     const int min_bucket_rows = mem::pick_slot_bucket(active_slots, max_slots);
     if (eff_cap <= active_slots || min_bucket_rows > eff_cap) return out;
 
@@ -987,8 +942,8 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
             if (!(std::isfinite(raw_p) && raw_p > 0.0f)) break;
             joint_prob *= std::min(raw_p, 1.0f);
             if (!(std::isfinite(joint_prob) && joint_prob > 0.0f)) break;
-            if (knobs.has_min_prob && step_index >= k_spec_min_draft_tokens &&
-                joint_prob < knobs.min_prob) {
+            if (stops.use_min_prob() && step_index >= k_spec_min_draft_tokens &&
+                joint_prob < stops.min_prob) {
                 break;
             }
             if (candidate_count < k_max_window_candidates) {
@@ -1020,7 +975,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
     if (max_draft_rows <= 0) return out;
 
     int best_take = 0;
-    if (!knobs.has_throughput || budget.timing == nullptr) {
+    if (!stops.use_throughput_policy() || budget.timing == nullptr) {
         best_take = max_draft_rows;
     } else {
         std::array<float, k_max_window_candidates + 1> prefix_exp{};
@@ -1124,15 +1079,18 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         budget.spill_miss_rate = std::min(obs.spill_miss_rate, 1.0f);
     }
 
+    const bool is_tree = (obs.kind == RoundKind::neural_tree);
+    const bool is_wide_suffix = (obs.kind == RoundKind::suffix_wide);
+    const bool is_suffix = (obs.kind == RoundKind::suffix_short || is_wide_suffix);
     const int obs_rows =
         (obs.draft_tokens > 0) ? std::max(obs.verify_rows, obs.slots + 1) : obs.verify_rows;
     if (budget.timing != nullptr && !obs.was_graph_capture) {
         if (std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f) {
-            budget.timing->observe_latency(obs.slots, obs_rows, obs.is_tree, obs.verify_ms,
-                                           false, budget.spill_miss_rate);
+            budget.timing->observe_latency(obs.slots, obs_rows, is_tree, obs.verify_ms, false,
+                                           budget.spill_miss_rate);
         }
         if (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) {
-            budget.timing->observe_draft_ms(obs_rows, obs.is_tree, obs.draft_ms);
+            budget.timing->observe_draft_ms(obs_rows, is_tree, obs.draft_ms);
         }
         if (obs.slots == 1 && obs.draft_tokens > 0 && std::isfinite(obs.round_ms) &&
             std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f) {
@@ -1158,7 +1116,8 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                     : ((std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f)
                            ? (obs.draft_ms / static_cast<float>(obs.chain_step_probs.size()))
                            : 0.0f);
-            budget.timing->observe_chain(obs.chain_step_probs, obs.accepted_tokens, step_ms);
+            budget.timing->observe_chain(obs.chain_step_probs, obs.accepted_tokens, step_ms,
+                                         obs.stochastic);
         }
         if (obs.slots >= 2 && std::isfinite(obs.round_ms) && obs.round_ms > 0.0f) {
             budget.timing->observe_batch_round(obs.slots,
@@ -1170,7 +1129,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
     if (obs.draft_tokens > 0) {
         ++budget.spec_rounds;
         const int clamped_acc = std::clamp(obs.accepted_tokens, 0, obs.draft_tokens);
-        if (obs.is_wide_suffix) {
+        if (is_wide_suffix) {
             if (clamped_acc * 4 >= obs.draft_tokens * 3) {
                 budget.wide_suffix_cap = std::min(k_suffix_wide_max_tokens,
                                                   std::max(31, budget.wide_suffix_cap * 2 + 1));
@@ -1178,7 +1137,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.wide_suffix_cap =
                     std::max(k_min_wide_draft_tokens, budget.wide_suffix_cap / 2);
             }
-        } else if (!obs.is_suffix) {
+        } else if (!is_suffix) {
             constexpr float k_neural_accept_alpha = 0.25f;
             const bool was_reprobe = budget.reprobe_neural;
             budget.reprobe_neural = false;
@@ -1191,12 +1150,11 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
             }
             if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr &&
                 budget.spec_rounds > k_solo_breakeven_warmup_rounds) {
-                if (const StopKnobs knobs = stop_knobs(budget.stops);
-                    knobs.valid && knobs.has_throughput) {
+                if (budget.stops.valid() && budget.stops.use_breakeven_guard()) {
                     const bool off = budget.timing->has_offloaded_experts();
                     const float plain_ms = budget.timing->latency.lookup({1, 1, false, off});
                     const float spec_v =
-                        budget.timing->latency.lookup({1, obs_rows, obs.is_tree, off});
+                        budget.timing->latency.lookup({1, obs_rows, is_tree, off});
                     if (plain_ms > 0.0f && spec_v > 0.0f) {
                         const float eff_spec_v =
                             (std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f)

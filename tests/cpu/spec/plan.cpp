@@ -1,6 +1,6 @@
 #include "mem/graph_cost.h"
 #include "seppia/engine.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 #include "test_support.h"
 
@@ -19,28 +19,60 @@ namespace {
 using namespace seppia;
 using namespace seppia::spec;
 
-void test_stop_list_dedup_and_fail_closed() {
-    StopList stops{};
-    SEPPIA_TEST_EQ(stops.count, 0u);
-    stops.set(MaxWidthStop{16});
-    stops.set(MinProbStop{0.10f});
-    stops.set(ThroughputStop{1.05f});
-    SEPPIA_TEST_EQ(stops.count, 3u);
-    stops.set(MaxWidthStop{8});
-    stops.set(MinProbStop{0.25f});
-    stops.set(ThroughputStop{1.10f});
-    SEPPIA_TEST_EQ(stops.count, 3u);
-    int seen_width = 0;
-    float seen_prob = 0.0f;
-    float seen_margin = 0.0f;
-    for (const StopRule& rule : stops.span()) {
-        if (const auto* mw = std::get_if<MaxWidthStop>(&rule)) seen_width = mw->max_width;
-        if (const auto* mp = std::get_if<MinProbStop>(&rule)) seen_prob = mp->min_prob;
-        if (const auto* ts = std::get_if<ThroughputStop>(&rule)) seen_margin = ts->margin;
+void test_stop_config_valid_and_fail_closed() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    StopConfig def{};
+    SEPPIA_TEST_CHECK(!def.valid());
+    SEPPIA_TEST_EQ(def.max_width, 0);
+
+    const StopConfig s_auto = make_stop_config(SpecMode::auto_pick, 16, 0.25f, 1.10f);
+    SEPPIA_TEST_CHECK(s_auto.valid());
+    SEPPIA_TEST_EQ(s_auto.max_width, 16);
+    SEPPIA_TEST_CHECK(std::fabs(s_auto.min_prob - 0.25f) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(s_auto.throughput_margin - 1.10f) < 1e-6f);
+    SEPPIA_TEST_CHECK(s_auto.use_min_prob() && s_auto.use_throughput_policy() &&
+                      s_auto.use_breakeven_guard());
+
+    const StopConfig s_loopy = make_stop_config(SpecMode::loopy, 32, 0.15f);
+    SEPPIA_TEST_CHECK(s_loopy.valid());
+    SEPPIA_TEST_CHECK(s_loopy.use_min_prob() && !s_loopy.use_throughput_policy() &&
+                      s_loopy.use_breakeven_guard());
+
+    const StopConfig s_fixed = make_stop_config(SpecMode::fixed, 64);
+    SEPPIA_TEST_CHECK(s_fixed.valid());
+    SEPPIA_TEST_CHECK(!s_fixed.use_min_prob() && !s_fixed.use_throughput_policy() &&
+                      !s_fixed.use_breakeven_guard());
+
+    for (int bad_w : {0, -1, k_max_spec_step_rows + 1}) {
+        StopConfig c = s_auto;
+        c.max_width = bad_w;
+        SEPPIA_TEST_CHECK(!c.valid());
     }
-    SEPPIA_TEST_EQ(seen_width, 8);
-    SEPPIA_TEST_CHECK(std::fabs(seen_prob - 0.25f) < 1e-6f);
-    SEPPIA_TEST_CHECK(std::fabs(seen_margin - 1.10f) < 1e-6f);
+    for (float bad_p : {qnan, pinf, ninf, -0.1f, 1.1f}) {
+        StopConfig c = s_auto;
+        c.min_prob = bad_p;
+        SEPPIA_TEST_CHECK(!c.valid());
+        StopConfig c_loopy = s_loopy;
+        c_loopy.min_prob = bad_p;
+        SEPPIA_TEST_CHECK(!c_loopy.valid());
+        StopConfig c_fixed = s_fixed;
+        c_fixed.min_prob = bad_p;
+        SEPPIA_TEST_CHECK(c_fixed.valid());
+    }
+    for (float bad_m : {qnan, pinf, ninf, 0.99f, 1e9f}) {
+        StopConfig c = s_auto;
+        c.throughput_margin = bad_m;
+        SEPPIA_TEST_CHECK(!c.valid());
+        StopConfig c_loopy = s_loopy;
+        c_loopy.throughput_margin = bad_m;
+        SEPPIA_TEST_CHECK(c_loopy.valid());
+    }
+    StopConfig bad_mode = s_auto;
+    bad_mode.mode = static_cast<SpecMode>(99);
+    SEPPIA_TEST_CHECK(!bad_mode.valid());
 
     Timing timing{};
     timing.configure(false, false);
@@ -50,17 +82,17 @@ void test_stop_list_dedup_and_fail_closed() {
     const NextStep next{.add_rows = 1, .marginal_prob = 0.8f, .step_prob = 0.8f};
     SEPPIA_TEST_CHECK(!should_continue(empty_budget, next, cur));
 
-    DraftBudget corrupted_count = empty_budget;
-    corrupted_count.stops.count = static_cast<uint8_t>(StopList::k_max_rules + 1);
-    SEPPIA_TEST_CHECK(!should_continue(corrupted_count, next, cur));
+    DraftBudget bad_mode_budget = empty_budget;
+    bad_mode_budget.stops = bad_mode;
+    SEPPIA_TEST_CHECK(!should_continue(bad_mode_budget, next, cur));
 
     DraftBudget null_timing{};
-    null_timing.stops = make_default_stops(SpecMode::auto_pick, 16);
+    null_timing.stops = make_stop_config(SpecMode::auto_pick, 16);
     SEPPIA_TEST_CHECK(!should_continue(null_timing, next, cur));
 
     DraftBudget at_cap{};
     at_cap.timing = &timing;
-    at_cap.stops = make_default_stops(SpecMode::fixed, k_max_spec_step_rows);
+    at_cap.stops = make_stop_config(SpecMode::fixed, k_max_spec_step_rows);
     const RoundState full_cur{.slots = 1, .width = k_max_spec_step_rows, .exp_tokens = 4.0f};
     SEPPIA_TEST_CHECK(!should_continue(at_cap, next, full_cur));
 }
@@ -74,7 +106,7 @@ void test_nan_and_inf_fail_closed() {
     timing.configure(false, false);
     DraftBudget budget{};
     budget.timing = &timing;
-    budget.stops = make_default_stops(SpecMode::auto_pick, 16, 0.10f, 1.05f);
+    budget.stops = make_stop_config(SpecMode::auto_pick, 16, 0.10f, 1.05f);
 
     const RoundState ok_cur{.slots = 1, .width = 2, .exp_tokens = 1.8f, .draft_ms = 0.1f};
     const NextStep ok_next{.add_rows = 1, .marginal_prob = 0.7f, .step_prob = 0.7f};
@@ -83,26 +115,31 @@ void test_nan_and_inf_fail_closed() {
     for (float bad : {qnan, pinf, ninf, -0.1f}) {
         NextStep bad_prob = ok_next;
         bad_prob.step_prob = bad;
-        SEPPIA_TEST_CHECK(!allow_step(MinProbStop{0.10f}, budget, bad_prob, ok_cur));
+        SEPPIA_TEST_CHECK(!should_continue(budget, bad_prob, ok_cur));
 
         NextStep bad_marg = ok_next;
         bad_marg.marginal_prob = bad;
-        SEPPIA_TEST_CHECK(!allow_step(ThroughputStop{1.05f}, budget, bad_marg, ok_cur));
+        SEPPIA_TEST_CHECK(!should_continue(budget, bad_marg, ok_cur));
 
         RoundState bad_exp = ok_cur;
         bad_exp.exp_tokens = bad;
-        SEPPIA_TEST_CHECK(!allow_step(ThroughputStop{1.05f}, budget, ok_next, bad_exp));
+        SEPPIA_TEST_CHECK(!should_continue(budget, ok_next, bad_exp));
 
-        SEPPIA_TEST_CHECK(!allow_step(MinProbStop{bad}, budget, ok_next, ok_cur));
-        SEPPIA_TEST_CHECK(!allow_step(ThroughputStop{bad}, budget, ok_next, ok_cur));
+        DraftBudget bad_p_cfg = budget;
+        bad_p_cfg.stops.min_prob = bad;
+        SEPPIA_TEST_CHECK(!should_continue(bad_p_cfg, ok_next, ok_cur));
+
+        DraftBudget bad_m_cfg = budget;
+        bad_m_cfg.stops.throughput_margin = bad;
+        SEPPIA_TEST_CHECK(!should_continue(bad_m_cfg, ok_next, ok_cur));
     }
 
     DraftBudget bad_rule = budget;
-    bad_rule.stops.set(MinProbStop{qnan});
+    bad_rule.stops.min_prob = qnan;
     SEPPIA_TEST_EQ(pick_tree_cut(bad_rule, VerifyCaps::tree_greedy, true, 16).target_nodes, 0);
 
     DraftBudget bad_margin = budget;
-    bad_margin.stops.set(ThroughputStop{qnan});
+    bad_margin.stops.throughput_margin = qnan;
     SEPPIA_TEST_EQ(pick_tree_cut(bad_margin, VerifyCaps::tree_greedy, true, 16).target_nodes, 0);
 
     timing.observe_latency(1, 1, false, 10.0f);
@@ -150,7 +187,7 @@ void test_t0_adapts_to_measured_latency_and_spill() {
     }
     DraftBudget b_dense{};
     b_dense.timing = &dense_c4;
-    b_dense.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
+    b_dense.stops = make_stop_config(SpecMode::auto_pick, 32, 0.05f, 1.02f);
 
     SEPPIA_TEST_CHECK(!pick_batch_window(b_dense, c4, 32).use_spec);
     SEPPIA_TEST_EQ(dense_c4.pick_batch_tree_nodes(4, 8), 0);
@@ -171,7 +208,7 @@ void test_t0_adapts_to_measured_latency_and_spill() {
     off.configure(true, true);
     DraftBudget b_off{};
     b_off.timing = &off;
-    b_off.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
+    b_off.stops = make_stop_config(SpecMode::auto_pick, 32, 0.05f, 1.02f);
     b_off.spill_miss_rate = 0.45f;
     SEPPIA_TEST_CHECK(!pick_batch_window(b_off, c4, 32).use_spec);
     off.observe_latency(4, 4, false, 10.0f);
@@ -195,7 +232,7 @@ void test_fixed_graph_tree_cut_and_measured_evict() {
     }
     DraftBudget b_auto{};
     b_auto.timing = &t;
-    b_auto.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
+    b_auto.stops = make_stop_config(SpecMode::auto_pick, 64, 0.05f, 1.05f);
 
     const TreeCut cut = pick_tree_cut(b_auto, VerifyCaps::tree_greedy, false, 64, 5, 4);
     SEPPIA_TEST_EQ(cut.target_nodes, 64);
@@ -209,7 +246,7 @@ void test_fixed_graph_tree_cut_and_measured_evict() {
 
     DraftBudget fixed_b{};
     fixed_b.timing = &t;
-    fixed_b.stops = make_default_stops(SpecMode::fixed, 64);
+    fixed_b.stops = make_stop_config(SpecMode::fixed, 64);
     const TreeCut cut_fixed = pick_tree_cut(fixed_b, VerifyCaps::tree_greedy, false, 64, 5, 4);
     SEPPIA_TEST_EQ(cut_fixed.target_nodes, 64);
     SEPPIA_TEST_EQ(cut_fixed.min_node_prob, 0.0f);
@@ -219,7 +256,7 @@ void test_fixed_graph_tree_cut_and_measured_evict() {
 
     DraftBudget loopy_b{};
     loopy_b.timing = &t;
-    loopy_b.stops = make_default_stops(SpecMode::loopy, 64, 0.12f);
+    loopy_b.stops = make_stop_config(SpecMode::loopy, 64, 0.12f);
     const TreeCut cut_loopy = pick_tree_cut(loopy_b, VerifyCaps::tree_greedy, false, 64, 5, 4);
     SEPPIA_TEST_EQ(cut_loopy.target_nodes, 64);
     SEPPIA_TEST_EQ(cut_loopy.min_node_prob, 0.0f);
@@ -296,7 +333,7 @@ void test_suffix_vs_neural_timing_routing() {
 
     DraftBudget budget{};
     budget.timing = &fast_dense;
-    budget.stops = make_default_stops(SpecMode::auto_pick, 128, 0.05f, 1.05f);
+    budget.stops = make_stop_config(SpecMode::auto_pick, 128, 0.05f, 1.05f);
 
     RoundInput in{};
     in.has_neural = true;
@@ -328,7 +365,7 @@ void test_suffix_vs_neural_timing_routing() {
     }
     DraftBudget moe_budget{};
     moe_budget.timing = &steep_moe;
-    moe_budget.stops = make_default_stops(SpecMode::auto_pick, 128, 0.05f, 1.05f);
+    moe_budget.stops = make_stop_config(SpecMode::auto_pick, 128, 0.05f, 1.05f);
     const RoundPlan moe_wide = pick_round(moe_budget, in);
     SEPPIA_TEST_CHECK(moe_wide.draft_tokens < wide_plan.draft_tokens);
 
@@ -364,7 +401,7 @@ void test_spec_mode_parse_and_low_accept_preserves_tree_width() {
     }
     DraftBudget b{};
     b.timing = &timing;
-    b.stops = make_default_stops(SpecMode::auto_pick, 16, 0.05f, 1.05f);
+    b.stops = make_stop_config(SpecMode::auto_pick, 16, 0.05f, 1.05f);
 
     for (int i = 0; i < 200; ++i) {
         observe_round(b, RoundObs{.slots = 1,
@@ -417,7 +454,8 @@ void test_timing_cold_start_and_nan_inf_hygiene() {
     SEPPIA_TEST_CHECK(std::isfinite(t.scale_ms) && std::fabs(t.scale_ms - 10.0f) < 1e-5f);
     SEPPIA_TEST_CHECK(std::isfinite(t.draft_pass_ms) && t.draft_pass_ms == 0.0f);
     SEPPIA_TEST_CHECK(std::isfinite(t.chain_step_ms) && t.chain_step_ms == 0.0f);
-    SEPPIA_TEST_CHECK(std::isfinite(t.tree_accept_ema[0]));
+    SEPPIA_TEST_CHECK(std::isfinite(t.tree_accept_ema[0][0]));
+    SEPPIA_TEST_CHECK(std::isfinite(t.tree_accept_ema[1][0]));
 }
 
 void test_latency_table_lru_eviction_staleness_and_neighbors() {
@@ -483,7 +521,7 @@ void test_pick_tree_cut_boundaries_and_walk_params() {
     }
     DraftBudget b_flat{};
     b_flat.timing = &flat;
-    b_flat.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
+    b_flat.stops = make_stop_config(SpecMode::auto_pick, 64, 0.05f, 1.05f);
     const TreeCut cut_flat = pick_tree_cut(b_flat, VerifyCaps::tree_greedy, false, 64, 5, 4);
     SEPPIA_TEST_EQ(cut_flat.target_nodes, 64);
     SEPPIA_TEST_EQ(cut_flat.min_node_prob, 0.0f);
@@ -504,7 +542,7 @@ void test_pick_tree_cut_boundaries_and_walk_params() {
     SEPPIA_TEST_EQ(lin_cool.walk_step_cost, 0.0f);
     SEPPIA_TEST_EQ(lin_cool.walk_c0, 0.0f);
     DraftBudget b_cap = b_flat;
-    b_cap.stops.set(MaxWidthStop{3});
+    b_cap.stops.max_width = 3;
     SEPPIA_TEST_EQ(pick_tree_cut(b_cap, VerifyCaps::tree_greedy, false, 64).target_nodes, 0);
 }
 
@@ -516,15 +554,27 @@ void test_draft_budget_online_adaptation_and_cooldown() {
     b.reset_slot(SpecMode::auto_pick, 128, 0.05f);
 
     for (int i = 0; i < 7; ++i) {
-        observe_round(b, RoundObs{.slots = 1, .verify_rows = 8, .draft_tokens = 7, .accepted_tokens = 0});
+        observe_round(b, RoundObs{.slots = 1,
+                                  .verify_rows = 8,
+                                  .draft_tokens = 7,
+                                  .accepted_tokens = 0,
+                                  .kind = RoundKind::neural_linear});
         SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
     }
-    observe_round(b, RoundObs{.slots = 1, .verify_rows = 8, .draft_tokens = 7, .accepted_tokens = 0});
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 8,
+                              .draft_tokens = 7,
+                              .accepted_tokens = 0,
+                              .kind = RoundKind::neural_linear});
     SEPPIA_TEST_EQ(b.cooldown_rounds, 16);
     SEPPIA_TEST_EQ(b.low_accept_streak, 0);
 
     for (int i = 0; i < 16; ++i) {
-        observe_round(b, RoundObs{.slots = 1, .verify_rows = 1, .draft_tokens = 0, .accepted_tokens = 0});
+        observe_round(b, RoundObs{.slots = 1,
+                                  .verify_rows = 1,
+                                  .draft_tokens = 0,
+                                  .accepted_tokens = 0,
+                                  .kind = RoundKind::plain});
     }
     SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
 
@@ -533,14 +583,14 @@ void test_draft_budget_online_adaptation_and_cooldown() {
                               .verify_rows = 64,
                               .draft_tokens = 63,
                               .accepted_tokens = 50,
-                              .is_wide_suffix = true});
+                              .kind = RoundKind::suffix_wide});
     SEPPIA_TEST_EQ(b.wide_suffix_cap, k_suffix_wide_max_tokens);
     for (int i = 0; i < 6; ++i) {
         observe_round(b, RoundObs{.slots = 1,
                                   .verify_rows = 64,
                                   .draft_tokens = 63,
                                   .accepted_tokens = 5,
-                                  .is_wide_suffix = true});
+                                  .kind = RoundKind::suffix_wide});
     }
     SEPPIA_TEST_EQ(b.wide_suffix_cap, k_min_wide_draft_tokens);
 
@@ -552,7 +602,8 @@ void test_draft_budget_online_adaptation_and_cooldown() {
                               .round_ms = qnan,
                               .verify_ms = -5.0f,
                               .draft_ms = qnan,
-                              .spill_miss_rate = qnan});
+                              .spill_miss_rate = qnan,
+                              .kind = RoundKind::neural_linear});
     SEPPIA_TEST_CHECK(std::isfinite(b.spill_miss_rate));
 }
 
@@ -563,12 +614,8 @@ void test_pick_round_suffix_vs_neural_crossover_and_boundaries() {
         default_opts.drafter.min_confidence_explicit ? default_opts.drafter.min_confidence : 0.0f;
     const float resolved_min_prob =
         (std::isfinite(live_cfg_min_conf) && live_cfg_min_conf > 0.0f) ? live_cfg_min_conf : 0.05f;
-    const StopList default_stops = make_default_stops(SpecMode::auto_pick, 128, resolved_min_prob);
-    float default_min_p = 0.0f;
-    for (const StopRule& rule : default_stops.span()) {
-        if (const auto* mp = std::get_if<MinProbStop>(&rule)) default_min_p = mp->min_prob;
-    }
-    SEPPIA_TEST_CHECK(std::fabs(default_min_p - 0.05f) < 1e-6f);
+    const StopConfig default_stops = make_stop_config(SpecMode::auto_pick, 128, resolved_min_prob);
+    SEPPIA_TEST_CHECK(std::fabs(default_stops.min_prob - 0.05f) < 1e-6f);
 
     Timing t{};
     t.configure(false, false);
@@ -640,7 +687,7 @@ void test_pick_batch_window_caps_and_offload_probing() {
     off.configure(true, true);
     DraftBudget b_off{};
     b_off.timing = &off;
-    b_off.stops = make_default_stops(SpecMode::auto_pick, 128, 0.05f, 1.02f);
+    b_off.stops = make_stop_config(SpecMode::auto_pick, 128, 0.05f, 1.02f);
 
     const std::array<float, 6> hi_p{0.92f, 0.88f, 0.84f, 0.80f, 0.76f, 0.72f};
     std::array<SlotDraftCandidate, 4> s4{};
@@ -671,7 +718,7 @@ void test_pick_batch_window_caps_and_offload_probing() {
     res.configure(false, false);
     DraftBudget b_res{};
     b_res.timing = &res;
-    b_res.stops = make_default_stops(SpecMode::loopy, 128, 0.05f);
+    b_res.stops = make_stop_config(SpecMode::loopy, 128, 0.05f);
     const BatchWindowPlan capped = pick_batch_window(b_res, over_slots, 128);
     SEPPIA_TEST_CHECK(capped.total_rows <= 128);
 
@@ -679,7 +726,7 @@ void test_pick_batch_window_caps_and_offload_probing() {
     mtp_t.configure(false, false);
     DraftBudget b_mtp{};
     b_mtp.timing = &mtp_t;
-    b_mtp.stops = make_default_stops(SpecMode::auto_pick, 16);
+    b_mtp.stops = make_stop_config(SpecMode::auto_pick, 16);
     const std::array<float, 4> chain_p{0.9f, 0.85f, 0.8f, 0.75f};
     observe_round(b_mtp, RoundObs{
                              .slots = 1,
@@ -820,11 +867,10 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
 
     DraftBudget b_auto{};
     b_auto.timing = &t;
-    b_auto.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
+    b_auto.stops = make_stop_config(SpecMode::auto_pick, 64, 0.05f, 1.05f);
 
     NextStep overflow_step = zero_draft;
     overflow_step.add_rows = std::numeric_limits<int>::max();
-    SEPPIA_TEST_CHECK(!allow_step(MaxWidthStop{64}, b_auto, overflow_step, cur8));
     SEPPIA_TEST_CHECK(!should_continue(b_auto, overflow_step, cur8));
 
     Timing sub_t{};
@@ -833,15 +879,15 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
     sub_t.observe_latency(1, 2, false, 1e-37f);
     DraftBudget b_sub{};
     b_sub.timing = &sub_t;
-    b_sub.stops = make_default_stops(SpecMode::auto_pick, 16, 0.05f, 1.05f);
+    b_sub.stops = make_stop_config(SpecMode::auto_pick, 16, 0.05f, 1.05f);
     const RoundState sub_cur{.slots = 1, .width = 1, .exp_tokens = 1.0f, .draft_ms = 0.0f, .is_tree = false};
     const NextStep sub_next{.add_rows = 1, .marginal_prob = 0.1f, .step_prob = 0.5f, .extra_draft_ms = 0.0f, .is_tree = false};
-    SEPPIA_TEST_CHECK(!allow_step(ThroughputStop{1.05f}, b_sub, sub_next, sub_cur));
+    SEPPIA_TEST_CHECK(!should_continue(b_sub, sub_next, sub_cur));
 
     for (SpecMode mode : {SpecMode::auto_pick, SpecMode::loopy, SpecMode::fixed}) {
         DraftBudget bm{};
         bm.timing = &t;
-        bm.stops = make_default_stops(mode, 64, 0.12f, 1.05f);
+        bm.stops = make_stop_config(mode, 64, 0.12f, 1.05f);
         const TreeCut cut = pick_tree_cut(bm, VerifyCaps::tree_greedy, true, 64, 16, 4);
         SEPPIA_TEST_EQ(cut.target_nodes, 64);
         SEPPIA_TEST_EQ(cut.min_node_prob, 0.0f);
@@ -854,14 +900,14 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
         cas_t.observe_latency(1, 8, true, 10.0f);
         DraftBudget b_fix{};
         b_fix.timing = &cas_t;
-        b_fix.stops = make_default_stops(SpecMode::fixed, 64);
+        b_fix.stops = make_stop_config(SpecMode::fixed, 64);
         SEPPIA_TEST_CHECK(!should_try_cascade(b_fix, 0.0f, 4.0f, 8, 16));
         SEPPIA_TEST_CHECK(!should_commit_cascade(b_fix, 4.0f, 4.0f, 8, 16));
         SEPPIA_TEST_CHECK(!should_commit_cascade(b_fix, 4.0f, 3.5f, 8, 16));
 
         DraftBudget b_cas{};
         b_cas.timing = &cas_t;
-        b_cas.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
+        b_cas.stops = make_stop_config(SpecMode::auto_pick, 64, 0.05f, 1.05f);
         SEPPIA_TEST_CHECK(should_try_cascade(b_cas, 0.65f, 4.0f, 8, 16));
         cas_t.observe_latency(1, 16, false, 12.0f);
         cas_t.observe_draft_ms(8, true, 1.0f);
@@ -870,7 +916,7 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
         SEPPIA_TEST_CHECK(!should_commit_cascade(b_cas, 4.0f, 4.05f, 8, 16));
 
         cas_t.observe_cascade_gain(-5);
-        SEPPIA_TEST_EQ(cas_t.cascade_trials, 0.0f);
+        SEPPIA_TEST_EQ(cas_t.cascade_trials[0], 0.0f);
         for (int i = 0; i < 20; ++i) cas_t.observe_cascade_gain(0);
         const float decayed = cas_t.cascade_expected_gain(4.0f);
         SEPPIA_TEST_CHECK(std::isfinite(decayed) && decayed > 0.0f);
@@ -891,7 +937,7 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
 
         DraftBudget b_suf{};
         b_suf.timing = &suf_t;
-        b_suf.stops = make_default_stops(SpecMode::auto_pick, 128, 0.05f, 1.05f);
+        b_suf.stops = make_stop_config(SpecMode::auto_pick, 128, 0.05f, 1.05f);
         for (int ml : {8, 12}) {
             RoundInput in{};
             in.has_neural = true;
@@ -910,7 +956,7 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
         for (SpecMode mode : {SpecMode::auto_pick, SpecMode::loopy, SpecMode::fixed}) {
             DraftBudget bm{};
             bm.timing = &suf_t;
-            bm.stops = make_default_stops(mode, 128, 0.05f, 1.05f);
+            bm.stops = make_stop_config(mode, 128, 0.05f, 1.05f);
             RoundInput fast_neural{};
             fast_neural.has_neural = true;
             fast_neural.neural_supports_tree = false;
@@ -944,7 +990,7 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
         }
         DraftBudget b_bw{};
         b_bw.timing = &bw_t;
-        b_bw.stops = make_default_stops(SpecMode::auto_pick, 24, 0.05f, 1.02f);
+        b_bw.stops = make_stop_config(SpecMode::auto_pick, 24, 0.05f, 1.02f);
         const BatchWindowPlan bp = pick_batch_window(b_bw, slots, 24);
         SEPPIA_TEST_CHECK(bp.use_spec);
         SEPPIA_TEST_EQ(bp.verify_bucket_rows, 20);
@@ -956,7 +1002,7 @@ void test_stop_list_unification_mutations_and_mode_matrix() {
         };
         DraftBudget b_loopy{};
         b_loopy.timing = &bw_t;
-        b_loopy.stops = make_default_stops(SpecMode::loopy, 16, 0.50f);
+        b_loopy.stops = make_stop_config(SpecMode::loopy, 16, 0.50f);
         const BatchWindowPlan fp = pick_batch_window(b_loopy, floor_slots, 16);
         SEPPIA_TEST_CHECK(fp.use_spec);
         SEPPIA_TEST_EQ(fp.chosen_drafts[0], k_spec_min_draft_tokens);
@@ -1192,7 +1238,7 @@ void test_batch_window_c1_and_c2_offloaded_step_up() {
         t.configure(offloaded, offloaded);
         DraftBudget b{};
         b.timing = &t;
-        b.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
+        b.stops = make_stop_config(SpecMode::auto_pick, 32, 0.05f, 1.02f);
 
         SEPPIA_TEST_CHECK(!pick_batch_window(b, s1, 32).use_spec);
         t.observe_latency(1, 1, false, 6.0f);
@@ -1205,7 +1251,7 @@ void test_batch_window_c1_and_c2_offloaded_step_up() {
     off2.configure(true, true);
     DraftBudget b2{};
     b2.timing = &off2;
-    b2.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
+    b2.stops = make_stop_config(SpecMode::auto_pick, 32, 0.05f, 1.02f);
     const std::array<SlotDraftCandidate, 2> s2{
         SlotDraftCandidate{0, 6, 6, true, false, hi_p.data()},
         SlotDraftCandidate{1, 6, 6, true, false, hi_p.data()},
@@ -1235,7 +1281,7 @@ void test_batch_window_c1_and_c2_offloaded_step_up() {
         res4.observe_latency(4, 12, false, 24.5f);
         DraftBudget b4{};
         b4.timing = &res4;
-        b4.stops = make_default_stops(SpecMode::auto_pick, 16, 0.05f, 1.05f);
+        b4.stops = make_stop_config(SpecMode::auto_pick, 16, 0.05f, 1.05f);
         const std::array<float, 2> mtp_p{0.70f, 0.40f};
         std::array<SlotDraftCandidate, 4> s4{};
         for (int i = 0; i < 4; ++i) {
@@ -1303,7 +1349,7 @@ void test_linear_walk_tree_cut_no_tree_cap_and_draft_cost() {
 
     DraftBudget b{};
     b.timing = &t;
-    b.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
+    b.stops = make_stop_config(SpecMode::auto_pick, 64, 0.05f, 1.05f);
 
     const TreeCut lin = pick_tree_cut(b, VerifyCaps::none, false, 64);
     SEPPIA_TEST_EQ(lin.target_nodes, 0);
@@ -1367,7 +1413,7 @@ void test_concurrent_tsan() {
                 local.configure((t % 2) != 0, false);
                 DraftBudget budget{};
                 budget.timing = &local;
-                budget.stops = make_default_stops(SpecMode::auto_pick, 64);
+                budget.stops = make_stop_config(SpecMode::auto_pick, 64);
                 for (int r = 0; r < 64; ++r) {
                     const TreeCut cut = pick_tree_cut(budget, VerifyCaps::tree_greedy,
                                                       (t % 3) == 0, 32, 5, 4);
@@ -1388,11 +1434,184 @@ void test_concurrent_tsan() {
     if (err) std::rethrow_exception(err);
 }
 
+void test_loopy_breakeven_vs_fixed_mode() {
+    RoundInput in{};
+    in.has_neural = true;
+    in.max_decode_m = 4;
+    in.rem_ctx_tokens = 256;
+    in.rem_gen_tokens = 256;
+
+    Timing t_loopy{};
+    t_loopy.configure(true, true);
+    DraftBudget b_loopy{};
+    b_loopy.timing = &t_loopy;
+    b_loopy.stops = make_stop_config(SpecMode::loopy, 32, 0.05f);
+
+    const RoundPlan cold = pick_round(b_loopy, in);
+    SEPPIA_TEST_EQ(cold.choice, RoundChoice::plain);
+    SEPPIA_TEST_CHECK(cold.commit_neural_only);
+    observe_round(b_loopy, RoundObs{.slots = 1,
+                                    .verify_rows = 1,
+                                    .draft_tokens = 0,
+                                    .accepted_tokens = 0,
+                                    .round_ms = 10.0f,
+                                    .verify_ms = 10.0f,
+                                    .kind = RoundKind::plain});
+    SEPPIA_TEST_EQ(pick_round(b_loopy, in).choice, RoundChoice::neural);
+
+    for (int r = 0; r < 6; ++r) {
+        observe_round(b_loopy, RoundObs{.slots = 1,
+                                        .verify_rows = 4,
+                                        .draft_tokens = 3,
+                                        .accepted_tokens = 1,
+                                        .round_ms = 35.0f,
+                                        .verify_ms = 32.0f,
+                                        .draft_ms = 3.0f,
+                                        .kind = RoundKind::neural_linear});
+    }
+    SEPPIA_TEST_CHECK(b_loopy.cooldown_rounds > 0);
+    SEPPIA_TEST_EQ(pick_round(b_loopy, in).choice, RoundChoice::plain);
+    while (b_loopy.cooldown_rounds > 0) {
+        observe_round(b_loopy, RoundObs{.slots = 1,
+                                        .verify_rows = 1,
+                                        .draft_tokens = 0,
+                                        .accepted_tokens = 0,
+                                        .round_ms = 10.0f,
+                                        .verify_ms = 10.0f,
+                                        .kind = RoundKind::plain});
+    }
+    SEPPIA_TEST_CHECK(b_loopy.reprobe_neural);
+    SEPPIA_TEST_EQ(pick_round(b_loopy, in).choice, RoundChoice::neural);
+    observe_round(b_loopy, RoundObs{.slots = 1,
+                                    .verify_rows = 4,
+                                    .draft_tokens = 3,
+                                    .accepted_tokens = 3,
+                                    .round_ms = 22.0f,
+                                    .verify_ms = 20.0f,
+                                    .draft_ms = 2.0f,
+                                    .kind = RoundKind::neural_linear});
+    SEPPIA_TEST_EQ(b_loopy.cooldown_rounds, 0);
+
+    Timing t_fixed{};
+    t_fixed.configure(true, true);
+    DraftBudget b_fixed{};
+    b_fixed.timing = &t_fixed;
+    b_fixed.stops = make_stop_config(SpecMode::fixed, 32, 0.99f, 5.0f);
+    SEPPIA_TEST_EQ(pick_round(b_fixed, in).choice, RoundChoice::neural);
+    t_fixed.observe_latency(1, 1, false, 10.0f);
+    for (int r = 0; r < 10; ++r) {
+        observe_round(b_fixed, RoundObs{.slots = 1,
+                                        .verify_rows = 4,
+                                        .draft_tokens = 3,
+                                        .accepted_tokens = 1,
+                                        .round_ms = 40.0f,
+                                        .verify_ms = 36.0f,
+                                        .draft_ms = 4.0f,
+                                        .kind = RoundKind::neural_linear});
+    }
+    SEPPIA_TEST_EQ(b_fixed.cooldown_rounds, 0);
+}
+
+void test_timing_greedy_stochastic_isolation_and_reset() {
+    Timing t{};
+    t.configure(false, false);
+    const std::array<float, 2> high_p{0.92f, 0.92f};
+    const std::array<float, 2> mixed_p{0.55f, 0.92f};
+
+    for (int i = 0; i < 16; ++i) {
+        t.observe_chain(high_p, 2, 1.0f, false);
+        t.observe_chain(high_p, 0, 1.0f, true);
+        t.observe_chain(mixed_p, 1, 1.0f, true);
+    }
+    SEPPIA_TEST_CHECK(t.chain_chance_rate(0, 0.92f, false) > 0.85f);
+    SEPPIA_TEST_CHECK(t.chain_chance_rate(0, 0.92f, true) < 0.45f);
+    SEPPIA_TEST_CHECK(t.best_chained_rate(false) > t.best_chained_rate(true));
+
+    t.observe_latency(4, 4, false, 10.0f);
+    t.observe_latency(4, 16, true, 12.0f);
+    t.observe_latency(4, 32, true, 24.0f);
+    for (int i = 0; i < 6; ++i) {
+        t.observe_batch_tree_accept(4, 0.5f, false);
+        t.observe_batch_tree_accept(8, 6.0f, false);
+        t.observe_batch_tree_accept(4, 2.5f, true);
+        t.observe_batch_tree_accept(8, 2.5f, true);
+    }
+    SEPPIA_TEST_EQ(t.pick_batch_tree_nodes(4, 8, false), 8);
+    SEPPIA_TEST_EQ(t.pick_batch_tree_nodes(4, 8, true), 4);
+
+    for (int i = 0; i < 10; ++i) {
+        t.observe_cascade_gain(6, false);
+        t.observe_cascade_gain(0, true);
+    }
+    SEPPIA_TEST_CHECK(t.cascade_expected_gain(4.0f, false) >
+                      t.cascade_expected_gain(4.0f, true) + 2.0f);
+
+    t.reset();
+    SEPPIA_TEST_CHECK(std::fabs(t.chain_chance_rate(0, 0.92f, false) -
+                                t.chain_chance_rate(0, 0.92f, true)) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(t.cascade_expected_gain(4.0f, false) -
+                                t.cascade_expected_gain(4.0f, true)) < 1e-6f);
+    SEPPIA_TEST_EQ(t.tree_accept_samples[0][0], 0.0f);
+    SEPPIA_TEST_EQ(t.tree_accept_samples[1][0], 0.0f);
+}
+
+void test_round_kind_draft_delivery_and_constrain_round() {
+    Timing t{};
+    t.configure(false, false);
+    DraftBudget b{};
+    b.timing = &t;
+    b.reset_slot(SpecMode::auto_pick, 128, 0.05f);
+    b.wide_suffix_cap = 63;
+
+    const float ema_before = b.neural_accept_ema;
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 8,
+                              .draft_tokens = 7,
+                              .accepted_tokens = 7,
+                              .round_ms = 10.0f,
+                              .verify_ms = 10.0f,
+                              .kind = RoundKind::suffix_short});
+    SEPPIA_TEST_CHECK(std::fabs(b.neural_accept_ema - ema_before) < 1e-6f);
+    SEPPIA_TEST_EQ(b.wide_suffix_cap, 63);
+
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 16,
+                              .draft_tokens = 15,
+                              .accepted_tokens = 4,
+                              .round_ms = 14.0f,
+                              .verify_ms = 13.0f,
+                              .kind = RoundKind::neural_tree});
+    SEPPIA_TEST_CHECK(t.latency.is_measured({1, 16, true, false}));
+    SEPPIA_TEST_CHECK(!t.latency.is_measured({1, 16, false, false}));
+
+    SEPPIA_TEST_CHECK(DraftDelivery::host != DraftDelivery::device_handoff);
+    SEPPIA_TEST_CHECK(DraftDelivery::device_handoff != DraftDelivery::device_overlap);
+    struct ToggleConstraint final : TokenConstraint {
+        bool active = false;
+        bool is_active() const noexcept override { return active; }
+        bool fill_bitmask(uint32_t*, int) override { return true; }
+        bool try_accept(int32_t) override { return true; }
+        void accept(int32_t) override {}
+        int checkpoint() const override { return 0; }
+        void rollback_to(int) override {}
+        void commit() override {}
+    };
+    ToggleConstraint tc{};
+    VerifyStepRequest req{};
+    SEPPIA_TEST_CHECK(!req.constrain_round());
+    req.constraint = &tc;
+    SEPPIA_TEST_CHECK(!req.constrain_round());
+    tc.active = true;
+    SEPPIA_TEST_CHECK(req.constrain_round());
+    tc.active = false;
+    SEPPIA_TEST_CHECK(!req.constrain_round());
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("spec_plan", [] {
-        test_stop_list_dedup_and_fail_closed();
+        test_stop_config_valid_and_fail_closed();
         test_nan_and_inf_fail_closed();
         test_cold_verify_ratio_monotone();
         test_t0_adapts_to_measured_latency_and_spill();
@@ -1413,6 +1632,9 @@ int main() {
         test_batch_tree_warm_graph_closure_no_rows12_slots4();
         test_linear_walk_tree_cut_no_tree_cap_and_draft_cost();
         test_reset_slot_clears_breakeven_and_cooldown_state();
+        test_loopy_breakeven_vs_fixed_mode();
+        test_timing_greedy_stochastic_isolation_and_reset();
+        test_round_kind_draft_delivery_and_constrain_round();
         test_concurrent_tsan();
     });
 }

@@ -18,7 +18,7 @@
 #include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "weights/nvfp4_reorder.h"
-#include "spec/plan.h"
+#include "spec/plan/mtp.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"

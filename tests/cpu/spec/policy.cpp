@@ -1,7 +1,7 @@
 #include "nn/batch.h"
 #include "nn/dispatch.h"
 #include "spec/dflash2/config.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 #include "test_support.h"
 
@@ -25,7 +25,7 @@ DraftBudget make_budget(Timing* timing, int max_width = k_max_spec_step_rows,
                         SpecMode mode = SpecMode::auto_pick) {
     DraftBudget b{};
     b.timing = timing;
-    b.stops = make_default_stops(mode, max_width, min_prob, 1.02f);
+    b.stops = make_stop_config(mode, max_width, min_prob, 1.02f);
     return b;
 }
 
@@ -202,7 +202,8 @@ void test_chain_calibration_and_tsan() {
                                               .verify_rows = 8,
                                               .draft_tokens = 7,
                                               .accepted_tokens = 3,
-                                              .verify_ms = 12.0f});
+                                              .verify_ms = 12.0f,
+                                              .kind = RoundKind::neural_tree});
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu);

@@ -10,7 +10,8 @@
 #include "moe/isa.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
-#include "spec/plan.h"
+#include "spec/plan/mtp.h"
+#include "spec/plan/timing.h"
 
 #include <nlohmann/json.hpp>
 

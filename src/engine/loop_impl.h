@@ -2,6 +2,9 @@
 
 #include "engine/grammar_async.h"
 #include "engine/kv_state.h"
+#include "spec/plan/verify.h"
+
+#include <cmath>
 #include "engine/loop.h"
 #include "engine/schedule.h"
 #include "spec/suffix.h"
@@ -231,8 +234,7 @@ struct Loop::Impl {
         int stride_tokens = 1;
         int batch_tree_nodes = 0;
         bool use_spec = false;
-        bool slot0_is_suffix = false;
-        bool slot0_is_wide_suffix = false;
+        spec::RoundKind slot0_round_kind = spec::RoundKind::plain;
         bool record_taps = false;
         bool any_bitmask = false;
         const uint32_t* bitmasks_host_ptr = nullptr;

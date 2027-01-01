@@ -116,7 +116,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
             .sampling = req.sampling,
             .rng = req.rng,
             .has_modifiers = req.has_modifiers,
-            .constraint = req.constrain_round ? req.constraint : nullptr,
+            .constraint = req.constrain_round() ? req.constraint : nullptr,
             .bitmask = bitmask_buf_,
             .stream = s,
         });

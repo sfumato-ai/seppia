@@ -32,7 +32,7 @@
 #include "seppia/engine.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "spec/suffix.h"
 #include "spec/verify.h"
 #include "vision/image.h"

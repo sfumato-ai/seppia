@@ -1058,7 +1058,7 @@ class Inkling2Verify final : public models::ModelVerify {
             int32_t next_tok = 0;
             m_.verify_wide_round(req.tokens, req.pos, req.record_taps, greedy_,
                                  supports_pruned_topk_, req.sampling, rng,
-                                 req.constrain_round ? req.constraint : nullptr, stream_, acc,
+                                 req.constrain_round() ? req.constraint : nullptr, stream_, acc,
                                  next_tok);
             for (int i = 0; i < acc; ++i) {
                 out.emitted[static_cast<std::size_t>(i)] =
@@ -1086,7 +1086,7 @@ class Inkling2Verify final : public models::ModelVerify {
                     static_cast<int16_t>(round_path[static_cast<std::size_t>(k)]);
             }
             out.taps_dev = req.record_taps ? m_.scratch_->out(verified_m).taps : nullptr;
-        } else if (req.constrain_round) {
+        } else if (req.constrain_round()) {
             m_.verify_constrained_round(req.tokens, req.pos, remaining_tokens, prop, req.sampling,
                                         rng, req.has_modifiers, req.constraint, host_blk_, dev_blk_,
                                         stream_, verified_m, acc, out.emitted);
@@ -1106,7 +1106,8 @@ class Inkling2Verify final : public models::ModelVerify {
                 }
             }
 
-            const bool can_switch = req.is_device_overlap ||
+            const bool is_device_overlap = (req.delivery == spec::DraftDelivery::device_overlap);
+            const bool can_switch = is_device_overlap ||
                                     (is_forced && use_greedy_switch_ &&
                                      remaining_tokens >= max_verify_w_ && prop.host_count < 0);
             const bool crossing_tree_edge =
@@ -1114,7 +1115,7 @@ class Inkling2Verify final : public models::ModelVerify {
                 !dspark_->native_tree_enabled_at(req.pos) &&
                 dspark_->native_tree_enabled_at(req.pos + max_verify_w_ + Dspark::k_block);
             const bool do_overlap =
-                req.is_device_overlap && use_device_overlap_ && dspark_ != nullptr &&
+                is_device_overlap && use_device_overlap_ && dspark_ != nullptr &&
                 !crossing_tree_edge && (remaining_tokens >= max_verify_w_ + Dspark::k_block);
             const bool round_tree_active = can_switch && use_tree_spec_ && dspark_ != nullptr &&
                                            m_.tree_spec_.accept_ready &&

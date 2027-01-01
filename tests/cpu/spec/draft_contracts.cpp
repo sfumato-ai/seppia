@@ -1,5 +1,5 @@
 #include "models/common/step_plan.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/suffix.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "spec/verify.h"
@@ -256,7 +256,7 @@ void test_constraint_forced_rollback_and_cascade_contracts() {
     }
     DraftBudget b_cas{};
     b_cas.timing = &timing;
-    b_cas.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.05f);
+    b_cas.stops = make_stop_config(SpecMode::auto_pick, 32, 0.05f, 1.05f);
     SEPPIA_TEST_CHECK(should_try_cascade(b_cas, tree_deep_prob(st), meta.ema_exp_full, 8, 16));
     SEPPIA_TEST_CHECK(should_commit_cascade(b_cas, meta.ema_exp_full, meta.ema_exp_full + 2.5f, 8, 16));
     SEPPIA_TEST_CHECK(!should_commit_cascade(b_cas, meta.ema_exp_full, meta.ema_exp_full + 0.1f, 8, 16));
@@ -306,7 +306,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
         MockVerifyModel vm;
         vm.throw_on_step = 1;
         DraftBudget b{};
-        b.stops = make_default_stops(SpecMode::auto_pick, 16);
+        b.stops = make_stop_config(SpecMode::auto_pick, 16);
         const VerifyConfig cfg{.budget = &b, .vocab_size = 100, .max_ctx_tokens = 64, .max_decode_m = 4};
         SEPPIA_TEST_THROWS(
             (void)run_verify(vm, cfg, nullptr, 4, 8, sp, {}, Sources{&mock, nullptr}, {}, {}, {}),
@@ -318,7 +318,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
         HostMockDrafter mock;
         MockVerifyModel vm;
         DraftBudget b{};
-        b.stops = make_default_stops(SpecMode::auto_pick, 16);
+        b.stops = make_stop_config(SpecMode::auto_pick, 16);
         const VerifyConfig cfg{.budget = &b, .vocab_size = 100, .max_ctx_tokens = 64, .max_decode_m = 4};
         int cb_calls = 0;
         auto throw_cb = [&](std::span<const int32_t>) {
@@ -338,7 +338,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
         std::atomic<uint8_t> stop_flag{0};
         CancelToken cancel{&stop_flag};
         DraftBudget b{};
-        b.stops = make_default_stops(SpecMode::auto_pick, 16);
+        b.stops = make_stop_config(SpecMode::auto_pick, 16);
         const VerifyConfig cfg{.budget = &b, .vocab_size = 100, .max_ctx_tokens = 64, .max_decode_m = 4};
         int seen = 0;
         auto cancel_cb = [&](std::span<const int32_t> toks) {
@@ -554,7 +554,10 @@ void test_multi_slot_shared_timing_and_suffix_pool_tsan() {
                                               .verify_rows = rp.verify_rows,
                                               .draft_tokens = rp.draft_tokens,
                                               .accepted_tokens = std::min(2, rp.draft_tokens),
-                                              .verify_ms = 9.0f + static_cast<float>(r % 4)});
+                                              .verify_ms = 9.0f + static_cast<float>(r % 4),
+                                              .kind = rp.draft_tokens > 0
+                                                          ? RoundKind::neural_linear
+                                                          : RoundKind::plain});
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu);
@@ -589,7 +592,8 @@ void test_zero_accept_streak_loopy_and_auto_pick() {
                                       .draft_tokens = std::max(1, rp.draft_tokens),
                                       .accepted_tokens = 0,
                                       .round_ms = 12.0f,
-                                      .verify_ms = 10.0f});
+                                      .verify_ms = 10.0f,
+                                      .kind = RoundKind::neural_linear});
             SEPPIA_TEST_CHECK(b.cooldown_rounds >= 0);
             SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 8, false)));
         }
@@ -600,7 +604,8 @@ void test_zero_accept_streak_loopy_and_auto_pick() {
                                       .draft_tokens = 7,
                                       .accepted_tokens = 5,
                                       .round_ms = 10.0f,
-                                      .verify_ms = 8.0f});
+                                      .verify_ms = 8.0f,
+                                      .kind = RoundKind::neural_linear});
         }
         const RoundPlan post_rp = pick_round(
             b, RoundInput{.has_neural = true,

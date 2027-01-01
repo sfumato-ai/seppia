@@ -4,7 +4,7 @@
 #include "mem/plan.h"
 #include "mem/fit.h"
 #include "models/common/model.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "spec/suffix.h"
 
 #include <algorithm>

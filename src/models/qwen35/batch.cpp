@@ -5,7 +5,7 @@
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "nn/dispatch.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 
 #include <cuda_runtime.h>
 

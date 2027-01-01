@@ -5,7 +5,7 @@
 #include "cuda/check.h"
 #include "kernels/common/tree_spec.h"
 #include "nn/dispatch.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 
 #include <cuda_runtime.h>
 
@@ -153,7 +153,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         !req.has_modifiers && req.sampling.temperature > 0.0f && req.sampling.top_k >= 1 &&
         req.sampling.top_k <= k_graph_top_k;
     const bool is_constrained =
-        req.constrain_round || (req.constraint != nullptr && req.constraint->is_active());
+        req.constrain_round();
     const bool use_solo_linear =
         !is_forced && !is_constrained && !req.has_modifiers && !weights_->embed_on_host &&
         !kv::is_sealed(kv_.format) && req.m <= gdn_stash_max_rows_ && req.m <= batch_logits_rows_ &&

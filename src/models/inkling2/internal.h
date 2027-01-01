@@ -24,7 +24,7 @@
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
 #include "spec/verify.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "models/common/step.h"
 #include "models/common/warm.h"
 #include "models/inkling2/arch.h"

@@ -1,4 +1,5 @@
 #include "spec/mtp.h"
+#include "spec/plan/verify.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -345,16 +346,6 @@ void MtpSlotPool::append_slot0_checkpoint_spans(std::vector<ConstDeviceSpan>& ou
     if (s0.extra_plane != nullptr && pl.extra_plane_bytes > 0) {
         out.push_back(ConstDeviceSpan{s0.extra_plane, pl.extra_plane_bytes, 0, 1});
     }
-}
-
-std::vector<DeviceSpan> MtpSlotPool::to_write_spans(std::span<const ConstDeviceSpan> rd) {
-    std::vector<DeviceSpan> out;
-    out.reserve(rd.size());
-    for (const auto& sp : rd) {
-        out.push_back(
-            DeviceSpan{const_cast<void*>(sp.ptr), sp.row_bytes, sp.stride_bytes, sp.rows});
-    }
-    return out;
 }
 
 MtpBatchStaging::MtpBatchStaging(MtpBatchStaging&& other) noexcept
@@ -1984,7 +1975,12 @@ spec::CheckpointSpans MtpDrafter::checkpoint_spans() {
     std::vector<ConstDeviceSpan> read;
     read.push_back(ConstDeviceSpan{dev_ckpt_h_, ckpt_row_bytes_, 0, 1});
     slot_pool_.append_slot0_checkpoint_spans(read);
-    std::vector<DeviceSpan> write = MtpSlotPool::to_write_spans(read);
+    std::vector<DeviceSpan> write;
+    write.reserve(read.size());
+    for (const auto& sp : read) {
+        write.push_back(
+            DeviceSpan{const_cast<void*>(sp.ptr), sp.row_bytes, sp.stride_bytes, sp.rows});
+    }
     return spec::CheckpointSpans{
         .read = std::move(read),
         .write = std::move(write),

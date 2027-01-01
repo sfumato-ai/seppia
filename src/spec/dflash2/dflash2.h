@@ -7,6 +7,7 @@
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
+#include "seppia/function_ref.h"
 #include "spec/dflash2/config.h"
 #include "spec/dflash2/kernels.h"
 
@@ -268,6 +269,8 @@ class DFlash2 final : public spec::Drafter, public spec::BatchDrafter {
     };
 
     void init_shortlist(const ShortlistTierPlan& plan, CompactQ4 chosen, Stream stream);
+    void for_each_shortlist_tier(int tier_count, bool& warm_middle, Stream stream,
+                                 FunctionRef<void(int)> fn) const;
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,

@@ -7,7 +7,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/control/spec.h"
 #include "nn/sampler.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "spec/verify.h"
 #include "models/inkling2/arch.h"
 #include "nn/head.h"

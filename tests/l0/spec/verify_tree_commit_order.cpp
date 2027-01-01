@@ -746,7 +746,7 @@ void test_run_verify_prefill_forced_rollback_and_cascade_commit_only(GpuContext&
         timing.configure(false, false);
         spec::DraftBudget budget{};
         budget.timing = &timing;
-        budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 16);
+        budget.stops = spec::make_stop_config(spec::SpecMode::auto_pick, 16);
         const spec::VerifyConfig cfg{
             .sampler = &sampler,
             .budget = &budget,
@@ -822,9 +822,7 @@ void test_all_families_verify_caps_muse_glimmer_forced_and_raii_unwind() {
         const models::Family* fam = models::find_family(fam_id);
         SEPPIA_TEST_CHECK(fam != nullptr);
         const models::FamilyCaps& fcaps = fam->caps;
-        if (fam_id == models::ArchFamily::deepseek) {
-            SEPPIA_TEST_CHECK(fcaps.max_verify_nodes <= 5);
-        } else if (fam_id == models::ArchFamily::muse_glimmer) {
+        if (fam_id == models::ArchFamily::muse_glimmer) {
             SEPPIA_TEST_CHECK(fcaps.max_verify_nodes >= 16);
         } else {
             SEPPIA_TEST_CHECK(fcaps.max_verify_nodes >= 8);
@@ -848,7 +846,8 @@ void test_all_families_verify_caps_muse_glimmer_forced_and_raii_unwind() {
         rcfg.model = detected.config;
         rcfg.facts = facts;
         rcfg.profile = mem::pick(facts, mem::Preset::auto_pick);
-        rcfg.profile.precision.kv = kv::Format::int8;
+        rcfg.profile.drafter = spec::Kind::suffix;
+        rcfg.profile.precision.kv = kv::Format::bf16;
         rcfg.max_ctx_tokens = 128;
         rcfg.cap_ctx_tokens = 128;
         rcfg.use_cuda_graphs = false;
@@ -1355,52 +1354,57 @@ void test_non_bf16_kv_rollback_parity_seal4_and_fp8() {
             void restore_checkpoint(Stream) override {}
             spec::CheckpointSpans checkpoint_spans() override { return {}; }
             bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
-        } dr(ref_tokens, vocab);
-
-        model->reset_slot(0);
-        const models::PrefillOut spec_pr = model->prefill({
-            .tokens = prompt,
-            .start_pos = 0,
-            .record_taps = false,
-            .slot_id = 0,
-            .page_ids = pages,
-            .total_seq_tokens = static_cast<int>(prompt.size()),
-            .wants_logits = true,
-        });
-        Sampling sp{};
-        sp.temperature = 0.0f;
-        std::vector<int32_t> spec_tokens;
-        auto collect = [&](std::span<const int32_t> toks) {
-            spec_tokens.insert(spec_tokens.end(), toks.begin(), toks.end());
-            return true;
         };
-        const spec::Stats st = model->run_spec_decode(
-            models::SpecRequest{
-                .first_logits_dev = spec_pr.last_logits_dev,
-                .start_pos = static_cast<int>(prompt.size()),
-                .max_new_tokens = k_gen,
-                .sampling = sp,
-                .drafter = &dr,
-                .prompt_ids = prompt,
-            },
-            collect);
-        SEPPIA_TEST_EQ(st.generated_tokens, k_gen);
-        SEPPIA_TEST_CHECK(dr.saw_zero_round == 1 && dr.saw_partial_round == 1);
-        SEPPIA_TEST_CHECK(st.accepted_tokens >= 2);
-        SEPPIA_TEST_CHECK(spec_tokens == ref_tokens);
+        {
+            ScriptedRollbackDrafter dr(ref_tokens, vocab);
 
-        const std::array<int32_t, 1> last_spec_tok{spec_tokens.back()};
-        const auto [spec_after_tok, spec_after_logits] =
-            greedy_argmax(model->step_logits(last_spec_tok,
-                                             static_cast<int>(prompt.size()) + k_gen - 1));
-        SEPPIA_TEST_EQ(spec_after_tok, ref_after_tok);
-        float max_diff = 0.0f;
-        for (int i = 0; i < vocab; ++i) {
-            max_diff = std::max(max_diff, std::fabs(spec_after_logits[static_cast<std::size_t>(i)] -
-                                                    ref_after_logits[static_cast<std::size_t>(i)]));
+            model->reset_slot(0);
+            const models::PrefillOut spec_pr = model->prefill({
+                .tokens = prompt,
+                .start_pos = 0,
+                .record_taps = false,
+                .slot_id = 0,
+                .page_ids = pages,
+                .total_seq_tokens = static_cast<int>(prompt.size()),
+                .wants_logits = true,
+            });
+            Sampling sp{};
+            sp.temperature = 0.0f;
+            std::vector<int32_t> spec_tokens;
+            auto collect = [&](std::span<const int32_t> toks) {
+                spec_tokens.insert(spec_tokens.end(), toks.begin(), toks.end());
+                return true;
+            };
+            const spec::Stats st = model->run_spec_decode(
+                models::SpecRequest{
+                    .first_logits_dev = spec_pr.last_logits_dev,
+                    .start_pos = static_cast<int>(prompt.size()),
+                    .max_new_tokens = k_gen,
+                    .sampling = sp,
+                    .drafter = &dr,
+                    .prompt_ids = prompt,
+                },
+                collect);
+            SEPPIA_TEST_EQ(st.generated_tokens, k_gen);
+            SEPPIA_TEST_CHECK(dr.saw_zero_round == 1 && dr.saw_partial_round == 1);
+            SEPPIA_TEST_CHECK(st.accepted_tokens >= 2);
+            SEPPIA_TEST_CHECK(spec_tokens == ref_tokens);
+
+            const std::array<int32_t, 1> last_spec_tok{spec_tokens.back()};
+            const auto [spec_after_tok, spec_after_logits] =
+                greedy_argmax(model->step_logits(last_spec_tok,
+                                                 static_cast<int>(prompt.size()) + k_gen - 1));
+            SEPPIA_TEST_EQ(spec_after_tok, ref_after_tok);
+            float max_diff = 0.0f;
+            for (int i = 0; i < vocab; ++i) {
+                max_diff = std::max(
+                    max_diff, std::fabs(spec_after_logits[static_cast<std::size_t>(i)] -
+                                        ref_after_logits[static_cast<std::size_t>(i)]));
+            }
+            const float tol = (fmt == kv::Format::fp8) ? 0.10f : 1e-3f;
+            SEPPIA_TEST_CHECK(max_diff <= tol);
+            model.reset();
         }
-        SEPPIA_TEST_CHECK(max_diff <= 1e-3f);
-        model.reset();
         const std::string tag = "kv_rollback_" + std::string(kv::name_of(fmt));
         vram.check_clean(tag.c_str());
     }

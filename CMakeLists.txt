@@ -861,8 +861,10 @@ if(SEPPIA_ENABLE_CUDA)
   )
 
   seppia_static_library(seppia_spec
+    src/spec/dflash2/batch.cpp
     src/spec/dflash2/forward.cpp
     src/spec/dflash2/load.cpp
+    src/spec/dflash2/state.cpp
     src/spec/dflash2/kernels/attn.cu
     src/spec/dflash2/kernels/gemv.cu
     src/spec/dflash2/kernels/q4_topk.cu

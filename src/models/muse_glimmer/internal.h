@@ -33,7 +33,7 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "models/common/pending_commits.h"
 #include "spec/verify.h"
 #include "vision/image.h"

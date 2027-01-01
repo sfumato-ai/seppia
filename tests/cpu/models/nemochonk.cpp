@@ -7,7 +7,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/registry.h"
-#include "spec/plan.h"
+#include "spec/plan/mtp.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/names.h"

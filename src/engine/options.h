@@ -5,7 +5,7 @@
 #include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "spec/dflash2/config.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 #include "weights/edit.h"
 
 #include <cstddef>

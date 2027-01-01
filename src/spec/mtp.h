@@ -16,7 +16,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/spec.h"
 #include "seppia/weights.h"
-#include "spec/plan.h"
+#include "spec/plan/mtp.h"
 #include "spec/suffix.h"
 
 #include <cuda_bf16.h>
@@ -85,18 +85,11 @@ class MtpSlotPool {
 
     int max_pages_per_slot() const noexcept { return max_pages_per_slot_; }
     int slot0_pages() const noexcept { return slot0_pages_; }
-    int extra_slot_pages() const noexcept {  // dead-wiring-ok: test-hook
-        return extra_slot_pages_;
-    }
     int64_t k_page_stride_bytes() const noexcept { return k_page_stride_bytes_; }
     int64_t v_page_stride_bytes() const noexcept { return v_page_stride_bytes_; }
     int64_t aux_page_stride_bytes() const noexcept { return aux_page_stride_bytes_; }
-    int64_t extra_plane_page_stride_bytes() const noexcept {  // dead-wiring-ok: test-hook
-        return extra_plane_page_stride_bytes_;
-    }
     std::size_t pool_bytes() const noexcept { return arena_.capacity_bytes(); }
     void append_slot0_checkpoint_spans(std::vector<ConstDeviceSpan>& out) const;
-    static std::vector<DeviceSpan> to_write_spans(std::span<const ConstDeviceSpan> rd);
 
   private:
     MtpSlotPoolSpec spec_{};

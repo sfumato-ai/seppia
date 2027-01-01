@@ -13,7 +13,7 @@
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 #include "weights/io/wire_type.h"
 
 #include <algorithm>

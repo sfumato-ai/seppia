@@ -12,7 +12,7 @@
 #include "l0_harness.h"
 #include "../kernels/l0_q8.h"
 #include "spec/dflash2/dflash2.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

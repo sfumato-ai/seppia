@@ -8,7 +8,7 @@
 #include "kernels/common/tree_spec.h"
 #include "models/qwen4/kernels.h"
 #include "nn/dispatch.h"
-#include "spec/plan.h"
+#include "spec/plan/verify.h"
 
 #include <cuda_runtime.h>
 
@@ -298,7 +298,7 @@ class Qwen4Verify final : public models::ModelVerify {
             const int32_t anchor = req.tokens.empty() ? 0 : req.tokens[0];
             const std::array<int32_t, 1> tok_arr{anchor};
             const nn::StepHeadKind head_kind =
-                pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+                pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round());
             const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
             const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
             rt.set_inputs(tok_arr, req.pos);
@@ -345,7 +345,7 @@ class Qwen4Verify final : public models::ModelVerify {
                         .sampling = req.sampling,
                         .rng = req.rng,
                         .has_modifiers = req.has_modifiers,
-                        .constraint = req.constrain_round ? req.constraint : nullptr,
+                        .constraint = req.constrain_round() ? req.constraint : nullptr,
                         .bitmask = bitmask_buf(st),
                         .stream = stream,
                     });
@@ -512,7 +512,7 @@ class Qwen4Verify final : public models::ModelVerify {
         }
 
         const nn::StepHeadKind head_kind =
-            pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+            pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round());
         const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
         const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
         const bool overlap_ctx_proj =
@@ -616,7 +616,7 @@ class Qwen4Verify final : public models::ModelVerify {
                     .sampling = req.sampling,
                     .rng = req.rng,
                     .has_modifiers = req.has_modifiers,
-                    .constraint = req.constrain_round ? req.constraint : nullptr,
+                    .constraint = req.constrain_round() ? req.constraint : nullptr,
                     .bitmask = bitmask_buf(st),
                     .stream = stream,
                 });

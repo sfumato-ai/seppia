@@ -5,7 +5,7 @@
 #include "seppia/engine.h"
 #include "seppia/spec.h"
 #include "seppia/tier.h"
-#include "spec/plan.h"
+#include "spec/plan/timing.h"
 
 #include <chrono>
 #include <cstddef>

@@ -74,14 +74,15 @@ class NemochonkVerify final : public models::ModelVerify {
 
         const bool is_tree = spec::is_tree_path(req.path);
         const bool is_forced = (req.path == spec::VerifyPath::forced);
-        const bool use_step_io = !req.is_device_handoff;
+        const bool is_device_handoff = (req.delivery == spec::DraftDelivery::device_handoff);
+        const bool use_step_io = !is_device_handoff;
         if (is_tree) {
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tree_spec, req.tree_spec_dev,
                                        sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                        s));
             m_.set_inputs(req.tokens.subspan(0, 1), req.pos);
             m_.step_io_.in_host()->active_rows = rows;
-        } else if (req.is_device_handoff) {
+        } else if (is_device_handoff) {
             m_.set_inputs(req.tokens.subspan(0, 1), req.pos);
             m_.step_io_.in_host()->active_rows = rows;
             m_.stage_step_in(s);
@@ -106,7 +107,7 @@ class NemochonkVerify final : public models::ModelVerify {
         const bool record_dflash_taps =
             req.record_taps && m_.num_taps_ > 0 && st.dev_taps != nullptr;
         const bool fast_greedy_eligible =
-            (req.sampling.temperature <= 0.0f) && !req.has_modifiers && !req.constrain_round &&
+            (req.sampling.temperature <= 0.0f) && !req.has_modifiers && !req.constrain_round() &&
             !is_forced && m_.pruned_head().ready;
         const nn::HeadSamplePath head_path =
             is_tree ? req.head_path
@@ -123,7 +124,7 @@ class NemochonkVerify final : public models::ModelVerify {
 
         const uint8_t flags = make_solo_step_flags(
             bt != nullptr, sparse, m_.edit_plan_.is_active(), rows, record_dflash_taps, is_tree,
-            req.is_device_handoff);
+            is_device_handoff);
         const nn::StepKey key = m_.make_step_key(
             rows, 1, static_cast<uint8_t>(head_path),
             static_cast<uint8_t>(rows > 1 ? nn::StepKind::wide_verify
@@ -192,7 +193,7 @@ class NemochonkVerify final : public models::ModelVerify {
                 return out;
             }
             const int32_t* prop_toks_dev = req.dev_draft_tokens;
-            if (!req.is_device_handoff) {
+            if (!is_device_handoff) {
                 std::copy_n(req.tokens.data() + 1, k_draft, st.host_batch_tokens_pinned);
                 CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
@@ -208,7 +209,7 @@ class NemochonkVerify final : public models::ModelVerify {
             CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
                                        sizeof(seppia::kernels::head::Acceptance),
                                        cudaMemcpyDeviceToHost, s));
-            if (req.is_device_handoff) {
+            if (is_device_handoff) {
                 CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, req.dev_draft_tokens,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
@@ -216,7 +217,7 @@ class NemochonkVerify final : public models::ModelVerify {
             cuda::sync_download(s);
             out.accepted = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
             out.next_token = st.host_accept_pinned->next;
-            if (req.is_device_handoff) {
+            if (is_device_handoff) {
                 for (int i = 0; i < out.accepted; ++i) {
                     out.emitted[static_cast<std::size_t>(i)] = st.host_batch_tokens_pinned[i];
                 }
