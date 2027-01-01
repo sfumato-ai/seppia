@@ -38,6 +38,7 @@ using weights::GateUpLayout;
 using weights::is_supported_exl3_moe_bits;
 using weights::is_supported_moe_act_layout;
 using weights::k_exl3_flag_moe_strips;
+using weights::k_exl3_flag_shared_gu_suh;
 using weights::k_exl3_flag_shared_w13_suh;
 using weights::k_exl3_flag_strips;
 using weights::k_exl3_mcg_mult;
@@ -547,12 +548,33 @@ void exl3_reduce_slots_f32(const float* slot_partials, int m, int top_k, int hid
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept;
 
+constexpr std::size_t exl3_prefill_rot_pairs_bytes(int tokens, const Shape& shape,
+                                                   bool split_gu_suh) noexcept {
+    if (tokens <= 0 || shape.top_k <= 0 || shape.hidden <= 0 || (shape.hidden % 128) != 0) {
+        return 0;
+    }
+    const std::size_t pairs =
+        static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k);
+    const std::size_t halves = split_gu_suh ? 2u : 1u;
+    const std::size_t elem_bytes = static_cast<std::size_t>(shape.hidden) * sizeof(uint16_t);
+    if (pairs > (~std::size_t{0} - k_workspace_align_bytes) / (halves * elem_bytes)) return 0;
+    return math::align_up(halves * pairs * elem_bytes, k_workspace_align_bytes);
+}
+
 void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
                         uint16_t* xh_f16, int hidden, Stream stream);
+
+void exl3_prefill_rot_pairs(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
+                            const RouteWork& work, uint16_t* xh_pairs_f16, bool split_gu_suh,
+                            Stream stream);
 
 void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tokens,
                            const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
                            uint16_t* opt_act_bf16 = nullptr);
+
+void exl3_wgemm_gate_up_v2_pairs(const Expert& expert, const uint16_t* xh_pairs_f16, int tokens,
+                                 const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
+                                 uint16_t* opt_act_bf16 = nullptr);
 
 void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
                         const RouteWork& work, uint16_t* down_bf16, Stream stream);

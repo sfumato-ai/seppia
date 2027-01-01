@@ -901,6 +901,7 @@ void launch_exl3_down(bool max_m8, bool use_l2, unsigned k3_grid, const MoeV2Dow
 
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept {
     if (shape.act == Activation::swiglu7) return false;
+    if ((expert.exl3_flags & k_exl3_flag_shared_gu_suh) != 0u) return false;
     if (!exl3_prefill_v2_supported(expert, shape)) return false;
     if (m < 1 || m > k_exl3_moe_max_m) return false;
     if (shape.top_k < 1 || shape.top_k > k_exl3_v2_wave_slots) return false;

@@ -28,9 +28,12 @@ inline constexpr uint32_t k_exl3_mcg_mult = 0xCBAC1FEDu;
 inline constexpr uint8_t k_exl3_flag_strips = 1u << 0;
 inline constexpr uint8_t k_exl3_flag_shared_w13_suh = 1u << 1;
 inline constexpr uint8_t k_exl3_flag_moe_strips = 1u << 2;
+inline constexpr uint8_t k_exl3_flag_shared_gu_suh = 1u << 3;
 static_assert((k_exl3_flag_strips & k_exl3_flag_shared_w13_suh) == 0u);
 static_assert((k_exl3_flag_strips & k_exl3_flag_moe_strips) == 0u);
 static_assert((k_exl3_flag_shared_w13_suh & k_exl3_flag_moe_strips) == 0u);
+static_assert((k_exl3_flag_shared_gu_suh &
+               (k_exl3_flag_strips | k_exl3_flag_shared_w13_suh | k_exl3_flag_moe_strips)) == 0u);
 
 struct PrefillWaveSource {
     virtual ~PrefillWaveSource() = default;
