@@ -26,8 +26,8 @@ class Dspark final : public spec::Drafter {
     static constexpr int k_hidden = seppia::models::inkling2::k_hidden;
     static constexpr int k_block = kernels::k_block_tokens;
     static constexpr int k_gamma = kernels::k_gamma;
-    static constexpr int k_shortlist_rows = 24576;
-    static constexpr int k_context_rows = 5120;
+    static constexpr int k_shortlist_rows = kernels::k_shortlist_rows;
+    static constexpr int k_context_rows = kernels::k_context_rows;
     static constexpr int k_logits_stride_elems = seppia::models::inkling2::k_vocab_padded;
     static constexpr int k_tree_min_pos = 16384;
 
@@ -90,14 +90,14 @@ class Dspark final : public spec::Drafter {
   private:
     static constexpr int k_local_slots =
         seppia::models::inkling2::kernels::k_window + seppia::models::inkling2::kernels::k_block_tokens;
-    static constexpr int k_commit_piece = 512;
+    static constexpr int k_commit_piece = kernels::k_commit_piece;
     static constexpr int k_note_stage_tokens = 1024;
-    static constexpr bool k_global_fp8 = true;
+    static constexpr bool k_global_fp8 = kernels::k_global_fp8;
     static constexpr std::size_t k_global_slot_bytes =
         std::size_t(seppia::models::inkling2::kernels::k_kv_dim) * (k_global_fp8 ? 1 : 2);
     static constexpr std::size_t k_local_ring_bytes =
         std::size_t(seppia::models::inkling2::kernels::k_window) * seppia::models::inkling2::kernels::k_kv_dim * 2;
-    static constexpr std::size_t k_blas_ws_bytes = std::size_t{2} << 20;
+    static constexpr std::size_t k_blas_ws_bytes = kernels::k_blas_ws_bytes;
     static constexpr std::size_t k_note_ids_off = 0;
     static constexpr std::size_t k_note_ids_bytes =
         std::size_t(k_note_stage_tokens) * sizeof(int32_t);

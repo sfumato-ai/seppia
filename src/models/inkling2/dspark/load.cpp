@@ -42,7 +42,6 @@ namespace kd = seppia::models::inkling2::kernels;
 namespace kdense = seppia::kernels::dense;
 
 constexpr std::size_t k_heap_va_reserve_bytes = std::size_t{2} << 30;
-constexpr int k_special_token_begin = 199990;
 
 std::filesystem::path find_dspark_in_dir(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
@@ -267,7 +266,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
     inter_ = static_cast<int>(tensor_rows(bundle, gate0));
     SEPPIA_CHECK(inter_ > 0 && tensor_cols(bundle, gate0) == hidden_,
                  "spec::dspark: invalid layers.0.mlp.gate_proj.weight shape");
-    use_int4_ = arch_.is_prod() && (inter_ == 9216);
+    use_int4_ = arch_.is_prod() && (inter_ == kd::k_prod_inter);
 
     const weights::checkpoint::TensorInfo& w1_probe = bundle.require("markov_head.markov_w1.weight");
     rank_ = static_cast<int>(tensor_cols(bundle, w1_probe));
@@ -679,7 +678,7 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
             ++taken;
         }
     }
-    for (int tok = k_special_token_begin; tok < vocab_; ++tok) {
+    for (int tok = kd::k_special_token_begin; tok < vocab_; ++tok) {
         short_in_[static_cast<std::size_t>(tok)] = 1;
     }
 

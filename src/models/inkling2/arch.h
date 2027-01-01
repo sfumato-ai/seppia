@@ -665,26 +665,19 @@ inline std::size_t measure_scratch_fixed_bytes(const ArchParams& arch, bool enab
     return total;
 }
 
-inline std::size_t estimate_decode_scratch_bytes(const ArchParams& arch, int max_m) noexcept {
+inline std::size_t step_scratch_bytes(const ArchParams& arch, int max_m,
+                                      std::size_t attn_ws_bytes) noexcept {
     constexpr std::size_t k_align = k_scratch_align_bytes;
     const std::size_t m = static_cast<std::size_t>(std::max(1, max_m));
     const std::size_t h = static_cast<std::size_t>(std::max(1, arch.hidden));
     const std::size_t q_dim = static_cast<std::size_t>(std::max(1, arch.q_dim()));
-    const std::size_t kv_h = static_cast<std::size_t>(std::max(1, arch.kv_heads));
-    const std::size_t q_h = static_cast<std::size_t>(std::max(1, arch.q_heads));
-    const std::size_t gqa = std::max<std::size_t>(1u, q_h / kv_h);
-    const std::size_t hd = static_cast<std::size_t>(std::max(1, arch.head_dim));
     const std::size_t resid_and_act = math::align_up(
         (16u + 2u * static_cast<std::size_t>(std::max(1, arch.loop_passes))) * m * h *
                 sizeof(float) +
             m * static_cast<std::size_t>(std::max(1, arch.proj_rows(true))) * sizeof(float) +
             m * q_dim * 4u * sizeof(float),
         k_align);
-    const std::size_t attn_ws = math::align_up(
-        kv_h * static_cast<std::size_t>(seppia::kernels::attn::k_max_splits) * gqa * m *
-                (hd + 4u) * sizeof(float) +
-            kv_h * 2u * m * hd * sizeof(uint16_t),
-        k_align);
+    const std::size_t attn_ws = math::align_up(attn_ws_bytes, k_align);
     const std::size_t moe_ws = math::align_up(
         m * static_cast<std::size_t>(std::max(1, arch.top_k)) *
                 static_cast<std::size_t>(std::max(1, arch.inter)) * 8u * sizeof(float) +
@@ -699,6 +692,38 @@ inline std::size_t estimate_decode_scratch_bytes(const ArchParams& arch, int max
         k_align);
     return math::align_up(resid_and_act + std::max(attn_ws + moe_ws + blas_ws_bytes(arch), head_ws),
                           k_align);
+}
+
+inline std::size_t estimate_decode_scratch_bytes(const ArchParams& arch, int max_m) noexcept {
+    const std::size_t m = static_cast<std::size_t>(std::max(1, max_m));
+    const std::size_t kv_h = static_cast<std::size_t>(std::max(1, arch.kv_heads));
+    const std::size_t q_h = static_cast<std::size_t>(std::max(1, arch.q_heads));
+    const std::size_t gqa = std::max<std::size_t>(1u, q_h / kv_h);
+    const std::size_t hd = static_cast<std::size_t>(std::max(1, arch.head_dim));
+    const std::size_t attn_ws =
+        kv_h * static_cast<std::size_t>(seppia::kernels::attn::k_max_splits) * gqa * m *
+            (hd + 4u) * sizeof(float) +
+        kv_h * 2u * m * hd * sizeof(uint16_t);
+    return step_scratch_bytes(arch, max_m, attn_ws);
+}
+
+inline std::size_t estimate_batch_scratch_base_bytes(const ArchParams& arch, int sms) noexcept {
+    const seppia::kernels::attn::Shape shape =
+        seppia::kernels::attn::Shape::from(arch.to_model_config());
+    const int base_rows = k_decode_widths.back();
+    const int split_rows = std::max(base_rows, nn::k_max_spec_verify_rows);
+    std::size_t paged_attn_ws = 0;
+    if (sms > 0) {
+        paged_attn_ws = std::max(
+            seppia::kernels::attn::decode_paged_scratch_bytes_for(1, base_rows, sms, 0, shape),
+            seppia::kernels::attn::decode_paged_scratch_bytes_for(1, split_rows, sms, 0, shape));
+    } else {
+        const std::size_t max_splits_bytes = seppia::kernels::attn::decode_paged_scratch_bytes(
+            split_rows, seppia::kernels::attn::k_decode_paged_max_splits, shape);
+        paged_attn_ws =
+            std::min(max_splits_bytes, seppia::kernels::attn::k_decode_paged_max_scratch_bytes);
+    }
+    return step_scratch_bytes(arch, base_rows, paged_attn_ws);
 }
 
 inline constexpr mem::WarmFlags k_base_warm_flags =

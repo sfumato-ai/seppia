@@ -5,6 +5,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
+#include "models/inkling2/kernels/draft/draft.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
@@ -351,10 +352,40 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         .family_checkpoint_bytes = base_slot_bytes,
         .family_has_checkpoints = true,
         .family_verify_row_bytes = verify_row_bytes,
+        .base_fixed_bytes = estimate_batch_scratch_base_bytes(arch, eff.facts.sms),
         .vmm_grow_chunk_bytes = std::size_t{2} << 20,
         .min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256),
     };
     finalize_family_footprint(fp, spec, eff);
+
+    const bool uses_dspark =
+        in.has_drafter && fp.drafter.native == spec::Kind::dspark &&
+        (in.profile.drafter == spec::Kind::dspark || in.profile.drafter == spec::Kind::hybrid);
+    if (uses_dspark) {
+        const std::size_t eff_vram_bytes =
+            eff.vram_budget_bytes ? std::min(eff.facts.vram_bytes, *eff.vram_budget_bytes)
+                                  : eff.facts.vram_bytes;
+        std::size_t moe_total_bytes = 0;
+        for (const auto& layer : fp.moe_layers) {
+            moe_total_bytes = mem::sat_add(
+                moe_total_bytes,
+                mem::sat_mul(static_cast<std::size_t>(std::max(0, layer.experts)),
+                             layer.expert_slab_bytes));
+        }
+        const std::size_t static_vram = mem::sat_add(
+            mem::sat_add(mem::sat_add(fp.embed_bytes, fp.lm_head_bytes),
+                         mem::sat_add(fp.static_dense_bytes, fp.drafter.storage.minimum_bytes)),
+            mem::sat_add(moe_total_bytes, mem::safety_bytes(eff_vram_bytes)));
+        const std::size_t dspark_usable_vram =
+            eff_vram_bytes > 0 ? std::max<std::size_t>(1u, mem::sat_sub(eff_vram_bytes, static_vram))
+                               : std::size_t{0};
+        const std::size_t dspark_runtime_bytes =
+            estimate_dspark_runtime_bytes(arch, in.profile.ctx.tokens, dspark_usable_vram);
+        fp.drafter.storage = mem::WorkingSet{
+            mem::sat_add(fp.drafter.storage.minimum_bytes, dspark_runtime_bytes),
+            mem::sat_add(fp.drafter.storage.preferred_bytes, dspark_runtime_bytes),
+        };
+    }
 
     fp.prefill = mem::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;

@@ -6,6 +6,7 @@
 #include "weights/bundle.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
+#include "models/inkling2/arch.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "test_support.h"
@@ -814,7 +815,12 @@ void test_encoded_checkpoint_matrix() {
                                                             : weights::DenseLayout::row_major);
                         }
                         const auto& observed = fp.kv_by_format[static_cast<std::size_t>(fmt)];
-                        const auto cost = expected_kv(fam.id, fmt);
+                        auto cost = expected_kv(fam.id, fmt);
+                        if (fam.id == ArchFamily::inkling2) {
+                            cost.fixed += models::inkling2::estimate_batch_scratch_base_bytes(
+                                models::inkling2::ArchParams::from_config(detected.config),
+                                dev.facts.sms);
+                        }
                         SEPPIA_TEST_EQ(observed.page_tokens, cost.tokens);
                         SEPPIA_TEST_EQ(observed.bytes_per_page(), cost.bytes);
                         SEPPIA_TEST_EQ(observed.fixed_bytes, cost.fixed);
@@ -900,7 +906,11 @@ void test_moe_placement_edges() {
         }
         const std::size_t total_experts_bytes =
             is_resident_only ? k_experts_bytes : (k_hybrid_layers * k_experts_bytes);
-        const auto cost = expected_kv(fam.id, kv::Format::bf16);
+        auto cost = expected_kv(fam.id, kv::Format::bf16);
+        if (fam.id == ArchFamily::inkling2) {
+            cost.fixed += models::inkling2::estimate_batch_scratch_base_bytes(
+                models::inkling2::ArchParams::from_config(detected.config), dev.facts.sms);
+        }
         auto req = fixed_request(kv::Format::bf16);
         req.spill_mode = SpillMode::hybrid;
         req.vram_reserve_bytes = 0;

@@ -31,6 +31,13 @@ inline constexpr int k_attn_max_chunks = 64;
 inline constexpr int k_attn_min_tiles = 5;
 inline constexpr int k_topk_slices = 32;
 inline constexpr int k_int4_group = 64;
+inline constexpr int k_shortlist_rows = 24576;
+inline constexpr int k_context_rows = 5120;
+inline constexpr int k_commit_piece = 512;
+inline constexpr int k_special_token_begin = 199990;
+inline constexpr int k_prod_inter = 9216;
+inline constexpr bool k_global_fp8 = true;
+inline constexpr std::size_t k_blas_ws_bytes = std::size_t{2} << 20;
 inline constexpr std::size_t k_markov_barrier_u32s = 16;
 inline constexpr float k_rope_theta = 1e6f;
 inline constexpr float k_eps = 1e-6f;
@@ -442,3 +449,134 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
 
 
 }  // namespace seppia::models::inkling2::kernels
+
+namespace seppia::models::inkling2 {
+
+constexpr int resolve_dspark_ctx_tokens(const ArchParams& arch, int requested_ctx_tokens,
+                                        std::size_t usable_vram_bytes = 0) noexcept {
+    const int fallback_ctx = arch.to_model_config().max_position_embeddings;
+    const int target = requested_ctx_tokens > 0
+                           ? requested_ctx_tokens
+                           : (fallback_ctx > 0 ? fallback_ctx : 65536);
+    const std::size_t kv_dim = static_cast<std::size_t>(std::max(1, arch.kv_dim()));
+    const std::size_t global_slot_bytes = kv_dim * (kernels::k_global_fp8 ? 1u : 2u);
+    const std::size_t kv_bytes_per_token = 4u * global_slot_bytes;
+    return plan_dspark_ctx_tokens(target, usable_vram_bytes, kv_bytes_per_token,
+                                  kernels::k_block_tokens);
+}
+
+inline std::size_t estimate_dspark_runtime_bytes(const ArchParams& arch, int ctx_tokens,
+                                                 std::size_t usable_vram_bytes = 0) noexcept {
+    namespace kd = seppia::models::inkling2::kernels;
+    constexpr std::size_t k_align = k_scratch_align_bytes;
+    constexpr std::size_t k_heap_chunk = std::size_t{2} << 20;
+    auto align_alloc = [](std::size_t bytes) noexcept -> std::size_t {
+        return math::align_up(bytes, k_align);
+    };
+
+    const int resolved_ctx = resolve_dspark_ctx_tokens(arch, ctx_tokens, usable_vram_bytes);
+    const bool is_prod = arch.is_prod();
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, arch.hidden));
+    const std::size_t q_dim = static_cast<std::size_t>(std::max(1, arch.q_dim()));
+    const std::size_t kv_dim = static_cast<std::size_t>(std::max(1, arch.kv_dim()));
+    const std::size_t qkv_rows = q_dim + 2u * kv_dim;
+    const std::size_t window = static_cast<std::size_t>(std::max(1, arch.window));
+    const std::size_t local_slots = window + static_cast<std::size_t>(kd::k_block_tokens);
+    const std::size_t inter =
+        static_cast<std::size_t>(is_prod ? kd::k_prod_inter : std::max(1, arch.inter));
+    const std::size_t rank = static_cast<std::size_t>(kd::k_rank);
+    const std::size_t rnn_out = 3u * rank;
+    const std::size_t vocab = static_cast<std::size_t>(std::max(1, arch.vocab_unpadded));
+    const std::size_t logits_stride =
+        static_cast<std::size_t>(std::max(arch.vocab_unpadded, arch.logits_stride));
+    const std::size_t block = static_cast<std::size_t>(kd::k_block_tokens);
+    const std::size_t gamma = static_cast<std::size_t>(kd::k_gamma);
+    const std::size_t cands = static_cast<std::size_t>(kd::k_candidates);
+    const std::size_t layers = static_cast<std::size_t>(kd::k_layers);
+
+    std::size_t total = 0;
+    auto add = [&](std::size_t bytes) noexcept { total = mem::sat_add(total, align_alloc(bytes)); };
+
+    add(sizeof(kd::Params));
+    add(block * hidden * sizeof(uint16_t));
+    add(block * hidden * sizeof(uint16_t));
+    add(block * q_dim * sizeof(uint16_t));
+    add(block * q_dim * sizeof(uint16_t));
+    add(block * hidden * sizeof(float));
+    add(block * inter * sizeof(uint16_t));
+    add(hidden * sizeof(uint16_t));
+    add((gamma + 1u) * rank * sizeof(uint16_t));
+    add(rank * sizeof(uint16_t));
+    add(block * qkv_rows * sizeof(float));
+    if (!is_prod) add(block * 2u * inter * sizeof(float));
+    add(kd::topk_workspace_bytes(kd::k_gamma));
+    add(kd::k_markov_barrier_u32s * sizeof(uint32_t));
+    add(sizeof(kd::TreeProposal));
+    add(kd::k_tree_ws_bytes);
+    add(gamma * cands * sizeof(float));
+    add(gamma * cands * sizeof(float));
+    add(gamma * rnn_out * sizeof(float));
+    add(gamma * cands * sizeof(int32_t));
+    add(gamma * cands * sizeof(int32_t));
+    add(gamma * cands * sizeof(int32_t));
+    add(gamma * sizeof(uint64_t));
+    add(gamma * logits_stride * sizeof(float));
+    add(gamma * sizeof(float));
+    add(2u * gamma * sizeof(float));
+    add(gamma * sizeof(int32_t));
+    add(block * 4u * hidden * sizeof(uint16_t));
+    add(layers * block * hidden * sizeof(uint16_t));
+    add(block * layers * 2u * kv_dim * sizeof(float));
+
+    const std::size_t attn_ws_bytes =
+        is_prod ? std::max(kd::attention_workspace_bytes(static_cast<int>(local_slots)),
+                           kd::attention_workspace_bytes(resolved_ctx))
+                : k_align;
+    const std::size_t ctx_c_bytes =
+        align_alloc(static_cast<std::size_t>(kd::k_commit_piece) * hidden * sizeof(uint16_t));
+    const std::size_t ctx_kv_bytes =
+        align_alloc(static_cast<std::size_t>(kd::k_commit_piece) * 2u * kv_dim * sizeof(uint16_t));
+    const std::size_t blas_bytes = align_alloc(kd::k_blas_ws_bytes);
+    const std::size_t wkv_tmp_bytes = align_alloc(2u * kv_dim * hidden * sizeof(uint16_t));
+    add(std::max(attn_ws_bytes, ctx_c_bytes + ctx_kv_bytes + blas_bytes + wkv_tmp_bytes));
+
+    const std::size_t target_shortlist =
+        std::min<std::size_t>(static_cast<std::size_t>(kd::k_shortlist_rows), vocab);
+    const std::size_t special_extra =
+        vocab > static_cast<std::size_t>(kd::k_special_token_begin)
+            ? (vocab - static_cast<std::size_t>(kd::k_special_token_begin))
+            : std::size_t{0};
+    const std::size_t short_k = std::min(vocab, target_shortlist + special_extra);
+    const std::size_t context_rows = static_cast<std::size_t>(
+        is_prod ? kd::k_context_rows : std::min(kd::k_context_rows, 16));
+    const std::size_t short_rows = math::align_up(short_k + context_rows, std::size_t{16});
+
+    add(gamma * short_rows * sizeof(float));
+    add(short_rows * sizeof(int32_t));
+    add(vocab * sizeof(int32_t));
+    add(short_rows * rank * sizeof(uint16_t));
+    add(short_rows * sizeof(uint16_t));
+    add(short_rows * rank * sizeof(uint16_t));
+    if (is_prod) {
+        add(short_rows * (hidden / 2u));
+        add(short_rows * (hidden / static_cast<std::size_t>(kd::k_int4_group)) * sizeof(uint16_t));
+    } else {
+        add(short_rows * hidden * sizeof(uint16_t));
+    }
+
+    const std::size_t local_kv_bytes = local_slots * kv_dim * sizeof(uint16_t);
+    const std::size_t global_slot_bytes = kv_dim * (kd::k_global_fp8 ? 1u : 2u);
+    const std::size_t global_kv_bytes =
+        static_cast<std::size_t>(resolved_ctx) * global_slot_bytes;
+    for (int l = 0; l < kd::k_layers; ++l) {
+        const bool local = (l != 1);
+        const std::size_t kv_bytes = local ? local_kv_bytes : global_kv_bytes;
+        add(kv_bytes);
+        add(kv_bytes);
+        if (local) add(window * sizeof(int32_t));
+    }
+
+    return mem::align_up_sat(total, k_heap_chunk);
+}
+
+}  // namespace seppia::models::inkling2
