@@ -842,6 +842,11 @@ struct Planner {
             total_moe_experts > 0 && inventory.capacity.resident_experts == total_moe_experts;
         bool allow_dual_dispatch = can_dual_dispatch;
 
+        const GraphCostFlags base_graph_flags{
+            .embed_on_host = policy.is_embed_host,
+            .kv_is_sealed = kv::is_sealed(format),
+            .solo_wide = request.solo_wide,
+        };
         const std::optional<PoolLimits> effective_pool_limits = [&]() -> std::optional<PoolLimits> {
             if (!request.pool_limits) return std::nullopt;
             PoolLimits lim = *request.pool_limits;
@@ -856,6 +861,11 @@ struct Planner {
             }
             if (lim.min_verify_rows <= 0) {
                 lim.min_verify_rows = footprint.min_verify_rows;
+            }
+            const int solo_wide_rows =
+                max_solo_wide_verify_rows(footprint.warm_graphs, base_graph_flags);
+            if (solo_wide_rows > lim.min_verify_rows) {
+                lim.min_verify_rows = solo_wide_rows;
             }
             return lim;
         }();
@@ -960,13 +970,11 @@ struct Planner {
             const bool dual_dispatch_graphs = allow_dual_dispatch && keep_dual_graphs;
             choice.preference.allows_direct_dispatch =
                 !can_dual_dispatch || !keep_dual_graphs || allow_dual_dispatch;
+            GraphCostFlags graph_flags = base_graph_flags;
+            graph_flags.dual_dispatch = dual_dispatch_graphs;
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate,
-                footprint.warm_graphs,
-                {.dual_dispatch = dual_dispatch_graphs,
-                 .embed_on_host = policy.is_embed_host,
-                 .kv_is_sealed = kv::is_sealed(format),
-                 .solo_wide = request.solo_wide});
+                footprint.warm_graphs, graph_flags);
             const std::size_t dual_cap_safety_bytes =
                 (dual_dispatch_graphs && request.use_cuda_graphs &&
                  request.vram_budget_bytes.has_value())

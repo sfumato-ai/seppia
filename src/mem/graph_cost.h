@@ -230,6 +230,22 @@ struct GraphCostFlags {
     SoloWideMode solo_wide = SoloWideMode::none;
 };
 
+constexpr bool solo_wide_enabled(const WarmGraphProfile& profile,
+                                 GraphCostFlags flags) noexcept {
+    return profile.solo_wide_graphs_per_bucket > 0 && flags.solo_wide != SoloWideMode::none &&
+           (!profile.solo_wide_requires_gpu_embed || !flags.embed_on_host) &&
+           (!profile.solo_requires_unsealed_kv || !flags.kv_is_sealed);
+}
+
+constexpr int max_solo_wide_verify_rows(const WarmGraphProfile& profile,
+                                        GraphCostFlags flags) noexcept {
+    if (!solo_wide_enabled(profile, flags)) return 0;
+    const auto buckets = solo_wide_warm_buckets(flags.solo_wide);
+    if (buckets.empty()) return 0;
+    const int widest = buckets.back();
+    return widest > profile.max_decode_m ? widest : 0;
+}
+
 std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig& pool,
                               bool has_drafter, GraphCostFlags flags = {});
 

@@ -208,9 +208,7 @@ std::size_t count_warm_graphs(const WarmGraphProfile& profile, const PoolConfig&
                 total,
                 static_cast<std::size_t>(std::max(0, eff.extra_verify_solo_gpu_embed_graphs)));
         }
-        if (eff.solo_wide_graphs_per_bucket > 0 && flags.solo_wide != SoloWideMode::none &&
-            (!eff.solo_wide_requires_gpu_embed || !flags.embed_on_host) &&
-            (!eff.solo_requires_unsealed_kv || !flags.kv_is_sealed)) {
+        if (solo_wide_enabled(eff, flags)) {
             const int wide_cap = std::max(verify_cap, pool.max_slots);
             const int pruned_cap = eff.max_pruned_batch_rows > 0 ? eff.max_pruned_batch_rows
                                                                  : k_max_pruned_batch_rows;

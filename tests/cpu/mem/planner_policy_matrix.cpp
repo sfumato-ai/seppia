@@ -876,6 +876,118 @@ void test_anti_phantom_bloat_family_ssot() {
     }
 }
 
+void test_solo_wide_verify_rows_preserved_without_bloat() {
+    namespace q4 = seppia::models::qwen4;
+    namespace ik = seppia::models::inkling2;
+    namespace nc = seppia::models::nemochonk;
+    const mem::HostSnapshot host = test_fixtures::make_host(128, 96);
+    const mem::DeviceSnapshot dev24 = make_tier_dev(k_gpu_tiers[1], 23u);
+
+    const mem::WarmGraphProfile q4_prof = q4::warm_graph_profile({
+        .fast_head = true,
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+        .has_sparse_attn = false,
+    });
+    const mem::WarmGraphProfile ik_prof = ik::warm_graph_profile({
+        .fast_head = true,
+        .has_drafter = true,
+        .record_taps = true,
+        .use_trees = true,
+    });
+    const mem::WarmGraphProfile nc_prof = nc::warm_graph_profile({
+        .fast_head = true,
+        .has_drafter = true,
+        .record_taps = false,
+        .use_trees = false,
+        .has_sparse_attn = true,
+    });
+
+    const mem::GraphCostFlags wide_unsealed{.kv_is_sealed = false,
+                                            .solo_wide = mem::SoloWideMode::wide_suffix};
+    const mem::GraphCostFlags wide_sealed{.kv_is_sealed = true,
+                                          .solo_wide = mem::SoloWideMode::wide_suffix};
+    const mem::GraphCostFlags cascade_flags{.kv_is_sealed = false,
+                                            .solo_wide = mem::SoloWideMode::cascade_16};
+    const mem::GraphCostFlags no_wide{.kv_is_sealed = false, .solo_wide = mem::SoloWideMode::none};
+
+    SEPPIA_TEST_CHECK(mem::solo_wide_enabled(q4_prof, wide_unsealed));
+    SEPPIA_TEST_CHECK(mem::solo_wide_enabled(q4_prof, wide_sealed));
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, wide_unsealed), 128);
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, wide_sealed), 128);
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, cascade_flags), 16);
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, no_wide), 0);
+    SEPPIA_TEST_CHECK(!mem::solo_wide_enabled(ik_prof, wide_unsealed));
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(ik_prof, wide_unsealed), 0);
+    SEPPIA_TEST_CHECK(!mem::solo_wide_enabled(nc_prof, wide_unsealed));
+    SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(nc_prof, wide_unsealed), 0);
+
+    const models::Family* q4_fam = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(q4_fam != nullptr);
+    mem::ModelFootprint q4_fp = probe_real_family(*q4_fam, dev24, true);
+    q4_fp.static_dense_bytes = 6 * k_gib;
+    q4_fp.embed_bytes = 512 * k_mib;
+    q4_fp.lm_head_bytes = 512 * k_mib;
+    q4_fp.moe_layers.clear();
+    q4_fp.drafter.storage = {256 * k_mib, 256 * k_mib};
+    q4_fp.warm_graphs = q4_prof;
+
+    auto make_wide_req = [&](kv::Format fmt, int ctx_toks) {
+        mem::PlanRequest req{};
+        req.ctx = {mem::CtxMode::fixed, ctx_toks};
+        req.kv_format = fmt;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = q4::k_max_decode_m;
+        req.solo_wide = mem::SoloWideMode::wide_suffix;
+        req.kv_host_mode = tier::HostMode::disabled;
+        req.pool_limits = mem::PoolLimits{
+            .max_slots = 2,
+            .recommended_max_slots = 2,
+            .target_active_slots = 1,
+            .checkpoint_slots = 1,
+            .target_checkpoint_slots = 1,
+            .max_spec_verify_rows = 128,
+            .max_neural_slots = 2,
+            .max_suffix_slots = 2,
+            .auto_expand_slots = true,
+            .use_multi_slot_spec = true,
+            .checkpoint_slots_explicit = false,
+            .max_decode_m = q4::k_max_decode_m,
+        };
+        return req;
+    };
+
+    const mem::MemoryPlan q4_seal2 =
+        mem::plan(std::span{&dev24, 1}, host, q4_fp, make_wide_req(kv::Format::seal2, 1048576));
+    assert_conservation(q4_seal2, dev24, host);
+    SEPPIA_TEST_EQ(q4_seal2.pool.max_spec_verify_rows, 128);
+
+    const mem::MemoryPlan q4_int8 =
+        mem::plan(std::span{&dev24, 1}, host, q4_fp, make_wide_req(kv::Format::int8, 65536));
+    assert_conservation(q4_int8, dev24, host);
+    SEPPIA_TEST_CHECK(q4_int8.pool.max_spec_verify_rows >= 64);
+
+    const models::Family* ik_fam = models::find_family(models::ArchFamily::inkling2);
+    SEPPIA_TEST_CHECK(ik_fam != nullptr);
+    mem::ModelFootprint ik_fp = probe_real_family(*ik_fam, dev24, true);
+    ik_fp.static_dense_bytes = 12 * k_gib;
+    ik_fp.embed_bytes = 512 * k_mib;
+    ik_fp.lm_head_bytes = 512 * k_mib;
+    ik_fp.moe_layers.clear();
+    ik_fp.warm_graphs = ik_prof;
+    mem::PlanRequest ik_req = make_wide_req(kv::Format::seal4, 524288);
+    ik_req.max_decode_m = ik_prof.max_decode_m;
+    ik_req.pool_limits->max_slots = 1;
+    ik_req.pool_limits->recommended_max_slots = 1;
+    ik_req.pool_limits->max_decode_m = ik_prof.max_decode_m;
+    const mem::MemoryPlan ik_plan = mem::plan(std::span{&dev24, 1}, host, ik_fp, ik_req);
+    assert_conservation(ik_plan, dev24, host);
+    SEPPIA_TEST_CHECK(ik_plan.pool.max_spec_verify_rows <= 16);
+}
+
 }  // namespace
 
 int main() {
@@ -884,5 +996,6 @@ int main() {
         test_auto_kv_quality_floor_and_mla_rejections();
         test_checkpoint_protection_and_reachable_verify_bounds();
         test_anti_phantom_bloat_family_ssot();
+        test_solo_wide_verify_rows_preserved_without_bloat();
     });
 }
