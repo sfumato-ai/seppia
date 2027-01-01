@@ -364,7 +364,7 @@ __device__ __forceinline__ void merge_split_weights(const float* src, int row_st
         (MaxSplits == 32) ? warp_reduce_sum(ql.y * f) : group_reduce_sum<16>(ql.y * f);
     const float l = ex2_approx_ftz(sink - mx) + sum_l;
     const float inv_l = safe_inv_l(l);
-    if (q < cs) dst_row[q] = f * inv_l;
+    dst_row[q] = (q < cs) ? (f * inv_l) : 0.0f;
 }
 
 inline cudaLaunchConfig_t make_attn_launch_config(std::size_t smem, cudaStream_t stream,

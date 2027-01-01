@@ -4548,7 +4548,6 @@ bool test_gqa_paged_seal_spec_boundary_invariance(GpuContext& ctx, Rng& rng, boo
 }
 
 bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& rng, bool fast) {
-    VramScope vram;
     const bool under_san =
         seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false) || fast;
     bool ok = true;
@@ -4881,6 +4880,24 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             dp.scratch = d_sc.get();
             dp.scratch_bytes = sc_b;
             attn::decode_paged(dp, ctx.facts, ctx.paths, ctx.stream.get());
+            {
+                DeviceArray<uint16_t> d_k1(k_kv_dim), d_v1(k_kv_dim);
+                d_k1.zero(ctx.stream.get());
+                d_v1.zero(ctx.stream.get());
+                attn::PackKvPaged pkp{};
+                pkp.k = d_k1.get();
+                pkp.v = d_v1.get();
+                pkp.k_cache = d_kc.get();
+                pkp.v_cache = d_vc.get();
+                pkp.block_table = d_bt.get();
+                pkp.max_pages = 4;
+                pkp.tokens = 1;
+                pkp.pos0 = 0;
+                pkp.format = kv::Format::bf16;
+                pkp.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                pkp.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                attn::pack_kv_paged(pkp, ctx.stream.get());
+            }
             ctx.sync();
             const std::size_t want_notes = (planned1 > 1) ? 1u : 0u;
             const std::size_t got_notes = perf_note_count("decode_paged_no_scratch");
@@ -4890,6 +4907,8 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
             ok &= latch_ok;
         }
 
+        VramScope vram;
+        {
         const std::vector<kv::Format> test_fmts =
             under_san
                 ? std::vector<kv::Format>{kv::Format::fp8, kv::Format::int8, kv::Format::seal4}
@@ -5384,10 +5403,11 @@ bool test_inkling2_decode_paged_splitk_parity_and_safety(GpuContext& ctx, Rng& r
                         noop_ok ? "PASS" : "FAIL");
             ok &= noop_ok;
         }
+        }
+        ctx.sync();
+        vram.check_clean("inkling2_decode_paged_splitk_parity_and_safety");
     }
 
-    ctx.sync();
-    vram.check_clean("inkling2_decode_paged_splitk_parity_and_safety");
     return ok;
 }
 
