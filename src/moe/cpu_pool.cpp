@@ -1122,8 +1122,8 @@ struct alignas(64) ExpertPool::Impl {
         for (;;) {
             spin_then_sleep(
                 [&]() noexcept {
-                    return wake_line.generation.load(std::memory_order_acquire) != seen_gen ||
-                           wake_line.stop.load(std::memory_order_acquire);
+                    return wake_line.generation.load(std::memory_order_seq_cst) != seen_gen ||
+                           wake_line.stop.load(std::memory_order_seq_cst);
                 },
                 k_worker_spin_us, sleep_sync.mu, sleep_sync.cv_work,
                 [this]() noexcept {
@@ -1349,7 +1349,7 @@ void ExpertPool::run_layer(const weights::Expert& host_expert, const weights::Mo
 
     spin_then_sleep(
         [&]() noexcept {
-            return impl_->done_line.done_generation.load(std::memory_order_acquire) == next_gen;
+            return impl_->done_line.done_generation.load(std::memory_order_seq_cst) == next_gen;
         },
         k_caller_spin_us, impl_->sleep_sync.mu, impl_->sleep_sync.cv_done,
         [this]() noexcept { impl_->done_line.caller_sleeping.store(true, std::memory_order_seq_cst); },

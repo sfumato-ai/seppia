@@ -1246,6 +1246,47 @@ void test_issue661b_measure_spill_hybrid_stage_bytes_control_buffers() {
     SEPPIA_TEST_EQ(actual, expected);
 }
 
+void test_expert_pool_dekker_wakeup_stress() {
+    ExpertPoolPlan plan{};
+    plan.worker_count = 3;
+    const weights::MoeShape shape{
+        .hidden = 64,
+        .inter = 64,
+        .experts = 4,
+        .top_k = 2,
+        .act = Activation::swiglu,
+    };
+    SplitMix64 rng{0xDE44E1ULL};
+    const auto w13 = make_mxfp4_matrix(rng, shape.experts * 2 * shape.inter, shape.hidden);
+    const auto w2 = make_mxfp4_matrix(rng, shape.experts * shape.hidden, shape.inter);
+    weights::Expert ex{};
+    ex.w13 = w13.data();
+    ex.w2 = w2.data();
+    ex.w13_format = weights::QuantFormat::mxfp4;
+    ex.w2_format = weights::QuantFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::interleaved;
+    const std::size_t w13_stride =
+        static_cast<std::size_t>(2 * shape.inter) * (shape.hidden / 32) * k_mxfp4_block_bytes;
+    const std::size_t w2_stride =
+        static_cast<std::size_t>(shape.hidden) * (shape.inter / 32) * k_mxfp4_block_bytes;
+
+    ExpertPool pool(plan, shape.hidden, shape.inter, 4, shape.top_k);
+    std::vector<float> x(static_cast<std::size_t>(shape.hidden), 0.25f);
+    std::vector<float> ref_out(static_cast<std::size_t>(shape.top_k * shape.hidden), 0.0f);
+    const std::array<int32_t, 2> ids{1, 3};
+    pool.run_layer(ex, shape, w13_stride, w2_stride, 1, ids, x, ref_out);
+
+    std::vector<float> out(ref_out.size(), 0.0f);
+    for (int iter = 0; iter < 64; ++iter) {
+        if ((iter % 16) == 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(600));
+        }
+        std::fill(out.begin(), out.end(), 0.0f);
+        pool.run_layer(ex, shape, w13_stride, w2_stride, 1, ids, x, out);
+        SEPPIA_TEST_CHECK(rel_l2_f32(out, ref_out) < 1e-5);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1257,6 +1298,7 @@ int main() {
         test_mxfp4_quant_and_isa_parity();
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();
+        test_expert_pool_dekker_wakeup_stress();
         test_prefill_span_plan_and_contiguous_runs();
         test_spilled_prefill_pcie_ladder_and_span_borrow_table();
         test_spill_decode_verify_wave_chunking();

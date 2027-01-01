@@ -15,6 +15,15 @@
 namespace seppia::models {
 namespace {
 
+std::vector<mem::CacheLayer> cap_layers_to_restore_target(
+    std::span<const mem::CacheLayer> layers, std::span<const int> live) {
+    std::vector<mem::CacheLayer> capped(layers.begin(), layers.end());
+    for (std::size_t i = 0; i < capped.size(); ++i) {
+        capped[i].max_slots = std::max(live[i], capped[i].effective_restore_target());
+    }
+    return capped;
+}
+
 std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
     int target_pages, std::span<const KvPlaneSpec> kv_planes,
     std::span<const moe::PlaneSpec> moe_planes) {
@@ -222,7 +231,9 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         }
     }
 
-    const mem::CacheSchedule schedule(in.layers);
+    const std::vector<mem::CacheLayer> capped_layers =
+        cap_layers_to_restore_target(in.layers, in.live);
+    const mem::CacheSchedule schedule(capped_layers);
     const mem::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
                               checked::narrow<int>(schedule.extra_slots()), monotone};
     std::vector<cuda::VmmExtent> pool;
@@ -415,10 +426,12 @@ ElasticCmd finish_elastic(const ElasticRequest& req, ElasticState& state) noexce
 }
 
 ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& state) {
-    const mem::CacheSchedule schedule(req.layers);
+    const std::vector<mem::CacheLayer> restore_layers =
+        cap_layers_to_restore_target(req.layers, req.live);
+    const mem::CacheSchedule schedule(restore_layers);
     while (state.bisect_hi > state.bisect_lo) {
         const int mid = state.bisect_lo + (state.bisect_hi - state.bisect_lo + 1) / 2;
-        std::vector<mem::CacheLayer> capped_layers(req.layers.begin(), req.layers.end());
+        std::vector<mem::CacheLayer> capped_layers = restore_layers;
         const auto cand_counts = schedule.prefix(static_cast<std::size_t>(mid));
         for (std::size_t i = 0; i < capped_layers.size(); ++i) {
             capped_layers[i].max_slots = cand_counts[i];
@@ -454,7 +467,9 @@ ElasticCmd start_bisect_moe_restore(const ElasticRequest& req, ElasticState& sta
     if (state.moe_planes.empty() || req.layers.empty()) {
         return finish_elastic(req, state);
     }
-    const mem::CacheSchedule schedule(req.layers);
+    const std::vector<mem::CacheLayer> restore_layers =
+        cap_layers_to_restore_target(req.layers, req.live);
+    const mem::CacheSchedule schedule(restore_layers);
     std::size_t live_prefix = 0;
     for (std::size_t i = 0; i < req.layers.size(); ++i) {
         live_prefix = checked::add(live_prefix, req.live[i] - req.layers[i].floor_slots);

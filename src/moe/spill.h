@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -140,6 +141,7 @@ class Spill {
     void commit_slots(std::span<const int> counts, Stream stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;
     SpillStats stats() const noexcept;
+    CacheSummary cache_summary() const noexcept;
 
     int layer_count() const noexcept { return static_cast<int>(layers_info_.size()); }
     int layer_id(int i) const noexcept {
@@ -191,6 +193,7 @@ class Spill {
                     cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    mutable std::mutex summary_mu_;
     std::vector<SpillLayerInfo> layers_info_;
     int crossover_tokens_ = 0;
     double measured_pcie_gbps_ = 0.0;

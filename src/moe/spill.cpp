@@ -387,6 +387,11 @@ struct Spill::Impl final : weights::PrefillWaveSource {
     std::atomic<uint64_t> stat_cpu_misses{0};
     std::atomic<uint64_t> stat_promotions{0};
     std::atomic<float> miss_frac_ema{0.0f};
+    std::atomic<std::size_t> stat_off_gpu_bytes{0};
+    std::atomic<int> stat_crossover_tokens{256};
+    std::atomic<int> stat_min_live_slots{0};
+    std::atomic<int> stat_max_layer_slots{0};
+    std::atomic<int> stat_layer_count{0};
 
     ActivePrefill prefill;
 
@@ -450,6 +455,7 @@ struct Spill::Impl final : weights::PrefillWaveSource {
         }
         slot.copy_h2d(d_tab_all.data(), total_tab_elems, stream);
         slot.commit(stream);
+        publish_off_gpu_bytes();
     }
 
     bool copy_file_run_pinned(const os::MappedFile& file, const std::byte* src_ptr,
@@ -713,6 +719,10 @@ struct Spill::Impl final : weights::PrefillWaveSource {
             total += off_n * slab;
         }
         return total;
+    }
+
+    void publish_off_gpu_bytes() noexcept {
+        stat_off_gpu_bytes.store(current_off_gpu_bytes(), std::memory_order_relaxed);
     }
 
     int layer_wave_count(int layer_idx) const noexcept {
@@ -1242,7 +1252,27 @@ Spill::~Spill() noexcept {
 
 void Spill::sync_summary() noexcept {
     if (impl_ == nullptr) return;
-    const auto& impl = *impl_;
+    auto& impl = *impl_;
+    const std::size_t mapped = impl.current_mapped_bytes();
+    const std::size_t off_gpu = impl.current_off_gpu_bytes();
+    const int n_layers = static_cast<int>(impl.layers.size());
+    int min_live = 0;
+    int max_cap = 0;
+    if (n_layers > 0) {
+        min_live = impl.layers[0].live_slots;
+        max_cap = impl.layers[0].max_slots;
+        for (int i = 1; i < n_layers; ++i) {
+            min_live = std::min(min_live, impl.layers[static_cast<std::size_t>(i)].live_slots);
+            max_cap = std::max(max_cap, impl.layers[static_cast<std::size_t>(i)].max_slots);
+        }
+    }
+    impl.stat_off_gpu_bytes.store(off_gpu, std::memory_order_relaxed);
+    impl.stat_crossover_tokens.store(impl.crossover_tokens, std::memory_order_relaxed);
+    impl.stat_min_live_slots.store(min_live, std::memory_order_relaxed);
+    impl.stat_max_layer_slots.store(max_cap, std::memory_order_relaxed);
+    impl.stat_layer_count.store(n_layers, std::memory_order_relaxed);
+
+    std::lock_guard lock(summary_mu_);
     if (layers_info_.size() != impl.layers.size()) layers_info_.resize(impl.layers.size());
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         layers_info_[i] = SpillLayerInfo{
@@ -1257,7 +1287,7 @@ void Spill::sync_summary() noexcept {
     crossover_tokens_ = impl.crossover_tokens;
     measured_pcie_gbps_ = impl.measured_pcie_gbps;
     lent_bytes_ = impl.lent_bytes;
-    live_vram_bytes_ = impl.current_mapped_bytes();
+    live_vram_bytes_ = mapped;
     is_fallback_vmm_ = impl.is_fallback_vmm;
 }
 
@@ -1730,6 +1760,7 @@ void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;
     uint64_t win_misses = 0;
+    bool any_claimed = false;
     auto& gathered_ids = impl.settle_ids_scratch;
 
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
@@ -1763,8 +1794,11 @@ void Spill::settle_accepted(std::span<const int32_t> accepted_row_indices) {
         std::vector<PromoClaim>* const claims_dst =
             (eff_rows > 0 && !lr.promo_in_flight && lr.queued_claims.empty()) ? &lr.queued_claims
                                                                               : nullptr;
+        const std::size_t prev_claims = lr.queued_claims.size();
         lr.lru.settle_accepted(eff_rows, top_k, ids, static_cast<int>(i), claims_dst);
+        if (lr.queued_claims.size() != prev_claims) any_claimed = true;
     }
+    if (any_claimed) impl.publish_off_gpu_bytes();
 
     if (win_hits + win_misses > 0) {
         impl.stat_hits.fetch_add(win_hits, std::memory_order_relaxed);
@@ -1814,6 +1848,7 @@ Spill::PrefillScope Spill::start_prefill(int prompt_tokens, std::size_t need_scr
     const auto current = impl.current_mapped_bytes();
     const auto lendable = current - cache_bytes(view, schedule.prefix(0));
     const auto off_gpu = impl.current_off_gpu_bytes();
+    impl.stat_off_gpu_bytes.store(off_gpu, std::memory_order_relaxed);
     auto& ledger = cuda::memory_ledger();
     const auto observe = [&] {
         ledger.refresh(cuda::observe_memory);
@@ -2017,8 +2052,6 @@ void Spill::commit_slots(std::span<const int> counts, Stream stream) {
     for (std::size_t i = 0; i < counts.size(); ++i) {
         auto& lr = impl.layers.at(i);
         const int old_live = lr.live_slots;
-        lr.restore_target_slots =
-            std::clamp(std::max(lr.restore_target_slots, counts[i]), lr.floor_slots, lr.max_slots);
         if (counts[i] == old_live) continue;
         any_live_changed = true;
         Impl::clear_layer_claims(lr);
@@ -2046,7 +2079,6 @@ void Spill::commit_slots(std::span<const int> counts, Stream stream) {
     }
     impl.upload_slot_tables_async(stream);
     const auto mapped = impl.current_mapped_bytes();
-    impl.initial_vmm_bytes = std::max(impl.initial_vmm_bytes, mapped);
     impl.lent_bytes = impl.initial_vmm_bytes > mapped ? (impl.initial_vmm_bytes - mapped) : 0;
     sync_summary();
     if (any_live_changed && impl.prefill.active) impl.rebuild_active_prefill_staging(stream);
@@ -2203,6 +2235,7 @@ void Spill::lend_slots(const CacheView& view, std::span<const int> counts, Strea
     std::vector<cuda::VmmChunk> pool;
     cuda::transfer_vmm(view.heaps, targets, pool);
     if (reservoir) reservoir->deposit(std::move(pool));
+    else pool.clear();
     commit_slots(counts, stream);
 }
 
@@ -2244,13 +2277,50 @@ std::size_t Spill::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream strea
     const auto best = mem::largest_fitting(std::span(&range, 1), fits_n);
     const auto counts = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
     if (counts == view.live) return lent_bytes();
-    if (target_lent_bytes > lent_bytes()) lend_slots(view, counts, stream, impl_->reservoir);
-    else restore_slots(counts, stream, impl_->reservoir);
+    if (target_lent_bytes > lent_bytes()) {
+        lend_slots(view, counts, stream, nullptr);
+        if (impl_->reservoir != nullptr) impl_->reservoir->clear();
+        cuda::memory_ledger().refresh(cuda::observe_memory);
+    } else {
+        restore_slots(counts, stream, impl_->reservoir);
+    }
     return lent_bytes();
 }
 
 void Spill::set_reservoir(cuda::VmmReservoir* reservoir) noexcept {
     if (impl_ != nullptr) impl_->reservoir = reservoir;
+}
+
+CacheSummary Spill::cache_summary() const noexcept {
+    CacheSummary out{};
+    std::lock_guard lock(summary_mu_);
+    out.spill_lent_bytes = lent_bytes_;
+    out.moe_vram_used_bytes = live_vram_bytes_;
+    for (const SpillLayerInfo& info : layers_info_) {
+        const int target =
+            info.restore_target_slots >= 0
+                ? std::clamp(info.restore_target_slots, info.floor_slots, info.max_slots)
+                : info.max_slots;
+        if (info.live_slots < target) {
+            out.partial = true;
+            break;
+        }
+    }
+    try {
+        out.layer_residency.reserve(layers_info_.size());
+        for (const SpillLayerInfo& info : layers_info_) {
+            const int total = std::max(info.max_slots, info.experts);
+            out.live_slots += info.live_slots;
+            out.max_slots += info.max_slots;
+            out.layer_residency.push_back(LayerResidency{
+                .layer_idx = static_cast<uint16_t>(std::max(0, info.layer)),
+                .gpu_slots = static_cast<uint16_t>(std::max(0, info.live_slots)),
+                .total_slots = static_cast<uint16_t>(std::max(0, total)),
+            });
+        }
+    } catch (...) {
+    }
+    return out;
 }
 
 SpillStats Spill::stats() const noexcept {
@@ -2265,22 +2335,13 @@ SpillStats Spill::stats() const noexcept {
                     : 100.0;
     s.cpu_misses = impl_->stat_cpu_misses.load(std::memory_order_relaxed);
     s.promotions = impl_->stat_promotions.load(std::memory_order_relaxed);
-    s.crossover_tokens = impl_->crossover_tokens;
+    s.crossover_tokens = impl_->stat_crossover_tokens.load(std::memory_order_relaxed);
     s.miss_frac_ema = impl_->miss_frac_ema.load(std::memory_order_relaxed);
     s.measured_pcie_gbps = impl_->measured_pcie_gbps;
-    s.off_gpu_expert_bytes = impl_->current_off_gpu_bytes();
-    const int n_layers = static_cast<int>(impl_->layers.size());
-    s.spilled_layers = n_layers;
-    if (n_layers > 0) {
-        int min_live = impl_->layers[0].live_slots;
-        int max_cap = impl_->layers[0].max_slots;
-        for (int i = 1; i < n_layers; ++i) {
-            min_live = std::min(min_live, impl_->layers[static_cast<std::size_t>(i)].live_slots);
-            max_cap = std::max(max_cap, impl_->layers[static_cast<std::size_t>(i)].max_slots);
-        }
-        s.min_layer_live_slots = min_live;
-        s.max_layer_slots = max_cap;
-    }
+    s.off_gpu_expert_bytes = impl_->stat_off_gpu_bytes.load(std::memory_order_relaxed);
+    s.spilled_layers = impl_->stat_layer_count.load(std::memory_order_relaxed);
+    s.min_layer_live_slots = impl_->stat_min_live_slots.load(std::memory_order_relaxed);
+    s.max_layer_slots = impl_->stat_max_layer_slots.load(std::memory_order_relaxed);
     return s;
 }
 

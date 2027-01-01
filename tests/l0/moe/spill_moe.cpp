@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -31,6 +32,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -799,11 +801,17 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
         std::size_t free0 = 0, total0 = 0;
         CUDA_CHECK(cudaMemGetInfo(&free0, &total0));
 
+        auto& ledger = cuda::memory_ledger();
+        const mem::Resource dev_res{mem::ResourceKind::device, 0};
         for (int cycle = 0; cycle < 3; ++cycle) {
+            ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
+            const std::size_t owned_before = ledger.probe(dev_res).value().account.owned_bytes;
             const std::size_t lent =
                 spill->set_kv_lend_bytes(std::size_t{8} << 20, ctx.stream.get());
             SEPPIA_TEST_CHECK(lent > 0);
-            SEPPIA_TEST_CHECK(reservoir.cached_bytes() > 0);
+            SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+            const std::size_t owned_after_lend = ledger.probe(dev_res).value().account.owned_bytes;
+            SEPPIA_TEST_CHECK(owned_after_lend + lent <= owned_before);
             SEPPIA_TEST_CHECK(spill->live_slots(0) >= syn.top_k);
             SEPPIA_TEST_CHECK(spill->live_slots(1) >= syn.top_k);
 
@@ -1535,6 +1543,53 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     SEPPIA_TEST_EQ(owned_after, owned_before);
 }
 
+void test_concurrent_stats_readers_and_commit_slots_no_ratchet(GpuCtx& ctx) {
+    SyntheticTwoLayerMoe syn(ctx.stream.get(), 1024, 512, 16, 4, 12);
+    auto cfg = syn.make_config(/*use_vmm=*/true);
+    cfg.layers[0].initial_slots = 6;
+    cfg.layers[1].initial_slots = 6;
+    auto spill = Spill::create(cfg, ctx.facts, ctx.stream.get());
+    moe::Cache bank;
+    bank.bind_spill(*spill);
+    const int initial_target0 = spill->restore_target_slots(0);
+    const int initial_target1 = spill->restore_target_slots(1);
+
+    mem::MemoryPlan dummy_plan{};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const SpillStats st = spill->stats();
+            const CacheSummary cs = moe::summarize_cache(bank, spill.get());
+            const SpillStats merged = moe::summarize_spill_stats(bank, spill.get(), dummy_plan);
+            SEPPIA_TEST_CHECK(st.is_active);
+            SEPPIA_TEST_CHECK(merged.is_active);
+            SEPPIA_TEST_EQ(cs.layer_residency.size(), std::size_t{2});
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    if (!spill->is_fallback_vmm()) {
+        const std::array<int, 2> shrunk{4, 4};
+        spill->commit_slots(shrunk, ctx.stream.get());
+        SEPPIA_TEST_EQ(spill->restore_target_slots(0), initial_target0);
+        SEPPIA_TEST_EQ(spill->restore_target_slots(1), initial_target1);
+
+        const std::array<int, 2> restored{initial_target0, initial_target1};
+        spill->commit_slots(restored, ctx.stream.get());
+        SEPPIA_TEST_EQ(spill->restore_target_slots(0), initial_target0);
+        SEPPIA_TEST_EQ(spill->restore_target_slots(1), initial_target1);
+
+        for (int i = 0; i < 4; ++i) {
+            (void)spill->set_kv_lend_bytes(std::size_t{4} << 20, ctx.stream.get());
+            (void)spill->set_kv_lend_bytes(0, ctx.stream.get());
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    SEPPIA_TEST_CHECK(reads.load(std::memory_order_relaxed) > 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1560,5 +1615,6 @@ int main(int argc, char** argv) {
         test_vision_vram_guard_spill_borrow_and_raii_restore(ctx);
         test_multiwave_prefill_staged_parity(ctx);
         test_active_prefill_guard_lend_and_restore_parity(ctx);
+        test_concurrent_stats_readers_and_commit_slots_no_ratchet(ctx);
     });
 }

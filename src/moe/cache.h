@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -60,6 +61,10 @@ struct Plane {
 };
 
 struct Cache {
+    Cache() = default;
+    Cache(const Cache&) = delete;
+    Cache& operator=(const Cache&) = delete;
+
     std::vector<Plane> planes;
     std::vector<mem::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
@@ -122,6 +127,8 @@ struct Cache {
     void restore_vram(Stream stream, FunctionRef<void(bool, bool)> bind_dispatch = {}) {
         restore_vram(0, stream, bind_dispatch);
     }
+    CacheSummary published_summary() const noexcept;
+    CacheSnapshot published_snapshot() const noexcept;
 
   private:
     struct FillPass {
@@ -143,6 +150,9 @@ struct Cache {
     std::size_t initial_vmm_bytes_ = 0;
     std::size_t lent_bytes_ = 0;
     bool direct_dispatch_ready_ = false;
+    mutable std::mutex summary_mu_;
+    CacheSummary published_summary_{};
+    CacheSnapshot published_snapshot_{};
 };
 
 std::vector<int> restore_vmm(const CacheView& view, int device,
@@ -328,8 +338,9 @@ class ExpertTier {
     ExpertTierSchedule schedule_;
 
     cuda::PinnedHost nvme_stage_pinned_;
-    std::vector<std::byte> nvme_stage_fallback_;
+    os::AlignedBuffer nvme_stage_fallback_;
     std::size_t nvme_stage_align_bytes_ = 4096;
+    std::size_t nvme_stage_fallback_align_bytes_ = 0;
     bool nvme_stage_in_flight_ = false;
 
     std::vector<LayerRuntime> layers_;

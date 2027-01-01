@@ -4999,38 +4999,18 @@ void test_s3_elastic_headroom_unfrozen_convergence_and_mt12_tsan() {
         mapped_pages = borrow_before_promo.clamped_target_pages;
         live[0] = borrow_before_promo.counts[0];
 
-        const models::ElasticStepPlan promote_plan =
-            run_step(k_init_pages, true, 128 * k_mib, 64 * k_mib);
-        SEPPIA_TEST_CHECK(promote_plan.fit);
-        SEPPIA_TEST_CHECK(promote_plan.counts[0] > k_startup_slots);
-        SEPPIA_TEST_CHECK(promote_plan.counts[0] <= k_max_slots);
-        mapped_pages = promote_plan.clamped_target_pages;
-        live[0] = promote_plan.counts[0];
-        layers[0].restore_target_slots =
-            std::max(layers[0].restore_target_slots, live[0]);
-        const std::size_t mapped_after_promo = static_cast<std::size_t>(live[0]) * k_gran;
-        initial_vmm_bytes = std::max(initial_vmm_bytes, mapped_after_promo);
-        const std::size_t lent_after_promo =
-            initial_vmm_bytes > mapped_after_promo ? (initial_vmm_bytes - mapped_after_promo) : 0;
-        SEPPIA_TEST_EQ(lent_after_promo, std::size_t{0});
+        const models::ElasticStepPlan restore_with_surplus =
+            run_step(k_init_pages, true, 256 * k_mib, 64 * k_mib);
+        SEPPIA_TEST_CHECK(restore_with_surplus.fit);
+        SEPPIA_TEST_EQ(restore_with_surplus.counts[0], k_startup_slots);
+        mapped_pages = restore_with_surplus.clamped_target_pages;
+        live[0] = restore_with_surplus.counts[0];
+        const std::size_t mapped_after_restore = static_cast<std::size_t>(live[0]) * k_gran;
+        const std::size_t lent_after_restore =
+            initial_vmm_bytes > mapped_after_restore ? (initial_vmm_bytes - mapped_after_restore) : 0;
+        SEPPIA_TEST_EQ(lent_after_restore, std::size_t{0});
         SEPPIA_TEST_EQ(live[0], layers[0].effective_restore_target());
-        SEPPIA_TEST_CHECK(run_step(k_init_pages, true, 64 * k_mib, 64 * k_mib).is_noop);
-
-        const int promoted_slots = live[0];
-        const models::ElasticStepPlan borrow_after_promo =
-            run_step(k_peak_pages, false, 64 * k_mib, 64 * k_mib);
-        SEPPIA_TEST_CHECK(borrow_after_promo.fit);
-        mapped_pages = borrow_after_promo.clamped_target_pages;
-        live[0] = borrow_after_promo.counts[0];
-        SEPPIA_TEST_CHECK(live[0] < promoted_slots);
-
-        const models::ElasticStepPlan restore_after_promo =
-            run_step(k_init_pages, true, 64 * k_mib, 64 * k_mib);
-        SEPPIA_TEST_CHECK(restore_after_promo.fit);
-        SEPPIA_TEST_EQ(restore_after_promo.counts[0], promoted_slots);
-        mapped_pages = restore_after_promo.clamped_target_pages;
-        live[0] = restore_after_promo.counts[0];
-        SEPPIA_TEST_CHECK(run_step(k_init_pages, true, 64 * k_mib, 64 * k_mib).is_noop);
+        SEPPIA_TEST_CHECK(run_step(k_init_pages, true, 256 * k_mib, 64 * k_mib).is_noop);
 
         {
             auto [kv_chunks, moe_chunks] = make_planes();
@@ -5077,16 +5057,19 @@ void test_s3_elastic_headroom_unfrozen_convergence_and_mt12_tsan() {
             st.moe_planes = moe;
             const models::ElasticCmd cmd1 = models::step_elastic(req, st);
             SEPPIA_TEST_EQ(cmd1.kind, models::ElasticCmdKind::commit_vmm);
+            SEPPIA_TEST_EQ(st.outcome.plan.counts[0], k_startup_slots);
             st.vmm_commit_failed = true;
             st.failed_resource = {mem::ResourceKind::device, 0};
             st.failed_shortfall_bytes = 64 * k_mib;
             const models::ElasticCmd cmd2 = models::step_elastic(req, st);
             SEPPIA_TEST_EQ(cmd2.kind, models::ElasticCmdKind::commit_vmm);
+            SEPPIA_TEST_CHECK(st.bisect_pending_counts[0] <= k_startup_slots);
             st.vmm_commit_failed = false;
             const models::ElasticCmd cmd3 = models::step_elastic(req, st);
-            SEPPIA_TEST_CHECK(cmd3.kind == models::ElasticCmdKind::commit_vmm ||
-                              cmd3.kind == models::ElasticCmdKind::done);
+            SEPPIA_TEST_EQ(cmd3.kind, models::ElasticCmdKind::done);
+            SEPPIA_TEST_CHECK(st.outcome.plan.counts[0] <= k_startup_slots);
             SEPPIA_TEST_EQ(layers[0].max_slots, k_max_slots);
+            SEPPIA_TEST_EQ(layers[0].restore_target_slots, k_startup_slots);
         }
     }
 

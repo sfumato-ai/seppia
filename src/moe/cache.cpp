@@ -319,18 +319,90 @@ std::size_t Cache::live_reclaimable_bytes() const noexcept {
 }
 
 void Cache::sync_slot_summary() noexcept {
-    if (layer_live_slots.empty() || layer_live_slots.size() != layers.size()) return;
-    live_slots = *std::ranges::min_element(layer_live_slots);
-    max_slots = 0;
-    floor_slots = layers.front().floor_slots;
-    partial = false;
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        max_slots = std::max(max_slots, layers[i].max_slots);
-        floor_slots = std::min(floor_slots, layers[i].floor_slots);
-        if (layer_live_slots[i] < layers[i].effective_restore_target()) {
-            partial = true;
+    if (!layer_live_slots.empty() && layer_live_slots.size() == layers.size()) {
+        live_slots = *std::ranges::min_element(layer_live_slots);
+        max_slots = 0;
+        floor_slots = layers.front().floor_slots;
+        partial = false;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            max_slots = std::max(max_slots, layers[i].max_slots);
+            floor_slots = std::min(floor_slots, layers[i].floor_slots);
+            if (layer_live_slots[i] < layers[i].effective_restore_target()) {
+                partial = true;
+            }
         }
     }
+
+    const int direct = direct_experts();
+    const bool backed = has_planes();
+    const bool degraded = is_degraded();
+
+    CacheSummary next_summary{};
+    next_summary.direct_experts = direct;
+    if (backed) {
+        next_summary.live_slots = live_slots;
+        next_summary.max_slots = max_slots;
+        next_summary.moe_vram_used_bytes = mapped_bytes();
+        next_summary.partial = degraded;
+        try {
+            next_summary.layer_residency.reserve(layers.size());
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const int live =
+                    i < layer_live_slots.size() ? layer_live_slots[i] : live_slots;
+                const int total =
+                    (i < tables.size() && tables[i] != nullptr && tables[i]->experts > 0)
+                        ? tables[i]->experts
+                        : layers[i].max_slots;
+                next_summary.layer_residency.push_back(LayerResidency{
+                    .layer_idx = static_cast<uint16_t>(std::max(0, layers[i].layer)),
+                    .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
+                    .total_slots = static_cast<uint16_t>(std::max(0, total)),
+                });
+            }
+        } catch (...) {
+        }
+    }
+
+    std::size_t off_gpu_bytes = 0;
+    for (const Plane& plane : planes) {
+        const std::size_t idx = plane.layer_index;
+        const int total =
+            (idx < tables.size() && tables[idx] != nullptr && tables[idx]->experts > 0)
+                ? tables[idx]->experts
+                : plane.max_slots;
+        const int live =
+            idx < layer_live_slots.size() ? layer_live_slots[idx] : live_slots;
+        if (total > live) {
+            off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
+        }
+    }
+    const CacheSnapshot next_snap{
+        .has_planes = backed,
+        .is_degraded = degraded,
+        .table_count = static_cast<int>(tables.size()),
+        .live_slots = live_slots,
+        .max_slots = max_slots,
+        .direct_experts = direct,
+        .off_gpu_expert_bytes = off_gpu_bytes,
+    };
+
+    std::lock_guard lock(summary_mu_);
+    published_summary_ = std::move(next_summary);
+    published_snapshot_ = next_snap;
+}
+
+CacheSummary Cache::published_summary() const noexcept {
+    try {
+        std::lock_guard lock(summary_mu_);
+        return published_summary_;
+    } catch (...) {
+        return {};
+    }
+}
+
+CacheSnapshot Cache::published_snapshot() const noexcept {
+    std::lock_guard lock(summary_mu_);
+    return published_snapshot_;
 }
 
 void Cache::bind_spill(Spill& owner) {
@@ -651,11 +723,6 @@ void Cache::commit_slots(std::span<const int> counts, Stream stream,
         table.min_occupied_slots = counts[i];
         table.has_remapped = !allow_direct_expert_dispatch(
             direct_dispatch_ready_, counts[i] == table.experts && table.fetch_scratch_slots == 0);
-        if (i < layers.size()) {
-            layers[i].restore_target_slots =
-                std::clamp(std::max(layers[i].restore_target_slots, counts[i]),
-                           layers[i].floor_slots, layers[i].max_slots);
-        }
     }
     layer_live_slots.assign(counts.begin(), counts.end());
 
@@ -680,7 +747,6 @@ void Cache::commit_slots(std::span<const int> counts, Stream stream,
     }
 
     const std::size_t mapped = mapped_bytes();
-    initial_vmm_bytes_ = std::max(initial_vmm_bytes_, mapped);
     lent_bytes_ = initial_vmm_bytes_ > mapped ? (initial_vmm_bytes_ - mapped) : 0;
     sync_slot_summary();
 }
@@ -697,9 +763,10 @@ std::size_t Cache::lend_vram(std::size_t target_lent_bytes, Stream stream,
 
     const auto view = cache_view();
     for (std::size_t i = 0; i < layers.size() && i < view.live.size(); ++i) {
-        layers[i].restore_target_slots =
-            std::clamp(std::max(layers[i].restore_target_slots, view.live[i]),
-                       layers[i].floor_slots, layers[i].max_slots);
+        if (layers[i].restore_target_slots < 0) {
+            layers[i].restore_target_slots =
+                std::clamp(view.live[i], layers[i].floor_slots, layers[i].max_slots);
+        }
     }
 
     const BorrowPlan plan =
@@ -756,83 +823,13 @@ void Cache::restore_vram(std::size_t target_lent_bytes, Stream stream,
 }
 
 CacheSummary summarize_cache(const Cache& cache, const Spill* spill) noexcept {
-    CacheSummary out{};
-    if (spill != nullptr) {
-        out.spill_lent_bytes = spill->lent_bytes();
-        out.moe_vram_used_bytes = spill->live_vram_bytes();
-        out.partial = spill->is_degraded();
-        const int n = spill->layer_count();
-        try {
-            out.layer_residency.reserve(static_cast<std::size_t>(std::max(0, n)));
-            for (int i = 0; i < n; ++i) {
-                const int live = spill->live_slots(i);
-                const int cap = spill->max_slots(i);
-                const int total = std::max(cap, spill->num_experts(i));
-                out.live_slots += live;
-                out.max_slots += cap;
-                out.layer_residency.push_back(LayerResidency{
-                    .layer_idx = static_cast<uint16_t>(std::max(0, spill->layer_id(i))),
-                    .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
-                    .total_slots = static_cast<uint16_t>(std::max(0, total)),
-                });
-            }
-        } catch (...) {
-        }
-        return out;
-    }
-    out.direct_experts = cache.direct_experts();
-    if (cache.has_planes()) {
-        out.live_slots = cache.live_slots;
-        out.max_slots = cache.max_slots;
-        out.moe_vram_used_bytes = cache.live_vram_bytes();
-        out.partial = cache.is_degraded();
-        try {
-            out.layer_residency.reserve(cache.layers.size());
-            for (std::size_t i = 0; i < cache.layers.size(); ++i) {
-                const int live = i < cache.layer_live_slots.size() ? cache.layer_live_slots[i]
-                                                                   : cache.live_slots;
-                const int total =
-                    (i < cache.tables.size() && cache.tables[i] != nullptr &&
-                     cache.tables[i]->experts > 0)
-                        ? cache.tables[i]->experts
-                        : cache.layers[i].max_slots;
-                out.layer_residency.push_back(LayerResidency{
-                    .layer_idx = static_cast<uint16_t>(std::max(0, cache.layers[i].layer)),
-                    .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
-                    .total_slots = static_cast<uint16_t>(std::max(0, total)),
-                });
-            }
-        } catch (...) {
-        }
-    }
-    return out;
+    if (spill != nullptr) return spill->cache_summary();
+    return cache.published_summary();
 }
 
 SpillStats summarize_spill_stats(const Cache& cache, const Spill* spill,
                                  const mem::MemoryPlan& plan) noexcept {
-    std::size_t off_gpu_bytes = 0;
-    for (const Plane& plane : cache.planes) {
-        const std::size_t idx = plane.layer_index;
-        const int total =
-            (idx < cache.tables.size() && cache.tables[idx] != nullptr &&
-             cache.tables[idx]->experts > 0)
-                ? cache.tables[idx]->experts
-                : plane.max_slots;
-        const int live =
-            idx < cache.layer_live_slots.size() ? cache.layer_live_slots[idx] : cache.live_slots;
-        if (total > live) {
-            off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
-        }
-    }
-    const CacheSnapshot snap{
-        .has_planes = cache.has_planes(),
-        .is_degraded = cache.is_degraded(),
-        .table_count = static_cast<int>(cache.tables.size()),
-        .live_slots = cache.live_slots,
-        .max_slots = cache.max_slots,
-        .direct_experts = cache.direct_experts(),
-        .off_gpu_expert_bytes = off_gpu_bytes,
-    };
+    const CacheSnapshot snap = cache.published_snapshot();
     const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};
     return summarize_spill_stats_plan(snap, spill != nullptr ? &spill_stats : nullptr, plan);
 }
@@ -885,6 +882,7 @@ struct NvmeSeg {
     std::size_t len = 0;
     std::byte* dst_ptr = nullptr;
     std::size_t slab_off = 0;
+    std::size_t dst_off = 0;
 };
 
 struct CoalescedRead {
@@ -1189,15 +1187,25 @@ kernels::moe::cache::Table& ExpertTier::table(std::size_t layer_index) {
 }
 
 void ExpertTier::ensure_nvme_staging(std::size_t min_bytes) {
-    const std::size_t need = checked::round_up(min_bytes, nvme_stage_align_bytes_);
-    if (nvme_stage_pinned_ && nvme_stage_pinned_.bytes() >= need) return;
-    if (!nvme_stage_pinned_ && nvme_stage_fallback_.size() >= need) return;
+    const std::size_t align = std::max(nvme_stage_align_bytes_, k_nvme_align_fallback_bytes);
+    const std::size_t need = checked::round_up(min_bytes, align);
+    if (nvme_stage_pinned_ && nvme_stage_pinned_.bytes() >= need &&
+        (reinterpret_cast<std::uintptr_t>(nvme_stage_pinned_.data()) % align) == 0) {
+        return;
+    }
+    if (!nvme_stage_pinned_ && nvme_stage_fallback_ && nvme_stage_fallback_.bytes() >= need &&
+        nvme_stage_fallback_align_bytes_ >= align) {
+        return;
+    }
     nvme_stage_pinned_.reset();
-    if (auto pinned = cuda::try_pin(need)) {
+    if (auto pinned = cuda::try_pin(need);
+        pinned && (reinterpret_cast<std::uintptr_t>(pinned->data()) % align) == 0) {
         nvme_stage_pinned_ = std::move(*pinned);
-        nvme_stage_fallback_.clear();
+        nvme_stage_fallback_.reset();
+        nvme_stage_fallback_align_bytes_ = 0;
     } else {
-        nvme_stage_fallback_.resize(need);
+        nvme_stage_fallback_ = os::AlignedBuffer(need, align);
+        nvme_stage_fallback_align_bytes_ = align;
         perf::state().note_engine("nvme_stage_pageable",
                                   "NVMe expert staging fell back to pageable buffer");
     }
@@ -1210,9 +1218,9 @@ std::byte* ExpertTier::nvme_stage_buffer(std::size_t min_bytes) {
                      "ExpertTier::nvme_stage_buffer: pinned staging buffer undersized");
         return nvme_stage_pinned_.data();
     }
-    SEPPIA_CHECK(nvme_stage_fallback_.size() >= min_bytes,
+    SEPPIA_CHECK(nvme_stage_fallback_ && nvme_stage_fallback_.bytes() >= min_bytes,
                  "ExpertTier::nvme_stage_buffer: fallback staging buffer undersized");
-    return nvme_stage_fallback_.data();
+    return nvme_stage_fallback_.as<std::byte>();
 }
 
 const std::byte* ExpertTier::stage_nvme_expert(const PlaneRuntime& pr, int expert_id) {
@@ -1222,19 +1230,54 @@ const std::byte* ExpertTier::stage_nvme_expert(const PlaneRuntime& pr, int exper
         cuda::sync_stage(copy_done_ev_);
         nvme_stage_in_flight_ = false;
     }
-    const std::size_t align =
-        std::max(pr.nvme_file->direct_align_bytes(), k_nvme_align_fallback_bytes);
-    nvme_stage_align_bytes_ = align;
-    const std::size_t raw_off = checked::add(
-        pr.nvme_offset_bytes,
-        checked::mul(checked::narrow<std::size_t>(expert_id), pr.stride_bytes));
-    const std::size_t aligned_off = (raw_off / align) * align;
-    const std::size_t lead = raw_off - aligned_off;
-    const std::size_t aligned_len = checked::round_up(checked::add(lead, pr.stride_bytes), align);
-    std::byte* stage_base = nvme_stage_buffer(aligned_len);
-    const os::DirectReadOp op{aligned_off, stage_base, aligned_len};
-    pr.nvme_file->read_direct_batch(std::span<const os::DirectReadOp>(&op, 1));
-    return stage_base + lead;
+    const std::size_t eid_u = checked::narrow<std::size_t>(expert_id);
+    std::vector<NvmeSeg> segs;
+    const bool is_split = (pr.nvme_file_hi != nullptr);
+    if (is_split) {
+        SEPPIA_CHECK((pr.stride_bytes % 2u) == 0u,
+                     "ExpertTier::stage_nvme_expert: split NVMe stride must be even");
+        const std::size_t half = pr.stride_bytes / 2u;
+        segs.reserve(2);
+        segs.push_back(NvmeSeg{pr.nvme_file,
+                               checked::add(pr.nvme_offset_bytes, checked::mul(eid_u, half)), half,
+                               nullptr, 0, 0});
+        segs.push_back(NvmeSeg{pr.nvme_file_hi,
+                               checked::add(pr.nvme_offset_hi_bytes, checked::mul(eid_u, half)),
+                               half, nullptr, 0, half});
+    } else {
+        segs.push_back(
+            NvmeSeg{pr.nvme_file,
+                    checked::add(pr.nvme_offset_bytes, checked::mul(eid_u, pr.stride_bytes)),
+                    pr.stride_bytes, nullptr, 0, 0});
+    }
+
+    std::byte* assembled_base = nullptr;
+    const std::byte* result = nullptr;
+    coalesce_and_read_segments(
+        segs, 0,
+        [&](std::size_t need, std::size_t req_align) -> std::byte* {
+            nvme_stage_align_bytes_ = req_align;
+            if (!is_split) {
+                return nvme_stage_buffer(need);
+            }
+            const std::size_t aligned_stride = checked::round_up(pr.stride_bytes, req_align);
+            assembled_base = nvme_stage_buffer(checked::add(aligned_stride, need));
+            return assembled_base + aligned_stride;
+        },
+        [&](std::byte* slab_ptr, std::span<const NvmeSeg> chunk_segs) {
+            if (!is_split) {
+                SEPPIA_CHECK(chunk_segs.size() == 1u,
+                             "ExpertTier::stage_nvme_expert: unexpected segment count");
+                result = slab_ptr + chunk_segs[0].slab_off;
+                return;
+            }
+            for (const NvmeSeg& s : chunk_segs) {
+                std::memcpy(assembled_base + s.dst_off, slab_ptr + s.slab_off, s.len);
+            }
+            result = assembled_base;
+        });
+    SEPPIA_CHECK(result != nullptr, "ExpertTier::stage_nvme_expert: staging failed");
+    return result;
 }
 
 ExpertTier::PlaneSourceKind ExpertTier::pick_promote_source(const LayerRuntime& lr,
@@ -1243,13 +1286,18 @@ ExpertTier::PlaneSourceKind ExpertTier::pick_promote_source(const LayerRuntime& 
     if (expert_id < 0 || expert_id >= lr.experts || pr.stride_bytes == 0) {
         return PlaneSourceKind::none;
     }
-    const std::size_t end_bytes = static_cast<std::size_t>(expert_id + 1) * pr.stride_bytes;
     if (pr.peer_buf && pr.peer_device_id >= 0 && expert_id < lr.peer_vram_slots) {
         return PlaneSourceKind::peer_vram;
     }
     if (pr.external_host_src != nullptr) return PlaneSourceKind::external_host;
+    if (static_cast<std::size_t>(expert_id) < lr.ram_expert_to_slot.size()) {
+        const int ram_slot = lr.ram_expert_to_slot[static_cast<std::size_t>(expert_id)];
+        if (ram_slot >= 0 && pr.ram_pinned &&
+            static_cast<std::size_t>(ram_slot + 1) * pr.stride_bytes <= pr.ram_pinned.bytes()) {
+            return PlaneSourceKind::ram_pinned;
+        }
+    }
     if (pr.nvme_file != nullptr) return PlaneSourceKind::nvme_file;
-    if (pr.ram_pinned && end_bytes <= pr.ram_pinned.bytes()) return PlaneSourceKind::ram_pinned;
     return PlaneSourceKind::none;
 }
 
@@ -1328,7 +1376,7 @@ void ExpertTier::seed_ram_from_nvme(std::size_t layer_index,
     if (segs.empty()) return;
 
     const std::size_t slab_cap =
-        nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
+        nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.bytes();
     coalesce_and_read_segments(
         segs, slab_cap,
         [&](std::size_t need, std::size_t req_align) -> std::byte* {
@@ -1416,7 +1464,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
 
     if (!nvme_segs.empty()) {
         const std::size_t slab_cap =
-            nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
+            nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.bytes();
         bool sent_direct = direct_copies.empty();
         std::vector<core::Copy> chunk_copies;
         coalesce_and_read_segments(
@@ -1625,8 +1673,16 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
                     break;
                 }
                 case PlaneSourceKind::ram_pinned: {
+                    const int ram_slot =
+                        lr.ram_expert_to_slot[static_cast<std::size_t>(job.promote_expert)];
+                    SEPPIA_CHECK(ram_slot >= 0 && pr.ram_pinned &&
+                                     static_cast<std::size_t>(ram_slot + 1) * pr.stride_bytes <=
+                                         pr.ram_pinned.bytes(),
+                                 "ExpertTier::step_async_swap: promote_expert missing from RAM cache");
+                    const std::size_t ram_off =
+                        static_cast<std::size_t>(ram_slot) * pr.stride_bytes;
                     const core::Copy copy{swap_stage_dev_.data(),
-                                             pr.ram_pinned.data() + expert_off, pr.stride_bytes};
+                                             pr.ram_pinned.data() + ram_off, pr.stride_bytes};
                     dma_batch_.copy_async(std::span<const core::Copy>(&copy, 1),
                                           copy_stream_.get());
                     break;
@@ -1892,7 +1948,8 @@ void ExpertTier::release() noexcept {
     layers_.clear();
     swap_stage_dev_.reset();
     nvme_stage_pinned_.reset();
-    nvme_stage_fallback_.clear();
+    nvme_stage_fallback_.reset();
+    nvme_stage_fallback_align_bytes_ = 0;
     copy_done_ev_.reset();
     compute_done_ev_.reset();
     copy_stream_.reset();

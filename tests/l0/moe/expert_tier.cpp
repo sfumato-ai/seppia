@@ -513,17 +513,139 @@ void expert_tier_nvme_staging_overflow_throws(GpuContext& ctx) {
     std::filesystem::remove_all(dir, ec);
 }
 
+void run_split_nvme_partial_ram_and_aligned_fallback(GpuContext& ctx) {
+    constexpr int k_experts = 16;
+    constexpr std::size_t k_half_stride = 4096u;
+    constexpr std::size_t k_full_stride = k_half_stride * 2u;
+
+    test::TempDir tmp("seppia_expert_tier_u2_regressions");
+    const std::filesystem::path lo_path = tmp.child("gate.bin");
+    const std::filesystem::path hi_path = tmp.child("up.bin");
+    write_nvme_backing(lo_path, 1, k_experts, k_half_stride, 4096u);
+    {
+        const std::size_t payload_bytes = 4096u + static_cast<std::size_t>(k_experts) * k_half_stride;
+        std::vector<uint8_t> hi_buf(payload_bytes, 0xCC);
+        for (int e = 0; e < k_experts; ++e) {
+            const std::size_t base = 4096u + static_cast<std::size_t>(e) * k_half_stride;
+            for (std::size_t b = 0; b < k_half_stride; ++b) {
+                hi_buf[base + b] = expert_byte(1, e, b);
+            }
+        }
+        std::ofstream out(hi_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(hi_buf.data()),
+                  static_cast<std::streamsize>(hi_buf.size()));
+        SEPPIA_TEST_CHECK(out.good());
+    }
+    const os::MappedFile lo_file(lo_path);
+    const os::MappedFile hi_file(hi_path);
+
+    std::vector<ExpertLayerSpec> descs(1);
+    descs[0].layer = 0;
+    descs[0].experts = k_experts;
+    descs[0].fetch_scratch_slots = 4;
+    descs[0].lru_slots = 4;
+    descs[0].ram_slots = 4;
+    descs[0].nvme_slots = k_experts - 8;
+    descs[0].plane_count = 1;
+    descs[0].planes[0].stride_bytes = k_full_stride;
+    descs[0].planes[0].nvme_file = &lo_file;
+    descs[0].planes[0].nvme_offset_bytes = 4096u;
+    descs[0].planes[0].nvme_file_hi = &hi_file;
+    descs[0].planes[0].nvme_offset_hi_bytes = 4096u;
+
+    ExpertTier tier;
+    tier.init(0, descs, std::size_t{4} * k_full_stride, 0xBEEFULL, ctx.stream.get());
+
+    const auto check_gpu_slot = [&](int phys_slot, int expected_expert) {
+        ctx.sync();
+        const auto* base = static_cast<const std::byte*>(tier.plane_gpu_base(0, 0));
+        SEPPIA_TEST_CHECK(base != nullptr);
+        std::vector<uint8_t> got(k_full_stride, 0u);
+        CUDA_CHECK(cudaMemcpy(got.data(), base + static_cast<std::size_t>(phys_slot) * k_full_stride,
+                              k_full_stride, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < k_half_stride; ++b) {
+            SEPPIA_TEST_EQ(got[b], expert_byte(0, expected_expert, b));
+            SEPPIA_TEST_EQ(got[k_half_stride + b], expert_byte(1, expected_expert, b));
+        }
+    };
+
+    tier.fetch_nvme_expert_to_slot(0, 0, 13, 0, ctx.stream.get());
+    check_gpu_slot(0, 13);
+
+    const ExpertSwapJob split_nvme_swap{
+        .layer = 0, .plane = 0, .promote_expert = 11, .demote_expert = 0, .dst_slot = 4};
+    SEPPIA_TEST_CHECK(tier.start_async_swap(split_nvme_swap, ctx.stream.get()));
+    SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::demote_copy);
+    SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::promote_copy);
+    SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::finalize);
+    SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::idle);
+    check_gpu_slot(4, 11);
+
+    const std::array<int32_t, 4> ram_seed = {12, 7, 15, 3};
+    tier.seed_ram_from_nvme(0, ram_seed);
+
+    for (const int eid : {12, 15}) {
+        const ExpertSwapJob ram_swap{
+            .layer = 0, .plane = 0, .promote_expert = eid, .demote_expert = 0, .dst_slot = 5};
+        SEPPIA_TEST_CHECK(tier.start_async_swap(ram_swap, ctx.stream.get()));
+        SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::demote_copy);
+        SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::promote_copy);
+        SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::finalize);
+        SEPPIA_TEST_EQ(tier.step_async_swap(ctx.stream.get()), SwapState::idle);
+        check_gpu_slot(5, eid);
+    }
+
+    {
+        std::vector<ExpertLayerSpec> fb_descs(1);
+        fb_descs[0].layer = 0;
+        fb_descs[0].experts = k_experts;
+        fb_descs[0].fetch_scratch_slots = 1;
+        fb_descs[0].lru_slots = 0;
+        fb_descs[0].ram_slots = 0;
+        fb_descs[0].nvme_slots = 0;
+        fb_descs[0].plane_count = 1;
+        fb_descs[0].planes[0].stride_bytes = k_full_stride;
+        fb_descs[0].planes[0].nvme_file = &lo_file;
+        fb_descs[0].planes[0].nvme_offset_bytes = 4096u;
+        fb_descs[0].planes[0].nvme_file_hi = &hi_file;
+        fb_descs[0].planes[0].nvme_offset_hi_bytes = 4096u;
+
+        ExpertTier fb_tier;
+        fb_tier.init(0, fb_descs, 0, 0xCAFEULL, ctx.stream.get());
+
+        test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+        perf::state().reset();
+        fb_tier.fetch_nvme_expert_to_slot(0, 0, 9, 0, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(test::perf_engine_note_count("nvme_stage_pageable"), std::size_t{1});
+
+        const auto* base = static_cast<const std::byte*>(fb_tier.plane_gpu_base(0, 0));
+        SEPPIA_TEST_CHECK(base != nullptr);
+        std::vector<uint8_t> got(k_full_stride, 0u);
+        CUDA_CHECK(cudaMemcpy(got.data(), base, k_full_stride, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < k_half_stride; ++b) {
+            SEPPIA_TEST_EQ(got[b], expert_byte(0, 9, b));
+            SEPPIA_TEST_EQ(got[k_half_stride + b], expert_byte(1, 9, b));
+        }
+        fb_tier.release();
+    }
+
+    tier.release();
+}
+
 void test_expert_tier_lifecycle(bool fast) {
     GpuContext ctx;
     run_swap_staging(ctx);
     run_nvme_staging_shrink_then_fallback(ctx);
     expert_tier_nvme_staging_overflow_throws(ctx);
+    run_split_nvme_partial_ram_and_aligned_fallback(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     VramScope vram;
     run_swap_staging(ctx);
     run_nvme_staging_shrink_then_fallback(ctx);
     expert_tier_nvme_staging_overflow_throws(ctx);
+    run_split_nvme_partial_ram_and_aligned_fallback(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     vram.check_clean("models_expert_tier");
