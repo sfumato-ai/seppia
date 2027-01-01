@@ -55,12 +55,6 @@ struct MtpConfig {
     std::span<const int> requested_tap_layers{};
 };
 
-struct MtpGraphPlan {
-    uint64_t flags = 0;
-    int draft_vocab = 0;
-    uint8_t extra_bucket = 0;
-};
-
 struct MtpKvArgs {
     int32_t slot_id = 0;
     int tokens = 0;
@@ -127,6 +121,11 @@ class MtpBackend {
 
     virtual MtpGraphPlan plan_graph(int /*steps*/, bool /*stochastic*/, int /*max_end_cell*/) {
         return {.flags = 0, .draft_vocab = buffers_.cfg.vocab_size, .extra_bucket = 0};
+    }
+    virtual std::size_t plan_warm_graphs(int steps, bool stochastic, std::span<MtpGraphPlan> out) {
+        if (out.empty()) return 0;
+        out[0] = plan_graph(steps, stochastic, steps);
+        return 1;
     }
     virtual void observe_tokens(std::span<const int32_t> /*tokens*/) noexcept {}
     virtual void stage_host_embed(nn::Ctx& /*c*/, std::span<const int32_t> /*toks*/,
@@ -286,7 +285,7 @@ class MtpDrafter final : public spec::Drafter {
     float sampling_top_p_ = 1.0f;
     MtpSlotPool slot_pool_{};
     MtpBatchStaging batch_staging_{};
-    cuda::GraphCache<MtpGraphKey> draft_graphs_{64};
+    cuda::GraphCache<MtpGraphKey> draft_graphs_{128};
 
     cuda::Arena solo_dev_arena_;
     cuda::PinnedHost solo_host_pinned_;

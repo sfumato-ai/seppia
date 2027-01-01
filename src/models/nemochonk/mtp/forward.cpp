@@ -945,6 +945,22 @@ class MtpBackend final : public spec::MtpBackend {
         return plan;
     }
 
+    std::size_t plan_warm_graphs(int steps, bool stochastic,
+                                 std::span<spec::MtpGraphPlan> out) override {
+        if (out.empty()) return 0;
+        std::size_t count = 0;
+        out[count++] = plan_graph(steps, stochastic, steps);
+        const int budget = rt.config().indexer_budget;
+        if (!weights->has_indexer || max_ctx <= budget) return count;
+        const uint8_t min_bucket = pick_dsa_horizon_bucket(budget + 1, max_ctx);
+        const uint8_t max_bucket = pick_dsa_horizon_bucket(max_ctx, max_ctx);
+        for (uint8_t b = min_bucket; b <= max_bucket && count < out.size(); ++b) {
+            const int probe_cell = std::max(budget + 1, dsa_horizon_from_bucket(b, max_ctx));
+            out[count++] = plan_graph(steps, stochastic, probe_cell);
+        }
+        return count;
+    }
+
     void observe_tokens(std::span<const int32_t> tokens) noexcept override {
         observe_shortlist_tokens(tokens);
     }

@@ -157,6 +157,20 @@ void Model::sync_model_info() noexcept {
     moe_tier_.refresh_stats();
 }
 
+std::size_t Model::deferred_working_bytes() const noexcept {
+    if (weights_ == nullptr || state_ == nullptr || weights_->spill_moe == nullptr ||
+        state_->prefill_scratch.capacity_bytes() > 0) {
+        return 0;
+    }
+    const int min_chunk = std::max(moe::k_spill_max_decode_rows, 64);
+    const std::size_t taps_b =
+        (num_taps_ > 0 && model_.hidden > 0)
+            ? static_cast<std::size_t>(min_chunk) * static_cast<std::size_t>(num_taps_) *
+                  static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t)
+            : std::size_t{0};
+    return mem::sat_add(state_->deferred_prefill_base_bytes, taps_b);
+}
+
 Model::~Model() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         weights_->spill_moe->abort();

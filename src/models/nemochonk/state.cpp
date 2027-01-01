@@ -594,6 +594,12 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
                                                        : cfg_.profile.prefill_chunk_tokens;
         ensure_prefill_scratch(chunk);
         ensure_prefill_taps_cap(chunk);
+        state_->deferred_prefill_base_bytes = 0;
+    } else {
+        const int min_chunk = std::max(moe::k_spill_max_decode_rows, 64);
+        const std::size_t scratch_b = measure_prefill_scratch_bytes(min_chunk);
+        const std::size_t io_b = layout_prefill_io(min_chunk, model_.hidden).total_bytes;
+        state_->deferred_prefill_base_bytes = mem::sat_add(scratch_b, io_b);
     }
     sync_model_info();
 }

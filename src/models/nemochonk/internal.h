@@ -302,6 +302,7 @@ struct State {
     __nv_bfloat16* vision_end_emb_dev = nullptr;
     int32_t* vision_special_tok_dev = nullptr;
     int prefill_scratch_hwm = 0;
+    std::size_t deferred_prefill_base_bytes = 0;
     std::atomic<int> prefill_chunk_ceiling{0};
 
     cuda::PinnedHost io_pinned;
@@ -344,6 +345,7 @@ class Model final : public models::Model {
 
     const ArchConfig& arch() const noexcept { return weights_->arch; }
     std::size_t vision_encode_scratch_bytes(std::span<const PromptImage> images) const override;
+    std::size_t deferred_working_bytes() const noexcept override;
     std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind kind,
                                                        const spec::Settings& settings,
                                                        int max_ctx_tokens) override;

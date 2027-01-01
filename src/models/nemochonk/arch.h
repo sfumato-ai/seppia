@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/bump.h"
 #include "core/checked.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/blas/blas.h"
 #include "kernels/head/pruned_unembed.h"
 #include "mem/graph_cost.h"
 #include "nn/batch.h"
@@ -12,6 +14,7 @@
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "vision/image.h"
+#include "weights/layout.h"
 
 #include <algorithm>
 #include <array>
@@ -671,6 +674,95 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
         emit_sparse(k_nemochonk_max_tree_nodes, nn::HeadSamplePath::pruned_argmax, true, true,
                     false);
     }
+}
+
+struct PrefillIoLayout {
+    std::size_t tok_off = 0;
+    std::size_t emb_off = 0;
+    std::size_t y_off = 0;
+    std::size_t brk_off = 0;
+    std::size_t end_off = 0;
+    std::size_t st_off = 0;
+    std::size_t total_bytes = 0;
+};
+
+inline PrefillIoLayout layout_prefill_io(int target, int hidden) {
+    const int rows = std::max(target, 64);
+    const std::size_t row_bytes =
+        checked::mul(checked::narrow<std::size_t>(std::max(1, hidden)), sizeof(uint16_t));
+    Bump pb;
+    PrefillIoLayout l{};
+    l.tok_off =
+        weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
+    l.emb_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.y_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.brk_off = weights::bump_offset(pb, row_bytes);
+    l.end_off = weights::bump_offset(pb, row_bytes);
+    l.st_off = weights::bump_offset(pb, 2u * sizeof(int32_t));
+    l.total_bytes = pb.offset;
+    return l;
+}
+
+inline std::size_t estimate_unstaged_prefill_bytes(const ArchConfig& arch, int tap_count,
+                                                   int min_chunk_tokens = 64) noexcept {
+    constexpr std::size_t k_align = weights::k_align_bytes;
+    const ModelConfig& cfg = arch.base;
+    const int rows_i = std::max(min_chunk_tokens, 64);
+    const std::size_t rows = static_cast<std::size_t>(rows_i);
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t hc = static_cast<std::size_t>(std::max(1, cfg.hc_count));
+    const std::size_t q_dim = static_cast<std::size_t>(std::max(1, cfg.q_heads)) *
+                              static_cast<std::size_t>(std::max(1, cfg.head_dim));
+    const std::size_t kv_dim = static_cast<std::size_t>(std::max(1, cfg.kv_heads)) *
+                               static_cast<std::size_t>(std::max(1, cfg.head_dim));
+    const std::size_t blas_ws = seppia::kernels::blas::k_default_workspace_bytes;
+    auto aligned = [](std::size_t bytes) noexcept { return math::align_up(bytes, k_align); };
+
+    const std::size_t io_bytes = layout_prefill_io(rows_i, cfg.hidden).total_bytes;
+    const std::size_t outer_bytes =
+        mem::sat_add(aligned(rows * hc * hidden * sizeof(float)),
+                     8u * aligned(rows * hidden * sizeof(uint16_t)));
+
+    const std::size_t g_ch = static_cast<std::size_t>(
+        std::max(1, gdp_channels(cfg.gdn_k_heads, cfg.gdn_head_dim, arch.gdp_v_head_dim,
+                                 arch.num_householder)));
+    const std::size_t g_out = static_cast<std::size_t>(std::max(1, cfg.gdn_k_heads)) *
+                              static_cast<std::size_t>(std::max(1, arch.gdp_v_head_dim));
+    const std::size_t g_gates = static_cast<std::size_t>(std::max(1, cfg.gdn_k_heads)) *
+                                static_cast<std::size_t>(1 + std::max(1, arch.num_householder));
+    const std::size_t gdp_peak =
+        aligned(rows * (g_ch + g_out + g_gates) * sizeof(uint16_t)) +
+        aligned(rows * g_ch * sizeof(uint16_t)) + aligned(rows * g_out * sizeof(float)) + blas_ws;
+
+    const std::size_t idx_dim = static_cast<std::size_t>(std::max(1, cfg.indexer_q_heads)) *
+                                static_cast<std::size_t>(std::max(1, cfg.indexer_head_dim));
+    const std::size_t idx_topk = static_cast<std::size_t>(std::max(1, cfg.indexer_budget));
+    const std::size_t dsa_peak =
+        aligned(rows * (q_dim + 2u * kv_dim) * sizeof(uint16_t)) +
+        aligned(rows * q_dim * sizeof(uint16_t)) + aligned(rows * idx_dim * sizeof(uint16_t)) +
+        aligned(rows * idx_topk * sizeof(int32_t)) + blas_ws;
+
+    const std::size_t dense_inter = static_cast<std::size_t>(std::max(1, arch.dense_inter_size));
+    const std::size_t moe_inter = static_cast<std::size_t>(std::max(1, arch.moe_inter_size));
+    const std::size_t moe_latent = static_cast<std::size_t>(std::max(1, arch.moe_latent_dim));
+    const std::size_t top_k = static_cast<std::size_t>(std::max(1, cfg.top_k));
+    const std::size_t experts = static_cast<std::size_t>(std::max(1, cfg.experts));
+    const std::size_t ffn_peak =
+        2u * aligned(rows * dense_inter * sizeof(uint16_t)) +
+        aligned(rows * top_k * (moe_inter + moe_latent) * sizeof(uint16_t)) +
+        aligned(rows * experts * sizeof(float)) +
+        2u * aligned(moe_inter * moe_latent * sizeof(uint16_t)) +
+        aligned(rows * moe_latent * sizeof(float)) + blas_ws;
+
+    const std::size_t head_peak =
+        aligned(static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float)) + blas_ws;
+    const std::size_t taps_bytes =
+        (tap_count > 0 && cfg.hidden > 0)
+            ? aligned(rows * static_cast<std::size_t>(tap_count) * hidden * sizeof(uint16_t))
+            : std::size_t{0};
+
+    const std::size_t block_peak = std::max({gdp_peak, dsa_peak, ffn_peak, head_peak});
+    return mem::sat_add(mem::sat_add(io_bytes, outer_bytes), mem::sat_add(block_peak, taps_bytes));
 }
 
 inline constexpr mem::WarmFlags k_base_warm_flags =

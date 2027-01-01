@@ -174,33 +174,6 @@ void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& 
         .forward(c, x, out);
 }
 
-struct PrefillIoLayout {
-    std::size_t tok_off = 0;
-    std::size_t emb_off = 0;
-    std::size_t y_off = 0;
-    std::size_t brk_off = 0;
-    std::size_t end_off = 0;
-    std::size_t st_off = 0;
-    std::size_t total_bytes = 0;
-};
-
-PrefillIoLayout layout_prefill_io(int target, int hidden) {
-    const int rows = std::max(target, 64);
-    const std::size_t row_bytes =
-        checked::mul(checked::narrow<std::size_t>(hidden), sizeof(uint16_t));
-    Bump pb;
-    PrefillIoLayout l{};
-    l.tok_off =
-        weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
-    l.emb_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
-    l.y_off = weights::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
-    l.brk_off = weights::bump_offset(pb, row_bytes);
-    l.end_off = weights::bump_offset(pb, row_bytes);
-    l.st_off = weights::bump_offset(pb, 2u * sizeof(int32_t));
-    l.total_bytes = pb.offset;
-    return l;
-}
-
 void release_prefill_scratch(State& st) noexcept {
     st.prefill_scratch = cuda::Arena{};
     st.prefill_io_arena = cuda::Arena{};

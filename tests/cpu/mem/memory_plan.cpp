@@ -8557,7 +8557,7 @@ void test_issue740_residency_denominator_ssot() {
 
         mem::DeviceSnapshot tight_dev = make_dev(0, 2, 2);
         tight_dev.total_vram_bytes = 2 * k_gib;
-        tight_dev.cuda_free_bytes = 1400 * k_mib;
+        tight_dev.cuda_free_bytes = 950 * k_mib;
         const engine::PlanHardware hw_tight{{tight_dev}, make_host(32, 24)};
         assert_entrypoints_match(nc_gguf, hw_tight, {}, moe_layers, true, -1);
 

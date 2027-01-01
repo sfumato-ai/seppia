@@ -363,6 +363,17 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const kv::Format probe_kv_fmt = kv::is_supported_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
+    const seppia::kernels::attn::GqaShape dsa_shape{
+        .q_heads = std::max(1, cfg.q_heads),
+        .kv_heads = std::max(1, cfg.kv_heads),
+        .head_dim = std::max(1, cfg.head_dim),
+    };
+    const auto dsa_split_k_bytes = [&](int max_rows) noexcept -> std::size_t {
+        if (arch.schedule.num_dsa <= 0 || max_rows <= 0) return 0;
+        const int splits = seppia::kernels::attn::plan_gqa_decode_splits(
+            dsa_shape.kv_heads, max_rows, in.facts.sms);
+        return seppia::kernels::attn::gqa_decode_partials_bytes(max_rows, dsa_shape, splits);
+    };
     std::size_t mtp_runtime_bytes = 0;
     if (has_mtp) {
         const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
@@ -401,26 +412,34 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             math::align_up(static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float),
                            weights::k_align_bytes) +
             weights::k_align_bytes;
-        const std::size_t mtp_scratch_bytes =
+        const std::size_t mtp_split_k = std::max(
+            dsa_split_k_bytes(spec::k_mtp_max_batch_slots),
+            dsa_split_k_bytes(spec::k_mtp_max_batch_observe_rows));
+        const std::size_t mtp_scratch_bytes = mem::sat_add(
             math::align_up(static_cast<std::size_t>(spec::k_mtp_max_batch_observe_rows) *
                                hidden_u * 8u * sizeof(uint16_t),
-                           weights::k_align_bytes);
+                           weights::k_align_bytes),
+            mtp_split_k);
         mtp_runtime_bytes =
             mem::sat_add(mtp_plan.slot0_bytes, mem::sat_add(mtp_io_bytes, mtp_scratch_bytes));
     }
-    fp.decode_scratch_bytes =
-        mem::sat_add(fp.decode_scratch_bytes,
-                     mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), mtp_runtime_bytes));
+    const std::size_t decode_split_k =
+        std::max(dsa_split_k_bytes(k_max_wide_verify_m), dsa_split_k_bytes(k_max_step_rows));
+    fp.decode_scratch_bytes = mem::sat_add(
+        fp.decode_scratch_bytes,
+        mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(),
+                     mem::sat_add(decode_split_k, mtp_runtime_bytes)));
     const std::size_t prefill_taps_bytes =
         (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
                   static_cast<std::size_t>(tap_count) * static_cast<std::size_t>(cfg.hidden) *
                   sizeof(uint16_t)
             : std::size_t{0};
-    const std::size_t min_prefill_bytes =
-        mem::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
     const std::size_t full_prefill_bytes =
         mem::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
+    const std::size_t unstaged_prefill_bytes =
+        estimate_unstaged_prefill_bytes(arch, tap_count, moe::k_spill_max_decode_rows);
+    const std::size_t min_prefill_bytes = std::min(unstaged_prefill_bytes, full_prefill_bytes);
     fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
 
     if (!in.model_path.empty() && cfg.experts > 0) {

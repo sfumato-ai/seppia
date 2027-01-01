@@ -625,6 +625,8 @@ class LiveEngine final : public Engine {
             const std::size_t kv_grow_reserve_bytes = mem::kv_resident_grow_vram_bytes(
                 committed_plan_, params.vmm_granularity_bytes, params.kv_resident,
                 params.max_decode_m, os::page_size_bytes());
+            const std::size_t fill_reserve_bytes =
+                mem::sat_add(kv_grow_reserve_bytes, runtime_->deferred_working_bytes());
             models::StartupElasticFillInput fill_input{
                 .use_cuda_graphs = params.use_graphs,
                 .can_become_direct = cache->can_become_direct(),
@@ -645,7 +647,7 @@ class LiveEngine final : public Engine {
                 .embed_on_host = runtime_->resolved_policy().is_embed_host,
                 .kv_is_sealed = kv::is_sealed(kv_format_),
                 .solo_wide = params.solo_wide,
-                .reserved_vram_grow_bytes = kv_grow_reserve_bytes,
+                .reserved_vram_grow_bytes = fill_reserve_bytes,
             };
             models::StartupElasticFillPlan fill_plan =
                 models::plan_startup_elastic_fill(fill_input);
@@ -687,7 +689,7 @@ class LiveEngine final : public Engine {
                             mem::plan_elastic_fill_headroom({
                                 .use_cuda_graphs = params.use_graphs,
                                 .graphs_captured = true,
-                                .reserved_vram_grow_bytes = kv_grow_reserve_bytes,
+                                .reserved_vram_grow_bytes = fill_reserve_bytes,
                             });
                         const models::ElasticFillCeilings retry_ceilings =
                             models::compute_elastic_fill_ceilings(
@@ -720,8 +722,9 @@ class LiveEngine final : public Engine {
                 const auto ram_after = charges.probe({mem::ResourceKind::ram, 0});
                 const auto commit_after = charges.probe({mem::ResourceKind::commit, 0});
                 const auto pin_after = charges.probe({mem::ResourceKind::pin, 0});
-                const std::size_t free_vram =
-                    dev_after ? dev_after->account.free_bytes : std::size_t{0};
+                const std::size_t deferred_bytes = runtime_->deferred_working_bytes();
+                const std::size_t free_vram = mem::sat_sub(
+                    dev_after ? dev_after->account.free_bytes : std::size_t{0}, deferred_bytes);
                 const std::size_t obs_used =
                     dev_after ? std::max(dev_after->account.owned_bytes,
                                          dev_after->account.observed_used_bytes)

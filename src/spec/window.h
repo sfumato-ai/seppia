@@ -38,6 +38,12 @@ enum class MtpGraphMode : uint8_t {
     step_calibrated = 7,
 };
 
+struct MtpGraphPlan {
+    uint64_t flags = 0;
+    int draft_vocab = 0;
+    uint8_t extra_bucket = 0;
+};
+
 struct MtpGraphKey {
     MtpGraphMode mode = MtpGraphMode::advance_full;
     int accepted = 0;
@@ -51,6 +57,43 @@ struct MtpGraphKey {
     const void* anchor_taps_ptr = nullptr;
     bool operator==(const MtpGraphKey&) const noexcept = default;
 };
+
+inline constexpr std::size_t k_mtp_max_warm_graph_plans = 16;
+
+constexpr MtpGraphKey make_mtp_batch_graph_key(int steps, int exec_slots, bool stochastic,
+                                               const MtpGraphPlan& plan) noexcept {
+    return MtpGraphKey{
+        MtpGraphMode::batch_propose,
+        0,
+        steps,
+        plan.draft_vocab,
+        nullptr,
+        exec_slots,
+        stochastic,
+        static_cast<uint16_t>(plan.flags & 0xFFFFu),
+        plan.extra_bucket,
+    };
+}
+
+inline std::size_t dedup_mtp_warm_plans(std::span<const MtpGraphPlan> plans, int steps,
+                                        bool stochastic,
+                                        std::span<MtpGraphPlan> out) noexcept {
+    std::size_t written = 0;
+    for (const MtpGraphPlan& plan : plans) {
+        const MtpGraphKey key = make_mtp_batch_graph_key(steps, 1, stochastic, plan);
+        bool seen = false;
+        for (std::size_t j = 0; j < written; ++j) {
+            if (make_mtp_batch_graph_key(steps, 1, stochastic, out[j]) == key) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && written < out.size()) {
+            out[written++] = plan;
+        }
+    }
+    return written;
+}
 
 inline constexpr std::array<int, 10> k_mtp_batch_slot_buckets = {
     1, 2, 4, 8, 12, 16, 24, 32, 48, k_mtp_max_batch_slots,

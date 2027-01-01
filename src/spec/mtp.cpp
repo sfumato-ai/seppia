@@ -214,19 +214,28 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
 
     constexpr std::array<int, 3> k_base_buckets{2, 4, 8};
     const int steps = max_tokens();
-    const MtpGraphPlan gp = backend_->plan_graph(steps, false, steps);
+    std::array<MtpGraphPlan, k_mtp_max_warm_graph_plans> raw_plans{};
+    const std::size_t raw_count =
+        std::min(backend_->plan_warm_graphs(steps, false, raw_plans), raw_plans.size());
+    std::array<MtpGraphPlan, k_mtp_max_warm_graph_plans> plans{};
+    const std::size_t plan_count = dedup_mtp_warm_plans(
+        std::span<const MtpGraphPlan>(raw_plans.data(), raw_count), steps, false, plans);
+    if (plan_count == 0) return;
+
     const auto warm_body = [&] {
-        batch_staging_.warm_batch_graphs(
-            draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
-            [&](int exec_slots) {
-                return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, gp.draft_vocab, nullptr,
-                                   exec_slots, false, static_cast<uint16_t>(gp.flags & 0xFFFFu),
-                                   gp.extra_bucket};
-            },
-            [&](int exec_slots) {
-                nn::Ctx ctx = scratch_ctx(stream);
-                emit_batch_propose(ctx, exec_slots, steps, gp.draft_vocab, false, gp.flags);
-            });
+        for (std::size_t pi = 0; pi < plan_count; ++pi) {
+            const MtpGraphPlan& gp = plans[pi];
+            batch_staging_.warm_batch_graphs(
+                draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes,
+                stream,
+                [&](int exec_slots) {
+                    return make_mtp_batch_graph_key(steps, exec_slots, false, gp);
+                },
+                [&](int exec_slots) {
+                    nn::Ctx ctx = scratch_ctx(stream);
+                    emit_batch_propose(ctx, exec_slots, steps, gp.draft_vocab, false, gp.flags);
+                });
+        }
     };
     run_in_spill_window(buf().spill_moe, stream, warm_body);
 }
@@ -634,15 +643,8 @@ spec::BatchProposeHandle MtpDrafter::propose_slots_begin(spec::Source source,
                                    batch.has_stochastic, gp.flags);
             };
             if (c.graphs_enabled) {
-                const MtpGraphKey key{MtpGraphMode::batch_propose,
-                                      0,
-                                      batch.max_effective_steps,
-                                      gp.draft_vocab,
-                                      nullptr,
-                                      batch.exec_slots,
-                                      batch.has_stochastic,
-                                      static_cast<uint16_t>(gp.flags & 0xFFFFu),
-                                      gp.extra_bucket};
+                const MtpGraphKey key = make_mtp_batch_graph_key(
+                    batch.max_effective_steps, batch.exec_slots, batch.has_stochastic, gp);
                 cuda::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
                                      "mtp_batch_graph_fallback",
                                      "spec::MtpDrafter: batch graph capture failed", run_pass);

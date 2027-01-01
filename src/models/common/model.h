@@ -488,6 +488,7 @@ class Model {
         if (images.empty() || !info_.has_vision) return 0;
         throw std::logic_error("vision: missing image memory layout provider");
     }
+    virtual std::size_t deferred_working_bytes() const noexcept { return 0; }
 
     virtual int resize_kv(const KvResizeRequest& req) {
         (void)req;
