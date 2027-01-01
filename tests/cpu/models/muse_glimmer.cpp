@@ -1408,8 +1408,13 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
                    std::size_t{0});
     SEPPIA_TEST_EQ(fp0.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].fixed_bytes,
                    seal4_stash);
-    SEPPIA_TEST_CHECK(fp0.decode_scratch_bytes > bound_0);
-    SEPPIA_TEST_CHECK(fp0.prefill.minimum_bytes > bound_0);
+    const std::size_t bound_dec_0 = mg::estimate_bound_arena_bytes(arch, mg::k_max_decode_m, 0);
+    const std::size_t bound_min_0 = mg::estimate_bound_arena_bytes(arch, 512, 0);
+    const std::size_t ptaps_dec_5 =
+        mg::estimate_prefill_taps_arena_bytes(arch, mg::k_max_decode_m, 5);
+    const std::size_t ptaps_min_5 = mg::estimate_prefill_taps_arena_bytes(arch, 512, 5);
+    SEPPIA_TEST_CHECK(fp0.decode_scratch_bytes > bound_dec_0);
+    SEPPIA_TEST_CHECK(fp0.prefill.minimum_bytes > bound_min_0);
     SEPPIA_TEST_CHECK(fp0.prefill.preferred_bytes > bound_0);
 
     models::FootprintProbeInput pin_dflash = pin;
@@ -1417,8 +1422,8 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
     pin_dflash.drafter_tap_count = 5;
     const mem::ModelFootprint fp5 = models::probe_footprint(det, pin_dflash);
     SEPPIA_TEST_EQ(fp5.drafter.tap_count, 5);
-    SEPPIA_TEST_EQ(fp5.decode_scratch_bytes - fp0.decode_scratch_bytes, taps_5 + ptaps_5);
-    SEPPIA_TEST_EQ(fp5.prefill.minimum_bytes - fp0.prefill.minimum_bytes, taps_5 + ptaps_5);
+    SEPPIA_TEST_EQ(fp5.decode_scratch_bytes - fp0.decode_scratch_bytes, taps_5 + ptaps_dec_5);
+    SEPPIA_TEST_EQ(fp5.prefill.minimum_bytes - fp0.prefill.minimum_bytes, taps_5 + ptaps_min_5);
     SEPPIA_TEST_EQ(fp5.prefill.preferred_bytes - fp0.prefill.preferred_bytes, taps_5 + ptaps_5);
 }
 
@@ -1443,7 +1448,11 @@ void test_prefill_scratch_and_embed_host_payload_ssot() {
     std::size_t prev_chunk_bytes = 0;
     for (int chunk : {1, 64, 512, 4096}) {
         const mem::ModelFootprint fp = probe_for(def_arch, chunk);
-        SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, fp.prefill.preferred_bytes);
+        if (chunk <= 512) {
+            SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, fp.prefill.preferred_bytes);
+        } else {
+            SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes < fp.prefill.preferred_bytes);
+        }
         SEPPIA_TEST_CHECK(fp.prefill.preferred_bytes >= prev_chunk_bytes);
         prev_chunk_bytes = fp.prefill.preferred_bytes;
     }

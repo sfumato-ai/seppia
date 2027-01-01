@@ -168,6 +168,10 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         adapters);
     fp.supports_nvme_experts = false;
 
+    const int eff_chunk = in.profile.prefill_chunk_tokens > 0
+                              ? in.profile.prefill_chunk_tokens
+                              : mem::Profile{}.prefill_chunk_tokens;
+    const int min_chunk = std::min(eff_chunk, 512);
     const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
     const FamilyFootprintSpec spec{
         .kv_layout = KvLayoutKind::gqa_qsa,
@@ -179,20 +183,29 @@ mem::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         .family_has_checkpoints = (swa_bytes > 0),
         .seal_fixed_extra_bytes = estimate_seal_stash_arena_bytes(arch, kv::Format::seal4),
         .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+        .min_prefill_chunk_tokens = min_chunk,
         .min_verify_rows = k_max_decode_m,
     };
     finalize_family_footprint(fp, spec, eff);
 
     fp.aliases_prefill_decode_scratch = true;
-    const int eff_chunk = std::max(1, in.profile.prefill_chunk_tokens);
+    fp.max_prefill_chunk_tokens = eff_chunk;
     const std::size_t q8_ws_bytes = seppia::kernels::dense::q8_workspace_bytes();
-    const std::size_t bound_arena_bytes =
-        estimate_bound_arena_bytes(arch, eff_chunk, fp.drafter.tap_count);
-    const std::size_t prefill_extra_bytes = mem::sat_add(q8_ws_bytes, bound_arena_bytes);
-    const std::size_t base_prefill =
-        std::max(fp.prefill.preferred_bytes, estimate_prefill_scratch_bytes(arch, eff_chunk));
-    fp.prefill = mem::WorkingSet{mem::sat_add(base_prefill, prefill_extra_bytes)};
-    fp.decode_scratch_bytes = mem::sat_add(fp.decode_scratch_bytes, bound_arena_bytes);
+    const std::size_t base_preferred_scratch = fp.prefill.preferred_bytes;
+    const auto prefill_bytes_for = [&](int chunk,
+                                       std::size_t scratch_floor) noexcept -> std::size_t {
+        const std::size_t bound_bytes =
+            estimate_bound_arena_bytes(arch, chunk, fp.drafter.tap_count);
+        const std::size_t scratch_bytes =
+            std::max(scratch_floor, estimate_prefill_scratch_bytes(arch, chunk));
+        return mem::sat_add(scratch_bytes, mem::sat_add(q8_ws_bytes, bound_bytes));
+    };
+    const std::size_t min_prefill_bytes = prefill_bytes_for(min_chunk, std::size_t{128} << 20);
+    const std::size_t full_prefill_bytes = prefill_bytes_for(eff_chunk, base_preferred_scratch);
+    fp.prefill = mem::WorkingSet{min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
+    const std::size_t decode_bound_bytes =
+        estimate_bound_arena_bytes(arch, k_max_decode_m, fp.drafter.tap_count);
+    fp.decode_scratch_bytes = mem::sat_add(fp.decode_scratch_bytes, decode_bound_bytes);
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
         .record_taps = in.has_drafter,
