@@ -2840,6 +2840,44 @@ bool test_c1_gumbel_tree_verify_invariance_and_bounds(const GpuContext& ctx, boo
         ok &= pass;
     }
 
+    {
+        constexpr int k_elems = 8;
+        const std::vector<int32_t> tie_ids = {500, 17, 42, 9, 100, 200, 300, 400};
+        const std::vector<float> tie_logits = {3.5f, 3.5f, 3.5f, 3.5f, 2.0f, 1.0f, 0.0f, -1.0f};
+        DeviceArray<int32_t> dids(tie_ids), dout_tok(DeviceArray<int32_t>::zeroed(1)),
+            dsparse_ids(DeviceArray<int32_t>::zeroed(k_elems)),
+            dtopk(std::vector<int32_t>{k_elems});
+        DeviceArray<float> dlogits(tie_logits),
+            dsparse_probs(DeviceArray<float>::zeroed(k_elems)),
+            dout_top_p(DeviceArray<float>::zeroed(1)),
+            dtemp(std::vector<float>{0.0f}),
+            dtopp(std::vector<float>{1.0f});
+        DeviceArray<uint64_t> dseed(1), dctr(1);
+        bool tie_ok = true;
+        for (int t = 0; t < 32; ++t) {
+            const uint64_t seed = (t == 0) ? 0ULL : (static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL);
+            const uint64_t ctr = static_cast<uint64_t>(t) * 13ULL;
+            dseed.upload(std::vector<uint64_t>{seed});
+            dctr.upload(std::vector<uint64_t>{ctr});
+            head::sample_sparse_topk(dids.get(), dlogits.get(), k_elems, dtemp.get(), dtopk.get(),
+                                     dtopp.get(), dseed.get(), 0, dout_tok.get(), dsparse_ids.get(),
+                                     dsparse_probs.get(), ctx.stream.get(), dout_top_p.get(),
+                                     dctr.get());
+            ctx.sync();
+            const int32_t got_tok = dout_tok.download()[0];
+            const auto got_ids = dsparse_ids.download();
+            const auto got_probs = dsparse_probs.download();
+            const float got_top_p = dout_top_p.download()[0];
+            tie_ok &= (got_tok == 9 && got_ids[0] == 9 && got_probs[0] == 1.0f && got_top_p == 1.0f);
+            for (int r = 1; r < k_elems; ++r) {
+                tie_ok &= (got_ids[sz(r)] == -1 && got_probs[sz(r)] == 0.0f);
+            }
+        }
+        std::printf("%s sample_sparse_topk greedy temp==0 deterministic tie-break (32 seeds): ok=%d\n",
+                    tie_ok ? "PASS" : "FAIL", int(tie_ok));
+        ok &= tie_ok;
+    }
+
     return ok;
 }
 

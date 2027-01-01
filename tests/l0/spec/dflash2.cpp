@@ -3759,7 +3759,7 @@ void test_dflash2_bg_ctx_proj_int8_bf16_fail_closed_and_kv_parity(GpuContext& ct
     }
 }
 
-void test_c2_dice_tree_and_graph_rng(const GpuContext& ctx) {
+void test_c2_dice_tree_coupling(const GpuContext& ctx) {
     const bool fast = (std::getenv("SEPPIA_UNDER_SANITIZER") != nullptr) ||
                       (std::getenv("SEPPIA_SANITIZER_FAST") != nullptr);
     constexpr int k_pred_slots = 4;
@@ -3964,34 +3964,6 @@ void test_c2_dice_tree_and_graph_rng(const GpuContext& ctx) {
         ctx.sync();
         SEPPIA_TEST_EQ(d_emit_dice.download()[0], d_emit_ctrl.download()[0]);
     }
-
-    {
-        DeviceArray<uint64_t> d_seed(1), d_ctr(1);
-        DeviceArray<int32_t> d_acc(1);
-        cuda::Graph g;
-        g.capture(ctx.stream.get(), [&] {
-            spec::dflash2::kernels::update_graph_step_rng(d_params.get(), d_seed.get(), d_ctr.get(),
-                                                    d_acc.get(), ctx.stream.get());
-        });
-        g.instantiate(ctx.stream.get());
-
-        uint64_t cur_ctr = 10ULL;
-        const std::array<int32_t, 4> acc_seq = {0, 2, 1, 3};
-        for (int r = 0; r < 4; ++r) {
-            const uint64_t seed = (r % 2 == 0) ? 0ULL : 42ULL;
-            d_seed.upload(std::vector<uint64_t>{seed});
-            d_ctr.upload(std::vector<uint64_t>{cur_ctr});
-            d_acc.upload(std::vector<int32_t>{acc_seq[static_cast<std::size_t>(r)]});
-            g.launch(ctx.stream.get());
-            ctx.sync();
-            const DeviceParams hp = d_params.download()[0];
-            const uint64_t expected_next =
-                cur_ctr + static_cast<uint64_t>(acc_seq[static_cast<std::size_t>(r)] + 1);
-            SEPPIA_TEST_EQ(hp.seed, seed);
-            SEPPIA_TEST_EQ(hp.rng_counter, expected_next);
-            cur_ctr = expected_next;
-        }
-    }
 }
 
 }  // namespace
@@ -4035,6 +4007,6 @@ int main() {
         test_dflash2_bind_choice_embed_on_host_gpu(ctx);
         test_dflash2_retain_slot_prefix_wraparound_and_preproj(ctx);
         test_dflash2_bg_ctx_proj_int8_bf16_fail_closed_and_kv_parity(ctx);
-        test_c2_dice_tree_and_graph_rng(ctx);
+        test_c2_dice_tree_coupling(ctx);
     });
 }

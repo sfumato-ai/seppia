@@ -1147,10 +1147,6 @@ bool DFlash2::emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) 
             }
         }
         if (io.skip_draft) return true;
-        if (io.rng_seed_dev != nullptr && io.rng_counter_dev != nullptr) {
-            kernels::update_graph_step_rng(params_dev_, io.rng_seed_dev, io.rng_counter_dev,
-                                           io.accepted_count_dev, stream);
-        }
         const bool use_tree = io.tree_mode && supports_tree_mode();
         const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
         run_draft_pass(c, active_tier_, use_tree, 0, 0, target_nodes);

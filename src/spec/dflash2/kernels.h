@@ -31,10 +31,6 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
-void update_graph_step_rng(DeviceParams* params_dev, const uint64_t* rng_seed_dev,
-                           const uint64_t* rng_counter_dev, const int32_t* accepted_count_dev,
-                           Stream stream);
-
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,

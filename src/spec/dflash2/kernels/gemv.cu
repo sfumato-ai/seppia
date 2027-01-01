@@ -61,21 +61,6 @@ set_commit_pos_kernel(DeviceParams* __restrict__ params, int64_t commit_start_po
     if (threadIdx.x == 0) params->commit_start_pos = commit_start_pos;
 }
 
-__global__ void __launch_bounds__(32)
-update_graph_step_rng_kernel(DeviceParams* __restrict__ params,
-                             const uint64_t* __restrict__ rng_seed_dev,
-                             const uint64_t* __restrict__ rng_counter_dev,
-                             const int32_t* __restrict__ accepted_count_dev) {
-    if (threadIdx.x == 0) {
-        params->seed = *rng_seed_dev;
-        const uint64_t base_counter = *rng_counter_dev;
-        const uint64_t step = (accepted_count_dev != nullptr)
-                                  ? static_cast<uint64_t>(max(*accepted_count_dev, 0) + 1)
-                                  : uint64_t{0};
-        params->rng_counter = base_counter + step;
-    }
-}
-
 __global__ void __launch_bounds__(128)
 quantize_int4_g128_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, int cols,
                           uint32_t* __restrict__ out_qwords,
@@ -706,16 +691,6 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
     SEPPIA_CHECK(params_dev != nullptr && commit_start_pos >= 0,
                  "dflash2::set_commit_pos: invalid arguments");
     set_commit_pos_kernel<<<1, 32, 0, stream>>>(params_dev, commit_start_pos);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void update_graph_step_rng(DeviceParams* params_dev, const uint64_t* rng_seed_dev,
-                           const uint64_t* rng_counter_dev, const int32_t* accepted_count_dev,
-                           Stream stream) {
-    SEPPIA_CHECK(params_dev != nullptr && rng_seed_dev != nullptr && rng_counter_dev != nullptr,
-                 "dflash2::update_graph_step_rng: null pointer");
-    update_graph_step_rng_kernel<<<1, 32, 0, stream>>>(params_dev, rng_seed_dev, rng_counter_dev,
-                                                       accepted_count_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

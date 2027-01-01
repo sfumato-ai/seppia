@@ -238,16 +238,6 @@ void test_spec_header_abi_and_minmax() {
     SEPPIA_TEST_CHECK(args.commit_only);
     SEPPIA_TEST_CHECK(args.should_continue(ps));
     SEPPIA_TEST_CHECK(invoked);
-
-    const uint64_t seed_val = 7ULL;
-    const uint64_t ctr_val = 11ULL;
-    seppia::spec::GraphStepIo gio{};
-    SEPPIA_TEST_CHECK(gio.rng_seed_dev == nullptr);
-    SEPPIA_TEST_CHECK(gio.rng_counter_dev == nullptr);
-    gio.rng_seed_dev = &seed_val;
-    gio.rng_counter_dev = &ctr_val;
-    SEPPIA_TEST_CHECK(gio.rng_seed_dev == &seed_val);
-    SEPPIA_TEST_CHECK(gio.rng_counter_dev == &ctr_val);
 }
 
 }  // namespace

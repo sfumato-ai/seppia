@@ -446,21 +446,27 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
         if (top_prob_out != nullptr && lane == 0) *top_prob_out = 0.0f;
         return -1;
     }
-    const float inv_t = 1.0f / fmaxf(temperature, k_min_sampling_temperature);
-    const float w =
-        (lane < k_keep && cid != INT_MAX && val > -CUDART_INF_F)
-            ? expf(__fmul_rn(__fsub_rn(val, max_val), inv_t))
-            : 0.0f;
-    const float z = warp_reduce_sum(w);
-    float p = (z > 0.0f && z == z) ? __fdiv_rn(w, z) : (lane == 0 ? 1.0f : 0.0f);
+    const bool greedy = !(temperature >= k_min_sampling_temperature);
+    float p = 0.0f;
+    if (greedy) {
+        p = (lane == 0) ? 1.0f : 0.0f;
+    } else {
+        const float inv_t = 1.0f / temperature;
+        const float w =
+            (lane < k_keep && cid != INT_MAX && val > -CUDART_INF_F)
+                ? expf(__fmul_rn(__fsub_rn(val, max_val), inv_t))
+                : 0.0f;
+        const float z = warp_reduce_sum(w);
+        p = (z > 0.0f && z == z) ? __fdiv_rn(w, z) : (lane == 0 ? 1.0f : 0.0f);
 
-    if (top_p > 0.0f && top_p < 1.0f) {
-        const float cdf = warp_inclusive_sum(p, lane);
-        const float prev_cdf = cdf - p;
-        const bool keep = (lane == 0) || (lane < k_keep && prev_cdf < top_p);
-        if (!keep) p = 0.0f;
-        const float z2 = warp_reduce_sum(p);
-        p = (z2 > 0.0f && z2 == z2) ? __fdiv_rn(p, z2) : (lane == 0 ? 1.0f : 0.0f);
+        if (top_p > 0.0f && top_p < 1.0f) {
+            const float cdf = warp_inclusive_sum(p, lane);
+            const float prev_cdf = cdf - p;
+            const bool keep = (lane == 0) || (lane < k_keep && prev_cdf < top_p);
+            if (!keep) p = 0.0f;
+            const float z2 = warp_reduce_sum(p);
+            p = (z2 > 0.0f && z2 == z2) ? __fdiv_rn(p, z2) : (lane == 0 ? 1.0f : 0.0f);
+        }
     }
 
     if (lane < k_elems && sparse_ids_out != nullptr && sparse_probs_out != nullptr) {
@@ -469,6 +475,12 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
     }
     if (top_prob_out != nullptr && lane == 0) *top_prob_out = p;
 
+    if (greedy) {
+        const int32_t top_tok = __shfl_sync(0xFFFFFFFFu, cid, 0);
+        return (top_tok >= 0 && top_tok != INT_MAX) ? top_tok : -1;
+    }
+
+    const float inv_t = 1.0f / temperature;
     float g_score = -CUDART_INF_F;
     int g_id = INT_MAX;
     if (lane < k_keep && p > 0.0f && cid >= 0 && cid != INT_MAX) {
