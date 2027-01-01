@@ -936,6 +936,23 @@ def parse_validate_json_doc(doc: Any) -> dict[str, Any]:
     }
 
 
+def golden_validate_extra_args(golden_path: Path) -> list[str]:
+    """Return default validate CLI flags matching the golden file's reference oracle."""
+    if not golden_path.is_file():
+        raise RuntimeError(f"golden logits file not found: {golden_path}")
+    try:
+        doc = json.loads(golden_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid golden logits JSON {golden_path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise RuntimeError(
+            f"invalid golden logits JSON {golden_path}: expected object, got {type(doc).__name__}"
+        )
+    if doc.get("reference_oracle") in ("seppia_bf16_eager", "pytorch_fp32"):
+        return ["--quant", "dense=bf16,kv=bf16", "--drafter", "none"]
+    return []
+
+
 def run_validate_logits_json(
     seppia_bin: Path,
     model_path: Path,
@@ -946,6 +963,9 @@ def run_validate_logits_json(
     """Run `seppia validate --compare-logits <golden> --json <tmp>` and fail closed on any error."""
     if not golden_path.is_file():
         raise RuntimeError(f"golden logits file not found: {golden_path}")
+    resolved_extra = (
+        golden_validate_extra_args(golden_path) if extra_args is None else list(extra_args)
+    )
     with tempfile.TemporaryDirectory(prefix="seppia_val_json_") as td:
         out_json = Path(td) / "val.json"
         cmd = [
@@ -956,7 +976,7 @@ def run_validate_logits_json(
             str(golden_path),
             "--json",
             str(out_json),
-            *(extra_args or []),
+            *resolved_extra,
         ]
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if not out_json.is_file():
@@ -4142,6 +4162,7 @@ def _run_batch_matrix_case(
     backing_tier: str | None = None,
     serve_identity_flags: tuple[str, ...] = BATCH_TORTURE_SERVE_IDENTITY_FLAGS,
 ) -> dict[str, Any]:
+    label = f"{case_id}[{model_id}]" if (case_id and model_id) else (case_id or model_id)
     plan_proc = subprocess.run(
         [
             str(seppia_bin),
@@ -4158,26 +4179,26 @@ def _run_batch_matrix_case(
     )
     if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
         raise RuntimeError(
-            f"{case_id or model_id}: seppia plan --json failed (rc={plan_proc.returncode}): "
+            f"{label}: seppia plan --json failed (rc={plan_proc.returncode}): "
             f"{(plan_proc.stderr or '')[-400:]}"
         )
     try:
         plan_doc = json.loads(plan_proc.stdout)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"{case_id or model_id}: invalid seppia plan --json output: {exc}") from exc
+        raise RuntimeError(f"{label}: invalid seppia plan --json output: {exc}") from exc
     if not isinstance(plan_doc, dict) or plan_doc.get("is_feasible") is False:
         raise RuntimeError(
-            f"{case_id or model_id}: seppia plan reported is_feasible="
+            f"{label}: seppia plan reported is_feasible="
             f"{plan_doc.get('is_feasible') if isinstance(plan_doc, dict) else None!r}"
         )
     admissible_slots = plan_doc.get("recommended_max_slots")
     if type(admissible_slots) is not int:
         raise RuntimeError(
-            f"{case_id or model_id}: seppia plan missing integer recommended_max_slots "
+            f"{label}: seppia plan missing integer recommended_max_slots "
             f"(got {admissible_slots!r})"
         )
     min_floor = 8 if float(vram_gib) >= 80.0 else 4
-    if admissible_slots < min_floor and plan_doc.get("has_spilled_experts") is True:
+    if admissible_slots < min_floor:
         floor_proc = subprocess.run(
             [
                 str(seppia_bin),
@@ -4205,7 +4226,10 @@ def _run_batch_matrix_case(
             ):
                 plan_doc = floor_doc
                 admissible_slots = floor_doc["recommended_max_slots"]
-    levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
+    try:
+        levels = batch_matrix_concurrency_levels(admissible_slots, max_cap=16, min_floor=min_floor)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{label}: {exc}") from exc
     requested_slots = max(levels)
 
     resolved_backing = (

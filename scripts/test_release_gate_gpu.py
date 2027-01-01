@@ -6320,6 +6320,215 @@ while True:
         self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090 D", "cc": "sm_89"}), "rtx4090d")
         self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}), "4090")
 
+    def test_golden_validate_extra_args_and_case_wiring(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_golden_args_") as td:
+            tmp = Path(td)
+            p_bf16 = tmp / "bf16.json"
+            p_bf16.write_text(json.dumps({"reference_oracle": "seppia_bf16_eager"}), encoding="utf-8")
+            args_bf16 = gate.golden_validate_extra_args(p_bf16)
+            self.assertEqual(args_bf16, ["--quant", "dense=bf16,kv=bf16", "--drafter", "none"])
+            self.assertNotIn("--no-cuda-graphs", args_bf16)
+
+            p_pt = tmp / "pt.json"
+            p_pt.write_text(json.dumps({"reference_oracle": "pytorch_fp32"}), encoding="utf-8")
+            args_pt = gate.golden_validate_extra_args(p_pt)
+            self.assertEqual(args_pt, ["--quant", "dense=bf16,kv=bf16", "--drafter", "none"])
+            self.assertNotIn("--no-cuda-graphs", args_pt)
+
+            p_other = tmp / "other.json"
+            p_other.write_text(json.dumps({"reference_oracle": "seppia_fp8_eager"}), encoding="utf-8")
+            self.assertEqual(gate.golden_validate_extra_args(p_other), [])
+
+            p_missing_key = tmp / "missing_key.json"
+            p_missing_key.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            self.assertEqual(gate.golden_validate_extra_args(p_missing_key), [])
+
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                gate.golden_validate_extra_args(tmp / "does_not_exist.json")
+
+            p_corrupt = tmp / "corrupt.json"
+            p_corrupt.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "invalid golden logits JSON"):
+                gate.golden_validate_extra_args(p_corrupt)
+
+            p_nondict = tmp / "list.json"
+            p_nondict.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected object"):
+                gate.golden_validate_extra_args(p_nondict)
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_subproc_run(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                out_idx = cmd.index("--json") + 1
+                Path(cmd[out_idx]).write_text(
+                    json.dumps(
+                        {
+                            "pass": True,
+                            "max_kl": 0.001,
+                            "mean_kl": 0.0005,
+                            "top1_rate": 1.0,
+                            "non_finite_stages": 0,
+                            "prompt_ids_match": True,
+                            "reference_oracle": "seppia_bf16_eager",
+                            "stages": 9,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            model_p = tmp / "model.gguf"
+            model_p.write_bytes(b"GGUF")
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_subproc_run):
+                gate.run_validate_logits_json(Path("seppia"), model_p, p_bf16)
+                gate.run_validate_logits_json(
+                    Path("seppia"),
+                    model_p,
+                    p_bf16,
+                    extra_args=["--quant", "dense=bf16,kv=bf16", "--drafter", "none"],
+                )
+            self.assertEqual(len(captured_cmds), 2)
+            for cmd in captured_cmds:
+                self.assertEqual(cmd.count("--quant"), 1)
+                self.assertEqual(cmd.count("--drafter"), 1)
+                self.assertNotIn("--no-cuda-graphs", cmd)
+
+            for cid, fam, slot, ref_slot in (
+                ("A6_deepseek_golden", "deepseek", "deepseek_checkpoint", "deepseek_logits_ref"),
+                ("A7_muse_glimmer_golden", "muse_glimmer", "muse_glimmer_checkpoint", "muse_glimmer_logits_ref"),
+            ):
+                spec = next(s for s in gate.CASE_SPECS if s["id"] == cid)
+                captured_cmds.clear()
+                with (
+                    mock.patch.object(gate, "resolve_family_golden_path", return_value=p_bf16),
+                    mock.patch.object(gate.subprocess, "run", side_effect=fake_subproc_run),
+                ):
+                    res = gate._run_case(
+                        spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={slot: model_p, ref_slot: p_bf16},
+                        port=19991,
+                        with_nsys=False,
+                        with_truetok=False,
+                        tier="release",
+                    )
+                self.assertTrue(res["logit_validate_pass"], fam)
+                self.assertEqual(len(captured_cmds), 1)
+                self.assertIn("--quant", captured_cmds[0])
+                self.assertIn("dense=bf16,kv=bf16", captured_cmds[0])
+                self.assertIn("--drafter", captured_cmds[0])
+                self.assertNotIn("--no-cuda-graphs", captured_cmds[0])
+
+            f1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "F1_tiny_fixtures_golden")
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import fetch_hf_fixtures as fh  # noqa: E402
+            import gen_golden_logits as ggl  # noqa: E402
+
+            captured_cmds.clear()
+            with (
+                mock.patch.object(fh, "fetch_fixtures", return_value={}),
+                mock.patch.object(ggl, "DYNAMIC_DIM_RUNTIME_FAMILIES", ()),
+                mock.patch.object(gate, "CANONICAL_ARCH_FAMILIES", ("inkling2",)),
+                mock.patch.object(gate, "resolve_family_golden_path", return_value=p_bf16),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_subproc_run),
+            ):
+                f1_res = gate._run_case(
+                    f1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"inkling2_q4km": model_p, "inkling2_logits_ref": p_bf16},
+                    port=19992,
+                    with_nsys=False,
+                    with_truetok=False,
+                    tier="release",
+                )
+            self.assertTrue(f1_res["logit_validate_pass"])
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("--quant", captured_cmds[0])
+            self.assertIn("dense=bf16,kv=bf16", captured_cmds[0])
+            self.assertIn("--drafter", captured_cmds[0])
+            self.assertNotIn("--no-cuda-graphs", captured_cmds[0])
+
+    def test_batch_matrix_reprobes_dense_and_reports_model_id_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_bm_reprobe_") as td:
+            model_p = Path(td) / "muse_glimmer.gguf"
+            model_p.write_bytes(b"GGUF")
+
+            for spilled_payload in ({"has_spilled_experts": False}, {}):
+                plan_calls: list[list[str]] = []
+
+                def fake_run(cmd, **_kw):
+                    plan_calls.append(list(cmd))
+                    if len(plan_calls) == 1:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=json.dumps(
+                                {
+                                    "is_feasible": True,
+                                    "recommended_max_slots": 2,
+                                    **spilled_payload,
+                                }
+                            ),
+                            stderr="",
+                        )
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps(
+                            {
+                                "is_feasible": True,
+                                "recommended_max_slots": 4,
+                                **spilled_payload,
+                            }
+                        ),
+                        stderr="",
+                    )
+
+                with (
+                    mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(gate, "managed_server", side_effect=RuntimeError("STOP_AFTER_PLAN")),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "STOP_AFTER_PLAN"):
+                        gate._run_batch_matrix_case(
+                            Path("seppia"),
+                            model_p,
+                            ["--ctx", "32768"],
+                            19995,
+                            "muse_glimmer_checkpoint",
+                            "C3_batch_matrix_qwen",
+                            vram_gib=24.0,
+                        )
+                self.assertEqual(len(plan_calls), 2)
+                self.assertEqual(plan_calls[0][plan_calls[0].index("--max-batch") + 1], "auto")
+                self.assertEqual(plan_calls[1][plan_calls[1].index("--max-batch") + 1], "4")
+
+            fail_calls: list[list[str]] = []
+
+            def fake_fail_run(cmd, **_kw):
+                fail_calls.append(list(cmd))
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"is_feasible": True, "recommended_max_slots": 2}),
+                    stderr="",
+                )
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_fail_run):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"C3_batch_matrix_qwen\[muse_glimmer_checkpoint\]:.*min_floor=4",
+                ):
+                    gate._run_batch_matrix_case(
+                        Path("seppia"),
+                        model_p,
+                        ["--ctx", "32768"],
+                        19996,
+                        "muse_glimmer_checkpoint",
+                        "C3_batch_matrix_qwen",
+                        vram_gib=24.0,
+                    )
+            self.assertEqual(len(fail_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
