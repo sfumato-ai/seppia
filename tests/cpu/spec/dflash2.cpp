@@ -2066,6 +2066,38 @@ void test_pick_placement_embed_on_host() {
                    std::size_t{1});
 }
 
+void test_effective_draft_row_cap_and_ring_prefix_overwritten() {
+    for (int exec_slots : {1, 2, 4, 5, 6, 8, 16}) {
+        for (int cap : {0, 16, 24, 32, 48, 64, 128}) {
+            const int eff = effective_draft_row_cap(exec_slots, cap);
+            SEPPIA_TEST_CHECK(eff > 0 && eff <= k_max_batch_draft_rows);
+            if (exec_slots >= 5) {
+                SEPPIA_TEST_CHECK(eff <= 32);
+            }
+            const int warm_block = batch_block_size(exec_slots, eff, 16);
+            const int runtime_block = batch_block_size(exec_slots, eff, 16);
+            SEPPIA_TEST_EQ(warm_block, runtime_block);
+            SEPPIA_TEST_CHECK(exec_slots * warm_block <= k_max_batch_draft_rows);
+        }
+    }
+    SEPPIA_TEST_EQ(effective_draft_row_cap(4, 64), 64);
+    SEPPIA_TEST_EQ(effective_draft_row_cap(5, 64), 32);
+    SEPPIA_TEST_EQ(effective_draft_row_cap(8, 64), 32);
+    SEPPIA_TEST_EQ(effective_draft_row_cap(8, 0), 32);
+    SEPPIA_TEST_EQ(effective_draft_row_cap(8, 24), 24);
+    SEPPIA_TEST_EQ(batch_block_size(8, effective_draft_row_cap(8, 64), 16), 4);
+
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(0, 0, 8));
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(4, 0, 8));
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(4, 4, 0));
+    SEPPIA_TEST_CHECK(!ring_prefix_overwritten(4, 4, 8));
+    SEPPIA_TEST_CHECK(!ring_prefix_overwritten(8, 4, 8));
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(9, 4, 8));
+    SEPPIA_TEST_CHECK(!ring_prefix_overwritten(12, 12, 8));
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(13, 12, 8));
+    SEPPIA_TEST_CHECK(ring_prefix_overwritten(20, 4, 8));
+}
+
 }
 
 int main() {
@@ -2086,6 +2118,7 @@ int main() {
         test_concurrent_dflash2_config_and_discovery();
         test_solo_linear_step_cost_ratio_policy();
         test_pick_placement_embed_on_host();
+        test_effective_draft_row_cap_and_ring_prefix_overwritten();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
         test_measured_placements();

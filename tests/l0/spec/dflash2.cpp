@@ -3341,6 +3341,73 @@ void test_dflash2_bind_choice_embed_on_host_gpu(GpuContext& ctx) {
     }
 }
 
+void test_dflash2_retain_slot_prefix_wraparound_and_preproj(GpuContext& ctx) {
+    constexpr int k_h = 256;
+    constexpr int k_v = 512;
+    constexpr int k_ctx = 16;
+    test::TempDir tmp("dflash2_retain_prefix_wrap");
+    Rng rng(1337);
+    write_mini_dflash2_checkpoint(tmp, 2, rng);
+
+    const std::vector<uint16_t> emb_host = to_bf16(randn(rng, k_v * k_h, 0.2));
+    DeviceArray<uint16_t> emb_d(emb_host);
+    DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    spec::SharedWeights shared{};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                    weights::QuantFormat::bf16};
+    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                      weights::QuantFormat::bf16};
+    shared.valid_vocab_size = k_v;
+
+    spec::Settings settings{};
+    settings.weights_path = tmp.path();
+    settings.weight_format = weights::QuantFormat::bf16;
+
+    DFlash2 df(settings, ctx.facts, false, tmp.path(), shared, k_ctx, ctx.stream.get());
+    df.init_slots(2, 0, ctx.stream.get());
+
+    const int tap_elems = df.config().num_taps() * k_h;
+    DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 64 * tap_elems, 0.3)));
+    std::vector<int32_t> toks12(12);
+    for (int i = 0; i < 12; ++i) toks12[static_cast<std::size_t>(i)] = 10 + i;
+    std::vector<int32_t> toks64(64);
+    for (int i = 0; i < 64; ++i) toks64[static_cast<std::size_t>(i)] = 20 + i;
+
+    df.observe_slot(0, 0, toks12, taps_d.get(), ctx.stream.get());
+    df.observe_slot(1, 0, toks12, taps_d.get(), ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(0), 12);
+    SEPPIA_TEST_EQ(df.slot_length(1), 12);
+
+    df.note_context_preprojected(taps_d.get(), 4);
+    df.retain_slot_prefix(0, 6, ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(0), 6);
+    SEPPIA_TEST_EQ(df.length(), 6);
+
+    df.note_context_preprojected(taps_d.get(), 4);
+    df.retain_slot_prefix(1, 6, ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(1), 6);
+
+    df.observe_slot(0, 6, toks64, taps_d.get(), ctx.stream.get());
+    df.observe_slot(1, 6, toks64, taps_d.get(), ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(0), 70);
+    SEPPIA_TEST_EQ(df.slot_length(1), 70);
+
+    df.note_context_preprojected(taps_d.get(), 4);
+    df.retain_slot_prefix(0, 6, ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(0), 0);
+    SEPPIA_TEST_EQ(df.length(), 0);
+
+    df.note_context_preprojected(taps_d.get(), 4);
+    df.retain_slot_prefix(1, 6, ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(1), 0);
+
+    df.observe_slot(1, 0, toks12, taps_d.get(), ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(1), 12);
+    df.retain_slot_prefix(1, 0, ctx.stream.get());
+    SEPPIA_TEST_EQ(df.slot_length(1), 0);
+    ctx.sync();
+}
+
 }  // namespace
 
 int main() {
@@ -3377,5 +3444,6 @@ int main() {
         test_dflash2_owned_q8_workspace_fallback(ctx);
         test_dflash2_batched_commit_zero_pageable_h2d(ctx);
         test_dflash2_bind_choice_embed_on_host_gpu(ctx);
+        test_dflash2_retain_slot_prefix_wraparound_and_preproj(ctx);
     });
 }

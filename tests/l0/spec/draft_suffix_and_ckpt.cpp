@@ -518,6 +518,36 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     SEPPIA_TEST_EQ(kv.mapped_pages, 256);
 }
 
+void test_pending_commits_discard_slot(const GpuContext& ctx) {
+    spec::PendingCommits pending;
+    pending.init(4, ctx.stream.get());
+
+    kernels::TreeCommit solo_commit{};
+    solo_commit.count = 2;
+    solo_commit.path[0] = 0;
+    solo_commit.path[1] = 1;
+    pending.arm_solo(1, solo_commit, 8);
+    SEPPIA_TEST_CHECK(pending.solo_active());
+    pending.discard_slot(1);
+    SEPPIA_TEST_CHECK(pending.solo_active());
+    pending.discard_slot(0);
+    SEPPIA_TEST_CHECK(!pending.has_pending());
+
+    std::array<kernels::SlotInput, 2> slots{{
+        kernels::SlotInput{.slot_id = 0, .token_id = 1, .seq_tokens = 4, .offset_rows = 0},
+        kernels::SlotInput{.slot_id = 2, .token_id = 2, .seq_tokens = 6, .offset_rows = 2},
+    }};
+    std::array<int32_t, 2> accepted{2, 3};
+    pending.arm_batch(1, 2, 2, false, 4, slots, accepted, {});
+    SEPPIA_TEST_CHECK(pending.batch_active());
+    pending.discard_slot(0);
+    SEPPIA_TEST_CHECK(pending.batch_active());
+    SEPPIA_TEST_EQ(pending.batch_slots()[0].slot_id, -1);
+    SEPPIA_TEST_EQ(pending.batch_slots()[1].slot_id, 2);
+    pending.discard_slot(2);
+    SEPPIA_TEST_CHECK(!pending.has_pending());
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +560,7 @@ int main() {
         test_suffix_and_hybrid_retain_slot_prefix(ctx);
         test_run_verify_and_pending_commits(ctx);
         test_issue_696_verify_slot0_pages_live_and_self_aliasing(ctx);
+        test_pending_commits_discard_slot(ctx);
         ctx.sync();
         vram.check_clean("draft_suffix_and_ckpt");
     });

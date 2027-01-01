@@ -235,8 +235,7 @@ void run_linear(const Linear& lin, Ctx& c, RmsNormRef norm, Tensor<const Bf16> x
     const int init_step = has_prefill_act ? rows : detail::effective_chunk(rows, lin.chunk_rows);
     const bool x_aligned16 =
         c.is_measuring() || norm.active() || (reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u;
-    const bool allow_block_scaled_lt =
-        c.is_measuring() ? true : can_block_scaled_lt(lin.w, init_step, facts);
+    const bool allow_block_scaled_lt = can_block_scaled_lt(lin.w, init_step, facts);
     const LinearStepPlan plan =
         pick_linear_step({.w = lin.w,
                           .rows = rows,

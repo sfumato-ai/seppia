@@ -256,7 +256,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                     layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
         }
-        length_ = start_pos + rows;
+        set_slot_length(0, start_pos + rows);
         return;
     }
 
@@ -269,7 +269,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                                    cudaMemcpyDeviceToDevice, stream));
         kernels::set_commit_pos(params_dev_, static_cast<int64_t>(start_pos), stream);
         launch_commit_graph(rows, stream);
-        length_ = start_pos + rows;
+        set_slot_length(0, start_pos + rows);
         return;
     }
 
@@ -302,7 +302,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
         run_commit(c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
                    static_cast<int64_t>(start_pos + off));
     }
-    length_ = start_pos + rows;
+    set_slot_length(0, start_pos + rows);
 }
 
 void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
@@ -437,11 +437,9 @@ void DFlash2::rebuild_hot_mask() noexcept {
 
 void DFlash2::reset(Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
-    length_ = 0;
+    set_slot_length(0, 0);
     suffix_hint_ = {};
-    preprojected_taps_dev_ = nullptr;
-    preprojected_rows_ = 0;
-    preprojected_row_index_count_ = 0;
+    clear_preprojected();
     has_checkpoint_ = false;
     obs_count_ = 0;
     win_pos_ = 0;
@@ -500,10 +498,8 @@ spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
 
     if (verified_taps_bf16_dev == nullptr) {
-        preprojected_taps_dev_ = nullptr;
-        preprojected_rows_ = 0;
-        preprojected_row_index_count_ = 0;
-        length_ = next_pos;
+        clear_preprojected();
+        set_slot_length(0, next_pos);
         if (verified_tokens_dev != nullptr && !embed_on_host_) {
             launch_draft(0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, seed,
                          stream);
@@ -590,7 +586,7 @@ spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
         } else {
             launch_draft_graph(stream);
         }
-        length_ = next_pos;
+        set_slot_length(0, next_pos);
         return make_proposal(raw_temp > 0.0f);
     }
 
@@ -782,7 +778,7 @@ void DFlash2::restore_checkpoint(Stream stream) {
     SEPPIA_CHECK(has_checkpoint_, "dflash2::restore_checkpoint: no saved checkpoint");
     CUDA_CHECK(
         cudaMemcpyAsync(kv_ring_base_, checkpoint_buf_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
-    length_ = checkpoint_length_;
+    set_slot_length(0, checkpoint_length_);
     active_tier_ = ckpt_shortlist_.active_tier;
     obs_count_ = ckpt_shortlist_.obs_count;
     win_pos_ = ckpt_shortlist_.win_pos;

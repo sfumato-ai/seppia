@@ -70,6 +70,8 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     slot_count_ = std::clamp(neural_slots, 1, k_max_batch_draft_slots);
     slots_initialized_ = true;
     batch_pending_slots_ = 0;
+    slot_lengths_.fill(0);
+    slot_lengths_[0] = length_;
     reset_staged_embed_anchors(stream);
 
     if (slot_count_ > 1) {
@@ -157,8 +159,7 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
     for (int count : slot_counts) {
         if (count < 1 || count > slot_count_) continue;
         const int active_slot_count = bucket_batch_slots(count, slot_count_);
-        const int slot_row_cap =
-            (active_slot_count >= 5 && verify_row_cap > 32) ? 32 : verify_row_cap;
+        const int slot_row_cap = effective_draft_row_cap(active_slot_count, verify_row_cap);
         const int lin_block = batch_block_size(active_slot_count, slot_row_cap, cfg_.block_size);
         const int tree_block =
             supports_tree_mode()
@@ -169,7 +170,7 @@ void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify
         configs[static_cast<std::size_t>(config_count++)] = {lin_block, false};
         if (tree_block >= 4) {
             const spec::CanonicalBatchTreeWidths canon =
-                spec::canonical_batch_tree_widths(active_slot_count, 32, tree_block);
+                spec::canonical_batch_tree_widths(active_slot_count, slot_row_cap, tree_block);
             for (int i = 0; i < canon.count; ++i) {
                 configs[static_cast<std::size_t>(config_count++)] = {
                     canon.widths[static_cast<std::size_t>(i)], true};
@@ -357,9 +358,7 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
 
 void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
-    preprojected_taps_dev_ = nullptr;
-    preprojected_rows_ = 0;
-    preprojected_row_index_count_ = 0;
+    clear_preprojected();
     if (slot_id < 0 || slot_id >= slot_count_) return;
     if (batch_pending_slots_ > 0 && batch_draft_done_) {
         batch_draft_done_.wait(stream);
@@ -369,11 +368,28 @@ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
         return;
     }
     extra_kv_rings_[static_cast<std::size_t>(slot_id - 1)].zero_async(stream);
+    set_slot_length(slot_id, 0);
 }
 
 void DFlash2::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
-    if (slot_id == 0) length_ = std::max(0, prefix_tokens);
+    clear_preprojected();
+    if (slot_id < 0 || slot_id >= slot_count_) return;
+    if (batch_pending_slots_ > 0 && batch_draft_done_) {
+        batch_draft_done_.wait(stream);
+    }
+    const int clamped_prefix = std::max(0, prefix_tokens);
+    const int prev_length = slot_length(slot_id);
+    if (ring_prefix_overwritten(prev_length, clamped_prefix, min_layer_ring_slots())) {
+        if (slot_id == 0) {
+            CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
+        } else {
+            extra_kv_rings_[static_cast<std::size_t>(slot_id - 1)].zero_async(stream);
+        }
+        set_slot_length(slot_id, 0);
+        return;
+    }
+    set_slot_length(slot_id, clamped_prefix);
 }
 
 void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
@@ -405,6 +421,7 @@ void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const
         run_commit(ctx, taps_base + static_cast<std::size_t>(row_offset) * tap_stride_elems,
                    chunk_rows, &segment, 1);
     }
+    set_slot_length(slot_id, start_token_pos + total_rows);
 }
 
 void DFlash2::upload_commit_rings(std::span<const BatchCommitSegment> segments, int layer_begin,
@@ -585,9 +602,7 @@ void DFlash2::observe_slots(std::span<const spec::ObserveSlot> slots,
             observe_tokens(accepted_token_ids.subspan(
                 static_cast<std::size_t>(segment.row_offset),
                 static_cast<std::size_t>(segment.row_count)));
-            if (segment.slot_id == 0) {
-                length_ = static_cast<int>(segment.start_pos) + segment.row_count;
-            }
+            set_slot_length(segment.slot_id, static_cast<int>(segment.start_pos) + segment.row_count);
         }
         if (run_graphed_commit_store(sparse_segments, max_row_end, false)) return;
         store_preprojected_commit_rings(
@@ -675,7 +690,7 @@ void DFlash2::observe_slots(std::span<const spec::ObserveSlot> slots,
         }
         kernels::set_commit_pos(params_dev_, segments[0].start_pos, stream);
         launch_commit_graph(total_rows, stream);
-        length_ = static_cast<int>(segments[0].start_pos) + total_rows;
+        set_slot_length(0, static_cast<int>(segments[0].start_pos) + total_rows);
         return;
     }
 
@@ -694,9 +709,7 @@ void DFlash2::observe_slots(std::span<const spec::ObserveSlot> slots,
         }
         for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
             const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
-            if (segment.slot_id == 0) {
-                length_ = static_cast<int>(segment.start_pos) + segment.row_count;
-            }
+            set_slot_length(segment.slot_id, static_cast<int>(segment.start_pos) + segment.row_count);
         }
         return;
     }
@@ -705,7 +718,7 @@ void DFlash2::observe_slots(std::span<const spec::ObserveSlot> slots,
     run_commit(ctx, commit_ptr, total_rows, segments.data(), segment_count);
     for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
         const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
-        if (segment.slot_id == 0) length_ = static_cast<int>(segment.start_pos) + segment.row_count;
+        set_slot_length(segment.slot_id, static_cast<int>(segment.start_pos) + segment.row_count);
     }
 }
 
@@ -740,11 +753,9 @@ spec::BatchProposeHandle DFlash2::propose_slots_begin(spec::Source source,
               });
 
     const int exec_slots = bucket_batch_slots(active_slot_count, slot_count_);
+    const int slot_row_cap = effective_draft_row_cap(exec_slots, verify_row_cap);
     bool want_tree = supports_tree_mode() && exec_slots <= seppia::kernels::k_max_batch_tree_slots;
-    const int row_budget = (verify_row_cap > 0)
-                               ? std::min(verify_row_cap, k_max_batch_draft_rows)
-                               : k_max_batch_draft_rows;
-    int target_nodes = std::min(seppia::kernels::k_max_tree_nodes, row_budget / exec_slots);
+    int target_nodes = std::min(seppia::kernels::k_max_tree_nodes, slot_row_cap / exec_slots);
     for (int batch_idx = 0; want_tree && batch_idx < active_slot_count; ++batch_idx) {
         const spec::ProposeSlot& req =
             slots[static_cast<std::size_t>(valid_indices[static_cast<std::size_t>(batch_idx)])];
@@ -755,9 +766,9 @@ spec::BatchProposeHandle DFlash2::propose_slots_begin(spec::Source source,
         target_nodes = std::min(target_nodes, req.max_draft_tokens + 1);
     }
     if (want_tree) {
-        const int tree_cap = spec::batch_tree_nodes(exec_slots, row_budget, cfg_.block_size - 1);
+        const int tree_cap = spec::batch_tree_nodes(exec_slots, slot_row_cap, cfg_.block_size - 1);
         const int snapped =
-            spec::canonical_batch_tree_widths(exec_slots, row_budget, tree_cap)
+            spec::canonical_batch_tree_widths(exec_slots, slot_row_cap, tree_cap)
                 .floor_width(target_nodes);
         if (snapped < 4 || exec_slots * snapped > k_max_batch_draft_rows) {
             want_tree = false;
@@ -767,7 +778,7 @@ spec::BatchProposeHandle DFlash2::propose_slots_begin(spec::Source source,
     }
     const int block_tokens = want_tree
                                  ? std::min(cfg_.block_size, target_nodes)
-                                 : batch_block_size(exec_slots, verify_row_cap, cfg_.block_size);
+                                 : batch_block_size(exec_slots, slot_row_cap, cfg_.block_size);
     const int tree_nodes = want_tree ? target_nodes : 0;
     const int tree_tier = want_tree ? (tree_nodes <= 16 ? 16 : 64) : 0;
     if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {

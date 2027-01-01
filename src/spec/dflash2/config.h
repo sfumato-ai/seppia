@@ -232,6 +232,19 @@ constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
     return b < active_slots ? active_slots : b;
 }
 
+constexpr int effective_draft_row_cap(int exec_slots, int verify_row_cap) noexcept {
+    const int raw = (verify_row_cap > 0) ? verify_row_cap : k_max_batch_draft_rows;
+    const int clamped = raw < k_max_batch_draft_rows ? raw : k_max_batch_draft_rows;
+    return (exec_slots >= 5 && clamped > 32) ? 32 : clamped;
+}
+
+constexpr bool ring_prefix_overwritten(int slot_length, int prefix_tokens,
+                                       int min_ring_slots) noexcept {
+    if (prefix_tokens <= 0 || min_ring_slots <= 0) return true;
+    const int safe_end = min_ring_slots > prefix_tokens ? min_ring_slots : prefix_tokens;
+    return slot_length > safe_end;
+}
+
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;

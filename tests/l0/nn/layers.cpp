@@ -2111,6 +2111,48 @@ void test_fp8_linear_small_m_row_parity(Rng& rng, const GpuContext& gpu,
     }
 }
 
+void test_linear_honest_measure_and_pruned_head_default(Rng& rng, const GpuContext& gpu,
+                                                        weights::Q8WorkspaceView q8_ws) {
+    constexpr int k_rows = 256;
+    constexpr int k_cols = 512;
+    constexpr int k_m = 64;
+    const auto x = rand_bf16(rng, std::size_t(k_m) * k_cols, 0.35);
+    std::vector<uint8_t> q_h(std::size_t(k_rows) * (k_cols / 2), 0x22u);
+    std::vector<uint8_t> sc_h(std::size_t(k_rows) * (k_cols / 16), 0x38u);
+    DeviceArray<__nv_bfloat16> d_x(x);
+    DeviceArray<uint8_t> d_q(q_h), d_sc(sc_h);
+    DeviceArray<__nv_bfloat16> d_y(std::size_t(k_m) * k_rows);
+
+    gpu::Facts no_blk_facts = gpu.facts;
+    no_blk_facts.has_block_scaled_mma = false;
+
+    nn::Linear lin{};
+    lin.w = {
+        .data = d_q.get(),
+        .scales = d_sc.get(),
+        .rows = k_rows,
+        .cols = k_cols,
+        .format = weights::QuantFormat::nvfp4,
+        .global_scale = 1.0f,
+        .swizzled_scales = d_sc.get(),
+    };
+    lin.facts = &no_blk_facts;
+    lin.paths = &gpu.paths;
+    lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+    nn::Ctx mc = nn::Ctx::measure();
+    lin.forward(mc, {nullptr, k_m, k_cols}, {nullptr, k_m, k_rows});
+    SEPPIA_TEST_CHECK(mc.total_bytes() > 0u);
+    cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
+    nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
+    lin.forward(c, {d_x.get(), k_m, k_cols}, {d_y.get(), k_m, k_rows});
+    gpu.sync();
+    const auto y_out = d_y.download();
+    for (const __nv_bfloat16 v : y_out) {
+        SEPPIA_TEST_CHECK(std::isfinite(static_cast<float>(v)));
+    }
+}
+
 }
 
 int main() {
@@ -2139,5 +2181,6 @@ int main() {
         test_linear_mid_m_no_bf16_dequant_dead_zone(rng, gpu, q8_ws.view());
         test_concurrent_side_stream_q8_workspace_isolation(rng, gpu, q8_ws.view());
         test_lm_head_measure_and_unaligned_x(rng, gpu, q8_ws.view());
+        test_linear_honest_measure_and_pruned_head_default(rng, gpu, q8_ws.view());
     });
 }

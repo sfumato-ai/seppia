@@ -229,6 +229,11 @@ class DFlash2 final : public spec::Drafter {
         return arena_.bytes() + compact_q4_buf_.bytes();
     }
     int length() const noexcept { return length_; }
+    int slot_length(int32_t slot_id) const noexcept {
+        return (slot_id >= 0 && slot_id < k_max_batch_draft_slots)
+                   ? slot_lengths_[static_cast<std::size_t>(slot_id)]
+                   : 0;
+    }
     int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
     int num_shortlist_tiers() const noexcept { return num_tiers_; }
 
@@ -291,6 +296,25 @@ class DFlash2 final : public spec::Drafter {
                              int layer_count, Stream stream);
     void store_preprojected_commit_rings(std::span<const BatchCommitSegment> segments,
                                          int max_row_end, Stream stream);
+    void clear_preprojected() noexcept {
+        preprojected_taps_dev_ = nullptr;
+        preprojected_rows_ = 0;
+        preprojected_row_index_count_ = 0;
+    }
+    void set_slot_length(int32_t slot_id, int len) noexcept {
+        const int clamped = len > 0 ? len : 0;
+        if (slot_id >= 0 && slot_id < k_max_batch_draft_slots) {
+            slot_lengths_[static_cast<std::size_t>(slot_id)] = clamped;
+        }
+        if (slot_id == 0) length_ = clamped;
+    }
+    int min_layer_ring_slots() const noexcept {
+        int min_slots = ring_slots_;
+        for (int count : layer_ring_slots_) {
+            if (count > 0 && (min_slots <= 0 || count < min_slots)) min_slots = count;
+        }
+        return min_slots;
+    }
     void reset_staged_embed_anchors(Stream stream);
     std::byte* slot_ring_base(int32_t slot_id) const noexcept;
     __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
@@ -428,6 +452,7 @@ class DFlash2 final : public spec::Drafter {
     bool batch_draft_h2d_inflight_ = false;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};
     std::array<int, k_max_batch_draft_slots> batch_max_draft_tokens_{};
+    std::array<int, k_max_batch_draft_slots> slot_lengths_{};
     int batch_pending_slots_ = 0;
     int staged_embed_block_tokens_ = 0;
     int staged_embed_slot_count_ = 0;

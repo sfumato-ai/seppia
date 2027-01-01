@@ -1299,7 +1299,8 @@ bool DFlash2::emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) 
     if (cfg_.num_layers > k_max_batch_layers) return false;
     const int exec_slots = bucket_batch_slots(io.active_slots, slot_count_);
     if (exec_slots <= 0) return false;
-    const int block_tokens = batch_block_size(exec_slots, io.max_rows, cfg_.block_size);
+    const int slot_row_cap = effective_draft_row_cap(exec_slots, io.max_rows);
+    const int block_tokens = batch_block_size(exec_slots, slot_row_cap, cfg_.block_size);
     nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
                               {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     run_draft_pass(c, active_tier_, false, exec_slots, block_tokens);

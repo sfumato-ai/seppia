@@ -42,7 +42,7 @@ struct PrunedHead {
     }
 
     void argmax_rows(const void* x_bf16, int rows, int32_t* out_ids, Stream stream,
-                     kernels::head::pruned::Stats* stats_dev = nullptr, float softcap = 30.0f,
+                     kernels::head::pruned::Stats* stats_dev = nullptr, float softcap = 0.0f,
                      float* max_prob_out = nullptr, int vocab_limit = 0) const {
         const auto* const x_u16 = static_cast<const uint16_t*>(x_bf16);
         for (int r0 = 0; r0 < rows; r0 += kernels::head::pruned::k_max_rows) {
