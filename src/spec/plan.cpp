@@ -23,14 +23,18 @@ constexpr float k_batch_breakeven_margin = 0.96f;
 constexpr int k_batch_breakeven_streak = 4;
 constexpr int k_batch_breakeven_cooldown = 32;
 constexpr int k_solo_breakeven_warmup_rounds = 2;
+constexpr int k_solo_stochastic_breakeven_warmup_rounds = 6;
 constexpr int k_solo_breakeven_streak = 4;
-constexpr int k_solo_stochastic_breakeven_streak = 6;
+constexpr int k_solo_stochastic_breakeven_streak = 12;
+constexpr float k_solo_breakeven_deadband = 1.05f;
 constexpr int k_solo_cooldown_rounds = 16;
 constexpr int k_solo_reprobe_cooldown_rounds = 64;
 constexpr int k_resident_probe_min_rounds = 4;
 constexpr int k_suffix_wide_min_match_len = 12;
 constexpr float k_overhead_spike_clamp = 1.75f;
 constexpr float k_latency_spike_clamp = 1.35f;
+constexpr float k_latency_drop_ratio = 0.5f;
+constexpr float k_latency_drop_alpha = 0.75f;
 constexpr float k_prior_chain_step_frac = 0.15f;
 constexpr float k_prior_draft_pass_frac = 0.12f;
 constexpr float k_suffix_lookup_ms = 0.02f;
@@ -163,7 +167,9 @@ bool LatencyTable::observe(LatencyKey key, float ms, bool was_graph_capture) noe
         e.ema_ms = ms;
         e.samples = 1.0f;
     } else {
-        const float w = std::max(k_latency_alpha, 1.0f / (e.samples + 1.0f));
+        const bool sharp_drop = (e.samples >= 2.0f) && (ms < e.ema_ms * k_latency_drop_ratio);
+        const float w =
+            sharp_drop ? k_latency_drop_alpha : std::max(k_latency_alpha, 1.0f / (e.samples + 1.0f));
         const float clamped_ms =
             (e.samples >= 2.0f) ? std::min(ms, e.ema_ms * k_latency_spike_clamp) : ms;
         e.ema_ms = (1.0f - w) * e.ema_ms + w * clamped_ms;
@@ -1147,7 +1153,9 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.wide_suffix_warm = false;
             }
         } else if (!is_suffix) {
-            const float accept_alpha = obs.stochastic ? 0.125f : 0.25f;
+            const float accept_alpha = obs.stochastic ? 0.06f : 0.25f;
+            const float accept_w =
+                std::max(accept_alpha, 1.0f / static_cast<float>(std::max(1, budget.spec_rounds)));
             const bool was_reprobe = budget.reprobe_neural;
             budget.reprobe_neural = false;
             const float acc_f = static_cast<float>(clamped_acc);
@@ -1155,10 +1163,12 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.neural_accept_ema = acc_f;
             } else {
                 budget.neural_accept_ema =
-                    (1.0f - accept_alpha) * budget.neural_accept_ema + accept_alpha * acc_f;
+                    (1.0f - accept_w) * budget.neural_accept_ema + accept_w * acc_f;
             }
+            const int warmup_rounds = obs.stochastic ? k_solo_stochastic_breakeven_warmup_rounds
+                                                     : k_solo_breakeven_warmup_rounds;
             if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr &&
-                budget.spec_rounds > k_solo_breakeven_warmup_rounds) {
+                budget.spec_rounds > warmup_rounds) {
                 if (budget.stops.valid() && budget.stops.use_breakeven_guard()) {
                     const bool off = budget.timing->has_offloaded_experts();
                     const float plain_ms = budget.timing->latency.lookup({1, 1, false, off});
@@ -1182,7 +1192,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                         const int req_streak = obs.stochastic ? k_solo_stochastic_breakeven_streak
                                                               : k_solo_breakeven_streak;
                         if (std::isfinite(total_ms) && total_ms > 0.0f &&
-                            (eff_exp / total_ms) < (1.0f / plain_ms)) {
+                            (eff_exp / total_ms) * k_solo_breakeven_deadband < (1.0f / plain_ms)) {
                             if (was_reprobe) {
                                 if (!obs.stochastic && clamped_acc == 0) {
                                     budget.cooldown_rounds = k_solo_reprobe_cooldown_rounds;
@@ -1194,8 +1204,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                                 ++budget.breakeven_low_streak;
                                 if (budget.breakeven_low_streak >= req_streak) {
                                     budget.cooldown_rounds =
-                                        (budget.spec_rounds >
-                                         k_solo_breakeven_warmup_rounds + req_streak)
+                                        (budget.spec_rounds > warmup_rounds + req_streak)
                                             ? k_solo_reprobe_cooldown_rounds
                                             : k_solo_cooldown_rounds;
                                     budget.breakeven_low_streak = 0;

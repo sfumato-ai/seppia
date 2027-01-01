@@ -1637,8 +1637,8 @@ void test_solo_breakeven_unbiased_ema_and_resident_probe() {
                                        .verify_rows = 16,
                                        .draft_tokens = 15,
                                        .accepted_tokens = 4,
-                                       .round_ms = 26.0f,
-                                       .verify_ms = 26.0f,
+                                       .round_ms = 27.0f,
+                                       .verify_ms = 27.0f,
                                        .draft_ms = 0.0f});
     }
     SEPPIA_TEST_CHECK(budget.neural_accept_ema > 3.5f);
@@ -1668,8 +1668,8 @@ void test_solo_breakeven_unbiased_ema_and_resident_probe() {
                                        .verify_rows = 16,
                                        .draft_tokens = 15,
                                        .accepted_tokens = 4,
-                                       .round_ms = 26.0f,
-                                       .verify_ms = 26.0f,
+                                       .round_ms = 27.0f,
+                                       .verify_ms = 27.0f,
                                        .draft_ms = 0.0f});
     }
     SEPPIA_TEST_EQ(budget.breakeven_low_streak, 2);
@@ -1688,11 +1688,17 @@ void test_solo_breakeven_unbiased_ema_and_resident_probe() {
                                    .verify_rows = 16,
                                    .draft_tokens = 15,
                                    .accepted_tokens = 4,
-                                   .round_ms = 26.0f,
-                                   .verify_ms = 26.0f,
+                                   .round_ms = 27.0f,
+                                   .verify_ms = 27.0f,
                                    .draft_ms = 0.0f});
     SEPPIA_TEST_EQ(budget.cooldown_rounds, 64);
     SEPPIA_TEST_EQ(budget.breakeven_low_streak, 0);
+
+    LatencyTable drop_tbl{};
+    for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(drop_tbl.observe({1, 4, false, true}, 50.0f));
+    SEPPIA_TEST_CHECK(drop_tbl.observe({1, 4, false, true}, 8.0f));
+    SEPPIA_TEST_CHECK(drop_tbl.observe({1, 4, false, true}, 8.0f));
+    SEPPIA_TEST_CHECK(drop_tbl.lookup({1, 4, false, true}) < 15.0f);
 }
 
 struct TrajectoryStats {
@@ -1879,6 +1885,30 @@ void test_traj_noisy_winning_t06_no_false_cooldown() {
     SEPPIA_TEST_CHECK(200 - stats.spec_rounds <= 16);
 
     {
+        Timing mtp_timing{};
+        mtp_timing.configure(true, false);
+        DraftBudget mtp_budget{};
+        mtp_budget.timing = &mtp_timing;
+        mtp_budget.reset_slot(SpecMode::auto_pick, 8, 0.05f);
+        const RoundInput mtp_input{
+            .has_neural = true,
+            .neural_supports_tree = false,
+            .stochastic = true,
+            .max_decode_m = 5,
+            .rem_ctx_tokens = 4096,
+            .rem_gen_tokens = 1024,
+        };
+        const std::array<float, 5> mtp_cdf{0.35f, 0.25f, 0.20f, 0.12f, 0.08f};
+        uint64_t mtp_rng = 0x1020304050607005ULL;
+        const TrajectoryStats mtp_stats = run_solo_trajectory(
+            mtp_budget, mtp_input, 200, 7.27f, 11.5f, 3.5f, 5, RoundKind::neural_linear, 0.08f, 0,
+            1.0f, mtp_rng, [&](int, const RoundPlan&, uint64_t& s) { return sample_cdf(mtp_cdf, s); });
+        const double mtp_oracle_tps = 1000.0 * (1.0 + 1.33) / (11.5 + 3.5);
+        SEPPIA_TEST_EQ(mtp_stats.cooldowns, 0);
+        SEPPIA_TEST_CHECK(mtp_stats.tps >= 0.96 * mtp_oracle_tps);
+    }
+
+    {
         Timing reprobe_timing{};
         reprobe_timing.configure(false, false);
         reprobe_timing.observe_latency(1, 1, false, 5.0f);
@@ -1899,7 +1929,7 @@ void test_traj_noisy_winning_t06_no_false_cooldown() {
                                                .kind = RoundKind::neural_tree,
                                                .stochastic = true});
         SEPPIA_TEST_EQ(sampled_budget.cooldown_rounds, 0);
-        SEPPIA_TEST_EQ(sampled_budget.breakeven_low_streak, 4);
+        SEPPIA_TEST_EQ(sampled_budget.breakeven_low_streak, 10);
 
         DraftBudget greedy_budget{};
         greedy_budget.timing = &reprobe_timing;
