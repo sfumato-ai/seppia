@@ -3235,6 +3235,112 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(lazy_counts[0] >= 0 && lazy_counts[0] <= host_emb_df.max_tokens());
 }
 
+void test_dflash2_bind_choice_embed_on_host_gpu(GpuContext& ctx) {
+    constexpr int k_h = 256, k_v = 512, k_ctx = 64;
+    test::TempDir tmp("dflash2_bind_choice_embed_host");
+    Rng rng(1201);
+    write_mini_dflash2_checkpoint(tmp, 2, rng);
+
+    const std::vector<uint16_t> emb_host = to_bf16(randn(rng, k_v * k_h, 0.2));
+    DeviceArray<uint16_t> emb_d(emb_host);
+    DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+
+    spec::SharedWeights gpu_shared{};
+    gpu_shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                        weights::QuantFormat::bf16};
+    gpu_shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                          weights::QuantFormat::bf16};
+    gpu_shared.valid_vocab_size = k_v;
+    gpu_shared.embed_on_host = false;
+
+    spec::SharedWeights host_shared = gpu_shared;
+    host_shared.embed.data = emb_host.data();
+    host_shared.embed_on_host = true;
+
+    auto measure_for = [&](bool embed_host) {
+        PlacementInput in{};
+        in.drafter_path = tmp.path();
+        in.facts = ctx.facts;
+        in.unembed = gpu_shared.unembed;
+        in.format = weights::QuantFormat::bf16;
+        in.target_vocab = k_v;
+        in.max_ctx_tokens = k_ctx;
+        in.full_ring_cap = k_min_full_ring_tokens;
+        in.embed_on_host = embed_host;
+        in.host_codebooks = false;
+        const auto choices = measure_placements(in);
+        SEPPIA_TEST_CHECK(!choices.empty());
+        SEPPIA_TEST_EQ(choices.front().embed_on_host, embed_host);
+        return choices.front();
+    };
+
+    const spec::Placement p_gpu = measure_for(false);
+    const spec::Placement p_host = measure_for(true);
+    SEPPIA_TEST_CHECK(p_host.device_bytes > p_gpu.device_bytes);
+    SEPPIA_TEST_CHECK(p_host.pinned_host_bytes > p_gpu.pinned_host_bytes);
+
+    auto make_settings = [&](const spec::Placement& pl) {
+        spec::Settings settings{};
+        settings.weights_path = tmp.path();
+        settings.weight_format = weights::QuantFormat::bf16;
+        settings.host_codebooks = pl.host_codebooks;
+        settings.placement = pl;
+        return settings;
+    };
+
+    auto assert_no_stage_note = [](const perf::RequestScope& scope, std::size_t eng_before) {
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("dflash2_embed_stage"), eng_before);
+        for (int i = 0; i < scope.note_count; ++i) {
+            SEPPIA_TEST_CHECK(scope.notes[static_cast<std::size_t>(i)].tag !=
+                              "dflash2_embed_stage");
+        }
+    };
+
+    for (const auto& [shared_ptr, grant, label] : {
+             std::tuple{&gpu_shared, p_gpu, "dflash2_exact_gpu_gpu"},
+             std::tuple{&host_shared, p_host, "dflash2_exact_host_host"},
+             std::tuple{&gpu_shared, p_host, "dflash2_uva_subset_gpu_host"},
+         }) {
+        test::VramScope vram;
+        const std::size_t eng_before = perf::state().engine_note_count("dflash2_embed_stage");
+        perf::RequestScope perf_scope;
+        {
+            DFlash2 df(make_settings(grant), ctx.facts, false, tmp.path(), *shared_ptr, k_ctx,
+                       ctx.stream.get());
+            ctx.sync();
+        }
+        assert_no_stage_note(perf_scope, eng_before);
+        vram.check_clean(label);
+    }
+
+    {
+        test::VramScope vram;
+        SEPPIA_TEST_THROWS(
+            DFlash2(make_settings(p_gpu), ctx.facts, false, tmp.path(), host_shared, k_ctx,
+                    ctx.stream.get()),
+            std::runtime_error);
+        vram.check_clean("dflash2_host_runtime_tight_gpu_grant_reject");
+    }
+
+    {
+        spec::Placement bad_source = p_gpu;
+        bad_source.source_id ^= 1ULL;
+        spec::Placement shrunk_dev = p_gpu;
+        shrunk_dev.device_bytes -= 4096;
+        spec::Placement bad_cb = p_host;
+        bad_cb.host_codebooks = !p_host.host_codebooks;
+
+        for (const spec::Placement& tampered : {bad_source, shrunk_dev, bad_cb}) {
+            test::VramScope vram;
+            SEPPIA_TEST_THROWS(
+                DFlash2(make_settings(tampered), ctx.facts, false, tmp.path(), gpu_shared, k_ctx,
+                        ctx.stream.get()),
+                std::runtime_error);
+            vram.check_clean("dflash2_tampered_grant_reject");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3270,5 +3376,6 @@ int main() {
         test_dflash2_clear_caches_and_recapture(ctx);
         test_dflash2_owned_q8_workspace_fallback(ctx);
         test_dflash2_batched_commit_zero_pageable_h2d(ctx);
+        test_dflash2_bind_choice_embed_on_host_gpu(ctx);
     });
 }

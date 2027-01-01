@@ -8983,6 +8983,585 @@ void test_can_beat_protected_work_no_pool_limits_min_prefill_vs_full_prefill() {
     SEPPIA_TEST_EQ(plan_both.pool.prefill_chunk_tokens, req.preferred_prefill_tokens);
 }
 
+void test_snap_step_row_bucket_boundaries() {
+    mem::WarmGraphProfile empty_profile{};
+    for (int rows : {std::numeric_limits<int>::min(), -1, 0, 1, 9, 17, 33, 128, 160, 255, 256,
+                     std::numeric_limits<int>::max()}) {
+        SEPPIA_TEST_EQ(mem::snap_step_row_bucket(rows, empty_profile), rows);
+    }
+
+    mem::WarmGraphProfile bucketed{};
+    mem::set_step_row_buckets(bucketed, models::muse_glimmer::k_step_row_buckets);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(std::numeric_limits<int>::min(), bucketed),
+                   std::numeric_limits<int>::min());
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(-1, bucketed), -1);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(0, bucketed), 0);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(1, bucketed), 1);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(9, bucketed), 12);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(17, bucketed), 24);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(33, bucketed), 48);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(128, bucketed), 128);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(160, bucketed), 160);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(255, bucketed), 255);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(256, bucketed), 256);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(std::numeric_limits<int>::max(), bucketed),
+                   std::numeric_limits<int>::max());
+
+    mem::WarmGraphProfile corrupt = bucketed;
+    corrupt.step_row_bucket_count = 255;
+    for (std::size_t i = models::muse_glimmer::k_step_row_buckets.size();
+         i < corrupt.step_row_buckets.size(); ++i) {
+        corrupt.step_row_buckets[i] = 200;
+    }
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(17, corrupt), 24);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(160, corrupt), 200);
+    SEPPIA_TEST_EQ(mem::snap_step_row_bucket(256, corrupt), 256);
+
+    const mem::WarmBatch b128{.slots = 4, .rows = 128, .head = mem::WarmHead::dense};
+    const mem::WarmBatch b160{.slots = 4, .rows = 160, .head = mem::WarmHead::dense};
+    const mem::WarmBatch b256{.slots = 4, .rows = 256, .head = mem::WarmHead::dense};
+    const uint64_t k128 = mem::warm_batch_graph_key(b128, bucketed);
+    SEPPIA_TEST_EQ(mem::warm_batch_graph_key(b160, bucketed), k128);
+    SEPPIA_TEST_EQ(mem::warm_batch_graph_key(b256, bucketed), k128);
+}
+
+void test_plan_bucketed_verify_rows_and_high_vram_parity() {
+    std::array<mem::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    dev24[0].facts.can_map_host_memory = true;
+    const std::array<mem::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
+    const mem::HostSnapshot host = make_host(128, 96, false);
+
+    auto make_fp = [](bool bucketed, bool with_kv_resident) {
+        mem::ModelFootprint fp{};
+        fp.num_layers = 32;
+        fp.static_dense_bytes = 6 * k_gib;
+        fp.embed_bytes = 256 * k_mib;
+        fp.lm_head_bytes = 256 * k_mib;
+        fp.decode_scratch_bytes = 64 * k_mib;
+        fp.prefill = mem::WorkingSet{128 * k_mib};
+        fp.bytes_per_slot_state = 16 * k_mib;
+        fp.bytes_per_verify_row = 2 * k_mib;
+        fp.default_kv_format = kv::Format::fp8;
+        mem::KvFormatFootprint kv_fp =
+            with_kv_resident
+                ? mem::KvFormatFootprint::layered(16, 4, 8 * k_kib, 8 * k_kib, 1 * k_kib, 512)
+                : mem::KvFormatFootprint{16, 512 * k_kib};
+        kv_fp.bytes_per_verify_row = 2 * k_mib;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = kv_fp;
+        if (bucketed) {
+            mem::set_step_row_buckets(fp.warm_graphs, models::muse_glimmer::k_step_row_buckets);
+        }
+        if (with_kv_resident) {
+            fp.kv_resident = mem::KvResidentCapability{
+                .supported = true,
+                .sparse_block_tokens = 32,
+                .max_selected_blocks_per_row = 64,
+                .min_resident_pages = 256,
+            };
+        }
+        return fp;
+    };
+
+    auto make_req = [](int verify_rows, bool use_kv_res) {
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.use_cuda_graphs = false;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        req.kv_grow = false;
+        req.kv_host_mode = tier::HostMode::disabled;
+        if (use_kv_res) req.kv_resident_mode = gpu::KvResidentMode::fixed;
+        req.pool_limits = mem::PoolLimits{
+            .max_slots = 4,
+            .recommended_max_slots = 4,
+            .target_active_slots = 4,
+            .max_spec_verify_rows = verify_rows,
+            .max_neural_slots = 4,
+            .use_multi_slot_spec = true,
+            .max_decode_m = 8,
+        };
+        return req;
+    };
+
+    const mem::ModelFootprint fp_bucketed = make_fp(true, false);
+    const mem::ModelFootprint fp_unbucketed = make_fp(false, false);
+    const mem::MemoryPlan p_b20 = mem::plan(dev24, host, fp_bucketed, make_req(20, false));
+    const mem::MemoryPlan p_b24 = mem::plan(dev24, host, fp_bucketed, make_req(24, false));
+    const mem::MemoryPlan p_u20 = mem::plan(dev24, host, fp_unbucketed, make_req(20, false));
+    SEPPIA_TEST_CHECK(p_b20.is_feasible && p_b24.is_feasible && p_u20.is_feasible);
+    SEPPIA_TEST_EQ(p_b20.pool.max_spec_verify_rows, 20);
+    SEPPIA_TEST_EQ(p_b24.pool.max_spec_verify_rows, 24);
+    SEPPIA_TEST_EQ(p_u20.pool.max_spec_verify_rows, 20);
+    SEPPIA_TEST_EQ(p_b20.cards[0].scratch_and_graph_bytes, p_b24.cards[0].scratch_and_graph_bytes);
+    SEPPIA_TEST_EQ(p_b20.cards[0].scratch_and_graph_bytes - p_u20.cards[0].scratch_and_graph_bytes,
+                   std::size_t{4} * 2 * k_mib);
+
+    mem::ModelFootprint fp_b17 = fp_bucketed;
+    mem::ModelFootprint fp_u17 = fp_unbucketed;
+    fp_b17.min_verify_rows = 17;
+    fp_u17.min_verify_rows = 17;
+    const mem::MemoryPlan p_b17 = mem::plan(dev24, host, fp_b17, make_req(16, false));
+    const mem::MemoryPlan p_u17 = mem::plan(dev24, host, fp_u17, make_req(16, false));
+    SEPPIA_TEST_CHECK(p_b17.is_feasible && p_u17.is_feasible);
+    SEPPIA_TEST_EQ(p_b17.cards[0].scratch_and_graph_bytes, p_b24.cards[0].scratch_and_graph_bytes);
+    SEPPIA_TEST_EQ(p_b17.cards[0].scratch_and_graph_bytes - p_u17.cards[0].scratch_and_graph_bytes,
+                   std::size_t{7} * 2 * k_mib);
+
+    const mem::ModelFootprint fp_res_b = make_fp(true, true);
+    const mem::ModelFootprint fp_res_u = make_fp(false, true);
+    auto req_res = make_req(20, true);
+    req_res.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
+    req_res.kv_grow = true;
+    req_res.kv_resident_tokens = 16384;
+    const mem::MemoryPlan p_res_b = mem::plan(dev24, host, fp_res_b, req_res);
+    const mem::MemoryPlan p_res_u = mem::plan(dev24, host, fp_res_u, req_res);
+    SEPPIA_TEST_CHECK(p_res_b.is_feasible && p_res_u.is_feasible);
+    SEPPIA_TEST_CHECK(p_res_b.uses_kv_resident() && p_res_u.uses_kv_resident());
+    SEPPIA_TEST_EQ(p_res_b.resident_pages, p_res_u.resident_pages);
+    SEPPIA_TEST_EQ(p_res_b.cards[0].kv_reserved_bytes, p_res_u.cards[0].kv_reserved_bytes);
+    const std::size_t expected_grow = mem::kv_resident_grow_vram_bytes(
+        p_res_b, dev24[0].vmm_granularity_bytes, fp_res_b.kv_resident, 8, host.page_bytes);
+    SEPPIA_TEST_CHECK(expected_grow > 0);
+    SEPPIA_TEST_EQ(p_res_b.cards[0].kv_reserved_bytes - p_res_b.cards[0].kv_initial_mapped_bytes,
+                   expected_grow);
+
+    auto req_hi = make_req(24, false);
+    req_hi.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
+    req_hi.pool_limits->max_slots = 16;
+    req_hi.pool_limits->recommended_max_slots = 16;
+    req_hi.pool_limits->target_active_slots = 16;
+    const mem::MemoryPlan p_hi_b = mem::plan(dev96, host, fp_bucketed, req_hi);
+    const mem::MemoryPlan p_hi_u = mem::plan(dev96, host, fp_unbucketed, req_hi);
+    SEPPIA_TEST_CHECK(p_hi_b.is_feasible && p_hi_u.is_feasible);
+    SEPPIA_TEST_EQ(p_hi_b.pool.kv.ctx_tokens, 65536);
+    SEPPIA_TEST_EQ(p_hi_b.pool.max_slots, 16);
+    SEPPIA_TEST_EQ(p_hi_b.pool.kv.ctx_tokens, p_hi_u.pool.kv.ctx_tokens);
+    SEPPIA_TEST_EQ(p_hi_b.pool.max_slots, p_hi_u.pool.max_slots);
+}
+
+void test_plan_drafter_embed_on_host_pairing_and_pin_cap() {
+    auto make_draft = [](bool host_cb, bool embed_host, int tier, std::size_t dev_mib,
+                         std::size_t pin_mib) {
+        return spec::Placement{
+            .format = weights::QuantFormat::bf16,
+            .codebook_format = weights::QuantFormat::bf16,
+            .host_codebooks = host_cb,
+            .embed_on_host = embed_host,
+            .compact_tier = tier,
+            .full_ring_cap = 4096,
+            .device_bytes = dev_mib * k_mib,
+            .load_peak_bytes = (dev_mib + 16u) * k_mib,
+            .pinned_host_bytes = pin_mib * k_mib,
+            .neural_slot_bytes = 4 * k_mib,
+            .max_neural_slots = 4,
+            .source_id = 0x7261u,
+        };
+    };
+
+    const std::vector<spec::Placement> mixed_choices{
+        make_draft(false, false, 1, 600, 16),
+        make_draft(false, false, 0, 500, 16),
+        make_draft(true, false, 1, 450, 200),
+        make_draft(false, true, 1, 620, 64),
+        make_draft(false, true, 0, 520, 64),
+        make_draft(true, true, 1, 470, 260),
+    };
+
+    {
+        const std::array<mem::DeviceSnapshot, 1> dev96{make_dev(0, 96, 94, false, false, true)};
+        const mem::HostSnapshot host = make_host(128, 96, false);
+        mem::ModelFootprint fp{};
+        fp.num_layers = 32;
+        fp.static_dense_bytes = 12 * k_gib;
+        fp.embed_bytes = 2 * k_gib;
+        fp.lm_head_bytes = 2 * k_gib;
+        fp.decode_scratch_bytes = 64 * k_mib;
+        fp.prefill = mem::WorkingSet{128 * k_mib};
+        fp.default_kv_format = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] =
+            mem::KvFormatFootprint{16, 512 * k_kib};
+        fp.drafter.choices = mixed_choices;
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = false;
+        req.kv_host_mode = tier::HostMode::disabled;
+
+        const mem::MemoryPlan dense_hi = mem::plan(dev96, host, fp, req);
+        SEPPIA_TEST_CHECK(dense_hi.is_feasible && dense_hi.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(!dense_hi.is_embed_host);
+        SEPPIA_TEST_EQ(dense_hi.drafter_placement->embed_on_host, dense_hi.is_embed_host);
+        SEPPIA_TEST_EQ(dense_hi.drafter_placement->compact_tier, 1);
+        const auto j_gpu = nlohmann::json::parse(mem::format_plan(dense_hi, true));
+        SEPPIA_TEST_CHECK(j_gpu["drafter_placement"].contains("embed_on_host"));
+        SEPPIA_TEST_EQ(j_gpu["drafter_placement"]["embed_on_host"].get<bool>(), false);
+
+        req.is_embed_host = true;
+        const mem::MemoryPlan dense_host = mem::plan(dev96, host, fp, req);
+        SEPPIA_TEST_CHECK(dense_host.is_feasible && dense_host.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(dense_host.is_embed_host);
+        SEPPIA_TEST_EQ(dense_host.drafter_placement->embed_on_host, dense_host.is_embed_host);
+        SEPPIA_TEST_EQ(dense_host.drafter_placement->compact_tier, 1);
+        const auto j_host = nlohmann::json::parse(mem::format_plan(dense_host, true));
+        SEPPIA_TEST_EQ(j_host["drafter_placement"]["embed_on_host"].get<bool>(), true);
+
+        mem::ModelFootprint fp_legacy = fp;
+        fp_legacy.drafter.choices = {mixed_choices[0], mixed_choices[1]};
+        const mem::MemoryPlan legacy_host = mem::plan(dev96, host, fp_legacy, req);
+        SEPPIA_TEST_CHECK(legacy_host.is_feasible && legacy_host.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(legacy_host.is_embed_host);
+        SEPPIA_TEST_CHECK(!legacy_host.drafter_placement->embed_on_host);
+    }
+
+    {
+        const std::array<mem::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+        mem::HostSnapshot host = make_host(64, 48, false);
+        mem::ModelFootprint fp =
+            make_moe_footprint(32, 128, 8, 6 * k_mib, 2 * k_gib, 2 * k_gib);
+        fp.drafter.storage = {};
+        fp.drafter.choices = mixed_choices;
+
+        mem::PlanRequest req{};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.has_drafter = true;
+        req.use_cuda_graphs = false;
+        req.kv_host_mode = tier::HostMode::disabled;
+
+        const mem::MemoryPlan spilled = mem::plan(dev24, host, fp, req);
+        SEPPIA_TEST_CHECK(spilled.is_feasible && spilled.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(spilled.has_spilled_experts);
+        SEPPIA_TEST_CHECK(spilled.is_embed_host);
+        SEPPIA_TEST_EQ(spilled.drafter_placement->embed_on_host, true);
+        SEPPIA_TEST_EQ(spilled.drafter_placement->compact_tier, 1);
+
+        mem::HostSnapshot tight_host = host;
+        tight_host.has_pin_limit_override = true;
+        tight_host.pin_limit_bytes = 12 * k_gib;
+        mem::ModelFootprint fp_pin = fp;
+        fp_pin.drafter.choices = {
+            make_draft(false, false, 1, 600, 16),
+            make_draft(false, true, 1, 620, 512),
+        };
+        const mem::MemoryPlan tight_plan = mem::plan(dev24, tight_host, fp_pin, req);
+        SEPPIA_TEST_CHECK(tight_plan.is_feasible && tight_plan.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(tight_plan.is_embed_host);
+        SEPPIA_TEST_EQ(tight_plan.drafter_placement->embed_on_host, true);
+        SEPPIA_TEST_CHECK(tight_plan.drafter_placement->pinned_host_bytes == 512u * k_mib);
+        const std::size_t total_pinned = tight_plan.expert_ram_bytes +
+                                         fp_pin.embed_host_bytes(tight_host.page_bytes) +
+                                         tight_plan.drafter_placement->pinned_host_bytes;
+        SEPPIA_TEST_CHECK(total_pinned <= tight_host.pin_limit_bytes);
+    }
+}
+
+void test_word_table_embed_lora_and_host_payload() {
+    test::TempDir tmp("seppia_726_word_table_host_embed");
+    constexpr int k_vocab = 256;
+    constexpr int k_hidden = 128;
+    constexpr int k_rank = 4;
+
+    auto make_cfg = [&] {
+        ModelConfig cfg{};
+        cfg.num_layers = 1;
+        cfg.hidden = k_hidden;
+        cfg.q_heads = 2;
+        cfg.kv_heads = 2;
+        cfg.head_dim = 64;
+        cfg.inter_size = 256;
+        cfg.vocab_size = k_vocab;
+        return cfg;
+    };
+
+    const std::vector<std::byte> bf16_emb(
+        static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(uint16_t), std::byte{0});
+    const std::vector<std::byte> f32_emb(
+        static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(float), std::byte{0});
+    const std::vector<std::byte> bf16_proj(
+        static_cast<std::size_t>(k_hidden) * k_hidden * sizeof(uint16_t), std::byte{0});
+    const auto make_bf16_ones = [](std::size_t elems) {
+        std::vector<std::byte> out(elems * sizeof(uint16_t));
+        const uint16_t one = 0x3F80u;
+        for (std::size_t i = 0; i < elems; ++i) {
+            std::memcpy(out.data() + i * sizeof(uint16_t), &one, sizeof(uint16_t));
+        }
+        return out;
+    };
+    const std::vector<std::byte> lora_a =
+        make_bf16_ones(static_cast<std::size_t>(k_rank) * k_hidden);
+    const std::vector<std::byte> lora_b_emb =
+        make_bf16_ones(static_cast<std::size_t>(k_vocab) * k_rank);
+    const std::vector<std::byte> lora_b_q =
+        make_bf16_ones(static_cast<std::size_t>(k_hidden) * k_rank);
+
+    const auto lora_embed_path = tmp.child("lora_embed.safetensors");
+    weights::safetensors::write_file(
+        lora_embed_path,
+        std::array<weights::safetensors::WriteTensor, 2>{{
+            {"model.embed_tokens.lora_A.weight", weights::Storage::bf16, {k_rank, k_hidden}, lora_a},
+            {"model.embed_tokens.lora_B.weight", weights::Storage::bf16, {k_vocab, k_rank}, lora_b_emb},
+        }});
+
+    const auto lora_q_path = tmp.child("lora_q.safetensors");
+    weights::safetensors::write_file(
+        lora_q_path,
+        std::array<weights::safetensors::WriteTensor, 2>{{
+            {"model.layers.0.self_attn.q_proj.lora_A.weight",
+             weights::Storage::bf16,
+             {k_rank, k_hidden},
+             lora_a},
+            {"model.layers.0.self_attn.q_proj.lora_B.weight",
+             weights::Storage::bf16,
+             {k_hidden, k_rank},
+             lora_b_q},
+        }});
+
+    const auto make_probe_input = [&](const std::filesystem::path& model_path,
+                                      const std::filesystem::path* lora_path = nullptr) {
+        models::FootprintProbeInput in{};
+        in.model_path = model_path;
+        in.config = make_cfg();
+        in.facts.cc_major = 8;
+        in.facts.cc_minor = 9;
+        in.facts.has_fp8 = true;
+        in.profile.precision.kv = kv::Format::fp8;
+        in.profile.prefill_chunk_tokens = 64;
+        if (lora_path != nullptr) in.loras.push_back({*lora_path, 1.0f});
+        return in;
+    };
+
+    const auto open_test_adapters = [&](const models::FootprintProbeInput& in) {
+        return [&in](const weights::checkpoint::Bundle&) {
+            const std::array<lora::Linear, 2> linears{{
+                {"model.embed_tokens.weight", k_vocab, k_hidden},
+                {"model.layers.0.self_attn.q_proj.weight", k_hidden, k_hidden},
+            }};
+            lora::AliasTable aliases{};
+            aliases.globals = {
+                {"embed_tokens", "model.embed_tokens.weight", 0, false},
+            };
+            aliases.exact_aliases["layers.0.self_attn.q_proj"] =
+                lora::Alias{"model.layers.0.self_attn.q_proj.weight", 0, false};
+            return lora::open(in.loras, linears, &aliases);
+        };
+    };
+
+    for (const bool use_packed : {false, true}) {
+        const auto dir = tmp.child(use_packed ? "st_packed" : "st_weight");
+        std::filesystem::create_directories(dir);
+        if (!use_packed) {
+            weights::safetensors::write_file(
+                dir / "model.safetensors",
+                std::array<weights::safetensors::WriteTensor, 3>{{
+                    {"model.embed_tokens.weight", weights::Storage::bf16, {k_vocab, k_hidden},
+                     bf16_emb},
+                    {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_emb},
+                    {"model.layers.0.self_attn.q_proj.weight",
+                     weights::Storage::bf16,
+                     {k_hidden, k_hidden},
+                     bf16_proj},
+                }});
+        } else {
+            const std::vector<std::byte> packed_emb(
+                static_cast<std::size_t>(k_vocab) * (k_hidden / 2), std::byte{0});
+            const std::vector<std::byte> scale_emb(
+                static_cast<std::size_t>(k_vocab) * (k_hidden / 16), std::byte{0x38});
+            const float gscale = 1.0f;
+            std::vector<std::byte> gscale_bytes(sizeof(float));
+            std::memcpy(gscale_bytes.data(), &gscale, sizeof(float));
+            weights::safetensors::write_file(
+                dir / "model.safetensors",
+                std::array<weights::safetensors::WriteTensor, 5>{{
+                    {"model.embed_tokens.weight_packed", weights::Storage::u8,
+                     {k_vocab, k_hidden / 2}, packed_emb},
+                    {"model.embed_tokens.weight_scale", weights::Storage::fp8_e4m3,
+                     {k_vocab, k_hidden / 16}, scale_emb},
+                    {"model.embed_tokens.weight_global_scale", weights::Storage::f32, {1},
+                     gscale_bytes},
+                    {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_emb},
+                    {"model.layers.0.self_attn.q_proj.weight",
+                     weights::Storage::bf16,
+                     {k_hidden, k_hidden},
+                     bf16_proj},
+                }});
+        }
+
+        const auto in_embed_lora = make_probe_input(dir, &lora_embed_path);
+        const mem::ModelFootprint fp_disallowed = models::probe_standard_footprint(
+            in_embed_lora, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            models::WordTableConfig{
+                .supports_lora_host_embed = false,
+                .host_embed = models::HostEmbedMode::native_or_bf16,
+            },
+            open_test_adapters(in_embed_lora));
+        SEPPIA_TEST_CHECK(!fp_disallowed.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_disallowed.embed_host_payload_bytes, std::size_t{0});
+
+        const std::array<mem::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+        const mem::HostSnapshot host = make_host(64, 48, false);
+        mem::PlanRequest req_host{};
+        req_host.ctx = mem::CtxLimit{mem::CtxMode::fixed, 256};
+        req_host.kv_format = kv::Format::fp8;
+        req_host.is_kv_format_explicit = true;
+        req_host.is_embed_host = true;
+        const mem::MemoryPlan rej = mem::plan(dev24, host, fp_disallowed, req_host);
+        SEPPIA_TEST_CHECK(!rej.is_feasible);
+        SEPPIA_TEST_CHECK(rej.reject_reason.find("host embeddings") != std::string::npos);
+
+        mem::PlanRequest req_auto = req_host;
+        req_auto.is_embed_host.reset();
+        req_auto.vram_budget_bytes = 2 * k_gib;
+        const mem::MemoryPlan auto_plan = mem::plan(dev24, host, fp_disallowed, req_auto);
+        SEPPIA_TEST_CHECK(!auto_plan.is_embed_host);
+
+        const mem::ModelFootprint fp_allowed = models::probe_standard_footprint(
+            in_embed_lora, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            models::WordTableConfig{
+                .supports_lora_host_embed = true,
+                .host_embed = models::HostEmbedMode::native_or_bf16,
+            },
+            open_test_adapters(in_embed_lora));
+        SEPPIA_TEST_CHECK(fp_allowed.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_allowed.embed_host_payload_bytes,
+                       static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(uint16_t));
+
+        const auto in_q_lora = make_probe_input(dir, &lora_q_path);
+        const mem::ModelFootprint fp_q_lora = models::probe_standard_footprint(
+            in_q_lora, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            models::WordTableConfig{
+                .supports_lora_host_embed = false,
+                .host_embed = models::HostEmbedMode::native_or_bf16,
+            },
+            open_test_adapters(in_q_lora));
+        SEPPIA_TEST_CHECK(fp_q_lora.supports_embed_host);
+    }
+
+    const std::size_t bf16_bytes =
+        static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(uint16_t);
+    {
+        const auto dir_f32 = tmp.child("st_f32");
+        std::filesystem::create_directories(dir_f32);
+        weights::safetensors::write_file(
+            dir_f32 / "model.safetensors",
+            std::array<weights::safetensors::WriteTensor, 2>{{
+                {"model.embed_tokens.weight", weights::Storage::f32, {k_vocab, k_hidden}, f32_emb},
+                {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_emb},
+            }});
+        const auto in = make_probe_input(dir_f32);
+        const auto fp_none = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::none});
+        SEPPIA_TEST_CHECK(!fp_none.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_none.embed_host_payload_bytes, std::size_t{0});
+
+        const auto fp_native = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_only});
+        SEPPIA_TEST_CHECK(fp_native.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_native.embed_host_payload_bytes, bf16_bytes);
+
+        const auto fp_or_bf16 = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_or_bf16});
+        SEPPIA_TEST_CHECK(fp_or_bf16.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_or_bf16.embed_host_payload_bytes, bf16_bytes);
+
+        const auto fp_always = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::always_bf16});
+        SEPPIA_TEST_CHECK(fp_always.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_always.embed_host_payload_bytes, bf16_bytes);
+    }
+
+    {
+        const auto dir_nvfp4 = tmp.child("st_nvfp4");
+        std::filesystem::create_directories(dir_nvfp4);
+        const std::vector<std::byte> packed(
+            static_cast<std::size_t>(k_vocab) * (k_hidden / 2), std::byte{0});
+        const std::vector<std::byte> scales(
+            static_cast<std::size_t>(k_vocab) * (k_hidden / 16), std::byte{0x38});
+        const float one = 1.0f;
+        std::vector<std::byte> scale2(sizeof(float));
+        std::memcpy(scale2.data(), &one, sizeof(float));
+        weights::safetensors::write_file(
+            dir_nvfp4 / "model.safetensors",
+            std::array<weights::safetensors::WriteTensor, 4>{{
+                {"model.embed_tokens.weight", weights::Storage::u8, {k_vocab, k_hidden / 2}, packed},
+                {"model.embed_tokens.weight_scale",
+                 weights::Storage::fp8_e4m3,
+                 {k_vocab, k_hidden / 16},
+                 scales},
+                {"model.embed_tokens.weight_scale_2", weights::Storage::f32, {}, scale2},
+                {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_emb},
+            }});
+        const auto in = make_probe_input(dir_nvfp4);
+        const auto fp_native = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_only});
+        SEPPIA_TEST_CHECK(!fp_native.supports_embed_host);
+
+        const auto fp_or_bf16 = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_or_bf16});
+        SEPPIA_TEST_CHECK(fp_or_bf16.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_or_bf16.embed_host_payload_bytes, fp_or_bf16.embed_bytes);
+        SEPPIA_TEST_CHECK(fp_or_bf16.embed_host_payload_bytes < bf16_bytes);
+
+        const auto fp_always = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::always_bf16});
+        SEPPIA_TEST_CHECK(fp_always.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_always.embed_host_payload_bytes, bf16_bytes);
+    }
+
+    {
+        constexpr int k_q4k_hidden = 256;
+        constexpr uint32_t k_ggml_q4_k = 12u;
+        const auto gguf_path = tmp.child("embed_q4k.gguf");
+        test::GgufWriter w;
+        w.header(2, 1);
+        w.kv_str("general.architecture", "qwen35");
+        const std::size_t q4k_bytes =
+            static_cast<std::size_t>(k_vocab) * (k_q4k_hidden / 256u) * 144u;
+        const std::size_t q4k_bf16_bytes =
+            static_cast<std::size_t>(k_vocab) * k_q4k_hidden * sizeof(uint16_t);
+        const std::vector<std::byte> q4k_data(q4k_bytes, std::byte{0});
+        const std::vector<std::byte> head_data(q4k_bf16_bytes, std::byte{0});
+        const std::array<uint64_t, 2> dims{static_cast<uint64_t>(k_q4k_hidden),
+                                           static_cast<uint64_t>(k_vocab)};
+        w.add_tensor("token_embd.weight", dims, k_ggml_q4_k, q4k_data);
+        w.add_tensor("output.weight", dims, test::GgufWriter::k_ggml_bf16, head_data);
+        w.emit_tensors();
+        w.write_to(gguf_path);
+
+        auto in = make_probe_input(gguf_path);
+        in.config.hidden = k_q4k_hidden;
+        const auto fp_native = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_only});
+        SEPPIA_TEST_CHECK(fp_native.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_native.embed_host_payload_bytes, q4k_bytes);
+
+        const auto fp_or_bf16 = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::native_or_bf16});
+        SEPPIA_TEST_CHECK(fp_or_bf16.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_or_bf16.embed_host_payload_bytes, q4k_bytes);
+
+        const auto fp_always = models::probe_standard_footprint(
+            in, models::standard_tensor_schema(), nullptr, models::StackedLayout{},
+            {.host_embed = models::HostEmbedMode::always_bf16});
+        SEPPIA_TEST_CHECK(fp_always.supports_embed_host);
+        SEPPIA_TEST_EQ(fp_always.embed_host_payload_bytes, q4k_bf16_bytes);
+    }
+}
+
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_context_limits();
@@ -9050,5 +9629,9 @@ int main() {
         test_issue740_residency_denominator_ssot();
         test_s2_real_probe_residency_priority_m5_and_choice_rank_soundness();
         test_can_beat_protected_work_no_pool_limits_min_prefill_vs_full_prefill();
+        test_snap_step_row_bucket_boundaries();
+        test_plan_bucketed_verify_rows_and_high_vram_parity();
+        test_plan_drafter_embed_on_host_pairing_and_pin_cap();
+        test_word_table_embed_lora_and_host_payload();
     });
 }

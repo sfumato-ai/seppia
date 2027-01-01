@@ -3334,6 +3334,144 @@ void test_resolve_options_vram_budget_prefill_chunk() {
     }
 }
 
+void test_place_dflash2_embed_on_host_matrix_and_resize_loop() {
+    test::TempDir tmp("seppia_726_place_dflash2_embed_host");
+    const auto draft_dir = tmp.child("dflash2");
+    std::filesystem::create_directories(draft_dir);
+    const models::Family* mg_fam = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(mg_fam != nullptr && mg_fam->default_config != nullptr);
+    ModelConfig model = mg_fam->default_config();
+    model.num_layers = 4;
+    model.hidden = 256;
+    model.q_heads = 4;
+    model.kv_heads = 2;
+    model.head_dim = 64;
+    model.inter_size = 512;
+    model.vocab_size = 1024;
+    write_drafter_config(draft_dir, model);
+
+    models::DetectedModel detected{};
+    detected.family = models::ArchFamily::muse_glimmer;
+    detected.arch_name = "muse_glimmer";
+    detected.config = model;
+
+    static thread_local std::vector<bool>* g_seen_embed_modes = nullptr;
+    auto make_hw = [](std::size_t vram_gib, spec::dflash2::MeasurePlacementsFn measure_fn) {
+        return PlanHardware{
+            .devices = {test_fixtures::make_dev_gib(0, vram_gib, vram_gib - 1, false, false, true)},
+            .host = test_fixtures::make_host(64, 48, false),
+            .vmm_supported = true,
+            .measure_drafter = measure_fn,
+        };
+    };
+
+    const auto record_measure = [](const spec::dflash2::PlacementInput& in) {
+        if (g_seen_embed_modes != nullptr) g_seen_embed_modes->push_back(in.embed_on_host);
+        auto choices = measure_fixture_drafter(in);
+        if (in.embed_on_host) {
+            choices.front().device_bytes += 2 * test_fixtures::k_mib;
+            choices.front().load_peak_bytes += 2 * test_fixtures::k_mib;
+            choices.front().pinned_host_bytes += 4 * test_fixtures::k_mib;
+        }
+        return choices;
+    };
+
+    Options base{};
+    base.overrides.drafter = spec::Kind::dflash2;
+    base.drafter.weights_path = draft_dir;
+    base.drafter.weight_format = weights::QuantFormat::bf16;
+    base.drafter.weight_format_explicit = true;
+    base.overrides.ctx = parse_ctx_limit("512");
+    base.use_cuda_graphs = false;
+
+    std::vector<bool> seen;
+    g_seen_embed_modes = &seen;
+
+    {
+        seen.clear();
+        const auto planned = plan_model_memory(base, detected, make_hw(24, record_measure));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(seen.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(seen[0], false);
+        SEPPIA_TEST_EQ(seen[1], true);
+        SEPPIA_TEST_EQ(planned.plan.drafter_placement->embed_on_host, planned.plan.is_embed_host);
+    }
+
+    {
+        seen.clear();
+        Options host_only = base;
+        host_only.overrides.is_embed_host = true;
+        const auto planned = plan_model_memory(host_only, detected, make_hw(24, record_measure));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(seen.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(seen[0], true);
+        SEPPIA_TEST_CHECK(planned.plan.is_embed_host);
+        SEPPIA_TEST_CHECK(planned.plan.drafter_placement->embed_on_host);
+    }
+
+    {
+        seen.clear();
+        Options gpu_only = base;
+        gpu_only.overrides.is_embed_host = false;
+        const auto planned = plan_model_memory(gpu_only, detected, make_hw(24, record_measure));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(seen.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(seen[0], false);
+        SEPPIA_TEST_CHECK(!planned.plan.is_embed_host);
+        SEPPIA_TEST_CHECK(!planned.plan.drafter_placement->embed_on_host);
+    }
+
+    {
+        seen.clear();
+        models::DetectedModel deepseek_det{};
+        deepseek_det.family = models::ArchFamily::deepseek;
+        deepseek_det.arch_name = "deepseek";
+        deepseek_det.config = model;
+        const auto planned = plan_model_memory(base, deepseek_det, make_hw(24, record_measure));
+        SEPPIA_TEST_EQ(seen.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(seen[0], false);
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible);
+    }
+
+    {
+        Options auto_resize = base;
+        auto_resize.overrides.ctx = parse_ctx_limit("auto:4096");
+        auto_resize.overrides.is_embed_host = true;
+        auto_resize.kv_pool_floor_tokens = 16;
+        auto_resize.vram_budget_bytes = 900 * test_fixtures::k_mib;
+        const auto planned = plan_model_memory(auto_resize, detected, make_hw(24, record_measure));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(planned.plan.is_embed_host);
+        SEPPIA_TEST_CHECK(planned.plan.drafter_placement->embed_on_host);
+    }
+
+    {
+        Options fallback_opts = base;
+        fallback_opts.drafter.weight_format_explicit = false;
+        fallback_opts.overrides.is_embed_host = true;
+        fallback_opts.vram_budget_bytes = 720 * test_fixtures::k_mib;
+        const auto planned =
+            plan_model_memory(fallback_opts, detected, make_hw(24, record_measure));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_EQ(planned.plan.drafter_placement->format, weights::QuantFormat::int8);
+        SEPPIA_TEST_CHECK(planned.plan.drafter_placement->embed_on_host);
+    }
+
+    {
+        auto legacy_mock = [](const spec::dflash2::PlacementInput& in) {
+            auto choices = measure_fixture_drafter(in);
+            choices.front().embed_on_host = false;
+            return choices;
+        };
+        Options host_only = base;
+        host_only.overrides.is_embed_host = true;
+        const auto planned = plan_model_memory(host_only, detected, make_hw(24, legacy_mock));
+        SEPPIA_TEST_CHECK(planned.plan.is_feasible && planned.plan.drafter_placement.has_value());
+        SEPPIA_TEST_CHECK(planned.plan.is_embed_host);
+    }
+    g_seen_embed_modes = nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -3371,5 +3509,6 @@ int main() {
         test_kv_resident_cli_and_options();
         test_safetensors_drafter_diagnostics();
         test_resolve_options_vram_budget_prefill_chunk();
+        test_place_dflash2_embed_on_host_matrix_and_resize_loop();
     });
 }

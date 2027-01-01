@@ -184,6 +184,7 @@ class Model final : public models::Model {
                                                   bool emit_step_io,
                                                   FunctionRef<void(nn::Ctx&)> emit);
     void stage_step_in(Stream s);
+    std::size_t measure_prefill_scratch_bytes(int target) const;
 
   private:
     friend class MuseGlimmerVerify;
@@ -192,7 +193,6 @@ class Model final : public models::Model {
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots, int max_verify_rows = 0);
     void ensure_mapped_ctx(int needed_tokens);
-    std::size_t measure_prefill_scratch_bytes(int target) const;
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,

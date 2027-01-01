@@ -1422,6 +1422,147 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
     SEPPIA_TEST_EQ(fp5.prefill.preferred_bytes - fp0.prefill.preferred_bytes, taps_5 + ptaps_5);
 }
 
+void test_prefill_scratch_and_embed_host_payload_ssot() {
+    const models::Family* fam = models::find_family(models::ArchFamily::muse_glimmer);
+    SEPPIA_TEST_CHECK(fam != nullptr && fam->probe_footprint != nullptr);
+
+    auto probe_for = [&](const mg::ArchParams& arch, int chunk,
+                         const std::filesystem::path& model_path = {}) {
+        models::FootprintProbeInput pin{};
+        pin.model_path = model_path;
+        pin.config = arch.to_model_config();
+        pin.facts.cc_major = 8;
+        pin.facts.cc_minor = 9;
+        pin.facts.has_fp8 = true;
+        pin.profile.precision.kv = kv::Format::fp8;
+        pin.profile.prefill_chunk_tokens = chunk;
+        return fam->probe_footprint(pin);
+    };
+
+    const mg::ArchParams def_arch = mg::default_arch_params();
+    std::size_t prev_chunk_bytes = 0;
+    for (int chunk : {1, 64, 512, 4096}) {
+        const mem::ModelFootprint fp = probe_for(def_arch, chunk);
+        SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, fp.prefill.preferred_bytes);
+        SEPPIA_TEST_CHECK(fp.prefill.preferred_bytes >= prev_chunk_bytes);
+        prev_chunk_bytes = fp.prefill.preferred_bytes;
+    }
+    SEPPIA_TEST_CHECK(probe_for(def_arch, 4096).prefill.preferred_bytes >
+                      probe_for(def_arch, 64).prefill.preferred_bytes);
+
+    mg::ArchParams swa_arch = def_arch;
+    swa_arch.kv_heads = 16;
+    swa_arch.head_dim = 128;
+    std::size_t prev_win_bytes = 0;
+    for (int win : {0, 2048, 8192, 32768}) {
+        swa_arch.sliding_window_tokens = win;
+        const mem::ModelFootprint fp = probe_for(swa_arch, 64);
+        SEPPIA_TEST_CHECK(fp.prefill.preferred_bytes >= prev_win_bytes);
+        prev_win_bytes = fp.prefill.preferred_bytes;
+    }
+    swa_arch.sliding_window_tokens = 32768;
+    const std::size_t win_32k = probe_for(swa_arch, 64).prefill.preferred_bytes;
+    swa_arch.sliding_window_tokens = 0;
+    const std::size_t win_0 = probe_for(swa_arch, 64).prefill.preferred_bytes;
+    SEPPIA_TEST_CHECK(win_32k > win_0);
+
+    mg::ArchParams wide_mlp = def_arch;
+    wide_mlp.inter_size = 65536;
+    const mem::ModelFootprint fp_wide = probe_for(wide_mlp, 1024);
+    const mem::ModelFootprint fp_narrow = probe_for(def_arch, 1024);
+    SEPPIA_TEST_CHECK(fp_wide.prefill.preferred_bytes > fp_narrow.prefill.preferred_bytes);
+
+    test::TempDir tmp("seppia_726_mg_embed_payload");
+    constexpr int k_vocab = 256;
+    constexpr int k_hidden = 128;
+    const auto write_cfg = [&](const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
+        test::write_text_file(
+            dir / "config.json",
+            "{\n"
+            "  \"model_type\": \"muse_glimmer\",\n"
+            "  \"text_config\": {\n"
+            "    \"model_type\": \"muse_glimmer_text\",\n"
+            "    \"hidden_size\": 128,\n"
+            "    \"num_hidden_layers\": 2,\n"
+            "    \"num_attention_heads\": 2,\n"
+            "    \"num_key_value_heads\": 2,\n"
+            "    \"head_dim\": 64,\n"
+            "    \"intermediate_size\": 256,\n"
+            "    \"vocab_size\": 256,\n"
+            "    \"sliding_window\": 64,\n"
+            "    \"max_position_embeddings\": 512\n"
+            "  }\n"
+            "}\n");
+    };
+    const std::vector<std::byte> bf16_buf(
+        static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(uint16_t), std::byte{0});
+    const std::vector<std::byte> f32_buf(
+        static_cast<std::size_t>(k_vocab) * k_hidden * sizeof(float), std::byte{0});
+
+    {
+        const auto dir = tmp.child("bf16");
+        write_cfg(dir);
+        weights::safetensors::write_file(
+            dir / "model.safetensors",
+            std::array<weights::safetensors::WriteTensor, 2>{{
+                {"model.language_model.embed_tokens.weight",
+                 weights::Storage::bf16,
+                 {k_vocab, k_hidden},
+                 bf16_buf},
+                {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_buf},
+            }});
+        const auto fp = probe_for(def_arch, 64, dir);
+        SEPPIA_TEST_CHECK(fp.supports_embed_host);
+        SEPPIA_TEST_EQ(fp.embed_host_payload_bytes, bf16_buf.size());
+    }
+    {
+        const auto dir = tmp.child("nvfp4");
+        write_cfg(dir);
+        const std::vector<std::byte> packed(
+            static_cast<std::size_t>(k_vocab) * (k_hidden / 2), std::byte{0});
+        const std::vector<std::byte> scales(
+            static_cast<std::size_t>(k_vocab) * (k_hidden / 16), std::byte{0x38});
+        const float one = 1.0f;
+        std::vector<std::byte> s2(sizeof(float));
+        std::memcpy(s2.data(), &one, sizeof(float));
+        weights::safetensors::write_file(
+            dir / "model.safetensors",
+            std::array<weights::safetensors::WriteTensor, 4>{{
+                {"model.language_model.embed_tokens.weight",
+                 weights::Storage::u8,
+                 {k_vocab, k_hidden / 2},
+                 packed},
+                {"model.language_model.embed_tokens.weight_scale",
+                 weights::Storage::fp8_e4m3,
+                 {k_vocab, k_hidden / 16},
+                 scales},
+                {"model.language_model.embed_tokens.weight_scale_2", weights::Storage::f32, {}, s2},
+                {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_buf},
+            }});
+        const auto fp = probe_for(def_arch, 64, dir);
+        SEPPIA_TEST_CHECK(fp.supports_embed_host);
+        SEPPIA_TEST_EQ(fp.embed_host_payload_bytes, fp.embed_bytes);
+        SEPPIA_TEST_CHECK(fp.embed_host_payload_bytes < bf16_buf.size());
+    }
+    {
+        const auto dir = tmp.child("f32_expand");
+        write_cfg(dir);
+        weights::safetensors::write_file(
+            dir / "model.safetensors",
+            std::array<weights::safetensors::WriteTensor, 2>{{
+                {"model.language_model.embed_tokens.weight",
+                 weights::Storage::f32,
+                 {k_vocab, k_hidden},
+                 f32_buf},
+                {"lm_head.weight", weights::Storage::bf16, {k_vocab, k_hidden}, bf16_buf},
+            }});
+        const auto fp = probe_for(def_arch, 64, dir);
+        SEPPIA_TEST_CHECK(fp.supports_embed_host);
+        SEPPIA_TEST_EQ(fp.embed_host_payload_bytes, std::max(fp.embed_bytes, bf16_buf.size()));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1437,5 +1578,6 @@ int main() {
         test_concurrent_probe_and_chat_tsan();
         test_can_fuse_parts_nvfp4_ggml_scale_guard();
         test_issue648b_muse_glimmer_bound_arena_ssot();
+        test_prefill_scratch_and_embed_host_payload_ssot();
     });
 }

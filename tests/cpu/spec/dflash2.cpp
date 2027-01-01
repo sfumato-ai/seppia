@@ -1982,6 +1982,90 @@ void test_run_verify_selects_mega_path_across_qsa_boundary() {
 }
 #endif
 
+void test_pick_placement_embed_on_host() {
+    auto make_p = [](bool host_cb, bool embed_host, int tier, std::size_t dev_b,
+                     std::size_t peak_b, std::size_t pin_b) {
+        return spec::Placement{
+            .format = weights::QuantFormat::bf16,
+            .codebook_format = weights::QuantFormat::bf16,
+            .host_codebooks = host_cb,
+            .embed_on_host = embed_host,
+            .compact_tier = tier,
+            .full_ring_cap = 4096,
+            .device_bytes = dev_b,
+            .load_peak_bytes = peak_b,
+            .pinned_host_bytes = pin_b,
+            .neural_slot_bytes = 4096u * 1024u,
+            .max_neural_slots = 64,
+            .source_id = 0x12345678ULL,
+        };
+    };
+
+    const std::array<spec::Placement, 2> gpu_layout{{
+        make_p(false, false, 1, 100u << 20, 110u << 20, 4u << 20),
+        make_p(true, false, 0, 80u << 20, 90u << 20, 20u << 20),
+    }};
+    const std::array<spec::Placement, 2> host_layout{{
+        make_p(false, true, 1, 104u << 20, 114u << 20, 8u << 20),
+        make_p(true, true, 0, 84u << 20, 94u << 20, 24u << 20),
+    }};
+
+    {
+        const auto m = pick_placement(gpu_layout, host_layout, gpu_layout[0], false);
+        SEPPIA_TEST_EQ(m.kind, PlacementMatchKind::exact);
+        SEPPIA_TEST_EQ(m.index, std::size_t{0});
+    }
+    {
+        const auto m = pick_placement(host_layout, gpu_layout, host_layout[1], true);
+        SEPPIA_TEST_EQ(m.kind, PlacementMatchKind::exact);
+        SEPPIA_TEST_EQ(m.index, std::size_t{1});
+    }
+    {
+        const auto m = pick_placement(gpu_layout, host_layout, host_layout[0], false);
+        SEPPIA_TEST_EQ(m.kind, PlacementMatchKind::uva_subset);
+        SEPPIA_TEST_EQ(m.index, std::size_t{0});
+    }
+    {
+        const std::array<spec::Placement, 1> wide_gpu{{
+            make_p(false, false, 1, 120u << 20, 130u << 20, 16u << 20),
+        }};
+        const auto m = pick_placement(host_layout, wide_gpu, wide_gpu[0], true);
+        SEPPIA_TEST_EQ(m.kind, PlacementMatchKind::embed_stage_readmit);
+        SEPPIA_TEST_EQ(m.index, std::size_t{0});
+    }
+    {
+        const auto m = pick_placement(host_layout, gpu_layout, gpu_layout[0], true);
+        SEPPIA_TEST_EQ(m.kind, PlacementMatchKind::none);
+    }
+
+    auto assert_tampered_rejected = [&](auto mutate) {
+        spec::Placement bad = host_layout[0];
+        mutate(bad);
+        SEPPIA_TEST_EQ(pick_placement(gpu_layout, host_layout, bad, false).kind,
+                       PlacementMatchKind::none);
+        SEPPIA_TEST_EQ(pick_placement(host_layout, gpu_layout, bad, true).kind,
+                       PlacementMatchKind::none);
+    };
+    assert_tampered_rejected([](spec::Placement& p) { p.source_id ^= 1ULL; });
+    assert_tampered_rejected([](spec::Placement& p) { p.format = weights::QuantFormat::int8; });
+    assert_tampered_rejected(
+        [](spec::Placement& p) { p.codebook_format = weights::QuantFormat::int8; });
+    assert_tampered_rejected([](spec::Placement& p) { p.host_codebooks = true; });
+    assert_tampered_rejected([](spec::Placement& p) { p.compact_tier = 0; });
+    assert_tampered_rejected([](spec::Placement& p) { p.full_ring_cap = 2048; });
+    assert_tampered_rejected([](spec::Placement& p) { p.neural_slot_bytes += 256u; });
+    assert_tampered_rejected([](spec::Placement& p) { p.max_neural_slots = 32; });
+    assert_tampered_rejected([](spec::Placement& p) { p.device_bytes -= 4096u; });
+    assert_tampered_rejected([](spec::Placement& p) { p.load_peak_bytes -= 4096u; });
+    assert_tampered_rejected([](spec::Placement& p) { p.pinned_host_bytes -= 4096u; });
+
+    SEPPIA_TEST_EQ(pick_placement(gpu_layout, {}, host_layout[0], false).kind,
+                   PlacementMatchKind::none);
+    SEPPIA_TEST_CHECK(!readmit_placement(gpu_layout, gpu_layout[1], false).has_value());
+    SEPPIA_TEST_EQ(readmit_placement(gpu_layout, gpu_layout[1], true).value_or(99u),
+                   std::size_t{1});
+}
+
 }
 
 int main() {
@@ -2001,6 +2085,7 @@ int main() {
         test_mixed_rings_nope_and_vram_ssot();
         test_concurrent_dflash2_config_and_discovery();
         test_solo_linear_step_cost_ratio_policy();
+        test_pick_placement_embed_on_host();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
         test_measured_placements();

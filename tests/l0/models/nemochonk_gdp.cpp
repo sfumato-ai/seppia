@@ -1,6 +1,7 @@
 #include "core/convert.h"
 #include "cuda/buffer.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/blas/blas.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
@@ -9,7 +10,11 @@
 #include "kernels/norm/norm.h"
 #include "l0_harness.h"
 #include "../kernels/l0_q8.h"
+#include "models/nemochonk/internal.h"
 #include "models/nemochonk/kernels.h"
+#include "spec/mtp.h"
+#include "synthetic/nemochonk.h"
+#include "test_support.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1639,6 +1644,127 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
     }
 }
 
+void test_nemochonk_deferred_state_and_mtp_lifecycle(GpuContext& gpu) {
+    {
+        cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
+        kernels::blas::prewarm(0, warm_stream.get());
+        cuda::sync_setup(warm_stream.get());
+    }
+    test::TempDir tmp("seppia_nc_deferred_mtp");
+    test::synthetic::BuildOptions bopts{};
+    bopts.with_native_drafter = true;
+    const test::synthetic::CheckpointPaths cp =
+        test::synthetic::nemochonk_synthetic().write_checkpoint(tmp.path(), bopts);
+    SEPPIA_TEST_CHECK(!cp.model_path.empty());
+
+    auto make_cfg = [&]() {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = cp.model_path;
+        cfg.facts = gpu.facts;
+        cfg.profile.precision.dense = weights::QuantFormat::bf16;
+        cfg.profile.precision.kv = kv::Format::bf16;
+        cfg.profile.precision.paths = gpu.paths;
+        cfg.profile.prefill_chunk_tokens = 64;
+        cfg.max_ctx_tokens = 256;
+        cfg.use_cuda_graphs = false;
+        return cfg;
+    };
+
+    const mem::PoolConfig pool_cfg{
+        .max_slots = 4,
+        .kv =
+            {
+                .ctx_tokens = 256,
+                .page_tokens = seppia::kernels::attn::k_kv_page_tokens,
+                .reserved_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                .initial_mapped_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                .floor_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+            },
+        .max_spec_verify_rows = 16,
+        .neural_slots = 4,
+        .prefill_chunk_tokens = 64,
+    };
+
+    {
+        test::VramScope vram;
+        {
+            models::nemochonk::Model rt(make_cfg(), weights::edit::Plan{});
+            SEPPIA_TEST_EQ(rt.kv_memory_stats().reserved_bytes, std::size_t{0});
+            SEPPIA_TEST_EQ(rt.max_ctx_tokens(), 0);
+            const std::array<int, 1> sb{1};
+            const std::array<int, 1> vb{4};
+            rt.warm_graphs(sb, vb);
+            SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
+
+            const std::array<int32_t, 2> toks{1, 2};
+            SEPPIA_TEST_THROWS(rt.prefill_one(models::PrefillRequest{.tokens = toks}, nullptr),
+                               std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.step_logits(toks, 0), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.run_step(1), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.set_inputs(toks, 0), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.step_batch(nn::BatchRequest{}), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.sample_logits(models::SampleRequest{}), std::runtime_error);
+            const auto noop_cb = [](std::span<const int32_t>) { return true; };
+            SEPPIA_TEST_THROWS(rt.run_spec_decode(models::SpecRequest{}, noop_cb),
+                               std::runtime_error);
+            SEPPIA_TEST_THROWS(
+                rt.resize_kv(models::KvResizeRequest{.mode = models::KvResizeMode::grow,
+                                                     .target_pages = 8}),
+                std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.ensure_wide_verify_ready(16), std::runtime_error);
+        }
+        vram.check_clean("nemochonk_ctor_dtor_without_init_batch_pool");
+    }
+
+    {
+        test::VramScope vram;
+        {
+            models::nemochonk::Model rt(make_cfg(), weights::edit::Plan{});
+            spec::Settings mtp_settings{};
+            std::unique_ptr<spec::Drafter> drafter =
+                rt.make_native_drafter(spec::Kind::mtp, mtp_settings, 256);
+            SEPPIA_TEST_CHECK(drafter != nullptr);
+            auto* mtp = dynamic_cast<spec::MtpDrafter*>(drafter.get());
+            SEPPIA_TEST_CHECK(mtp != nullptr);
+
+            rt.bind_drafter(drafter.get());
+            rt.init_batch_pool(pool_cfg);
+            SEPPIA_TEST_CHECK(rt.kv_memory_stats().reserved_bytes > 0);
+            SEPPIA_TEST_EQ(rt.max_ctx_tokens(), 256);
+
+            auto check_live_buffers = [&]() {
+                const spec::MtpBuffers b = mtp->backend().buffers();
+                SEPPIA_TEST_CHECK(b.prev_chunk_last_pos.data() != nullptr);
+                SEPPIA_TEST_EQ(b.prev_chunk_last_pos.data(), rt.state().prev_chunk_last_pos.data());
+                SEPPIA_TEST_CHECK(b.prev_chunk_last_pos.size() >=
+                                  static_cast<std::size_t>(pool_cfg.max_slots));
+                SEPPIA_TEST_CHECK(b.dev_embed_stage != nullptr);
+                SEPPIA_TEST_EQ(static_cast<const void*>(b.dev_embed_stage),
+                               static_cast<const void*>(rt.state().dev_embed_stage));
+                SEPPIA_TEST_CHECK(b.stable_taps_ptr != nullptr);
+                SEPPIA_TEST_EQ(b.stable_taps_ptr, static_cast<const void*>(rt.state().dev_y_final));
+                SEPPIA_TEST_CHECK(b.prev_chunk_last_h != nullptr);
+                SEPPIA_TEST_EQ(static_cast<const void*>(b.prev_chunk_last_h),
+                               static_cast<const void*>(rt.state().prev_chunk_last_h));
+            };
+            check_live_buffers();
+
+            drafter->init_slots(pool_cfg.max_slots, 0, gpu.stream.get());
+            gpu.sync();
+            check_live_buffers();
+
+            {
+                test::VramScope idem_vram;
+                rt.init_batch_pool(pool_cfg);
+                idem_vram.check_clean("nemochonk_idempotent_init_batch_pool");
+            }
+            check_live_buffers();
+            rt.bind_drafter(nullptr);
+        }
+        vram.check_clean("nemochonk_deferred_state_and_mtp_lifecycle");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1658,5 +1784,6 @@ int main(int argc, char** argv) {
         test_aux_kernels(gpu.stream.get());
         test_nemochonk_dsa_indexer_2048(gpu, 447);
         test_pass2_fused_wide_res_gdp_and_q8(gpu.stream.get());
+        test_nemochonk_deferred_state_and_mtp_lifecycle(gpu);
     });
 }

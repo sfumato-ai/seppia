@@ -655,6 +655,229 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
     vram.check_clean("muse_glimmer_mixed_fp8_pb_wo_nvfp4");
 }
 
+class StubTapsDrafter final : public spec::Drafter {
+  public:
+    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+    bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override { return taps_; }
+    int last_tap_layer() const noexcept override { return taps_.back(); }
+    int max_tokens() const noexcept override { return 4; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xBEEFULL; }
+    spec::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                           uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return false; }
+
+  private:
+    std::array<int, 2> taps_{0, 1};
+};
+
+void test_deferred_state_lifecycle_and_scratch_parity() {
+    {
+        cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
+        kernels::blas::prewarm(0, warm_stream.get());
+        cuda::sync_setup(warm_stream.get());
+    }
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("seppia_mg_deferred_" + std::to_string(os::process_id()));
+    struct DirCleanup {
+        std::filesystem::path root;
+        ~DirCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{dir};
+    std::filesystem::create_directories(dir);
+
+    constexpr int k_h = 256;
+    constexpr int k_layers = 2;
+    constexpr int k_qh = 16;
+    constexpr int k_kvh = 1;
+    constexpr int k_hd = 128;
+    constexpr int k_inter = 512;
+    constexpr int k_vocab = 256;
+    constexpr int k_win = 32;
+    constexpr int k_q_dim = k_qh * k_hd;
+    constexpr int k_kv_dim = k_kvh * k_hd;
+
+    write_muse_config(dir, k_h, k_layers, k_qh, k_kvh, k_hd, k_inter, k_vocab, k_win);
+    std::vector<StEntry> ts;
+    ts.push_back(make_bf16_entry("model.language_model.embed_tokens.weight", {k_vocab, k_h}, 0.08f, 1));
+    ts.push_back(make_f32_entry("model.language_model.norm.weight", {k_h}, 1.0f));
+    ts.push_back(make_bf16_entry("lm_head.weight", {k_vocab, k_h}, 0.06f, 2));
+    for (int l = 0; l < k_layers; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+        const uint32_t s = static_cast<uint32_t>(200 * (l + 1));
+        ts.push_back(make_f32_entry(p + "input_layernorm.weight", {k_h}, 0.0f));
+        ts.push_back(make_f32_entry(p + "post_attention_layernorm.weight", {k_h}, 0.0f));
+        ts.push_back(make_f32_entry(p + "pre_feedforward_layernorm.weight", {k_h}, 0.0f));
+        ts.push_back(make_f32_entry(p + "post_feedforward_layernorm.weight", {k_h}, 0.0f));
+        ts.push_back(make_bf16_entry(p + "self_attn.q_proj.weight", {k_q_dim, k_h}, 0.05f, s + 1));
+        ts.push_back(make_bf16_entry(p + "self_attn.k_proj.weight", {k_kv_dim, k_h}, 0.05f, s + 2));
+        ts.push_back(make_bf16_entry(p + "self_attn.v_proj.weight", {k_kv_dim, k_h}, 0.05f, s + 3));
+        ts.push_back(make_bf16_entry(p + "self_attn.gate_proj.weight", {k_q_dim, k_h}, 0.05f, s + 4));
+        ts.push_back(make_bf16_entry(p + "self_attn.o_proj.weight", {k_h, k_q_dim}, 0.05f, s + 5));
+        ts.push_back(make_bf16_entry(p + "mlp.gate_proj.weight", {k_inter, k_h}, 0.05f, s + 6));
+        ts.push_back(make_bf16_entry(p + "mlp.up_proj.weight", {k_inter, k_h}, 0.05f, s + 7));
+        ts.push_back(make_bf16_entry(p + "mlp.down_proj.weight", {k_h, k_inter}, 0.05f, s + 8));
+    }
+    write_safetensors_raw(dir / "model.safetensors", ts);
+
+    l0::GpuContext ctx;
+    auto make_cfg = [&](kv::Format kv_fmt, bool embed_host, std::size_t vram_floor = 0) {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = dir;
+        cfg.facts = ctx.facts;
+        cfg.profile.precision.dense = weights::QuantFormat::bf16;
+        cfg.profile.precision.kv = kv_fmt;
+        cfg.profile.precision.paths = ctx.paths;
+        cfg.profile.prefill_chunk_tokens = 64;
+        cfg.policy.is_embed_host = embed_host;
+        cfg.max_ctx_tokens = 256;
+        cfg.vram_floor_bytes = vram_floor;
+        cfg.use_cuda_graphs = false;
+        return cfg;
+    };
+
+    const mem::PoolConfig pool_cfg{
+        .max_slots = 2,
+        .kv =
+            {
+                .ctx_tokens = 256,
+                .page_tokens = seppia::kernels::attn::k_kv_page_tokens,
+                .reserved_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                .initial_mapped_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+                .floor_pages = 256 / seppia::kernels::attn::k_kv_page_tokens,
+            },
+        .max_spec_verify_rows = 8,
+        .prefill_chunk_tokens = 64,
+    };
+
+    {
+        VramScope vram;
+        {
+            mg::Model rt(make_cfg(kv::Format::bf16, false), weights::edit::Plan{});
+            SEPPIA_TEST_EQ(rt.kv_memory_stats().reserved_bytes, std::size_t{0});
+            SEPPIA_TEST_EQ(rt.max_ctx_tokens(), 0);
+            SEPPIA_TEST_CHECK(rt.build_batch_spec().supports_batch_trees);
+            const std::array<int, 1> sb{1};
+            const std::array<int, 1> vb{4};
+            rt.warm_graphs(sb, vb);
+            SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
+            SEPPIA_TEST_EQ(rt.step_graph_captures(), uint64_t{0});
+
+            const std::array<int32_t, 2> toks{1, 2};
+            SEPPIA_TEST_THROWS(rt.prefill_one(models::PrefillRequest{.tokens = toks}, nullptr),
+                               std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.step_logits(toks, 0), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.run_step(1), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.set_inputs(toks, 0), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.step_batch(nn::BatchRequest{}), std::runtime_error);
+            SEPPIA_TEST_THROWS(rt.sample_logits(models::SampleRequest{}), std::runtime_error);
+            const auto noop_cb = [](std::span<const int32_t>) { return true; };
+            SEPPIA_TEST_THROWS(rt.run_spec_decode(models::SpecRequest{}, noop_cb),
+                               std::runtime_error);
+            SEPPIA_TEST_THROWS(
+                rt.resize_kv(models::KvResizeRequest{.mode = models::KvResizeMode::grow,
+                                                     .target_pages = 8}),
+                std::runtime_error);
+
+            StubTapsDrafter drafter;
+            {
+                VramScope bind_vram;
+                rt.bind_drafter(&drafter);
+                bind_vram.check_clean("muse_glimmer_pre_init_bind_drafter");
+            }
+        }
+        vram.check_clean("muse_glimmer_ctor_dtor_without_init_batch_pool");
+    }
+
+    {
+        VramScope vram;
+        {
+            mg::Model rt_host(make_cfg(kv::Format::bf16, true), weights::edit::Plan{});
+            SEPPIA_TEST_EQ(rt_host.kv_memory_stats().reserved_bytes, std::size_t{0});
+            SEPPIA_TEST_EQ(rt_host.max_ctx_tokens(), 0);
+            SEPPIA_TEST_CHECK(rt_host.resolved_policy().is_embed_host);
+            SEPPIA_TEST_EQ(rt_host.build_batch_spec().supports_batch_trees,
+                           !rt_host.shared_weights().embed_on_host);
+        }
+        vram.check_clean("muse_glimmer_host_embed_ctor_dtor");
+    }
+
+    {
+        VramScope vram;
+        {
+            mg::Model rt(make_cfg(kv::Format::bf16, false), weights::edit::Plan{});
+            StubTapsDrafter drafter;
+            rt.bind_drafter(&drafter);
+            rt.init_batch_pool(pool_cfg);
+            SEPPIA_TEST_CHECK(rt.kv_memory_stats().reserved_bytes > 0);
+            SEPPIA_TEST_EQ(rt.max_ctx_tokens(), 256);
+            {
+                VramScope idem_vram;
+                rt.init_batch_pool(pool_cfg);
+                idem_vram.check_clean("muse_glimmer_idempotent_init_batch_pool");
+            }
+            rt.bind_drafter(&drafter);
+            rt.bind_drafter(nullptr);
+        }
+        vram.check_clean("muse_glimmer_init_and_drafter_lifecycle");
+    }
+
+    for (const kv::Format kv_fmt : {kv::Format::bf16, kv::Format::seal4}) {
+        for (const bool with_edit : {false, true}) {
+            models::FootprintProbeInput probe_in{};
+            probe_in.model_path = dir;
+            probe_in.facts = ctx.facts;
+            probe_in.profile.precision.dense = weights::QuantFormat::bf16;
+            probe_in.profile.precision.kv = kv_fmt;
+            probe_in.profile.prefill_chunk_tokens = 64;
+            const mem::ModelFootprint fp = mg::family().probe_footprint(probe_in);
+
+            weights::edit::Plan edit_plan{};
+            if (with_edit) {
+                edit_plan.kind = weights::edit::Kind::steer;
+                edit_plan.hash = 0x1234ULL;
+            }
+            mg::Model rt(make_cfg(kv_fmt, false), std::move(edit_plan));
+            rt.init_batch_pool(pool_cfg);
+            const std::size_t live_bytes = rt.measure_prefill_scratch_bytes(64);
+            SEPPIA_TEST_CHECK(live_bytes > 0);
+            SEPPIA_TEST_CHECK(live_bytes <= fp.prefill.preferred_bytes);
+        }
+    }
+
+    {
+        const std::size_t tight_floor = ctx.facts.vram_bytes > (std::size_t{2} << 30)
+                                            ? ctx.facts.vram_bytes - (std::size_t{256} << 20)
+                                            : std::size_t{0};
+        const std::size_t before_notes = perf::state().engine_note_count("embed_host_auto");
+        perf::RequestScope perf_scope;
+        mg::Model rt(make_cfg(kv::Format::bf16, false, tight_floor), weights::edit::Plan{});
+        SEPPIA_TEST_CHECK(!rt.resolved_policy().is_embed_host);
+        SEPPIA_TEST_CHECK(!rt.shared_weights().embed_on_host);
+        SEPPIA_TEST_CHECK(rt.build_batch_spec().supports_batch_trees);
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("embed_host_auto"), before_notes);
+        for (int i = 0; i < perf_scope.note_count; ++i) {
+            SEPPIA_TEST_CHECK(perf_scope.notes[static_cast<std::size_t>(i)].tag !=
+                              "embed_host_auto");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -665,5 +888,6 @@ int main() {
         test_apply_logit_softcap_edges();
         test_apply_edit_bf16();
         test_mixed_modelopt_fp8_pb_wo_and_nvfp4();
+        test_deferred_state_lifecycle_and_scratch_parity();
     });
 }
