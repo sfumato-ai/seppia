@@ -18,8 +18,12 @@ void VmmReservoir::deposit(std::vector<VmmChunk> chunks) noexcept {
             chunk.reset();
             continue;
         }
-        cached_bytes_ += chunk.bytes;
-        pool_.push_back(std::move(chunk));
+        try {
+            pool_.push_back(std::move(chunk));
+            cached_bytes_ += pool_.back().bytes;
+        } catch (const std::bad_alloc&) {
+            chunk.reset();
+        }
     }
     if (max_bytes_ > 0 && cached_bytes_ > max_bytes_) {
         trim_locked(max_bytes_);
@@ -162,6 +166,7 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
                 throw std::logic_error("VMM transfer extent mismatch");
             }
         }
+        std::erase_if(pool, [](const VmmChunk& c) { return !c; });
     } catch (...) {
         std::exception_ptr rollback_err;
         try {

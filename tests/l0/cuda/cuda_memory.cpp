@@ -619,6 +619,43 @@ void test_headroom_overflow_no_exception_leak() {
     cuda::memory_ledger().verify();
 }
 
+void test_transfer_vmm_happy_path_erases_tombstones() {
+    if (!has_cuda_device() || !cuda::vmm_supported(0)) return;
+    const std::size_t gran = cuda::vmm_granularity_bytes(0);
+    SEPPIA_TEST_CHECK(gran > 0);
+
+    cuda::Heap donor;
+    cuda::Heap receiver;
+    donor.reserve(2 * gran);
+    donor.grow(2 * gran, gran, true);
+    receiver.reserve(2 * gran);
+
+    std::vector<cuda::VmmChunk> pool;
+    pool.emplace_back(gran, 0);
+    pool.emplace_back(gran, 0);
+
+    const std::array<cuda::Heap* const, 2> heaps{&donor, &receiver};
+    std::array<cuda::VmmTarget, 2> targets{};
+    targets[0].bytes = gran;
+    targets[0].donated = 1;
+    targets[1].bytes = gran;
+    targets[1].borrowed = {0};
+
+    cuda::transfer_vmm(heaps, targets, pool);
+    SEPPIA_TEST_EQ(donor.mapped_bytes(), gran);
+    SEPPIA_TEST_EQ(receiver.mapped_bytes(), gran);
+    SEPPIA_TEST_EQ(pool.size(), std::size_t{2});
+    for (const cuda::VmmChunk& chunk : pool) {
+        SEPPIA_TEST_CHECK(static_cast<bool>(chunk));
+        SEPPIA_TEST_EQ(chunk.bytes, gran);
+    }
+
+    donor.release();
+    receiver.release();
+    pool.clear();
+    cuda::memory_ledger().verify();
+}
+
 void test_pinned_host_reset_unregister_failure_preserves_ram_accounting() {
     if (!has_cuda_device()) return;
     if (seppia::env::flag("SEPPIA_UNDER_SANITIZER").value_or(false)) return;
@@ -680,6 +717,7 @@ int main() {
         test_heap_vmm_lifecycle();
         test_pinned_host_rollback_and_upfront_floor();
         test_vmm_grow_rollback_and_transfer_batched_sync();
+        test_transfer_vmm_happy_path_erases_tombstones();
         test_pinned_host_reset_unregister_failure_preserves_ram_accounting();
     });
 }
