@@ -3,6 +3,7 @@
 #include "cuda/check.h"
 #include "core/log.h"
 #include "cuda/buffer.h"
+#include "cuda/probe.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "cuda/pinned_ring.h"
@@ -62,102 +63,6 @@ cuda::PinnedRing<std::byte> try_pin_stage_ring(
     return {};
 }
 
-template <bool k_d2h, class HostPtr, class SpanT>
-void copy_spans_staged(HostPtr host, std::span<const SpanT> spans,
-                       cuda::PinnedRing<std::byte>& ring, Stream stream) {
-    using DevPtr = std::conditional_t<k_d2h, const std::byte*, std::byte*>;
-    const std::size_t cap = ring.slot_bytes();
-    const std::size_t n_slots = ring.slot_count();
-
-    struct PendingCopy {
-        HostPtr dst = nullptr;
-        std::size_t bytes = 0;
-        bool armed = false;
-    };
-    std::array<PendingCopy, 2> pending{};
-    auto flush_d2h = [&](std::size_t idx) {
-        if constexpr (k_d2h) {
-            if (!pending[idx].armed) return;
-            const auto data = ring.wait_slot_read(idx);
-            std::memcpy(pending[idx].dst, data.data(), pending[idx].bytes);
-            pending[idx].armed = false;
-        } else {
-            (void)idx;
-        }
-    };
-
-    auto xfer_1d = [&](DevPtr dev_ptr, HostPtr host_ptr, std::size_t bytes) {
-        auto slot = ring.acquire();
-        const std::size_t idx = slot.slot_index();
-        if constexpr (k_d2h) {
-            if (pending[idx].armed) {
-                std::memcpy(pending[idx].dst, slot.data(), pending[idx].bytes);
-                pending[idx].armed = false;
-            }
-            slot.copy_d2h_bytes(dev_ptr, bytes, stream);
-            slot.commit(stream);
-            pending[idx] = PendingCopy{host_ptr, bytes, true};
-        } else {
-            std::memcpy(slot.data(), host_ptr, bytes);
-            slot.copy_h2d_bytes(dev_ptr, bytes, stream);
-            slot.commit(stream);
-        }
-    };
-    auto xfer_2d = [&](DevPtr dev_ptr, std::size_t stride, HostPtr host_ptr, std::size_t row_bytes,
-                       std::size_t n_rows) {
-        const std::size_t bytes = n_rows * row_bytes;
-        auto slot = ring.acquire();
-        const std::size_t idx = slot.slot_index();
-        if constexpr (k_d2h) {
-            if (pending[idx].armed) {
-                std::memcpy(pending[idx].dst, slot.data(), pending[idx].bytes);
-                pending[idx].armed = false;
-            }
-            slot.copy_2d_d2h_bytes(dev_ptr, stride, row_bytes, n_rows, stream);
-            slot.commit(stream);
-            pending[idx] = PendingCopy{host_ptr, bytes, true};
-        } else {
-            std::memcpy(slot.data(), host_ptr, bytes);
-            slot.copy_2d_h2d_bytes(dev_ptr, stride, row_bytes, n_rows, stream);
-            slot.commit(stream);
-        }
-    };
-    for (const SpanT& s : spans) {
-        const std::size_t packed = s.packed_bytes();
-        if (packed == 0) continue;
-        const auto dev = static_cast<DevPtr>(s.ptr);
-        const std::size_t stride = s.effective_stride_bytes();
-        if (s.rows == 1 || stride == s.row_bytes) {
-            for (std::size_t off = 0; off < packed;) {
-                const std::size_t chunk = std::min(packed - off, cap);
-                xfer_1d(dev + off, host + off, chunk);
-                off += chunk;
-            }
-        } else if (s.row_bytes <= cap) {
-            const std::size_t rows_per_chunk = std::max<std::size_t>(1, cap / s.row_bytes);
-            for (std::size_t row = 0; row < s.rows;) {
-                const std::size_t n_rows = std::min(s.rows - row, rows_per_chunk);
-                xfer_2d(dev + row * stride, stride, host + row * s.row_bytes, s.row_bytes, n_rows);
-                row += n_rows;
-            }
-        } else {
-            for (std::size_t row = 0; row < s.rows; ++row) {
-                for (std::size_t off = 0; off < s.row_bytes;) {
-                    const std::size_t chunk = std::min(s.row_bytes - off, cap);
-                    xfer_1d(dev + row * stride + off, host + row * s.row_bytes + off, chunk);
-                    off += chunk;
-                }
-            }
-        }
-        host += packed;
-    }
-    if constexpr (k_d2h) {
-        for (std::size_t i = 0; i < n_slots; ++i) flush_d2h(i);
-    } else {
-        for (std::size_t i = 0; i < n_slots; ++i) (void)ring.wait_slot_read(i);
-    }
-}
-
 class CudaDisk final : public Store {
   public:
     CudaDisk(std::unique_ptr<Store> inner, std::optional<std::size_t> platform_pin_budget_bytes)
@@ -188,17 +93,45 @@ class CudaDisk final : public Store {
                                       std::span<const std::byte>(pinned->data(), total_bytes),
                                       protected_id);
         }
-        std::vector<std::byte> host(total_bytes);
-        if (auto stage = try_pin_stage_ring(total_bytes, platform_pin_budget_bytes_)) {
-            copy_spans_staged<true>(host.data(), src, stage, stream);
-        } else {
-            perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
-            cuda::StreamDrain drain(stream);
-            copy_spans<true>(host.data(), src, stream);
-            cuda::sync_download(stream);
-            drain.disarm();
+        const std::size_t stage_bytes = std::min(total_bytes, k_disk_stage_min_bytes);
+        if (cuda::available_ram_above_floor() < stage_bytes) {
+            perf::state().note("tier_disk_host_ram_low",
+                               "disk KV park skipped: host RAM below staging floor");
+            return std::nullopt;
         }
-        return inner_->park_bytes(std::move(entry), host, protected_id);
+        auto stage = try_pin_stage_ring(stage_bytes, platform_pin_budget_bytes_);
+        bool noted_pageable = false;
+        return inner_->park_chunked(
+            std::move(entry), total_bytes,
+            [&](std::size_t off, std::size_t len, std::byte* dst, bool, Stream s) -> bool {
+                if (stage) {
+                    const std::size_t cap = stage.slot_bytes();
+                    for (std::size_t sub = 0; sub < len;) {
+                        const std::size_t take = std::min(cap, len - sub);
+                        auto slot = stage.acquire();
+                        const std::size_t idx = slot.slot_index();
+                        cuda::StreamDrain drain(s);
+                        copy_spans_slice<true>(slot.data(), off + sub, take, src, s);
+                        slot.commit(s);
+                        drain.disarm();
+                        const auto ready = stage.wait_slot_read(idx);
+                        std::memcpy(dst + sub, ready.data(), take);
+                        sub += take;
+                    }
+                    return true;
+                }
+                if (!noted_pageable) {
+                    noted_pageable = true;
+                    perf::state().note("tier_disk_pageable_d2h",
+                                       "disk KV park copies via pageable host buffer");
+                }
+                cuda::StreamDrain drain(s);
+                copy_spans_slice<true>(dst, off, len, src, s);
+                cuda::sync_download(s);
+                drain.disarm();
+                return true;
+            },
+            stream, protected_id);
     }
 
     bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) override {
@@ -227,18 +160,51 @@ class CudaDisk final : public Store {
             drain.disarm();
             return true;
         }
-        std::vector<std::byte> host(dst_bytes);
-        if (!restore_bytes_toctou_safe(host)) return false;
-        if (auto stage = try_pin_stage_ring(dst_bytes, platform_pin_budget_bytes_)) {
-            copy_spans_staged<false>(host.data(), dst, stage, stream);
-        } else {
-            perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
-            cuda::StreamDrain drain(stream);
-            copy_spans<false>(host.data(), dst, stream);
-            cuda::sync_setup(stream);
-            drain.disarm();
+        const std::size_t stage_bytes = std::min(dst_bytes, k_disk_stage_min_bytes);
+        if (cuda::available_ram_above_floor() < stage_bytes) {
+            perf::state().note("tier_disk_host_ram_low",
+                               "disk KV restore skipped: host RAM below staging floor");
+            return false;
         }
-        return true;
+        auto stage = try_pin_stage_ring(stage_bytes, platform_pin_budget_bytes_);
+        bool noted_pageable = false;
+        try {
+            return inner_->restore_chunked(
+                id, dst_bytes,
+                [&](std::size_t off, std::size_t len, const std::byte* src_buf, bool,
+                    Stream s) -> bool {
+                    if (stage) {
+                        const std::size_t cap = stage.slot_bytes();
+                        for (std::size_t sub = 0; sub < len;) {
+                            const std::size_t take = std::min(cap, len - sub);
+                            auto slot = stage.acquire();
+                            std::memcpy(slot.data(), src_buf + sub, take);
+                            cuda::StreamDrain drain(s);
+                            copy_spans_slice<false>(slot.data(), off + sub, take, dst, s);
+                            slot.commit(s);
+                            drain.disarm();
+                            sub += take;
+                        }
+                        for (std::size_t i = 0; i < stage.slot_count(); ++i) {
+                            (void)stage.wait_slot_read(i);
+                        }
+                        return true;
+                    }
+                    if (!noted_pageable) {
+                        noted_pageable = true;
+                        perf::state().note("tier_disk_pageable_h2d",
+                                           "disk KV restore copies via pageable host buffer");
+                    }
+                    cuda::StreamDrain drain(s);
+                    copy_spans_slice<false>(src_buf, off, len, dst, s);
+                    cuda::sync_setup(s);
+                    drain.disarm();
+                    return true;
+                },
+                stream);
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
     }
 
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
@@ -259,19 +225,40 @@ class CudaDisk final : public Store {
         if (disk_stats.has_value() && total_bytes > disk_stats->budget_bytes) {
             return std::nullopt;
         }
-        std::vector<std::byte> blob;
-        try {
-            blob.resize(total_bytes);
-        } catch (const std::bad_alloc&) {
+        if (total_bytes == 0) {
+            return inner_->park_bytes(std::move(entry), {}, protected_id);
+        }
+        const std::size_t stage_bytes = std::min(total_bytes, k_disk_stage_min_bytes);
+        if (cuda::available_ram_above_floor() < stage_bytes) {
+            perf::state().note("tier_disk_host_ram_low",
+                               "disk KV chunked park skipped: host RAM below staging floor");
             return std::nullopt;
         }
-        if (total_bytes > 0) {
-            cuda::StreamDrain drain(stream);
-            if (!write_chunk(0, total_bytes, blob.data(), false, stream)) return std::nullopt;
-            cuda::sync_download(stream);
-            drain.disarm();
-        }
-        return inner_->park_bytes(std::move(entry), blob, protected_id);
+        auto stage = try_pin_stage_ring(stage_bytes, platform_pin_budget_bytes_);
+        return inner_->park_chunked(
+            std::move(entry), total_bytes,
+            [&](std::size_t off, std::size_t len, std::byte* dst, bool, Stream s) -> bool {
+                if (stage) {
+                    const std::size_t cap = stage.slot_bytes();
+                    for (std::size_t sub = 0; sub < len;) {
+                        const std::size_t take = std::min(cap, len - sub);
+                        auto slot = stage.acquire();
+                        cuda::StreamDrain drain(s);
+                        if (!write_chunk(off + sub, take, slot.data(), true, s)) return false;
+                        cuda::sync_download(s);
+                        drain.disarm();
+                        std::memcpy(dst + sub, slot.data(), take);
+                        sub += take;
+                    }
+                    return true;
+                }
+                cuda::StreamDrain drain(s);
+                if (!write_chunk(off, len, dst, false, s)) return false;
+                cuda::sync_download(s);
+                drain.disarm();
+                return true;
+            },
+            stream, protected_id);
     }
 
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {

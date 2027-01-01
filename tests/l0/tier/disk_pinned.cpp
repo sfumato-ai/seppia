@@ -460,6 +460,68 @@ int main() {
             SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
         }
 
+        {
+            const fs::path stream_dir = dir / "chunked_stream";
+            constexpr std::size_t k_stream_bytes = (std::size_t{9} << 20) + 512u;
+            const auto pat = make_pattern(k_stream_bytes, 0x63);
+            cuda::DeviceBuffer d_src(k_stream_bytes);
+            cuda::DeviceBuffer d_dst(k_stream_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(d_src.data(), pat.data(), k_stream_bytes,
+                                       cudaMemcpyHostToDevice, stream.get()));
+            cuda::sync_setup(stream.get());
+
+            tier::Settings cfg{};
+            cfg.host_mode = tier::HostMode::disabled;
+            cfg.disk_dir = stream_dir;
+            cfg.disk_budget_bytes = std::size_t{32} << 20;
+            auto store = tier::make(cfg, fp, k_stream_bytes);
+            SEPPIA_TEST_CHECK(store != nullptr);
+
+            std::size_t chunks = 0;
+            std::size_t max_chunk = 0;
+            const auto id = store->park_chunked(
+                tier::Entry{{70, 71, 72, 73}, {}, {}, false}, k_stream_bytes,
+                [&](std::size_t off, std::size_t len, std::byte* dst, bool, Stream s) {
+                    ++chunks;
+                    max_chunk = std::max(max_chunk, len);
+                    CUDA_CHECK(cudaMemcpyAsync(dst, static_cast<const std::byte*>(d_src.data()) + off,
+                                               len, cudaMemcpyDeviceToHost, s));
+                    return true;
+                },
+                stream.get());
+            SEPPIA_TEST_CHECK(id.has_value());
+            SEPPIA_TEST_CHECK(chunks >= 3u);
+            SEPPIA_TEST_CHECK(max_chunk <= (std::size_t{4} << 20));
+
+            d_dst.zero_async(stream.get());
+            const std::array<DeviceSpan, 1> dst_span{
+                DeviceSpan{d_dst.data(), k_stream_bytes, k_stream_bytes, 1}};
+            SEPPIA_TEST_CHECK(store->restore(*id, dst_span, stream.get()));
+            cuda::sync_download(stream.get());
+            std::vector<std::byte> got(k_stream_bytes);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_dst.data(), k_stream_bytes, cudaMemcpyDeviceToHost));
+            SEPPIA_TEST_CHECK(got == pat);
+
+            {
+                test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "1");
+                test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+                perf::state().reset();
+                const std::array<ConstDeviceSpan, 1> src_span{
+                    ConstDeviceSpan{d_src.data(), k_stream_bytes, k_stream_bytes, 1}};
+                SEPPIA_TEST_CHECK(
+                    !store->park(tier::Entry{{80, 81, 82}, {}, {}, false}, src_span, stream.get())
+                         .has_value());
+                SEPPIA_TEST_CHECK(!store->restore(*id, dst_span, stream.get()));
+                SEPPIA_TEST_CHECK(
+                    !store->park_chunked(
+                             tier::Entry{{83, 84, 85}, {}, {}, false}, k_stream_bytes,
+                             [](std::size_t, std::size_t, std::byte*, bool, Stream) { return true; },
+                             stream.get())
+                         .has_value());
+                SEPPIA_TEST_CHECK(test::perf_note_count("tier_disk_host_ram_low") >= 1u);
+            }
+        }
+
         test_cross_stream_handoff_and_chunked_rollback();
     });
 }
