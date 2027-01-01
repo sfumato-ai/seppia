@@ -27,9 +27,31 @@ struct alignas(16) DecBf16Blk {
 
 static_assert(sizeof(DecBf16Blk) <= sizeof(DecSealBlk));
 
+constexpr int k_pf_qhs = k_d + 8;
+
+__device__ __noinline__ void stage_q_rotated(const uint16_t* q_ptr, __half* qh, int g, int rw,
+                                             int rows, int lane) {
+#pragma unroll 1
+    for (int r = 0; r < 16; ++r) {
+        const int row_idx = rw + r;
+        float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (row_idx < rows) {
+            load_bf16x4(
+                q_ptr +
+                    (static_cast<std::size_t>(row_idx / k_gqa) * k_hq + g * k_gqa +
+                     (row_idx % k_gqa)) *
+                        k_d +
+                    4 * lane,
+                x);
+        }
+        rotate_seal(x, lane);
+        store_f16_row(x, qh + r * k_pf_qhs, lane);
+    }
+}
+
 template <bool FusedRel>
 struct PfSealSmem {
-    static constexpr int k_qhs = k_d + 8;
+    static constexpr int k_qhs = k_pf_qhs;
     static constexpr int k_qh = 0;
     static constexpr int k_qh_end = 2 * k_pf_nw * 16 * k_qhs;
     static constexpr int k_dec = 0;
@@ -84,20 +106,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
     }
 
     auto* const qh = reinterpret_cast<__half*>(smc + L::k_qh) + warp * 16 * L::k_qhs;
-    for (int r = 0; r < 16; ++r) {
-        const int row_idx = rw + r;
-        float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (row_idx < rows) {
-            load_bf16x4(
-                q_ptr +
-                    (static_cast<std::size_t>(row_idx / k_gqa) * k_hq + g * k_gqa + (row_idx % k_gqa)) *
-                        k_d +
-                    4 * lane,
-                x);
-        }
-        rotate_seal(x, lane);
-        store_f16_row(x, qh + r * L::k_qhs, lane);
-    }
+    stage_q_rotated(q_ptr, qh, g, rw, rows, lane);
     if constexpr (FusedRel) cp_async_wait<0>();
     __syncthreads();
 
@@ -178,7 +187,8 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
     const int lv_row = (lq >> 1) * 8 + (lane & 7);
     const int lv_col = (lq & 1) * 8;
 
-    auto run_staged_bf16 = [&](int b_begin, int b_end, int w_b_end, auto&& load_kv_row) {
+    auto run_staged_bf16 = [&](int b_begin, int b_end, int w_b_end, const uint16_t* k_src,
+                               const uint16_t* v_src, bool ring_wrap) {
 #pragma unroll 1
         for (int b0 = b_begin; b0 < b_end; b0 += k_pf_stage) {
             const int nv = min(k_pf_stage, b_end - b0);
@@ -189,7 +199,11 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 const int pos = (b0 + bb) * k_seal_blk + slot;
                 float xk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (pos < cta_kv_lim) load_kv_row(pos, xk, xv);
+                if (pos < cta_kv_lim) {
+                    const int idx = ring_wrap ? ((pos - k_seal_sink) & (k_seal_ring - 1)) : pos;
+                    load_bf16x4(k_src + idx * k_d + 4 * lane, xk);
+                    load_bf16x4(v_src + idx * k_d + 4 * lane, xv);
+                }
                 store_f16_row(xk, dec_bf[bb].k[slot], lane);
                 store_f16_row(xv, dec_bf[bb].v[slot], lane);
             }
@@ -260,10 +274,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
             static_cast<const uint16_t*>(p.k_sink) + static_cast<std::size_t>(g) * k_seal_sink * k_d;
         const uint16_t* const vs_g =
             static_cast<const uint16_t*>(p.v_sink) + static_cast<std::size_t>(g) * k_seal_sink * k_d;
-        run_staged_bf16(0, cta_nb_sink, nb_sink, [&](int pos, float (&xk)[4], float (&xv)[4]) {
-            load_bf16x4(ks_g + pos * k_d + 4 * lane, xk);
-            load_bf16x4(vs_g + pos * k_d + 4 * lane, xv);
-        });
+        run_staged_bf16(0, cta_nb_sink, nb_sink, ks_g, vs_g, false);
     }
 
     const auto* const kc = static_cast<const char*>(p.k);
@@ -347,12 +358,16 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 const DecSealBlk& src = dec[bb];
 
                 float dot_own[2] = {0.0f, 0.0f};
+                float s[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 #pragma unroll
                 for (int ks_i = 0; ks_i < 8; ++ks_i) {
+                    const uint4 a = src.k_frag[ks_i][lane];
                     const int d_a = 16 * ks_i + 2 * t4;
                     const int d_b = d_a + 8;
                     const float2 ma = *reinterpret_cast<const float2*>(src.muk + d_a);
                     const float2 mb = *reinterpret_cast<const float2*>(src.muk + d_b);
+                    mma_u4_f16(s[0], a, qb[0][ks_i][0], qb[0][ks_i][1]);
+                    mma_u4_f16(s[1], a, qb[1][ks_i][0], qb[1][ks_i][1]);
 #pragma unroll
                     for (int nn = 0; nn < 2; ++nn) {
                         const float2 q01 = unpack_f16x2(qb[nn][ks_i][0]);
@@ -366,6 +381,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 for (int nn = 0; nn < 2; ++nn) {
                     dot_own[nn] += __shfl_xor_sync(0xFFFFFFFFu, dot_own[nn], 1);
                     dot_own[nn] += __shfl_xor_sync(0xFFFFFFFFu, dot_own[nn], 2);
+                    dot_own[nn] *= k_q_scale;
                 }
                 float dot_col[2][2];
 #pragma unroll
@@ -374,29 +390,30 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                     dot_col[nn][1] = __shfl_sync(0xFFFFFFFFu, dot_own[nn], (2 * t4 + 1) * 4);
                 }
 
-                float s[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-#pragma unroll
-                for (int ks_i = 0; ks_i < 8; ++ks_i) {
-                    const uint4 a = src.k_frag[ks_i][lane];
-                    mma_u4_f16(s[0], a, qb[0][ks_i][0], qb[0][ks_i][1]);
-                    mma_u4_f16(s[1], a, qb[1][ks_i][0], qb[1][ks_i][1]);
-                }
-
-                const float ak0 = src.ak[gid];
-                const float ak1 = src.ak[gid + 8];
+                const float ak0 = src.ak[gid] * k_q_scale;
+                const float ak1 = src.ak[gid + 8] * k_q_scale;
                 const bool is_far = (bi < nb_seal_far);
-                const int kbase = bi * k_seal_blk;
+                if (is_far) {
 #pragma unroll
-                for (int nn = 0; nn < 2; ++nn) {
+                    for (int nn = 0; nn < 2; ++nn) {
 #pragma unroll
-                    for (int v = 0; v < 4; ++v) {
-                        const int key = gid + (v >> 1) * 8;
-                        const int row = 8 * nn + 2 * t4 + (v & 1);
-                        const float sc =
-                            fmaf((v >> 1) ? ak1 : ak0, s[nn][v], dot_col[nn][v & 1]) * k_q_scale;
-                        if (is_far) {
+                        for (int v = 0; v < 4; ++v) {
+                            const int row = 8 * nn + 2 * t4 + (v & 1);
+                            const float sc =
+                                fmaf((v >> 1) ? ak1 : ak0, s[nn][v], dot_col[nn][v & 1]);
                             s[nn][v] = (real_rows || rw + row < rows) ? sc : -INFINITY;
-                        } else {
+                        }
+                    }
+                } else {
+                    const int kbase = bi * k_seal_blk;
+#pragma unroll
+                    for (int nn = 0; nn < 2; ++nn) {
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            const int key = gid + (v >> 1) * 8;
+                            const int row = 8 * nn + 2 * t4 + (v & 1);
+                            const float sc =
+                                fmaf((v >> 1) ? ak1 : ak0, s[nn][v], dot_col[nn][v & 1]);
                             s[nn][v] = fix(kbase, key, row, sc);
                         }
                     }
@@ -408,20 +425,25 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
                 float pj[2][2];
                 st.exp_weights_scaled(s, src.av[gid], src.av[gid + 8], pb, pj);
 
+                const auto add_muv = [&](int dt_idx) {
+                    const float muv0 = src.muv[16 * dt_idx + gid];
+                    const float muv1 = src.muv[16 * dt_idx + gid + 8];
+#pragma unroll
+                    for (int nn = 0; nn < 2; ++nn) {
+                        st.acc[dt_idx][nn][0] = fmaf(pj[nn][0], muv0, st.acc[dt_idx][nn][0]);
+                        st.acc[dt_idx][nn][1] = fmaf(pj[nn][1], muv0, st.acc[dt_idx][nn][1]);
+                        st.acc[dt_idx][nn][2] = fmaf(pj[nn][0], muv1, st.acc[dt_idx][nn][2]);
+                        st.acc[dt_idx][nn][3] = fmaf(pj[nn][1], muv1, st.acc[dt_idx][nn][3]);
+                    }
+                };
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) {
                     const uint4 a = src.v_frag[dt][lane];
-                    const float muv0 = src.muv[16 * dt + gid];
-                    const float muv1 = src.muv[16 * dt + gid + 8];
-#pragma unroll
-                    for (int nn = 0; nn < 2; ++nn) {
-                        mma_u4_f16(st.acc[dt][nn], a, pb[nn][0], pb[nn][1]);
-                        st.acc[dt][nn][0] = fmaf(pj[nn][0], muv0, st.acc[dt][nn][0]);
-                        st.acc[dt][nn][1] = fmaf(pj[nn][1], muv0, st.acc[dt][nn][1]);
-                        st.acc[dt][nn][2] = fmaf(pj[nn][0], muv1, st.acc[dt][nn][2]);
-                        st.acc[dt][nn][3] = fmaf(pj[nn][1], muv1, st.acc[dt][nn][3]);
-                    }
+                    mma_u4_f16(st.acc[dt][0], a, pb[0][0], pb[0][1]);
+                    mma_u4_f16(st.acc[dt][1], a, pb[1][0], pb[1][1]);
+                    if (dt > 0) add_muv(dt - 1);
                 }
+                add_muv(7);
             }
         }
         __syncthreads();
@@ -432,12 +454,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
             static_cast<const uint16_t*>(p.k_win) + static_cast<std::size_t>(g) * k_seal_ring * k_d;
         const uint16_t* const vw_g =
             static_cast<const uint16_t*>(p.v_win) + static_cast<std::size_t>(g) * k_seal_ring * k_d;
-        run_staged_bf16(cta_nb_seal_end, cta_nb_lim, nb_limit,
-                        [&](int pos, float (&xk)[4], float (&xv)[4]) {
-                            const int rslot = (pos - k_seal_sink) & (k_seal_ring - 1);
-                            load_bf16x4(kw_g + rslot * k_d + 4 * lane, xk);
-                            load_bf16x4(vw_g + rslot * k_d + 4 * lane, xv);
-                        });
+        run_staged_bf16(cta_nb_seal_end, cta_nb_lim, nb_limit, kw_g, vw_g, true);
     }
     __syncthreads();
 
