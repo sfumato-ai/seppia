@@ -128,11 +128,11 @@ void test_moe_decode_chunk_limit_ssot() {
     };
     SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(512, 10)), Exl3DownTile::bm64);
     SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm64);
-    SEPPIA_TEST_EQ(pick_exl3_down_tile(4096, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm64);
-    SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(128, 8)), Exl3DownTile::bm64);
-    SEPPIA_TEST_EQ(pick_exl3_down_tile(8192, 128, make_exl3_shape(512, 10)), Exl3DownTile::bm64);
-    SEPPIA_TEST_EQ(pick_exl3_down_tile(255, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm64);
-    SEPPIA_TEST_EQ(pick_exl3_down_tile(256, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(127, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(128, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(4096, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(128, 8)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(8192, 128, make_exl3_shape(512, 10)), Exl3DownTile::bm128);
     SEPPIA_TEST_EQ(pick_exl3_down_tile(32768, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm128);
     SEPPIA_TEST_EQ(pick_exl3_down_tile(32768, 64, make_exl3_shape(256, 8)), Exl3DownTile::bm64);
     SEPPIA_TEST_EQ(

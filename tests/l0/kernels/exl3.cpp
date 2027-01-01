@@ -1417,7 +1417,7 @@ void test_moe_v2_rot_pairs_and_down_bm64_bm128(const gpu::Facts& facts, cudaStre
     const int hidden = 256;
     const int inter = 256;
     const int top_k = 2;
-    const int tokens = 520;  // 1040 pairs (avg_ppe=260 >= 256) exercises down_v2 k_bm=128 + tails.
+    const int tokens = 520;  // 1040 pairs (avg_ppe=260 >= 128) exercises down_v2 k_bm=128 + tails.
     const int p_count = tokens * top_k;
     const std::vector<int> bit_list = fast ? std::vector<int>{2, 3} : std::vector<int>{2, 3, 4};
 

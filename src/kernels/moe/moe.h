@@ -567,7 +567,7 @@ constexpr Exl3DownTile pick_exl3_down_tile(int tokens, int tile_rows, const Shap
         return Exl3DownTile::bm64;
     }
     return static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(shape.top_k) >=
-                   static_cast<std::int64_t>(shape.experts) * 256
+                   static_cast<std::int64_t>(shape.experts) * 128
                ? Exl3DownTile::bm128
                : Exl3DownTile::bm64;
 }
