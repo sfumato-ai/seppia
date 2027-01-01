@@ -1410,7 +1410,7 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
     }
 }
 
-void test_moe_v2_rot_pairs_and_down_bm128(cudaStream_t stream, bool fast) {
+void test_moe_v2_rot_pairs_and_down_bm128(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
     LockGen gen(0xE13E9001ULL);
     const int experts = 4;
     const int hidden = 256;
@@ -1590,9 +1590,150 @@ void test_moe_v2_rot_pairs_and_down_bm128(cudaStream_t stream, bool fast) {
                 kmoe::exl3_wgemm_down_v2(ex, d_axh.get(), tokens, rw, d_down_graph.get(), stream);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 SEPPIA_TEST_CHECK(d_down_graph.download() == h_down);
+
+                // Verify pair_token = -1 sentinel is safely zero-filled in both pairs and raw_bf16.
+                auto h_ptok_sent = h_ptok;
+                const int sent_pidx = 0;
+                const int sent_dst = h_pdst[sent_pidx];
+                h_ptok_sent[sent_pidx] = -1;
+                DeviceArray<int32_t> d_ptok_sent(h_ptok_sent);
+                kmoe::RouteWork rw_sent = rw;
+                rw_sent.pair_token = d_ptok_sent.get();
+                kmoe::exl3_prefill_rot_pairs(d_x.get(), tokens, ex.w13_scale, rw_sent,
+                                             d_xh_pairs.get(), false, stream);
+                kmoe::exl3_wgemm_gate_up_v2_pairs(ex, d_xh_pairs.get(), tokens, rw_sent,
+                                                  d_axh.get(), stream, d_act_bf.get());
+                kmoe::exl3_wgemm_down_v2(ex, d_axh.get(), tokens, rw_sent, d_down_graph.get(),
+                                         stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const auto h_sent_pairs = d_down_graph.download();
+                for (int h = 0; h < hidden; ++h) {
+                    SEPPIA_TEST_NEAR(
+                        bf16_to_f32(h_sent_pairs[static_cast<std::size_t>(sent_dst) * hidden + h]),
+                        0.0, 1e-4);
+                }
+                kmoe::exl3_wgemm_gate_up_v2(ex, d_x.get(), tokens, rw_sent, d_axh.get(), stream);
+                kmoe::exl3_wgemm_down_v2(ex, d_axh.get(), tokens, rw_sent, d_down_graph.get(),
+                                         stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                SEPPIA_TEST_CHECK(d_down_graph.download() == h_sent_pairs);
+
+                // Verify nn::MoE::prefill with has_lora_down populates opt_act_bf16 accurately.
+                const int lora_toks = 16;
+                const int lora_rank = 4;
+                std::vector<float> h_logits(static_cast<std::size_t>(lora_toks) * experts);
+                for (int t = 0; t < lora_toks; ++t) {
+                    for (int e = 0; e < experts; ++e) {
+                        h_logits[static_cast<std::size_t>(t) * experts + e] =
+                            static_cast<float>(((t * 5 + e * 3) % 13) - 6) * 0.2f;
+                    }
+                }
+                const auto h_la_f =
+                    gen.vec_bf16(static_cast<std::size_t>(experts) * lora_rank * inter, 0.25f);
+                const auto h_lb_f =
+                    gen.vec_bf16(static_cast<std::size_t>(experts) * hidden * lora_rank, 0.25f);
+                std::vector<uint16_t> h_la(h_la_f.size()), h_lb(h_lb_f.size());
+                for (std::size_t i = 0; i < h_la_f.size(); ++i) h_la[i] = f32_to_bf16(h_la_f[i]);
+                for (std::size_t i = 0; i < h_lb_f.size(); ++i) h_lb[i] = f32_to_bf16(h_lb_f[i]);
+                DeviceArray<float> d_logits(h_logits);
+                DeviceArray<uint16_t> d_la(h_la), d_lb(h_lb);
+                DeviceArray<uint16_t> d_out_base(static_cast<std::size_t>(lora_toks) * hidden);
+                DeviceArray<uint16_t> d_out_lora(static_cast<std::size_t>(lora_toks) * hidden);
+                DeviceArray<int32_t> d_tidx(static_cast<std::size_t>(lora_toks) * top_k);
+                DeviceArray<float> d_twts(static_cast<std::size_t>(lora_toks) * top_k);
+
+                kmoe::ExpertLora elora{};
+                elora.w2[0] = kmoe::LoraProj{d_la.get(), d_lb.get(), experts, experts, lora_rank,
+                                             0.5f};
+                elora.n_w2 = 1;
+                gpu::Paths paths{};
+                nn::MoE moe_base{.experts = ex, .facts = &facts, .paths = &paths, .shape = shape};
+                nn::MoE moe_lora = moe_base;
+                moe_lora.lora = &elora;
+
+                const auto wb = moe_base.workspace_bytes(4, lora_toks);
+                DeviceArray<uint8_t> d_mws_sc(std::max<std::size_t>(wb.scratch_bytes, 4096));
+                auto d_mws_cnt = DeviceArray<uint32_t>::zeroed(
+                    std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
+                kmoe::Workspace mws{d_mws_sc.get(), d_mws_sc.bytes(), d_mws_cnt.get(),
+                                    d_mws_cnt.bytes()};
+                auto run_pf = [&](const nn::MoE& mod, DeviceArray<uint16_t>& d_o) {
+                    const nn::MoePrefillArgs pargs{
+                        .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), lora_toks, hidden},
+                        .router_logits = {d_logits.get(), lora_toks, experts},
+                        .out = {reinterpret_cast<__nv_bfloat16*>(d_o.get()), lora_toks, hidden},
+                        .ws = mws,
+                    };
+                    nn::Ctx mctx = nn::Ctx::measure();
+                    mod.prefill(mctx, pargs);
+                    DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
+                    dirty_fill(ws_buf, stream);
+                    nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
+                    mod.prefill(rctx, pargs);
+                };
+                run_pf(moe_base, d_out_base);
+                run_pf(moe_lora, d_out_lora);
+                kmoe::topk(d_logits.get(), nullptr, lora_toks, d_tidx.get(), d_twts.get(), nullptr,
+                           stream, shape);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const auto h_base = d_out_base.download();
+                const auto h_lora = d_out_lora.download();
+                const auto h_lidx = d_tidx.download();
+                const auto h_lwts = d_twts.download();
+                for (int t = 0; t < lora_toks; ++t) {
+                    std::vector<double> delta(hidden, 0.0);
+                    for (int k = 0; k < top_k; ++k) {
+                        const int p = t * top_k + k;
+                        const int e = h_lidx[static_cast<std::size_t>(p)];
+                        const double wt = static_cast<double>(h_lwts[static_cast<std::size_t>(p)]);
+                        std::vector<double> act(inter);
+                        for (int i = 0; i < inter; ++i) {
+                            double g = 0.0, u = 0.0;
+                            for (int h = 0; h < hidden; ++h) {
+                                const double xv = static_cast<double>(
+                                    h_xf[static_cast<std::size_t>(t) * hidden + h]);
+                                g += xv * wg_ref[e][static_cast<std::size_t>(i) * hidden + h];
+                                u += xv * wu_ref[e][static_cast<std::size_t>(i) * hidden + h];
+                            }
+                            act[i] = static_cast<double>(
+                                bf16_to_f32(f32_to_bf16(static_cast<float>(swiglu7_f64(g, u)))));
+                        }
+                        std::vector<double> z(lora_rank, 0.0);
+                        for (int r = 0; r < lora_rank; ++r) {
+                            for (int i = 0; i < inter; ++i) {
+                                z[r] += act[i] *
+                                        static_cast<double>(
+                                            h_la_f[(static_cast<std::size_t>(e) * lora_rank + r) *
+                                                       inter +
+                                                   i]);
+                            }
+                        }
+                        for (int h = 0; h < hidden; ++h) {
+                            double d = 0.0;
+                            for (int r = 0; r < lora_rank; ++r) {
+                                d += z[r] *
+                                     static_cast<double>(
+                                         h_lb_f[(static_cast<std::size_t>(e) * hidden + h) *
+                                                    lora_rank +
+                                                r]);
+                            }
+                            delta[h] += d * 0.5 * wt;
+                        }
+                    }
+                    for (int h = 0; h < hidden; ++h) {
+                        const double want =
+                            static_cast<double>(
+                                bf16_to_f32(h_base[static_cast<std::size_t>(t) * hidden + h])) +
+                            delta[h];
+                        const float got =
+                            bf16_to_f32(h_lora[static_cast<std::size_t>(t) * hidden + h]);
+                        SEPPIA_TEST_NEAR(got, want, 0.04 * std::fabs(want) + 4e-2);
+                    }
+                }
             }
 
-            for (int p = 0; p < p_count; p += 19) {
+            for (int pidx = 0; pidx < p_count; pidx += 19) {
+                const int p = h_pdst[static_cast<std::size_t>(pidx)];
                 const int t = p / top_k;
                 const int e = h_assign[static_cast<std::size_t>(p)];
                 std::vector<double> act(inter);
@@ -1605,7 +1746,8 @@ void test_moe_v2_rot_pairs_and_down_bm128(cudaStream_t stream, bool fast) {
                         u += xv * wu_ref[e][static_cast<std::size_t>(i) * hidden + h];
                     }
                     const double av = swiglu7_f64(g, u);
-                    const float got_a = bf16_to_f32(h_act[static_cast<std::size_t>(p) * inter + i]);
+                    const float got_a =
+                        bf16_to_f32(h_act[static_cast<std::size_t>(pidx) * inter + i]);
                     SEPPIA_TEST_NEAR(got_a, av, 0.03 * std::fabs(av) + 3e-2);
                     act[static_cast<std::size_t>(i)] =
                         static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(av))));
@@ -1668,6 +1810,14 @@ void test_moe_v2_rot_pairs_and_down_bm128(cudaStream_t stream, bool fast) {
         std::runtime_error);
     SEPPIA_TEST_THROWS(
         kmoe::exl3_prefill_rot_pairs(nullptr, tokens, d_x.get(), rw, d_xh_pairs.get(), false, stream),
+        std::runtime_error);
+    SEPPIA_TEST_THROWS(
+        kmoe::exl3_prefill_rot_pairs(d_x.get(), tokens, d_x.get(), rw, d_xh_pairs.get() + 1, false,
+                                     stream),
+        std::runtime_error);
+    SEPPIA_TEST_THROWS(
+        kmoe::exl3_prefill_rot_pairs(d_x.get(), tokens, d_xh_pairs.get(), rw, d_x.get(), false,
+                                     stream),
         std::runtime_error);
     SEPPIA_TEST_EQ(kmoe::exl3_prefill_rot_pairs_bytes(0, good_sh, false), std::size_t{0});
 }
@@ -1830,7 +1980,8 @@ void test_moe_v2_swiglu7_prefill_and_decode_guard(const gpu::Facts& facts, cudaS
             const auto h_act = d_act_bf.download();
             const auto h_down = d_down.download();
 
-            for (int p = 0; p < p_count; p += 5) {
+            for (int pidx = 0; pidx < p_count; pidx += 5) {
+                const int p = h_pdst[static_cast<std::size_t>(pidx)];
                 const int t = p / top_k;
                 const int e = h_assign[static_cast<std::size_t>(p)];
                 std::vector<double> act(inter);
@@ -1844,7 +1995,8 @@ void test_moe_v2_swiglu7_prefill_and_decode_guard(const gpu::Facts& facts, cudaS
                         u += xv * wu_ref[e][static_cast<std::size_t>(i) * hidden + h];
                     }
                     const double av = swiglu7_f64(g, u);
-                    const float got_a = bf16_to_f32(h_act[static_cast<std::size_t>(p) * inter + i]);
+                    const float got_a =
+                        bf16_to_f32(h_act[static_cast<std::size_t>(pidx) * inter + i]);
                     SEPPIA_TEST_CHECK(std::isfinite(got_a));
                     SEPPIA_TEST_NEAR(got_a, av, 0.03 * std::fabs(av) + 3e-2);
                     act[static_cast<std::size_t>(i)] =
@@ -1887,6 +2039,6 @@ int main(int argc, char** argv) {
         test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get(), fast);
         test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(ctx.facts, ctx.stream.get());
         test_moe_v2_per_expert_w13_suh(ctx.facts, ctx.stream.get());
-        test_moe_v2_rot_pairs_and_down_bm128(ctx.stream.get(), fast);
+        test_moe_v2_rot_pairs_and_down_bm128(ctx.facts, ctx.stream.get(), fast);
     });
 }

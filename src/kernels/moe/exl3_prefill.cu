@@ -302,7 +302,7 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
                         if (split_suh) load_f16x4(w13_suh + suh_e_off + hidden, su_suh);
                     }
                     for (int r = wn; r < k_bm; r += 8) {
-                        if (r < cnt) {
+                        if (r < cnt && tok_sh[r] >= 0) {
                             float xraw[4];
                             load_bf16x4(x_bf16 + static_cast<std::size_t>(tok_sh[r]) * hidden +
                                             k128 + 4 * lane,
@@ -460,12 +460,11 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
                     const __nv_bfloat162 b23 = __floats2bfloat162_rn(act[2], act[3]);
                     const int pidx = td.pair_begin + m0 + r;
                     if (opt_act_bf16 != nullptr) {
-                        const int dst = work.pair_dst[pidx];
                         uint2 bu;
                         bu.x = *reinterpret_cast<const uint32_t*>(&b01);
                         bu.y = *reinterpret_cast<const uint32_t*>(&b23);
                         *reinterpret_cast<uint2*>(
-                            opt_act_bf16 + static_cast<std::size_t>(dst) * inter + col) = bu;
+                            opt_act_bf16 + static_cast<std::size_t>(pidx) * inter + col) = bu;
                     }
                     float s2[4];
                     load_f16x4(w2_suh + static_cast<std::size_t>(e) * inter + col, s2);
@@ -696,6 +695,21 @@ void validate_exl3_gu_v2_common(const char* op, const Expert& expert, const uint
                  std::string(op) + ": null pointer");
 }
 
+unsigned compute_row_tiles(const char* op, int tokens, const RouteWork& work) {
+    const Shape& s = work.shape;
+    const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
+    SEPPIA_CHECK(tr > 0 && s.top_k > 0 && s.experts > 0,
+                 std::string(op) + ": invalid route tile args");
+    const std::int64_t pairs =
+        static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(s.top_k);
+    const std::int64_t row_tiles =
+        (pairs + static_cast<std::int64_t>(tr) - 1) / static_cast<std::int64_t>(tr) +
+        static_cast<std::int64_t>(s.experts);
+    SEPPIA_CHECK(row_tiles > 0 && row_tiles <= 65535,
+                 std::string(op) + ": row_tiles exceeds gridDim.y limit");
+    return static_cast<unsigned>(row_tiles);
+}
+
 }  // namespace
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept {
@@ -746,10 +760,19 @@ void exl3_prefill_rot_pairs(const uint16_t* x_bf16, int tokens, const void* w13_
                  "moe::exl3_prefill_rot_pairs: null pointer");
     SEPPIA_CHECK(s.hidden > 0 && (s.hidden % 128) == 0 && s.top_k > 0 && s.experts > 0,
                  "moe::exl3_prefill_rot_pairs: invalid shape");
-    const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
+    const std::uintptr_t x_addr = reinterpret_cast<std::uintptr_t>(x_bf16);
+    const std::uintptr_t out_addr = reinterpret_cast<std::uintptr_t>(xh_pairs_f16);
+    SEPPIA_CHECK((out_addr & 15u) == 0u,
+                 "moe::exl3_prefill_rot_pairs: xh_pairs_f16 must be 16-byte aligned");
+    const std::size_t x_bytes =
+        static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.hidden) * sizeof(uint16_t);
+    const std::size_t out_bytes = exl3_prefill_rot_pairs_bytes(tokens, s, split_gu_suh);
+    SEPPIA_CHECK(out_bytes > 0, "moe::exl3_prefill_rot_pairs: pair buffer byte overflow");
+    SEPPIA_CHECK((out_addr >= x_addr + x_bytes) || (x_addr >= out_addr + out_bytes),
+                 "moe::exl3_prefill_rot_pairs: xh_pairs_f16 must not alias x_bf16");
+    const unsigned row_tiles = compute_row_tiles("moe::exl3_prefill_rot_pairs", tokens, work);
     const unsigned gx = static_cast<unsigned>(((s.hidden >> 7) + 3) / 4);
-    const dim3 grid(gx, static_cast<unsigned>(row_tiles));
+    const dim3 grid(gx, row_tiles);
     const std::size_t pair_plane_elems =
         static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.top_k) *
         static_cast<std::size_t>(s.hidden);
@@ -773,9 +796,8 @@ void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tok
     if (tokens == 0) return;
     validate_exl3_gu_v2_common("moe::exl3_wgemm_gate_up_v2", expert, xh_f16, work, act_xh_f16);
     const Shape& s = work.shape;
-    const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
-    const dim3 grid(static_cast<unsigned>(s.inter >> 7), static_cast<unsigned>(row_tiles));
+    const unsigned row_tiles = compute_row_tiles("moe::exl3_wgemm_gate_up_v2", tokens, work);
+    const dim3 grid(static_cast<unsigned>(s.inter >> 7), row_tiles);
     auto* w13 = static_cast<const uint32_t*>(expert.w13);
     auto* w13_suh = static_cast<const __half*>(expert.w13_scale);
     auto* svh = static_cast<const __half*>(expert.w13_svh);
@@ -811,9 +833,9 @@ void exl3_wgemm_gate_up_v2_pairs(const Expert& expert, const uint16_t* xh_pairs_
     SEPPIA_CHECK((expert.exl3_flags & k_exl3_flag_shared_w13_suh) == 0u,
                  "moe::exl3_wgemm_gate_up_v2_pairs: shared_w13_suh must use exl3_wgemm_gate_up_v2");
     const Shape& s = work.shape;
-    const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
-    const dim3 grid(static_cast<unsigned>(s.inter >> 7), static_cast<unsigned>(row_tiles));
+    const unsigned row_tiles =
+        compute_row_tiles("moe::exl3_wgemm_gate_up_v2_pairs", tokens, work);
+    const dim3 grid(static_cast<unsigned>(s.inter >> 7), row_tiles);
     auto* w13 = static_cast<const uint32_t*>(expert.w13);
     auto* w13_suh = static_cast<const __half*>(expert.w13_scale);
     auto* svh = static_cast<const __half*>(expert.w13_svh);
@@ -855,8 +877,8 @@ void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int to
                      work.tiles != nullptr && work.pair_dst != nullptr,
                  "moe::exl3_wgemm_down_v2: null pointer");
     const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
-    const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
-    const dim3 grid(static_cast<unsigned>(s.hidden >> 7), static_cast<unsigned>(row_tiles));
+    const unsigned row_tiles = compute_row_tiles("moe::exl3_wgemm_down_v2", tokens, work);
+    const dim3 grid(static_cast<unsigned>(s.hidden >> 7), row_tiles);
     const bool use_bm128 = (tr >= 128);
     detail::dispatch_exl3_moe_bits(expert.exl3_w2_bits, [&](auto k_tag) {
         constexpr int K = decltype(k_tag)::value;
