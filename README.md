@@ -208,6 +208,42 @@ curl -fsSL https://raw.githubusercontent.com/sfumato-ai/seppia/main/install.sh |
 seppia serve <model-path-or-hf-repo> --ctx auto
 ```
 
+### Safe upgrades and offline rollback
+
+Run the installer again to upgrade. It stages a complete release on the destination
+filesystem and starts its executable with `--help` before publishing it. The previous
+working runtime (including its matching CUDA libraries) remains available. No model,
+configuration or cache directory is rolled back. A content fingerprint and startup
+check detect damaged managed bundles. Reinstalling identical healthy contents is a
+no-op; repairing a broken current release preserves a distinct healthy previous one
+when available. Stop long-running servers before
+switching, allow room for the download, staged release and retained bundles, and keep
+the private install prefix writable only by its owner. Content fingerprints check
+local integrity, not publisher authenticity.
+
+- **Linux** (Python 3.6+): the normal `~/.local/bin/seppia` entry points through a
+  selector replaced with one rename. Roll back without downloading anything:
+  `~/.local/.seppia-releases/rollback`, or `sh ./install.sh --rollback` with a saved
+  installer. A subsequent rollback toggles the two releases.
+- **Windows x64:** run `& "$env:LOCALAPPDATA\seppia\.seppia-releases\rollback.ps1"`,
+  or `.\install.ps1 -Rollback` with a saved installer. On first adoption restart other
+  terminals: the installer prepends `.seppia-releases\current\bin` and
+  `.seppia-releases\previous\bin` to User PATH. Users who invoke the historical absolute
+  `bin\seppia.exe` path should switch to `seppia` on PATH. An existing legacy
+  executable and its files are left alone. Use `-NoModifyPath` to opt out of PATH edits.
+- With a custom `SEPPIA_INSTALL_DIR`, use that prefix instead of the defaults above.
+  On the first managed install, a recognized legacy runtime is copied and checked before
+  it becomes the rollback target. A genuinely new install has nothing to roll back to.
+  Install/rollback commands serialize their changes. Linux selects the active and previous
+  bundles together. Windows moves complete directories: this is **not** one atomic NTFS
+  operation. During promotion the fallback PATH entry may serve the previous binary;
+  the next successful install or rollback recovers an interrupted switch. A pending
+  Windows rollback retains its target; a repeated rollback completes that switch
+  instead of immediately toggling back. Locked Windows
+  files can prevent a switch; stop the running process and retry. Neither installer
+  guarantees durability across power loss. Leftover staging directories following a
+  hard kill may consume disk space; do not remove them while an installer is running.
+
 ## Build
 Requires CMake 3.28+, Ninja, C++20, and CUDA 12.4+; `sm_120a` needs CUDA 12.8+ and L2 hints need 13.4+:
 ```bash
