@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -67,29 +68,23 @@ void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int3
 
 void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) {
+    if (toks.empty()) return;
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.weights().embed.rows;
-    if (rt_.weights().embed.format == weights::QuantFormat::bf16) {
-        const std::size_t rb = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
-        const auto* const emb_base = static_cast<const std::byte*>(rt_.weights().embed.data);
-        auto s = static_cast<cudaStream_t>(c.stream);
-        for (std::size_t bi = 0; bi < toks.size(); ++bi) {
-            const int32_t tok = spec::sanitize_token_id(toks[bi], image_token_id());
-            const int32_t safe = (tok >= 0 && tok < vocab) ? tok : 0;
-            CUDA_CHECK(cudaMemcpyAsync(dst_dev + bi * static_cast<std::size_t>(hidden),
-                                       emb_base + static_cast<std::size_t>(safe) * rb, rb,
-                                       cudaMemcpyHostToDevice, s));
-        }
-        return;
-    }
-    auto sc = c.scope();
     nn::Embedding emb{};
     emb.table = rt_.weights().embed;
     emb.paths = &rt_.paths();
-    auto out = emb.forward_host(c, toks);
-    CUDA_CHECK(cudaMemcpyAsync(
-        dst_dev, out.data, toks.size() * static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16),
-        cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(c.stream)));
+    std::array<int32_t, nn::k_max_active_slots> safe_toks{};
+    for (std::size_t off = 0; off < toks.size(); off += safe_toks.size()) {
+        const std::size_t count = std::min(safe_toks.size(), toks.size() - off);
+        for (std::size_t i = 0; i < count; ++i) {
+            const int32_t sanitized = spec::sanitize_token_id(toks[off + i], image_token_id());
+            safe_toks[i] = (sanitized >= 0 && sanitized < vocab) ? sanitized : 0;
+        }
+        emb.forward_host(c, std::span<const int32_t>(safe_toks.data(), count),
+                         nn::Tensor<Bf16>{dst_dev + off * static_cast<std::size_t>(hidden),
+                                          static_cast<int>(count), hidden});
+    }
 }
 
 void MtpBackend::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,

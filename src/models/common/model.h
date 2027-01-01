@@ -201,7 +201,39 @@ struct RuntimeConfig {
         if (has_user_vram_limit) return inference_vram_floor_bytes();
         return std::nullopt;
     }
+
+    std::size_t planned_runtime_vram_reserve_bytes() const noexcept {
+        if (memory_plan.cards.empty()) return 0;
+        const mem::CardAllocation& card = memory_plan.cards.front();
+        return mem::sat_add(card.kv_initial_mapped_bytes, card.scratch_and_graph_bytes);
+    }
 };
+
+constexpr std::size_t weight_heap_reserve_bytes(std::size_t vram_bytes,
+                                                std::size_t est_weights_bytes,
+                                                std::size_t swizzle_bytes = 0) noexcept {
+    constexpr std::size_t k_va_granularity_bytes = std::size_t{256} << 20;
+    const std::size_t need = mem::sat_add(est_weights_bytes, swizzle_bytes);
+    const std::size_t padded =
+        mem::align_up_sat(mem::sat_add(need, mem::safety_bytes(vram_bytes)), k_va_granularity_bytes);
+    return std::max(vram_bytes, padded);
+}
+
+constexpr bool can_pre_swizzle_nvfp4(std::size_t avail_above_floor_bytes,
+                                     std::size_t est_weights_bytes, std::size_t swizzle_bytes,
+                                     std::size_t runtime_reserve_bytes) noexcept {
+    const std::size_t reserve =
+        std::max(runtime_reserve_bytes, mem::safety_bytes(avail_above_floor_bytes));
+    return avail_above_floor_bytes >=
+           mem::sat_add(mem::sat_add(est_weights_bytes, swizzle_bytes), reserve);
+}
+
+constexpr std::size_t prefill_transient_vram_budget_bytes(
+    std::size_t avail_above_floor_bytes, std::size_t fixed_chunk_bytes) noexcept {
+    const std::size_t usable =
+        mem::sat_sub(avail_above_floor_bytes, mem::safety_bytes(avail_above_floor_bytes));
+    return mem::sat_sub(usable, fixed_chunk_bytes);
+}
 
 struct PrefillRequest {
     std::span<const int32_t> tokens;

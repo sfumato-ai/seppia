@@ -9,12 +9,14 @@
 #include "kernels/rope/rope.h"
 #include "models/qwen4/kernels.h"
 #include "nn/attn.h"
+#include "nn/embedding.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -23,18 +25,22 @@ namespace seppia::models::qwen4 {
 
 void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) {
-    if (c.is_measuring() || toks.empty()) return;
-    auto* const dst = reinterpret_cast<__nv_bfloat16*>(dst_dev);
+    if (toks.empty()) return;
     const int hidden = rt_.model_.hidden;
     const int vocab = rt_.weights_->embed.rows;
-    const std::size_t rb = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
-    const auto* const base = static_cast<const std::byte*>(rt_.weights_->embed.data);
-    for (std::size_t i = 0; i < toks.size(); ++i) {
-        const int32_t san = spec::sanitize_token_id(toks[i], image_token_id());
-        const int32_t safe = (san >= 0 && san < vocab) ? san : 0;
-        CUDA_CHECK(cudaMemcpyAsync(dst + i * static_cast<std::size_t>(hidden),
-                                   base + static_cast<std::size_t>(safe) * rb, rb,
-                                   cudaMemcpyHostToDevice, c.stream));
+    nn::Embedding emb{};
+    emb.table = rt_.weights_->embed;
+    emb.paths = &rt_.paths();
+    std::array<int32_t, nn::k_max_active_slots> safe_toks{};
+    for (std::size_t off = 0; off < toks.size(); off += safe_toks.size()) {
+        const std::size_t count = std::min(safe_toks.size(), toks.size() - off);
+        for (std::size_t i = 0; i < count; ++i) {
+            const int32_t sanitized = spec::sanitize_token_id(toks[off + i], image_token_id());
+            safe_toks[i] = (sanitized >= 0 && sanitized < vocab) ? sanitized : 0;
+        }
+        emb.forward_host(c, std::span<const int32_t>(safe_toks.data(), count),
+                         nn::Tensor<Bf16>{dst_dev + off * static_cast<std::size_t>(hidden),
+                                          static_cast<int>(count), hidden});
     }
 }
 

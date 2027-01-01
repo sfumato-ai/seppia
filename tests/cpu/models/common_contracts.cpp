@@ -313,6 +313,37 @@ void test_gguf_meta_move_assign() {
     SEPPIA_TEST_EQ((*ma)->kv_string("general.architecture").value_or(""), std::string("arch_b"));
 }
 
+void test_vram_headroom_policy_helpers() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const std::size_t res_24 = models::weight_heap_reserve_bytes(24u * k_gib, 10u * k_gib, 0);
+    SEPPIA_TEST_CHECK(res_24 >= 24u * k_gib);
+    const std::size_t res_big =
+        models::weight_heap_reserve_bytes(24u * k_gib, 26u * k_gib, 2u * k_gib);
+    SEPPIA_TEST_CHECK(res_big >= 28u * k_gib + mem::safety_bytes(24u * k_gib));
+
+    SEPPIA_TEST_CHECK(models::can_pre_swizzle_nvfp4(
+        20u * k_gib, 12u * k_gib, 1u * k_gib, 2u * k_gib));
+    SEPPIA_TEST_CHECK(!models::can_pre_swizzle_nvfp4(
+        14u * k_gib, 12u * k_gib, 1u * k_gib, 2u * k_gib));
+    SEPPIA_TEST_CHECK(!models::can_pre_swizzle_nvfp4(
+        13u * k_gib, 12u * k_gib, 1u * k_gib, 0));
+
+    const std::size_t tight_budget =
+        models::prefill_transient_vram_budget_bytes(mem::k_min_safety_bytes, 64u << 20);
+    SEPPIA_TEST_EQ(tight_budget, std::size_t{0});
+    const std::size_t big_budget =
+        models::prefill_transient_vram_budget_bytes(20u * k_gib, 64u << 20);
+    SEPPIA_TEST_EQ(big_budget, 20u * k_gib - mem::safety_bytes(20u * k_gib) - (64u << 20));
+
+    models::RuntimeConfig cfg{};
+    SEPPIA_TEST_EQ(cfg.planned_runtime_vram_reserve_bytes(), std::size_t{0});
+    cfg.memory_plan.cards.push_back(mem::CardAllocation{
+        .kv_initial_mapped_bytes = 512u << 20,
+        .scratch_and_graph_bytes = 256u << 20,
+    });
+    SEPPIA_TEST_EQ(cfg.planned_runtime_vram_reserve_bytes(), std::size_t{768} << 20);
+}
+
 }  // namespace
 }  // namespace seppia
 
@@ -324,5 +355,6 @@ int main() {
         seppia::test_head_policy_extended_paths();
         seppia::test_probe_standard_footprint_unconditional_folded_layout();
         seppia::test_gguf_meta_move_assign();
+        seppia::test_vram_headroom_policy_helpers();
     });
 }

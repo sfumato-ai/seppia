@@ -120,11 +120,6 @@ void Model::load_weights() {
 
     weight_heap_ = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
     const std::size_t non_embed_est = estimate_non_embed_vram_bytes(bundle, sources, arch_);
-    const std::size_t reserve_bytes =
-        math::align_up(non_embed_est + (std::size_t{4} << 30), std::size_t{256} << 20);
-    if (!weight_heap_.is_fallback()) {
-        weight_heap_.reserve(reserve_bytes);
-    }
 
     const weights::QuantFormat base_float_fmt =
         (!cfg_.policy.wproj.empty() &&
@@ -133,19 +128,25 @@ void Model::load_weights() {
             ? cfg_.policy.wproj[0]
             : weights::QuantFormat::bf16;
 
+    std::size_t total_swz_bytes = 0;
     bool allow_nvfp4_lt = false;
     if (cfg_.facts.has_block_scaled_mma && seppia::kernels::blas::supports_nvfp4_gemm()) {
         const std::size_t gu_swz =
             2u * seppia::kernels::dense::nvfp4_swizzled_scale_bytes(arch_.inter_size, arch_.hidden);
         const std::size_t dn_swz =
             seppia::kernels::dense::nvfp4_swizzled_scale_bytes(arch_.hidden, arch_.inter_size);
-        const std::size_t total_swz_bytes =
-            static_cast<std::size_t>(arch_.num_layers) * (gu_swz + dn_swz);
-        constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
+        total_swz_bytes = static_cast<std::size_t>(arch_.num_layers) * (gu_swz + dn_swz);
         if (const auto avail = cuda::try_available_vram_above_floor(-1, cfg_.vram_floor_bytes);
-            avail && *avail >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
+            avail && models::can_pre_swizzle_nvfp4(*avail, non_embed_est, total_swz_bytes,
+                                                   cfg_.planned_runtime_vram_reserve_bytes())) {
             allow_nvfp4_lt = true;
         }
+    }
+
+    const std::size_t reserve_bytes = models::weight_heap_reserve_bytes(
+        cfg_.facts.vram_bytes, non_embed_est, allow_nvfp4_lt ? total_swz_bytes : 0);
+    if (!weight_heap_.is_fallback()) {
+        weight_heap_.reserve(reserve_bytes);
     }
 
     cuda::Uploader uploader;
