@@ -21,6 +21,8 @@ constexpr float k_tree_accept_alpha = 0.20f;
 constexpr float k_batch_breakeven_margin = 1.02f;
 constexpr int k_batch_breakeven_streak = 4;
 constexpr int k_batch_breakeven_cooldown = 32;
+constexpr int k_solo_cooldown_rounds = 16;
+constexpr int k_solo_reprobe_cooldown_rounds = 64;
 constexpr float k_prior_chain_step_frac = 0.15f;
 constexpr float k_prior_draft_pass_frac = 0.12f;
 constexpr float k_suffix_lookup_ms = 0.02f;
@@ -722,15 +724,7 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
                       float tree_temp_greedy, float tree_temp_sampled,
                       float depth_decay) noexcept {
     const StopKnobs knobs = stop_knobs(budget.stops);
-    if (!knobs.valid) return {};
-    const bool has_tree_cap = has_cap(caps, VerifyCaps::tree_greedy) ||
-                              has_cap(caps, VerifyCaps::tree_topk) ||
-                              has_cap(caps, VerifyCaps::tree_dense);
-    if (!has_tree_cap) return {};
-    if (budget.cooldown_rounds > 0) return {};
-
-    const int cap_nodes = std::min({max_tree_nodes, k_max_tree_nodes, knobs.max_width});
-    if (cap_nodes < 4) return {};
+    if (!knobs.valid || budget.cooldown_rounds > 0) return {};
     if (knobs.has_throughput && budget.timing == nullptr) return {};
 
     float walk_step_cost = 0.0f;
@@ -741,12 +735,28 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
         const float v2 = budget.timing->verify_ms(1, 2, false, spill);
         const float v8 = budget.timing->verify_ms(1, 8, false, spill);
         if (std::isfinite(v1) && v1 > 0.0f && std::isfinite(v8) && v8 > 0.0f) {
-            const float slope = (v8 > v1) ? ((v8 - v1) / (7.0f * v1)) : 0.0f;
-            walk_step_cost = std::clamp(slope, 0.01f, 0.50f);
+            const float raw_d = budget.timing->draft_pass_cost_ms();
+            const float d_ms = (std::isfinite(raw_d) && raw_d > 0.0f) ? raw_d : 0.0f;
             const float safe_v2 = (std::isfinite(v2) && v2 > v1) ? v2 : v1;
-            walk_c0 = std::clamp(v1 / safe_v2, 0.50f, 0.99f);
+            const float slope_num = (v8 > v1) ? (v8 - v1) : 0.0f;
+            walk_step_cost = std::clamp(slope_num / (7.0f * (v1 + d_ms)), 0.01f, 0.50f);
+            walk_c0 = std::clamp(v1 / (safe_v2 + d_ms), 0.10f, 0.99f);
         }
     }
+
+    const bool has_tree_cap = has_cap(caps, VerifyCaps::tree_greedy) ||
+                              has_cap(caps, VerifyCaps::tree_topk) ||
+                              has_cap(caps, VerifyCaps::tree_dense);
+    if (!has_tree_cap) {
+        return TreeCut{
+            .temperature = 0.0f,
+            .walk_step_cost = walk_step_cost,
+            .walk_c0 = walk_c0,
+        };
+    }
+
+    const int cap_nodes = std::min({max_tree_nodes, k_max_tree_nodes, knobs.max_width});
+    if (cap_nodes < 4) return {};
 
     const float raw_temp = greedy ? tree_temp_greedy : tree_temp_sampled;
     const float eff_temp = (std::isfinite(raw_temp) && raw_temp > 0.0f) ? raw_temp : 1.25f;
@@ -893,10 +903,11 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
 
     if (max_decode_k <= 0) return plain;
 
-    if (knobs.has_throughput && budget.timing != nullptr &&
-        budget.timing->has_offloaded_experts() &&
-        !budget.timing->latency.is_measured({1, 1, false, true})) {
-        return plain;
+    if (knobs.has_throughput && budget.timing != nullptr) {
+        const bool off = budget.timing->has_offloaded_experts();
+        if (!budget.timing->latency.is_measured({1, 1, false, off})) {
+            return plain;
+        }
     }
 
     const bool strong_short =
@@ -1012,8 +1023,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         }
 
         const bool offloaded = budget.timing->has_offloaded_experts();
-        if (active_slots >= 4 &&
-            !budget.timing->latency.is_measured({active_slots, min_bucket_rows, false, offloaded})) {
+        if (!budget.timing->latency.is_measured({active_slots, min_bucket_rows, false, offloaded})) {
             return out;
         }
 
@@ -1028,7 +1038,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         if (eval_count == 0) return out;
 
         const float spill = budget.spill_miss_rate;
-        const bool step_up_offloaded = offloaded && active_slots >= 4;
+        const bool step_up_offloaded = offloaded && active_slots >= 2;
         int best_idx = -1;
         const float plain_ms =
             budget.timing->verify_ms(active_slots, min_bucket_rows, false, spill);
@@ -1039,7 +1049,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
             const int take = std::min(max_draft_rows, bucket_rows - active_slots);
             if (take <= 0) continue;
             if (step_up_offloaded &&
-                !budget.timing->latency.is_measured({active_slots, bucket_rows, false, true})) {
+                !budget.timing->latency.is_measured({active_slots, bucket_rows, false, offloaded})) {
                 break;
             }
             const float exp_tokens =
@@ -1105,13 +1115,15 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         budget.spill_miss_rate = std::min(obs.spill_miss_rate, 1.0f);
     }
 
+    const int obs_rows =
+        (obs.draft_tokens > 0) ? std::max(obs.verify_rows, obs.slots + 1) : obs.verify_rows;
     if (budget.timing != nullptr && !obs.was_graph_capture) {
         if (std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f) {
-            budget.timing->observe_latency(obs.slots, obs.verify_rows, obs.is_tree, obs.verify_ms,
+            budget.timing->observe_latency(obs.slots, obs_rows, obs.is_tree, obs.verify_ms,
                                            false, budget.spill_miss_rate);
         }
         if (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) {
-            budget.timing->observe_draft_ms(obs.verify_rows, obs.is_tree, obs.draft_ms);
+            budget.timing->observe_draft_ms(obs_rows, obs.is_tree, obs.draft_ms);
         }
         if (!obs.chain_step_probs.empty()) {
             const float step_ms =
@@ -1151,28 +1163,36 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.neural_accept_ema = (1.0f - k_neural_accept_alpha) * budget.neural_accept_ema +
                                            k_neural_accept_alpha * acc_f;
             }
-            if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr &&
-                budget.timing->has_offloaded_experts()) {
+            if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr) {
                 if (const StopKnobs knobs = stop_knobs(budget.stops);
                     knobs.valid && knobs.has_throughput) {
-                    const float plain_ms = budget.timing->latency.lookup({1, 1, false, true});
-                    const float spec_v = budget.timing->latency.lookup(
-                        {1, obs.verify_rows, obs.is_tree, true});
+                    const bool off = budget.timing->has_offloaded_experts();
+                    const float plain_ms = budget.timing->latency.lookup({1, 1, false, off});
+                    const float spec_v =
+                        budget.timing->latency.lookup({1, obs_rows, obs.is_tree, off});
                     if (plain_ms > 0.0f && spec_v > 0.0f) {
                         const float eff_spec_v =
                             (was_reprobe && std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f)
                                 ? std::min(spec_v, obs.verify_ms)
                                 : spec_v;
-                        const float measured_draft =
+                        const float wall_extra =
+                            (std::isfinite(obs.round_ms) && std::isfinite(obs.verify_ms) &&
+                             obs.round_ms > obs.verify_ms)
+                                ? (obs.round_ms - obs.verify_ms)
+                                : 0.0f;
+                        const float explicit_draft =
                             (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) ? obs.draft_ms
                                                                                  : 0.0f;
-                        const float total_ms = eff_spec_v + measured_draft;
-                        const float eff_exp = 1.0f + std::max(budget.neural_accept_ema, acc_f);
+                        const float eff_draft = std::max(explicit_draft, wall_extra);
+                        const float total_ms = eff_spec_v + eff_draft;
+                        const float eff_exp = 1.0f + budget.neural_accept_ema;
                         if (std::isfinite(total_ms) && total_ms > 0.0f &&
                             (eff_exp / total_ms) < (1.0f / plain_ms)) {
                             ++budget.breakeven_low_streak;
                             if (budget.breakeven_low_streak >= 2 || was_reprobe) {
-                                budget.cooldown_rounds = 16;
+                                budget.cooldown_rounds = was_reprobe
+                                                             ? k_solo_reprobe_cooldown_rounds
+                                                             : k_solo_cooldown_rounds;
                                 budget.breakeven_low_streak = 0;
                             }
                         } else {
@@ -1185,7 +1205,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         if (clamped_acc == 0) {
             ++budget.low_accept_streak;
             if (budget.low_accept_streak >= 8) {
-                budget.cooldown_rounds = 16;
+                budget.cooldown_rounds = k_solo_cooldown_rounds;
                 budget.low_accept_streak = 0;
             }
         } else {

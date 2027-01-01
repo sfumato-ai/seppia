@@ -637,7 +637,7 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
             ar.neural_synced_pos != ar.seq_tokens) {
             return 0;
         }
-        if (!slot_can_speculate(ar)) return 0;
+        if (!slot_can_speculate(ar, n)) return 0;
         const Sampling& samp = ar.req->sampling;
         if (nn::wants_logprobs(samp) || !ar.req->forced_owned.empty() ||
             samp.has_penalties() || !samp.logit_bias.empty()) {
@@ -960,7 +960,7 @@ void Loop::Impl::launch_next_batch_draft(std::span<const std::size_t> surviving_
         for (int pos = 0; pos < surviving_decode_count; ++pos) {
             const ActiveReq& ar = *active_[surviving_active_indices[static_cast<std::size_t>(pos)]];
             if (ar.slot_id < 0 || ar.slot_id >= max_suffix_slots) continue;
-            if (!slot_can_speculate(ar)) continue;
+            if (!slot_can_speculate(ar, surviving_decode_count)) continue;
             const int cap_tokens = max_slot_draft_tokens(
                 ar, surviving_decode_count, eff_verify_cap, suffix_max_tokens);
             if (cap_tokens <= 0) continue;
@@ -1015,7 +1015,7 @@ void Loop::Impl::launch_next_batch_draft(std::span<const std::size_t> surviving_
             ar.neural_synced_pos != ar.seq_tokens) {
             continue;
         }
-        if (!slot_can_speculate(ar)) continue;
+        if (!slot_can_speculate(ar, surviving_decode_count)) continue;
         const int cap_tokens =
             tree_nodes >= 4
                 ? (tree_nodes - 1)
@@ -1130,7 +1130,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
                                   ? suffix_max_tokens
                                   : plan.drafter_max_tokens;
         const int cap_tokens =
-            (allow_spec && slot_can_speculate(ar))
+            (allow_spec && slot_can_speculate(ar, active_decode_count))
                 ? max_slot_draft_tokens(ar, active_decode_count, plan.max_verify_rows, cap_limit)
                 : 0;
         max_allowed_drafts[didx] = cap_tokens;
@@ -1495,13 +1495,18 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         }
         const auto cand_span = std::span<const spec::SlotDraftCandidate>(
             candidates.data(), static_cast<std::size_t>(active_decode_count));
-        spec::DraftBudget batch_budget{};
-        batch_budget.timing = &spec_timing_;
-        batch_budget.stops =
+        spec::DraftBudget temp_batch_budget{};
+        spec::DraftBudget* active_budget = &temp_batch_budget;
+        if (active_decode_count == 1) {
+            const ActiveReq& ar = *active_[plan.decode_indices[0]];
+            active_budget = &slot_budget(ar.slot_id, ar.req->id);
+        }
+        active_budget->timing = &spec_timing_;
+        active_budget->stops =
             spec::make_default_stops(cfg_.spec_mode, plan.max_verify_rows, default_min_prob());
-        batch_budget.spill_miss_rate = spill_miss_rate_;
+        active_budget->spill_miss_rate = spill_miss_rate_;
         window_plan =
-            allow_spec ? spec::pick_batch_window(batch_budget, cand_span, plan.max_verify_rows,
+            allow_spec ? spec::pick_batch_window(*active_budget, cand_span, plan.max_verify_rows,
                                                  batch_spec_.max_slots)
                        : spec::BatchWindowPlan{.total_rows = active_decode_count};
         if (window_plan.use_spec) {
@@ -1640,6 +1645,11 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
 
     plan.row_cursor = row_cursor;
     plan.use_spec = window_plan.use_spec;
+    if (plan.use_spec && active_decode_count == 1 && !used_batch_tree) {
+        plan.slot0_is_suffix = proposals.has_suffix[0] && !proposals.has_neural[0];
+        plan.slot0_is_wide_suffix =
+            plan.slot0_is_suffix && chosen_draft_counts[0] >= spec::k_min_wide_draft_tokens;
+    }
     plan.verify_bucket_rows =
         plan.use_spec
             ? std::min(mem::pick_verify_bucket_rows(std::max(row_cursor, plan.bucket_slots)),
@@ -1677,11 +1687,11 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
             plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots;
         const bool is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes;
         double round_ms = exec_ms;
-        if (has_batch_prev_step_end_) {
+        if (plan.use_spec && has_batch_prev_step_end_) {
             const double full_ms =
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
             if (full_ms >= exec_ms && full_ms <= exec_ms + 20.0) round_ms = full_ms;
-        } else if (plan.verify_bucket_rows > 0 && exec_ms >= 0.5) {
+        } else if (plan.use_spec && plan.verify_bucket_rows > 0 && exec_ms >= 0.5) {
             const float est_draft_ms = spec_timing_.draft_pass_cost_ms();
             if (std::isfinite(est_draft_ms) && est_draft_ms > 0.0f) {
                 round_ms = exec_ms + static_cast<double>(est_draft_ms);
@@ -1689,9 +1699,11 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
         }
         if (round_ms >= spec::k_min_gate_timing_ms) {
             gate_step_ms = round_ms;
-            spec_timing_.observe_latency(plan.active_decode_count, verify_rows, is_tree,
-                                         static_cast<float>(round_ms),
-                                         batch_result.was_graph_capture, spill_miss_rate_);
+            if (plan.active_decode_count != 1) {
+                spec_timing_.observe_latency(plan.active_decode_count, verify_rows, is_tree,
+                                             static_cast<float>(round_ms),
+                                             batch_result.was_graph_capture, spill_miss_rate_);
+            }
         }
     }
     batch_prev_step_end_ = step_t1;
@@ -1726,6 +1738,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
     int tree_accept_sum = 0;
     int tree_accept_slots = 0;
     int total_committed_tokens = 0;
+    int solo_accepted_drafts = 0;
 
     std::vector<int32_t> sampled_tokens_override;
     std::vector<int32_t> slot_accepted_snapshot;
@@ -1857,6 +1870,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
             step_draft_k_max = std::max(step_draft_k_max, plan.slot_inputs[didx].draft_tokens);
             const int eff_accepted = emit.grammar_rejected ? committed_tokens : accepted_tokens;
             const int accepted_drafts = std::max(0, eff_accepted - 1);
+            if (didx == 0) solo_accepted_drafts = accepted_drafts;
             ar.req->stats.spec_accepted_tokens += accepted_drafts;
             if (plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes) {
                 tree_accept_sum += accepted_drafts;
@@ -1939,7 +1953,30 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
     if (live_has_offloaded_experts()) {
         update_spill_miss_rate(runtime_.spill_stats().miss_frac_ema);
     }
-    if (active_decode_count >= 2 && step_round_ms > 0.0) {
+    if (active_decode_count == 1 && !emits[0].error) {
+        const ActiveReq& ar = *active_[plan.decode_indices[0]];
+        const int proposed = plan.use_spec ? plan.slot_inputs[0].draft_tokens : 0;
+        const int verify_rows =
+            plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots;
+        spec::DraftBudget& b = slot_budget(ar.slot_id, ar.req->id);
+        b.timing = &spec_timing_;
+        b.spill_miss_rate = spill_miss_rate_;
+        spec::observe_round(
+            b, spec::RoundObs{
+                   .slots = 1,
+                   .verify_rows = verify_rows,
+                   .draft_tokens = proposed,
+                   .accepted_tokens = solo_accepted_drafts,
+                   .round_ms = static_cast<float>(step_round_ms),
+                   .verify_ms = static_cast<float>(step_round_ms),
+                   .draft_ms = 0.0f,
+                   .spill_miss_rate = spill_miss_rate_,
+                   .is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes,
+                   .is_suffix = plan.slot0_is_suffix,
+                   .is_wide_suffix = plan.slot0_is_wide_suffix,
+                   .was_graph_capture = batch_result.was_graph_capture,
+               });
+    } else if (active_decode_count >= 2 && step_round_ms > 0.0) {
         spec_timing_.observe_batch_round(active_decode_count, total_committed_tokens, plan.use_spec,
                                          static_cast<float>(step_round_ms));
     }

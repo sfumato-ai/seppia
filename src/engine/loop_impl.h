@@ -231,6 +231,8 @@ struct Loop::Impl {
         int stride_tokens = 1;
         int batch_tree_nodes = 0;
         bool use_spec = false;
+        bool slot0_is_suffix = false;
+        bool slot0_is_wide_suffix = false;
         bool record_taps = false;
         bool any_bitmask = false;
         const uint32_t* bitmasks_host_ptr = nullptr;
@@ -531,9 +533,8 @@ struct Loop::Impl {
         }
     }
 
-    bool slot_can_speculate(const ActiveReq& ar) const noexcept {
-        return ar.req->sampling.temperature <= 0.0f ||
-               slot_budget_view(ar.slot_id).cooldown_rounds <= 0;
+    bool slot_can_speculate(const ActiveReq& ar, int active_decode_count) const noexcept {
+        return active_decode_count != 1 || slot_budget_view(ar.slot_id).cooldown_rounds <= 0;
     }
 
     models::Model& runtime_;

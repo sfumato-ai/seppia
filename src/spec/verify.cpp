@@ -311,11 +311,12 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
     TreeMetaEma tree_meta{};
     auto build_tree_cut = [&](int next_pos) noexcept -> TreeCut {
-        if (!supports_tree || (constraint != nullptr && constraint->is_active()) ||
-            !vm.allow_branching_tree(next_pos)) {
+        if (budget->cooldown_rounds > 0 || (constraint != nullptr && constraint->is_active())) {
             return TreeCut{};
         }
-        return pick_tree_cut(*budget, caps, greedy_det, full_tree_nodes, evict_tree_nodes,
+        const VerifyCaps effective_caps =
+            (!supports_tree || !vm.allow_branching_tree(next_pos)) ? VerifyCaps::none : caps;
+        return pick_tree_cut(*budget, effective_caps, greedy_det, full_tree_nodes, evict_tree_nodes,
                              cfg.tree_max_width, cfg.tree_temp_greedy, cfg.tree_temp_sampled,
                              cfg.tree_depth_decay);
     };
@@ -526,6 +527,16 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         emit_round_proposal(next_pos, emit_fn);
     };
 
+    auto prev_round_end = clock_now();
+    double non_compute_ms = 0.0;
+    auto time_non_compute = [&](auto&& fn) -> bool {
+        const auto t0 = clock_now();
+        const bool keep = fn();
+        non_compute_ms +=
+            std::max(0.0, std::chrono::duration<double, std::milli>(clock_now() - t0).count());
+        return keep;
+    };
+
     propose_round(anchor, pos);
 
     int high_accept_streak = 0;
@@ -668,7 +679,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             }
         }
 
-        if (sink != nullptr && !sink->before_round(round_pos, max_before_round_tokens)) {
+        if (sink != nullptr &&
+            !time_non_compute([&] { return sink->before_round(round_pos, max_before_round_tokens); })) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
@@ -903,6 +915,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             const auto round_t1 = clock_now();
             const double raw_ms =
                 std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+            prev_round_end = round_t1;
+            non_compute_ms = 0.0;
             const float plain_ms =
                 raw_ms >= k_min_gate_timing_ms ? static_cast<float>(raw_ms) : 0.0f;
             observe_round(*budget, RoundObs{
@@ -940,8 +954,10 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             anchor = single_tok;
             advance_round(verified, taps, round_pos + 1, pos);
             high_accept_streak = 0;
-            if ((on_tokens && !on_tokens(verified)) ||
-                (sink != nullptr && !sink->after_round(pos, verified))) {
+            if (!time_non_compute([&] {
+                    return (!on_tokens || on_tokens(verified)) &&
+                           (sink == nullptr || sink->after_round(pos, verified));
+                })) {
                 stats.drafter_synced = false;
                 stats.finish = FinishReason::cancelled;
                 break;
@@ -1106,10 +1122,20 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             obs_spill_miss = cfg.spill_moe->stats().miss_frac_ema;
         }
 
-        const double raw_round_ms =
-            std::chrono::duration<double, std::milli>(verify_t1 - round_t0).count();
+        constexpr double k_max_round_gap_ms = 50.0;
+        const int round_draft_tokens = std::max(0, verified_rows - 1);
         const double raw_verify_ms =
             std::chrono::duration<double, std::milli>(verify_t1 - verify_t0).count();
+        const double full_round_ms =
+            std::chrono::duration<double, std::milli>(verify_t1 - prev_round_end).count() -
+            non_compute_ms;
+        const double raw_round_ms =
+            (round_draft_tokens > 0 && full_round_ms >= raw_verify_ms &&
+             full_round_ms <= raw_verify_ms + k_max_round_gap_ms)
+                ? full_round_ms
+                : std::chrono::duration<double, std::milli>(verify_t1 - round_t0).count();
+        prev_round_end = verify_t1;
+        non_compute_ms = 0.0;
         const float round_ms =
             (!out.was_graph_capture && raw_round_ms >= k_min_gate_timing_ms)
                 ? static_cast<float>(raw_round_ms)
@@ -1118,7 +1144,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             (!out.was_graph_capture && raw_verify_ms >= k_min_gate_timing_ms)
                 ? static_cast<float>(raw_verify_ms)
                 : 0.0f;
-        const int round_draft_tokens = std::max(0, verified_rows - 1);
         std::span<const float> chain_probs{};
         if (!is_wide && !is_tree && !has_host_suffix && round_draft_tokens > 0 &&
             prop.pass_stats.step_prob_count > 0) {
@@ -1129,14 +1154,21 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         if (is_cascade && budget->timing != nullptr) {
             budget->timing->observe_cascade_gain(std::max(0, accepted - cascade_pass1_depth));
         }
+        const int obs_verify_rows =
+            (is_tree || out.is_tree_actual)
+                ? std::max(exec_rows, verified_rows)
+                : ((verified_rows > exec_rows) ? mem::pick_verify_bucket_rows(verified_rows)
+                                               : exec_rows);
         observe_round(*budget, RoundObs{
                                    .slots = 1,
-                                   .verify_rows = exec_rows,
+                                   .verify_rows = obs_verify_rows,
                                    .draft_tokens = round_draft_tokens,
                                    .accepted_tokens = accepted,
                                    .round_ms = round_ms,
                                    .verify_ms = verify_ms,
-                                   .draft_ms = prop.pass_stats.draft_ms,
+                                   .draft_ms = (use_mega || out.used_device_overlap)
+                                                   ? 0.0f
+                                                   : prop.pass_stats.draft_ms,
                                    .draft_step_ms = prop.pass_stats.draft_step_ms,
                                    .spill_miss_rate = obs_spill_miss,
                                    .is_tree = is_tree || out.is_tree_actual,
@@ -1206,8 +1238,11 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             break;
         }
 
-        if ((on_tokens && !on_tokens(emit_span)) ||
-            (sink != nullptr && !sink->after_round(pos, emit_span, round_draft_tokens))) {
+        if (!time_non_compute([&] {
+                return (!on_tokens || on_tokens(emit_span)) &&
+                       (sink == nullptr ||
+                        sink->after_round(pos, emit_span, round_draft_tokens));
+            })) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
