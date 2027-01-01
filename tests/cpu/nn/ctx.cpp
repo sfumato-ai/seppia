@@ -855,14 +855,20 @@ void test_nn_quant_act_fused_invariant_sweep() {
     auto verify_weight = [&](const Profile& prof, const weights::Dense& w) {
         nn::Linear lin{.w = w, .facts = &prof.facts, .paths = &prof.paths};
         for (int m : k_ms) {
+            const bool allow_lt =
+                (w.format == weights::QuantFormat::nvfp4)
+                    ? (prof.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm())
+                    : (kernels::dense::supports_mxfp8_cublaslt_shape(w, m, prof.facts) &&
+                       kernels::blas::supports_mxfp8_gemm());
             const weights::ActMode pref =
-                nn::preferred_quant_act_kind(w, m, prof.facts, prof.paths);
+                nn::preferred_quant_act_kind(w, m, prof.facts, prof.paths, allow_lt);
             if (pref != weights::ActMode::none) {
                 SEPPIA_TEST_CHECK(
-                    nn::supports_fused_quant_act(w, m, pref, prof.facts, prof.paths));
+                    nn::supports_fused_quant_act(w, m, pref, prof.facts, prof.paths, allow_lt));
             }
             for (weights::ActMode k : k_kinds) {
-                const bool ok = nn::supports_fused_quant_act(w, m, k, prof.facts, prof.paths);
+                const bool ok =
+                    nn::supports_fused_quant_act(w, m, k, prof.facts, prof.paths, allow_lt);
                 nn::Ctx mc = nn::Ctx::measure();
                 const auto y = mc.alloc<__nv_bfloat16>(m, w.rows);
                 const bool has_sum =
