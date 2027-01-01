@@ -108,8 +108,11 @@ struct Timing {
     std::array<std::array<float, k_batch_tree_slots>, 2> tree_accept_samples{};
     std::array<float, 2> cascade_gain_sum{};
     std::array<float, 2> cascade_trials{};
-    int batch_low_breakeven_streak = 0;
+    float batch_rate_ratio_num = 0.0f;
+    float batch_rate_ratio_den = 0.0f;
+    int batch_rate_slots = 0;
     int batch_plain_cooldown_rounds = 0;
+    bool batch_reprobe = false;
     bool configured = false;
 
     void configure(bool is_moe_model = false, bool has_offloaded = false) noexcept;

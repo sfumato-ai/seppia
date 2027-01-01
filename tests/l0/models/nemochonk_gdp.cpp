@@ -1749,7 +1749,8 @@ void test_nemochonk_deferred_state_and_mtp_lifecycle(GpuContext& gpu) {
             };
             check_live_buffers();
 
-            drafter->init_slots(pool_cfg.max_slots, 0, gpu.stream.get());
+            SEPPIA_TEST_CHECK(drafter->batch() != nullptr);
+            drafter->batch()->init_slots(pool_cfg.max_slots, gpu.stream.get());
             gpu.sync();
             check_live_buffers();
 

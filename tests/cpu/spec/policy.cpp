@@ -189,7 +189,7 @@ void test_chain_calibration_and_tsan() {
     std::vector<std::thread> threads;
     threads.reserve(k_threads);
     for (int t = 0; t < k_threads; ++t) {
-        threads.emplace_back([&, t]() {
+        threads.emplace_back([&]() {
             sync_point.arrive_and_wait();
             try {
                 Timing local = timing;

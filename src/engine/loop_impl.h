@@ -390,7 +390,7 @@ struct Loop::Impl {
     DecodeStepPlan prepare_decode_step();
     void step_decode(const DecodeStepPlan& plan);
     void commit_decode_delta(const DecodeStepPlan& plan, const nn::BatchOut& batch_result,
-                             double step_round_ms);
+                             double step_round_ms, bool clean_plain_timing);
     void step_batched_decode();
     bool inject_forced_closes(std::vector<std::size_t>& decode_indices);
     static spec::ProposeSlot make_propose_slot(const ActiveReq& active_req,
@@ -558,8 +558,17 @@ struct Loop::Impl {
     std::array<spec::DraftBudget, nn::k_max_active_slots> slot_budgets_{};
     std::array<uint64_t, nn::k_max_active_slots> slot_budget_req_ids_{};
     float spill_miss_rate_ = 0.0f;
+    enum class StepAnchor : uint8_t { none, dirty, clean_plain };
+
+    bool needs_plain_baseline_probe(int decode_count, bool has_offloaded) const noexcept {
+        if (cfg_.spec_mode == spec::SpecMode::fixed || decode_count <= 0) return false;
+        const int plain_bucket = mem::pick_slot_bucket(decode_count, batch_spec_.max_slots);
+        return !spec_timing_.latency.is_measured(
+            {decode_count, plain_bucket, false, has_offloaded});
+    }
+
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
-    bool has_batch_prev_step_end_ = false;
+    StepAnchor batch_step_anchor_ = StepAnchor::none;
     KvPool kv_pool_;
     KvState kv_state_;
     int init_mapped_pages_ = 0;

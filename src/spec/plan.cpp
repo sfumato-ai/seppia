@@ -19,14 +19,18 @@ constexpr float k_chance_decay = 0.98f;
 constexpr float k_chance_prior_trials = 8.0f;
 constexpr float k_tree_accept_alpha = 0.20f;
 constexpr float k_tree_probe_samples = 2.0f;
-constexpr float k_batch_breakeven_margin = 0.96f;
-constexpr int k_batch_breakeven_streak = 4;
+constexpr float k_batch_breakeven_margin = 0.95f;
+constexpr float k_batch_rate_decay = 0.90f;
+constexpr float k_batch_rate_prior_w = 3.0f;
+constexpr float k_batch_min_evidence = 2.5f;
+constexpr float k_batch_rate_ratio_max = 3.0f;
 constexpr int k_batch_breakeven_cooldown = 32;
 constexpr int k_solo_breakeven_warmup_rounds = 2;
 constexpr int k_solo_stochastic_breakeven_warmup_rounds = 6;
 constexpr int k_solo_breakeven_streak = 4;
 constexpr int k_solo_stochastic_breakeven_streak = 12;
 constexpr float k_solo_breakeven_deadband = 1.05f;
+constexpr float k_solo_clear_plain_lead = 1.15f;
 constexpr int k_solo_cooldown_rounds = 16;
 constexpr int k_solo_reprobe_cooldown_rounds = 64;
 constexpr int k_resident_probe_min_rounds = 4;
@@ -284,8 +288,11 @@ void Timing::reset() noexcept {
     for (auto& row : tree_accept_samples) row.fill(0.0f);
     cascade_gain_sum.fill(0.0f);
     cascade_trials.fill(0.0f);
-    batch_low_breakeven_streak = 0;
+    batch_rate_ratio_num = 0.0f;
+    batch_rate_ratio_den = 0.0f;
+    batch_rate_slots = 0;
     batch_plain_cooldown_rounds = 0;
+    batch_reprobe = false;
 }
 
 float Timing::verify_ms(int slots, int rows, bool is_tree,
@@ -522,12 +529,19 @@ void Timing::observe_batch_tree_accept(int tree_nodes, float mean_accepted_draft
 
 void Timing::observe_batch_round(int active_slots, int committed_tokens, bool used_spec,
                                  float round_ms) noexcept {
+    if (active_slots < 2) return;
+    if (batch_rate_slots >= 2 && active_slots != batch_rate_slots) {
+        batch_rate_slots = active_slots;
+        batch_rate_ratio_num = 0.0f;
+        batch_rate_ratio_den = 0.0f;
+        batch_plain_cooldown_rounds = 0;
+        batch_reprobe = false;
+    }
     if (!used_spec) {
         if (batch_plain_cooldown_rounds > 0) --batch_plain_cooldown_rounds;
         return;
     }
-    if (active_slots < 2 || committed_tokens < active_slots ||
-        !(std::isfinite(round_ms) && round_ms > 0.0f)) {
+    if (committed_tokens < active_slots || !(std::isfinite(round_ms) && round_ms > 0.0f)) {
         return;
     }
     float plain_ms = latency.lookup({active_slots, active_slots, false, offloaded_experts});
@@ -538,16 +552,32 @@ void Timing::observe_batch_round(int active_slots, int committed_tokens, bool us
         }
     }
     if (!(std::isfinite(plain_ms) && plain_ms > 0.0f)) return;
+    batch_rate_slots = active_slots;
     const float spec_rate = static_cast<float>(committed_tokens) / round_ms;
     const float plain_rate = static_cast<float>(active_slots) / plain_ms;
-    if (spec_rate < plain_rate * k_batch_breakeven_margin) {
-        ++batch_low_breakeven_streak;
-        if (batch_low_breakeven_streak >= k_batch_breakeven_streak) {
+    const float sample_ratio = std::clamp(spec_rate / plain_rate, 0.0f, k_batch_rate_ratio_max);
+    if (batch_reprobe) {
+        batch_reprobe = false;
+        if (sample_ratio < k_batch_breakeven_margin) {
             batch_plain_cooldown_rounds = k_batch_breakeven_cooldown;
-            batch_low_breakeven_streak = 0;
+            batch_reprobe = true;
+            batch_rate_ratio_num = 0.0f;
+            batch_rate_ratio_den = 0.0f;
+        } else {
+            batch_rate_ratio_num = sample_ratio;
+            batch_rate_ratio_den = 1.0f;
         }
-    } else {
-        batch_low_breakeven_streak = 0;
+        return;
+    }
+    batch_rate_ratio_num = k_batch_rate_decay * batch_rate_ratio_num + sample_ratio;
+    batch_rate_ratio_den = k_batch_rate_decay * batch_rate_ratio_den + 1.0f;
+    const float posterior = (batch_rate_ratio_num + k_batch_rate_prior_w) /
+                            (batch_rate_ratio_den + k_batch_rate_prior_w);
+    if (batch_rate_ratio_den >= k_batch_min_evidence && posterior < k_batch_breakeven_margin) {
+        batch_plain_cooldown_rounds = k_batch_breakeven_cooldown;
+        batch_reprobe = true;
+        batch_rate_ratio_num = 0.0f;
+        batch_rate_ratio_den = 0.0f;
     }
 }
 
@@ -1013,10 +1043,7 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         const float spill = budget.spill_miss_rate;
         const bool step_up_offloaded = offloaded && active_slots >= 2;
         int best_idx = -1;
-        const float plain_ms =
-            budget.timing->verify_ms(active_slots, min_bucket_rows, false, spill);
-        if (!(std::isfinite(plain_ms) && plain_ms > 0.0f)) return out;
-        float best_rate = static_cast<float>(active_slots) / plain_ms;
+        float best_rate = -1.0f;
         for (int i = 0; i < eval_count; ++i) {
             const int bucket_rows = eval_buckets[static_cast<std::size_t>(i)];
             const int take = std::min(max_draft_rows, bucket_rows - active_slots);
@@ -1192,8 +1219,10 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                         const float eff_exp = 1.0f + budget.neural_accept_ema;
                         const int req_streak = obs.stochastic ? k_solo_stochastic_breakeven_streak
                                                               : k_solo_breakeven_streak;
+                        const float deadband =
+                            obs.stochastic ? k_solo_breakeven_deadband : 1.00f;
                         if (std::isfinite(total_ms) && total_ms > 0.0f &&
-                            (eff_exp / total_ms) * k_solo_breakeven_deadband < (1.0f / plain_ms)) {
+                            (eff_exp / total_ms) * deadband < (1.0f / plain_ms)) {
                             if (was_reprobe) {
                                 if (!obs.stochastic && clamped_acc == 0) {
                                     budget.cooldown_rounds = k_solo_reprobe_cooldown_rounds;
@@ -1204,8 +1233,13 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                             } else {
                                 ++budget.breakeven_low_streak;
                                 if (budget.breakeven_low_streak >= req_streak) {
+                                    const bool clear_plain_lead =
+                                        !obs.stochastic &&
+                                        ((eff_exp / total_ms) * k_solo_clear_plain_lead <
+                                         (1.0f / plain_ms));
                                     budget.cooldown_rounds =
-                                        (budget.spec_rounds > warmup_rounds + req_streak)
+                                        (clear_plain_lead ||
+                                         budget.spec_rounds > warmup_rounds + req_streak)
                                             ? k_solo_reprobe_cooldown_rounds
                                             : k_solo_cooldown_rounds;
                                     budget.breakeven_low_streak = 0;

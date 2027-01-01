@@ -1203,18 +1203,18 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         void rollback_to(int mark) override { step = mark; }
     };
 
-    constexpr int k_vocab = 256;
+    constexpr int k_case_vocab = 256;
     constexpr int k_max_rows = 64;
     nn::SlotSampler sampler;
-    sampler.init(k_vocab, 1, k_max_rows, ctx.stream.get(), 0.0f, 0, 0);
+    sampler.init(k_case_vocab, 1, k_max_rows, ctx.stream.get(), 0.0f, 0, 0);
 
-    DeviceArray<float> d_logits(sz(k_max_rows, k_vocab));
-    std::vector<float> h_logits(sz(k_max_rows, k_vocab), -3.0f);
+    DeviceArray<float> d_logits(sz(k_max_rows, k_case_vocab));
+    std::vector<float> h_logits(sz(k_max_rows, k_case_vocab), -3.0f);
     std::vector<int32_t> peaks(k_max_rows, 0);
     for (int r = 0; r < k_max_rows; ++r) {
-        peaks[static_cast<std::size_t>(r)] = (r * 7 + 5) % k_vocab;
-        float* row = h_logits.data() + sz(r, k_vocab);
-        for (int v = 0; v < k_vocab; ++v) {
+        peaks[static_cast<std::size_t>(r)] = (r * 7 + 5) % k_case_vocab;
+        float* row = h_logits.data() + sz(r, k_case_vocab);
+        for (int v = 0; v < k_case_vocab; ++v) {
             row[v] = -2.0f + 0.02f * static_cast<float>((v * 11 + r * 3) % 37);
         }
         row[peaks[static_cast<std::size_t>(r)]] = 8.0f;
@@ -1230,7 +1230,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         }
         const auto g_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 10,
             .rows = rows,
             .tokens = toks,
@@ -1243,7 +1243,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
 
         const auto s_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 10,
             .rows = rows,
             .tokens = toks,
@@ -1263,7 +1263,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         const std::array<int32_t, 4> mod_toks{1, peaks[0], peaks[1], peaks[2]};
         const auto m_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 10,
             .rows = 4,
             .tokens = mod_toks,
@@ -1283,7 +1283,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         const std::array<int32_t, 1> t1{1};
         const auto r1 = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 4,
             .rows = 1,
             .tokens = t1,
@@ -1309,7 +1309,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         DeviceArray<uint32_t> d_bm(sz(k_max_rows, bm_stride));
         const auto r64 = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 4,
             .rows = k_max_rows,
             .tokens = t64,
@@ -1327,7 +1327,7 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
     SEPPIA_TEST_THROWS(
         (void)sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 4,
             .rows = 8,
             .tokens = short_toks,
@@ -1338,13 +1338,13 @@ bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) 
         std::runtime_error);
 
     std::vector<float> nan_logits = h_logits;
-    nan_logits[sz(3, k_vocab) + 17] = std::numeric_limits<float>::quiet_NaN();
+    nan_logits[sz(3, k_case_vocab) + 17] = std::numeric_limits<float>::quiet_NaN();
     d_logits.upload(nan_logits);
     const std::array<int32_t, 4> t4{1, peaks[0], peaks[1], peaks[2]};
     SEPPIA_TEST_THROWS(
         (void)sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
             .logits_dev = d_logits.get(),
-            .logits_stride_elems = k_vocab,
+            .logits_stride_elems = k_case_vocab,
             .pos = 4,
             .rows = 4,
             .tokens = t4,

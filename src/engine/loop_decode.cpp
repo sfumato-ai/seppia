@@ -122,6 +122,7 @@ void Loop::Impl::release_idle_warm() noexcept {
 }
 
 bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
+    batch_step_anchor_ = StepAnchor::none;
     discard_pending_batch_draft();
     active_req.solo_spec_tried = true;
     spec::DraftBudget& solo_budget = slot_budget(active_req.slot_id, active_req.req->id);
@@ -944,8 +945,11 @@ void Loop::Impl::launch_next_batch_draft(std::span<const std::size_t> surviving_
         return;
     }
     const int surviving_decode_count = static_cast<int>(surviving_active_indices.size());
+    if (surviving_decode_count >= 2 && spec_timing_.is_batch_spec_paused()) return;
+    const bool has_offloaded = live_has_offloaded_experts();
+    if (needs_plain_baseline_probe(surviving_decode_count, has_offloaded)) return;
     const int eff_verify_cap = spec::effective_verify_row_cap(
-        surviving_decode_count, max_verify_rows, live_has_offloaded_experts());
+        surviving_decode_count, max_verify_rows, has_offloaded);
     if (eff_verify_cap <= surviving_decode_count) return;
 
     std::array<bool, nn::k_max_active_slots> suffix_strong_cover{};
@@ -1061,12 +1065,13 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     }
     if (plan.decode_indices.empty()) {
         discard_pending_batch_draft();
-        has_batch_prev_step_end_ = false;
+        batch_step_anchor_ = StepAnchor::none;
         return plan;
     }
 
     if (inject_forced_closes(plan.decode_indices) && plan.decode_indices.empty()) {
         discard_pending_batch_draft();
+        batch_step_anchor_ = StepAnchor::none;
         return plan;
     }
 
@@ -1110,10 +1115,12 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
                        std::min({suffix_->max_tokens(), spec::k_batch_suffix_burst_tokens,
                                  eff_verify_cap - active_decode_count}))
             : plan.drafter_max_tokens;
+    const bool need_plain_probe =
+        needs_plain_baseline_probe(active_decode_count, has_offloaded);
     const bool allow_spec =
         cfg_.use_multi_slot_spec && (plan.max_neural_slots > 0 || plan.max_suffix_slots > 0) &&
         (plan.drafter_max_tokens > 0 || suffix_max_tokens > 0) &&
-        eff_verify_cap > active_decode_count &&
+        eff_verify_cap > active_decode_count && !need_plain_probe &&
         !(active_decode_count >= 2 && spec_timing_.is_batch_spec_paused());
     plan.stride_tokens = std::max(1, suffix_max_tokens);
 
@@ -1190,6 +1197,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
             invalidate_pending_batch_draft_slot(slot_id);
             if (active_index < active_.size()) fail_active(active_index, err_ptr);
         }
+        batch_step_anchor_ = StepAnchor::none;
         return plan;
     }
 
@@ -1535,6 +1543,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         if (!ensure_sealkv_private_page(ar, start_pos + 1 + chosen_draft_counts[didx])) {
             if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
             else preempt_one_victim();
+            batch_step_anchor_ = StepAnchor::none;
             return plan;
         }
     }
@@ -1572,6 +1581,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         if (!recovered) {
             if (active_.size() == 1) finish_active(0, FinishReason::ctx_limit, true);
             else preempt_one_victim();
+            batch_step_anchor_ = StepAnchor::none;
             return plan;
         }
     }
@@ -1686,6 +1696,9 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
         .allow_graph = true,
     });
     const auto step_t1 = now();
+    const bool has_prev = batch_step_anchor_ != StepAnchor::none;
+    const bool clean_plain_timing =
+        batch_step_anchor_ == StepAnchor::clean_plain && !plan.record_taps;
     double gate_step_ms = 0.0;
     if (!batch_result.was_graph_capture) {
         const double exec_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
@@ -1693,7 +1706,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
             plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots;
         const bool is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes;
         double round_ms = exec_ms;
-        if (has_batch_prev_step_end_) {
+        if (has_prev) {
             const double full_ms =
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
             if (full_ms >= exec_ms && full_ms <= exec_ms + 20.0) round_ms = full_ms;
@@ -1705,7 +1718,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
         }
         if (round_ms >= spec::k_min_gate_timing_ms) {
             gate_step_ms = round_ms;
-            if (plan.active_decode_count != 1 && (plan.use_spec || has_batch_prev_step_end_)) {
+            if (plan.active_decode_count != 1 && (plan.use_spec || clean_plain_timing)) {
                 spec_timing_.observe_latency(plan.active_decode_count, verify_rows, is_tree,
                                              static_cast<float>(round_ms),
                                              batch_result.was_graph_capture, spill_miss_rate_);
@@ -1713,13 +1726,12 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
         }
     }
     batch_prev_step_end_ = step_t1;
-    has_batch_prev_step_end_ = true;
 
-    commit_decode_delta(plan, batch_result, gate_step_ms);
+    commit_decode_delta(plan, batch_result, gate_step_ms, clean_plain_timing);
 }
 
 void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::BatchOut& batch_result,
-                                     double step_round_ms) {
+                                     double step_round_ms, bool clean_plain_timing) {
     struct PendingSlotEmit {
         std::size_t active_index = 0;
         int32_t slot_id = -1;
@@ -1971,14 +1983,16 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         spec::DraftBudget& b = slot_budget(ar.slot_id, ar.req->id);
         b.timing = &spec_timing_;
         b.spill_miss_rate = spill_miss_rate_;
+        const float solo_obs_ms =
+            (proposed > 0 || clean_plain_timing) ? static_cast<float>(step_round_ms) : 0.0f;
         spec::observe_round(
             b, spec::RoundObs{
                    .slots = 1,
                    .verify_rows = verify_rows,
                    .draft_tokens = proposed,
                    .accepted_tokens = solo_accepted_drafts,
-                   .round_ms = static_cast<float>(step_round_ms),
-                   .verify_ms = static_cast<float>(step_round_ms),
+                   .round_ms = solo_obs_ms,
+                   .verify_ms = solo_obs_ms,
                    .draft_ms = 0.0f,
                    .spill_miss_rate = spill_miss_rate_,
                    .kind = round_kind,
@@ -1989,19 +2003,26 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         spec_timing_.observe_batch_round(active_decode_count, total_committed_tokens, plan.use_spec,
                                          static_cast<float>(step_round_ms));
     }
-    if (!observed_slots.empty()) {
+    const bool did_neural_observe =
+        !observed_slots.empty() && plan.record_taps &&
+        batch_result.verified_taps_bf16_dev != nullptr;
+    if (did_neural_observe) {
         if (spec::BatchDrafter* bd = batch_drafter(); bd != nullptr) {
             bd->observe_slots(observed_slots, sampled_tokens_view,
                               batch_result.verified_taps_bf16_dev,
                               batch_result.tap_row_stride_elems, runtime_.stream());
         }
-        if (suffix_ != nullptr) {
-            suffix_->observe_slots(observed_slots, sampled_tokens_view);
-        }
+    }
+    if (!observed_slots.empty() && suffix_ != nullptr) {
+        suffix_->observe_slots(observed_slots, sampled_tokens_view);
     }
 
     launch_next_batch_draft(surviving_active_indices, plan.max_neural_slots, plan.max_suffix_slots,
                             plan.max_verify_rows, plan.drafter_max_tokens, plan.stride_tokens);
+    batch_step_anchor_ =
+        (plan.use_spec || did_neural_observe || pending_batch_draft_.handle.pending)
+            ? StepAnchor::dirty
+            : StepAnchor::clean_plain;
 
     if (bitmask_words > 0) {
         for (std::size_t active_index : surviving_active_indices) {
@@ -2074,6 +2095,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         (void)inject_forced_closes(live_forced_indices);
     }
 
+    if (!resync_targets.empty()) batch_step_anchor_ = StepAnchor::none;
     for (ActiveReq* target : resync_targets) {
         const int32_t old_slot_id = target->slot_id;
         target->slot_id = -1;

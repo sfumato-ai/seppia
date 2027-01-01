@@ -657,27 +657,28 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
 
 class StubTapsDrafter final : public spec::Drafter {
   public:
-    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
-    bool has_taps() const noexcept override { return true; }
-    std::span<const int> requested_tap_layers() const noexcept override { return taps_; }
-    int last_tap_layer() const noexcept override { return taps_.back(); }
-    int max_tokens() const noexcept override { return 4; }
-    uint64_t fingerprint_hash() const noexcept override { return 0xBEEFULL; }
+    spec::Caps caps() const noexcept override {
+        spec::Caps c{};
+        c.kind = spec::Kind::dflash2;
+        c.fingerprint_hash = 0xBEEFULL;
+        c.tap_layers = taps_;
+        c.max_tokens = 4;
+        c.has_taps = true;
+        return c;
+    }
     spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
-                           uint64_t, Stream) override {
+    spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                           const spec::DraftArgs&, Stream) override {
         return {};
     }
     void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                       Stream) override {}
     void save_checkpoint(Stream) override {}
     void restore_checkpoint(Stream) override {}
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    spec::CheckpointSpans checkpoint_spans() override { return {}; }
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return false; }
 
   private:

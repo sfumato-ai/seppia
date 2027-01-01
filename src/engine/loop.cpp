@@ -837,7 +837,7 @@ void Loop::Impl::handle_worker_exception(std::exception_ptr ep, bool known_fatal
         } catch (...) {
         }
     }
-    has_batch_prev_step_end_ = false;
+    batch_step_anchor_ = StepAnchor::none;
     discard_pending_batch_draft();
     release_idle_warm();
     std::deque<std::shared_ptr<Request>> failed_waiting;
@@ -2192,6 +2192,7 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
 
 void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
                                        bool allow_packed) {
+    batch_step_anchor_ = StepAnchor::none;
     ActiveReq* leader = active_[leader_idx].get();
     for (std::size_t i = active_.size(); i-- > 0;) {
         if (active_[i]->is_prefilling && is_request_cancelled(*active_[i]->req)) {
@@ -2548,8 +2549,8 @@ void Loop::Impl::finish_active(std::size_t idx, FinishReason reason, bool allow_
             }
         }
         release_slot_budget(ar->slot_id);
+        batch_step_anchor_ = StepAnchor::none;
         if (active_.empty()) {
-            has_batch_prev_step_end_ = false;
             idle_reclaim_blocked_ = false;
         }
         const int kv_tokens =
@@ -2589,8 +2590,8 @@ void Loop::Impl::finish_active(std::size_t idx, FinishReason reason, bool allow_
         } catch (...) {
         }
     }
+    batch_step_anchor_ = StepAnchor::none;
     if (active_.empty()) {
-        has_batch_prev_step_end_ = false;
         idle_reclaim_blocked_ = false;
     }
     publish_stats_snapshot();
@@ -2622,8 +2623,8 @@ void Loop::Impl::fail_active(std::size_t idx, std::exception_ptr ep) {
         }
         reset_slot_and_drafter(ar->slot_id);
     }
+    batch_step_anchor_ = StepAnchor::none;
     if (active_.empty()) {
-        has_batch_prev_step_end_ = false;
         idle_reclaim_blocked_ = false;
     }
     publish_stats_snapshot();
