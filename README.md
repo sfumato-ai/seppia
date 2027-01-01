@@ -126,7 +126,7 @@ seppia serve ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --quant kv=seal2 --ctx auto
 | RTX PRO 6000 | [`NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 64.2% | 317.4 | 10,392 | 213.9 ms | 344.3 | 475.3 | 27.0 GiB |
 
 ## Inkling-2-Mini
-[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): looped sliding-window + full-attention MoE supporting all 12 KV formats including 2-bit SealKV; supports NVFP4, MXFP8, EXL3, GGUF, DSpark, and DFlash2.
+[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): looped sliding-window + full-attention MoE supporting all 7 KV formats including 2-bit SealKV; supports NVFP4, MXFP8, EXL3, GGUF, DSpark, and DFlash2.
 
 **Recommended quants:** 3090/4090 [`NVFP4`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) or [`UD-IQ4_XS`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) with `kv=seal4` or `seal2` · 5090/PRO 6000 [`NVFP4`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with `dense=int8,kv=seal2` · Drafter [`DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2).
 
@@ -170,7 +170,18 @@ seppia serve <model> --ctx auto --hud
 <p align="center"><img src="docs/assets/seppia-chat-ui.png" alt="seppia serve built-in Chat UI" width="100%"></p>
 
 ## KV Cache
-Supports `fp8`, `int8`, `seal4`, and `seal2` KV quantization with elastic CUDA VMM growth and L1/L2/L3 VRAM, pinned RAM, and NVMe prefix tiering. Fits oversized MoE checkpoints via `--vram-budget auto` and hybrid expert spill; see [SealKV](docs/sealkv.md) for 2 to 4 bit KV details.
+Supports 7 KV formats (`bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, `seal2`) with elastic CUDA VMM growth and L1/L2/L3 VRAM, pinned RAM, and NVMe prefix tiering. Auto-selection defaults to `fp8` (`sm_89+`) or `int8` (`sm_86`) and never drops below `seal4`; see [SealKV](docs/sealkv.md) for 2–4 bit KV details. Fits oversized MoE checkpoints via `--vram-budget auto` and hybrid expert spill.
+
+### KV Format Quality
+| Model | `bf16` | `fp8` | `int8` | `seal4` | `seal42` | `seal3` | `seal2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 97.8% | 94.4% | 96.7% | 97.8% | 94.4% | 94.4% | 94.4% |
+| Qwen3.6-35B-A3B | 100.0% | 97.8% | 97.8% | 97.8% | 97.8% | 97.8% | 97.8% |
+| NemoChonk-Nano-95B | 97.8% | 97.8% | 97.8% | 97.8% | 97.8% | 97.8% | 97.8% |
+| Muse-Glimmer-1.5-30B | 100.0% | 100.0% | 96.7% | 92.2% | 96.7% | 100.0% | 96.7% |
+| Inkling-2-Mini | 91.1% | 97.8% | 97.8% | 97.8% | 95.6% | 95.6% | 97.8% |
+
+*Measured with `truetok` (HumanEval+, BFCL v3, 32K RULER): `fp8` on RTX 4090 (`sm_89`), `bf16`/`int8`/`seal*` on RTX 3090 (`sm_86`).*
 
 ```bash
 # Elastic CUDA VMM with 2-bit SealKV and L2/L3 RAM + NVMe prefix caching
