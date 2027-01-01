@@ -68,11 +68,11 @@ constexpr int default_120_prefill_chunk(const ModelConfig& model) noexcept {
 
 constexpr int default_prefill_chunk(const gpu::Facts& facts, std::size_t vram_bytes,
                                     const ModelConfig& model) noexcept {
-    if (vram_bytes < 30 * k_gib) {
-        return default_sub30g_prefill_chunk(vram_bytes, model);
-    }
-    if (facts.cc() >= 120) return default_120_prefill_chunk(model);
-    return vram_bytes >= 48 * k_gib ? 4096 : 2048;
+    const int base = default_sub30g_prefill_chunk(vram_bytes, model);
+    if (vram_bytes < 30 * k_gib) return base;
+    if (facts.cc() >= 120) return std::max(base, default_120_prefill_chunk(model));
+    const int large_vram = vram_bytes >= 48 * k_gib ? 4096 : 2048;
+    return std::max(base, large_vram);
 }
 
 constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
@@ -176,26 +176,22 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
             p.vision_mode = gpu::VisionMode::resident;
             break;
 
-        case Preset::auto_pick:
-            if (facts.vram_bytes >= 30 * k_gib) {
-                p.precision.dense =
-                    facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::bf16;
-                p.ctx = CtxLimit::auto_uncapped();
-                p.prefill_chunk_tokens = default_prefill_chunk(facts, eff_vram_bytes, model);
-                p.drafter = spec::Kind::dspark;
-                p.is_embed_host = false;
-                p.vision_mode = gpu::VisionMode::resident;
-            } else {
-                p.precision.dense = (facts.cc() >= 120 && facts.has_fp8)
-                                        ? weights::QuantFormat::fp8
-                                        : weights::QuantFormat::int8;
-                p.ctx = CtxLimit::auto_uncapped();
-                p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
-                p.drafter = spec::Kind::dspark;
-                p.is_embed_host = true;
-                p.vision_mode = gpu::VisionMode::resident;
-            }
+        case Preset::auto_pick: {
+            const std::size_t card_vram_bytes =
+                facts.vram_bytes > 0 ? facts.vram_bytes : eff_vram_bytes;
+            const bool is_high_vram = card_vram_bytes >= 30 * k_gib;
+            p.precision.dense =
+                is_high_vram
+                    ? (facts.has_fp8 ? weights::QuantFormat::fp8 : weights::QuantFormat::bf16)
+                    : ((facts.cc() >= 120 && facts.has_fp8) ? weights::QuantFormat::fp8
+                                                            : weights::QuantFormat::int8);
+            p.ctx = CtxLimit::auto_uncapped();
+            p.prefill_chunk_tokens = default_prefill_chunk(facts, eff_vram_bytes, model);
+            p.drafter = spec::Kind::dspark;
+            p.is_embed_host = !is_high_vram;
+            p.vision_mode = gpu::VisionMode::resident;
             break;
+        }
 
         case Preset::none:
             break;

@@ -645,5 +645,49 @@ int main() {
         }
     }
 
+    {
+        constexpr std::size_t k_gib = std::size_t{1} << 30;
+        ModelConfig std_model{};
+        ModelConfig hc4_model{};
+        hc4_model.hc_count = 4;
+        hc4_model.hc_lowrank = 256;
+        hc4_model.indexer_budget = 2048;
+        ModelConfig sparse_hc_model{};
+        sparse_hc_model.hc_count = 3;
+        sparse_hc_model.hc_lowrank = 0;
+        sparse_hc_model.indexer_budget = 2048;
+
+        const std::array<std::size_t, 12> vram_tiers_gib = {
+            8, 12, 16, 20, 24, 30, 32, 40, 48, 80, 96, 128};
+        const std::array<std::pair<int, int>, 5> arches = {
+            {{8, 0}, {8, 6}, {8, 9}, {9, 0}, {12, 0}}};
+        for (const auto& [maj, min] : arches) {
+            for (const ModelConfig& cfg : {std_model, hc4_model, sparse_hc_model}) {
+                int prev_chunk = 0;
+                for (const std::size_t gib : vram_tiers_gib) {
+                    Facts f = (maj == 12) ? f5090 : (maj == 8 && min == 9 ? f4090 : f3090);
+                    f.cc_major = maj;
+                    f.cc_minor = min;
+                    f.has_fp8 = (maj * 10 + min) >= 89;
+                    f.has_pdl = (maj * 10 + min) >= 90;
+                    f.has_clusters = (maj * 10 + min) >= 90;
+                    f.has_block_scaled_mma = (maj == 12);
+                    f.vram_bytes = gib * k_gib;
+                    const Profile p = pick(f, Preset::auto_pick, {}, cfg);
+                    SEPPIA_TEST_CHECK(p.prefill_chunk_tokens >= prev_chunk);
+                    prev_chunk = p.prefill_chunk_tokens;
+                }
+            }
+        }
+
+        Facts a100_40g = f3090;
+        a100_40g.cc_major = 8;
+        a100_40g.cc_minor = 0;
+        a100_40g.vram_bytes = 40 * k_gib;
+        SEPPIA_TEST_EQ(pick(a100_40g, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens,
+                       8192);
+        SEPPIA_TEST_EQ(pick(a100_40g, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens, 4096);
+    }
+
     });
 }
