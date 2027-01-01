@@ -120,11 +120,7 @@ class PendingCommits {
 
     void discard_slot(int32_t phys_slot) noexcept {
         if (solo_active_) {
-            if (phys_slot == 0) {
-                solo_active_ = false;
-                solo_pos0_ = 0;
-                solo_commit_ = {};
-            }
+            if (phys_slot == 0) reset();
             return;
         }
         if (!batch_active_) return;
@@ -140,12 +136,7 @@ class PendingCommits {
             }
         }
         batch_active_count_ = remaining;
-        if (remaining == 0) {
-            batch_active_ = false;
-            batch_has_trees_ = false;
-            batch_bucket_slots_ = 0;
-            batch_max_rows_ = 0;
-        }
+        if (remaining == 0) reset();
     }
 
     bool has_pending() const noexcept { return solo_active_ || batch_active_; }

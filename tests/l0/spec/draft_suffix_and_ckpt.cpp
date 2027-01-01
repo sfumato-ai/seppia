@@ -532,6 +532,7 @@ void test_pending_commits_discard_slot(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(pending.solo_active());
     pending.discard_slot(0);
     SEPPIA_TEST_CHECK(!pending.has_pending());
+    SEPPIA_TEST_EQ(pending.cur_bank(), 0);
 
     std::array<kernels::SlotInput, 2> slots{{
         kernels::SlotInput{.slot_id = 0, .token_id = 1, .seq_tokens = 4, .offset_rows = 0},
@@ -546,6 +547,7 @@ void test_pending_commits_discard_slot(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(pending.batch_slots()[1].slot_id, 2);
     pending.discard_slot(2);
     SEPPIA_TEST_CHECK(!pending.has_pending());
+    SEPPIA_TEST_EQ(pending.cur_bank(), 0);
 }
 
 }  // namespace

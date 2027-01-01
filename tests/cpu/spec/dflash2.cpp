@@ -2074,10 +2074,8 @@ void test_effective_draft_row_cap_and_ring_prefix_overwritten() {
             if (exec_slots >= 5) {
                 SEPPIA_TEST_CHECK(eff <= 32);
             }
-            const int warm_block = batch_block_size(exec_slots, eff, 16);
-            const int runtime_block = batch_block_size(exec_slots, eff, 16);
-            SEPPIA_TEST_EQ(warm_block, runtime_block);
-            SEPPIA_TEST_CHECK(exec_slots * warm_block <= k_max_batch_draft_rows);
+            const int block = batch_block_size(exec_slots, eff, 16);
+            SEPPIA_TEST_CHECK(exec_slots * block <= k_max_batch_draft_rows);
         }
     }
     SEPPIA_TEST_EQ(effective_draft_row_cap(4, 64), 64);

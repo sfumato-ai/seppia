@@ -212,9 +212,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                               ctx_kv_proj_dev_ != nullptr);
     const int preproj_idx_count = preprojected_row_index_count_;
     const auto preproj_indices = preprojected_row_indices_;
-    preprojected_taps_dev_ = nullptr;
-    preprojected_rows_ = 0;
-    preprojected_row_index_count_ = 0;
+    clear_preprojected();
     if (rows <= 0) return;
     SEPPIA_CHECK(taps_bf16_dev != nullptr, "dflash2::commit_taps: null taps");
     SEPPIA_CHECK(start_pos >= 0, "dflash2::commit_taps: negative start_pos");
@@ -530,9 +528,7 @@ spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
         }
         return make_proposal(temperature > 0.0f);
     }
-    preprojected_taps_dev_ = nullptr;
-    preprojected_rows_ = 0;
-    preprojected_row_index_count_ = 0;
+    clear_preprojected();
 
     if (use_cuda_graphs_ && solo_graphs_armed_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
@@ -772,9 +768,7 @@ void DFlash2::save_checkpoint(Stream stream) {
 void DFlash2::restore_checkpoint(Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     suffix_hint_ = {};
-    preprojected_taps_dev_ = nullptr;
-    preprojected_rows_ = 0;
-    preprojected_row_index_count_ = 0;
+    clear_preprojected();
     SEPPIA_CHECK(has_checkpoint_, "dflash2::restore_checkpoint: no saved checkpoint");
     CUDA_CHECK(
         cudaMemcpyAsync(kv_ring_base_, checkpoint_buf_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));

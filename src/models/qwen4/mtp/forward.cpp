@@ -25,7 +25,7 @@ namespace seppia::models::qwen4 {
 
 void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) {
-    if (toks.empty()) return;
+    if (c.is_measuring() || toks.empty()) return;
     const int hidden = rt_.model_.hidden;
     const int vocab = rt_.weights_->embed.rows;
     nn::Embedding emb{};

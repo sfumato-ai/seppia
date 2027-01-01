@@ -2111,8 +2111,8 @@ void test_fp8_linear_small_m_row_parity(Rng& rng, const GpuContext& gpu,
     }
 }
 
-void test_linear_honest_measure_and_pruned_head_default(Rng& rng, const GpuContext& gpu,
-                                                        weights::Q8WorkspaceView q8_ws) {
+void test_linear_honest_measure_nvfp4_no_block_scaled_mma(Rng& rng, const GpuContext& gpu,
+                                                          weights::Q8WorkspaceView q8_ws) {
     constexpr int k_rows = 256;
     constexpr int k_cols = 512;
     constexpr int k_m = 64;
@@ -2181,6 +2181,6 @@ int main() {
         test_linear_mid_m_no_bf16_dequant_dead_zone(rng, gpu, q8_ws.view());
         test_concurrent_side_stream_q8_workspace_isolation(rng, gpu, q8_ws.view());
         test_lm_head_measure_and_unaligned_x(rng, gpu, q8_ws.view());
-        test_linear_honest_measure_and_pruned_head_default(rng, gpu, q8_ws.view());
+        test_linear_honest_measure_nvfp4_no_block_scaled_mma(rng, gpu, q8_ws.view());
     });
 }

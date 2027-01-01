@@ -68,7 +68,7 @@ void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int3
 
 void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                                   nn::TapScalar* dst_dev) {
-    if (toks.empty()) return;
+    if (c.is_measuring() || toks.empty()) return;
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.weights().embed.rows;
     nn::Embedding emb{};
