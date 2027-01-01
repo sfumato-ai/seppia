@@ -248,7 +248,7 @@ void test_constraint_forced_rollback_and_cascade_contracts() {
     SEPPIA_TEST_CHECK(tree_deep_prob(st) >= 0.65f);
 
     Timing timing{};
-    timing.configure(ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 32});
+    timing.configure(false, false);
     for (int i = 0; i < 4; ++i) {
         timing.observe_latency(1, 5, true, 10.0f);
         timing.observe_latency(1, 8, true, 12.0f);
@@ -359,7 +359,7 @@ void test_multi_slot_shared_timing_and_suffix_pool_tsan() {
     SuffixPool pool;
     pool.init(k_threads);
     Timing shared_timing{};
-    shared_timing.configure(ArchPrior{.num_experts = 64, .top_k_experts = 4, .ridge_rows = 32});
+    shared_timing.configure(true, false);
     std::mutex timing_mu;
     std::array<DraftBudget, k_threads> budgets{};
     for (int i = 0; i < k_threads; ++i) {
@@ -402,7 +402,6 @@ void test_multi_slot_shared_timing_and_suffix_pool_tsan() {
                                               .verify_rows = rp.verify_rows,
                                               .draft_tokens = rp.draft_tokens,
                                               .accepted_tokens = std::min(2, rp.draft_tokens),
-                                              .expected_accepted = 2.0f,
                                               .verify_ms = 9.0f + static_cast<float>(r % 4)});
                 }
             } catch (...) {
@@ -419,7 +418,7 @@ void test_multi_slot_shared_timing_and_suffix_pool_tsan() {
 void test_zero_accept_streak_loopy_and_auto_pick() {
     for (SpecMode mode : {SpecMode::loopy, SpecMode::auto_pick}) {
         Timing timing{};
-        timing.configure(ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 32});
+        timing.configure(false, false);
         DraftBudget b{};
         b.timing = &timing;
         b.reset_slot(mode, 64, 0.05f);
@@ -437,27 +436,20 @@ void test_zero_accept_streak_loopy_and_auto_pick() {
                                       .verify_rows = std::max(2, rp.verify_rows),
                                       .draft_tokens = std::max(1, rp.draft_tokens),
                                       .accepted_tokens = 0,
-                                      .expected_accepted = 2.0f,
                                       .round_ms = 12.0f,
                                       .verify_ms = 10.0f});
-            SEPPIA_TEST_CHECK(std::isfinite(b.accept_scale));
-            SEPPIA_TEST_CHECK(b.accept_scale > 0.0f && b.accept_scale <= 4.0f);
             SEPPIA_TEST_CHECK(b.cooldown_rounds >= 0);
             SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 8, false, false)));
         }
 
-        const float depressed_scale = b.accept_scale;
         for (int r = 0; r < 4; ++r) {
             observe_round(b, RoundObs{.slots = 1,
                                       .verify_rows = 8,
                                       .draft_tokens = 7,
                                       .accepted_tokens = 5,
-                                      .expected_accepted = 2.5f,
                                       .round_ms = 10.0f,
                                       .verify_ms = 8.0f});
         }
-        SEPPIA_TEST_CHECK(std::isfinite(b.accept_scale));
-        SEPPIA_TEST_CHECK(b.accept_scale >= depressed_scale);
         const RoundPlan post_rp = pick_round(
             b, RoundInput{.has_neural = true,
                           .can_wide_verify = false,

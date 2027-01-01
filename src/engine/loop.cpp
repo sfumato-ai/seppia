@@ -145,11 +145,8 @@ Loop::Impl::Impl(models::Model& runtime, spec::Drafter* drafter, tier::Store* st
       init_mapped_pages_(kv_pool_.stats().mapped_pages),
       max_active_slots_(kv_pool_.config().max_slots) {
     {
-        spec::ArchPrior prior = cfg_.arch_prior;
-        if (batch_spec_.has_offloaded_experts && prior.offloaded_expert_frac <= 0.0f) {
-            prior.offloaded_expert_frac = 1.0f;
-        }
-        spec_timing_.configure(prior);
+        const bool offloaded = cfg_.has_offloaded_experts || batch_spec_.has_offloaded_experts;
+        spec_timing_.configure(cfg_.is_moe_model, offloaded);
         reset_all_slot_budgets();
     }
     reload_tier_index();

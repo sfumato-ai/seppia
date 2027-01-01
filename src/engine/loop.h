@@ -73,7 +73,8 @@ struct LoopConfig {
     bool is_wddm = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     spec::SpecMode spec_mode = spec::SpecMode::auto_pick;
-    spec::ArchPrior arch_prior{};
+    bool is_moe_model = false;
+    bool has_offloaded_experts = false;
     float spec_min_confidence = 0.0f;
     mem::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;

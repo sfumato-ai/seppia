@@ -1412,7 +1412,7 @@ void test_suffix_wide_pick_round() {
     SEPPIA_TEST_EQ(out[23], 2023);
 
     seppia::spec::Timing timing{};
-    timing.configure(seppia::spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 64});
+    timing.configure(false, false);
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
     budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
@@ -1517,7 +1517,7 @@ void test_suffix_slot_forced_close_alignment() {
 
 void test_suffix_extreme_token_ids_and_empty_through_pick_round() {
     seppia::spec::Timing timing{};
-    timing.configure(seppia::spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 64});
+    timing.configure(false, false);
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
     budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);

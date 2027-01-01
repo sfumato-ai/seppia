@@ -329,7 +329,6 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
                 : 0.0;
         publish_stats_snapshot();
     }
-    active_req.req->stats.spec_cal = solo_budget.accept_scale;
     active_req.req->stats.generated_tokens = static_cast<int>(active_req.req->committed_gen.size());
     active_req.kv_synced_tokens = std::max(0, active_req.seq_tokens - 1);
     active_req.neural_synced_pos = spec_stats.drafter_synced ? active_req.seq_tokens : -1;
@@ -1081,14 +1080,8 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
 
     const bool has_offloaded = live_has_offloaded_experts();
     if (!spec_timing_.is_configured() ||
-        (spec_timing_.prior.offloaded_expert_frac > 0.0f) != has_offloaded) {
-        spec::ArchPrior prior = cfg_.arch_prior;
-        if (has_offloaded && prior.offloaded_expert_frac <= 0.0f) {
-            prior.offloaded_expert_frac = 1.0f;
-        } else if (!has_offloaded) {
-            prior.offloaded_expert_frac = 0.0f;
-        }
-        spec_timing_.configure(prior);
+        spec_timing_.has_offloaded_experts() != has_offloaded) {
+        spec_timing_.configure(cfg_.is_moe_model, has_offloaded);
     }
 
     const int active_decode_count = static_cast<int>(plan.decode_indices.size());
@@ -1499,11 +1492,9 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
             }
         }
         std::array<spec::SlotDraftCandidate, nn::k_max_active_slots> candidates{};
-        float mean_accept_scale = 0.0f;
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             const ActiveReq& ar = *active_[plan.decode_indices[didx]];
-            mean_accept_scale += slot_budget_view(ar.slot_id).effective_accept_scale();
             const int draft_count = proposals.counts[didx];
             const std::size_t conf_off =
                 static_cast<std::size_t>(decode_index * plan.stride_tokens);
@@ -1527,10 +1518,6 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         batch_budget.timing = &spec_timing_;
         batch_budget.stops =
             spec::make_default_stops(cfg_.spec_mode, plan.max_verify_rows, default_min_prob());
-        batch_budget.accept_scale =
-            active_decode_count > 0
-                ? (mean_accept_scale / static_cast<float>(active_decode_count))
-                : 1.0f;
         batch_budget.spill_miss_rate = spill_miss_rate_;
         batch_budget.deterministic = all_slots_greedy;
         window_plan =
@@ -1899,7 +1886,6 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
                 ++tree_accept_slots;
             }
             const int proposed = plan.slot_inputs[didx].draft_tokens;
-            const float expected_acc = static_cast<float>(proposed) * ar.slot_accept_rate();
             constexpr float k_slot_accept_decay = 0.85f;
             ar.slot_accept_ok =
                 k_slot_accept_decay * ar.slot_accept_ok + static_cast<float>(accepted_drafts);
@@ -1913,13 +1899,11 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
                         plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots,
                     .draft_tokens = proposed,
                     .accepted_tokens = accepted_drafts,
-                    .expected_accepted = expected_acc,
                     .round_ms = 0.0f,
                     .verify_ms = 0.0f,
                     .is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes,
                     .was_graph_capture = batch_result.was_graph_capture,
                 });
-            ar.req->stats.spec_cal = sbudget.accept_scale;
         } else if (has_spec_source() && !emit.grammar_rejected && committed_tokens > 0) {
             ++ar.req->stats.spec_plain_rounds;
             spec::observe_round(

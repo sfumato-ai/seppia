@@ -229,22 +229,16 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     DraftBudget local_budget{};
     DraftBudget* budget = cfg.budget;
     if (budget == nullptr) {
-        ArchPrior fallback_prior{};
-        fallback_prior.offloaded_expert_frac = cfg.has_offloaded_experts ? 1.0f : 0.0f;
-        local_timing.configure(fallback_prior);
+        local_timing.configure(false, cfg.has_offloaded_experts);
         local_budget.timing = &local_timing;
         local_budget.stops =
             make_default_stops(SpecMode::auto_pick, std::max({cfg.max_wide_rows, cfg.max_decode_m, 16}));
         budget = &local_budget;
     } else if (budget->timing == nullptr) {
-        ArchPrior fallback_prior{};
-        fallback_prior.offloaded_expert_frac = cfg.has_offloaded_experts ? 1.0f : 0.0f;
-        local_timing.configure(fallback_prior);
+        local_timing.configure(false, cfg.has_offloaded_experts);
         budget->timing = &local_timing;
     } else if (!budget->timing->is_configured()) {
-        ArchPrior fallback_prior{};
-        fallback_prior.offloaded_expert_frac = cfg.has_offloaded_experts ? 1.0f : 0.0f;
-        budget->timing->configure(fallback_prior);
+        budget->timing->configure(false, cfg.has_offloaded_experts);
     }
     const bool prev_budget_det = budget->deterministic;
     const core::ScopeExit restore_budget_det([budget, prev_budget_det, &local_timing]() noexcept {
@@ -376,7 +370,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     bool planned_wide_suffix = false;
     bool tree_stats_queued = false;
     spec::Proposal prop{};
-    float round_expected_accepted = 0.0f;
 
     auto queue_proposal_sidecars = [&](const spec::Proposal& p) {
         tree_stats_queued = false;
@@ -1131,13 +1124,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                 prop.pass_stats.step_probs.data(),
                 static_cast<std::size_t>(prop.pass_stats.step_prob_count));
         }
-        const float tree_exp_ref =
-            (used_evict_tree && tree_meta.ema_exp_alt > 0.0f) ? tree_meta.ema_exp_alt
-                                                              : tree_meta.ema_exp_full;
-        round_expected_accepted =
-            is_tree && tree_meta.has_meta
-                ? std::max(0.0f, tree_exp_ref - 1.0f)
-                : (prop.pass_stats.exp_tokens > 1.0f ? (prop.pass_stats.exp_tokens - 1.0f) : 0.0f);
         float obs_round_ms = round_ms;
         float obs_verify_ms = verify_ms;
         if (round_draft_tokens > 0 && cold_offloaded_spec_skips > 0) {
@@ -1150,7 +1136,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                                    .verify_rows = exec_rows,
                                    .draft_tokens = round_draft_tokens,
                                    .accepted_tokens = accepted,
-                                   .expected_accepted = round_expected_accepted,
                                    .round_ms = obs_round_ms,
                                    .verify_ms = obs_verify_ms,
                                    .draft_ms = prop.pass_stats.draft_ms,

@@ -25,13 +25,11 @@ int pick_solo_tree_nodes(const spec::Drafter* drafter, kv::Format kv_fmt) noexce
     const int max_cap = max_solo_tree_nodes(kv_fmt);
     const int budget = drafter->caps().max_verify_nodes;
     const int cap = budget > 0 ? std::min(max_cap, budget) : max_cap;
-    if (cap >= 64) return 64;
-    if (cap >= 48) return 48;
-    if (cap >= 32) return 32;
-    if (cap >= 24) return 24;
-    if (cap >= 16) return 16;
-    if (cap >= 12) return 12;
-    if (cap >= 8) return 8;
+    for (int i = static_cast<int>(k_solo_tree_widths.size()) - 1; i >= 0; --i) {
+        if (cap >= k_solo_tree_widths[static_cast<std::size_t>(i)]) {
+            return k_solo_tree_widths[static_cast<std::size_t>(i)];
+        }
+    }
     return 0;
 }
 
@@ -337,6 +335,7 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         }
     } session(*this);
 
+    const int solo_tree_nodes = pick_solo_tree_nodes(req.drafter, kv_.format);
     MuseGlimmerVerify verify(*this, slot0_pages, req.drafter);
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
@@ -351,7 +350,8 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .max_ctx_tokens = kv_.max_ctx,
         .max_decode_m = k_max_decode_m,
         .max_wide_rows = max_wide_rows,
-        .max_tree_nodes = pick_solo_tree_nodes(req.drafter, kv_.format),
+        .max_tree_nodes = solo_tree_nodes,
+        .evict_tree_nodes = (solo_tree_nodes > k_max_decode_m) ? k_max_decode_m : 0,
         .has_taps = (num_taps_ > 0 && dev_taps_ != nullptr),
         .seal_wide_ready = !kv::is_sealed(kv_.format),
         .tree_temp_greedy = 1.0f,

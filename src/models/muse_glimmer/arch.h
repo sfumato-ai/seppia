@@ -477,7 +477,7 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
 }
 
 inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
-inline constexpr std::array<int, 3> k_solo_tree_widths{8, 12, 16};
+inline constexpr std::array<int, 7> k_solo_tree_widths{8, 12, 16, 24, 32, 48, 64};
 
 enum StepFlags : uint8_t {
     k_step_paged_kv = 1u << 0,
@@ -573,7 +573,7 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
         cfg.fast_head ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
     const auto emit_taps_pair = [&](int rows, bool is_tree, nn::HeadSamplePath hp, bool handoff) {
         if (rows < 1 || rows > cap) return;
-        if (cfg.kv_is_sealed && rows > k_max_decode_m) return;
+        if (cfg.kv_is_sealed && rows > (is_tree ? k_max_seal_verify_nodes : k_max_decode_m)) return;
         if (hp == nn::HeadSamplePath::dense_logits && rows > k_max_decode_m) return;
         emit({rows, is_tree, hp, false, handoff});
         if (cfg.has_taps) emit({rows, is_tree, hp, true, handoff});

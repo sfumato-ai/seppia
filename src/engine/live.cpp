@@ -495,14 +495,10 @@ class LiveEngine final : public Engine {
         loop_cfg.is_wddm = selection.facts.is_wddm;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
         loop_cfg.spec_mode = resolved.spec_mode;
-        float offloaded_frac = 0.0f;
-        if (plan.total_layers > 0 && plan.resident_layers < plan.total_layers) {
-            offloaded_frac = static_cast<float>(plan.total_layers - plan.resident_layers) /
-                             static_cast<float>(plan.total_layers);
-        } else if (bspec.has_offloaded_experts) {
-            offloaded_frac = 1.0f;
-        }
-        loop_cfg.arch_prior = spec::make_arch_prior(cfg.model, selection.facts, offloaded_frac);
+        loop_cfg.is_moe_model = cfg.model.is_moe();
+        loop_cfg.has_offloaded_experts =
+            (plan.total_layers > 0 && plan.resident_layers < plan.total_layers) ||
+            bspec.has_offloaded_experts;
         loop_cfg.spec_min_confidence = resolved.options.drafter.min_confidence_explicit
                                            ? resolved.options.drafter.min_confidence
                                            : 0.0f;
@@ -1671,7 +1667,6 @@ class LiveEngine final : public Engine {
             .generated_tokens = stats.generated_tokens,
             .spec_rounds = stats.spec_rounds,
             .spec_accepted_tokens = stats.spec_accepted_tokens,
-            .spec_cal = stats.spec_cal,
             .prefill_s = stats.prefill_s,
             .decode_s = stats.decode_s,
             .ttft_s = stats.ttft_s,

@@ -108,7 +108,7 @@ void test_offloaded_moe_guard_and_batch_window() {
     };
 
     Timing res_timing{};
-    res_timing.configure(ArchPrior{.num_experts = 1, .top_k_experts = 1, .offloaded_expert_frac = 0.0f});
+    res_timing.configure(false, false);
     const DraftBudget res_budget = make_budget(&res_timing, 32, 0.15f, true, SpecMode::loopy);
     const BatchWindowPlan resident_plan = pick_batch_window(res_budget, resident_slots, 32);
     SEPPIA_TEST_CHECK(resident_plan.use_spec);
@@ -119,7 +119,7 @@ void test_offloaded_moe_guard_and_batch_window() {
     SEPPIA_TEST_EQ(resident_plan.verify_bucket_rows, 32);
 
     Timing off_timing{};
-    off_timing.configure(ArchPrior{.num_experts = 128, .top_k_experts = 8, .offloaded_expert_frac = 1.0f});
+    off_timing.configure(true, true);
     const DraftBudget off_budget = make_budget(&off_timing, 32, 0.15f, true, SpecMode::loopy);
     const BatchWindowPlan offloaded_plan = pick_batch_window(off_budget, resident_slots, 32);
     SEPPIA_TEST_CHECK(offloaded_plan.use_spec);
@@ -138,7 +138,7 @@ void test_batch_tree_widths_and_cooldown() {
     SEPPIA_TEST_EQ(c4.floor_width(3), 0);
 
     Timing timing{};
-    timing.configure(ArchPrior{.num_experts = 128, .top_k_experts = 8, .offloaded_expert_frac = 0.0f});
+    timing.configure(true, false);
     for (int i = 0; i < 6; ++i) {
         timing.observe_latency(4, 4, false, 10.0f);
     }
@@ -156,7 +156,7 @@ void test_batch_tree_widths_and_cooldown() {
 
 void test_solo_tree_evict_and_cascade_cost() {
     Timing timing{};
-    timing.configure(ArchPrior{.num_experts = 64, .top_k_experts = 4, .offloaded_expert_frac = 0.5f});
+    timing.configure(true, true);
     for (int i = 0; i < 6; ++i) {
         timing.observe_latency(1, 5, true, 10.0f);
         timing.observe_latency(1, 8, true, 20.0f);
@@ -173,7 +173,7 @@ void test_solo_tree_evict_and_cascade_cost() {
 
 void test_chain_calibration_and_tsan() {
     Timing timing{};
-    timing.configure(ArchPrior{.num_experts = 1, .top_k_experts = 1, .offloaded_expert_frac = 0.0f});
+    timing.configure(false, false);
     const std::array<float, 3> probs{0.92f, 0.85f, 0.40f};
     for (int i = 0; i < 10; ++i) {
         timing.observe_chain(probs, 2, 0.8f);
@@ -202,7 +202,6 @@ void test_chain_calibration_and_tsan() {
                                               .verify_rows = 8,
                                               .draft_tokens = 7,
                                               .accepted_tokens = 3,
-                                              .expected_accepted = 3.0f,
                                               .verify_ms = 12.0f});
                 }
             } catch (...) {

@@ -17,9 +17,7 @@ constexpr float k_latency_alpha = 0.25f;
 constexpr float k_scale_alpha = 0.25f;
 constexpr float k_chance_decay = 0.98f;
 constexpr float k_chance_prior_trials = 8.0f;
-constexpr float k_tree_accept_prior_weight = 4.0f;
-constexpr float k_tree_accept_alpha = 0.15f;
-constexpr float k_tree_probe_samples = 2.0f;
+constexpr float k_tree_accept_alpha = 0.20f;
 constexpr float k_batch_breakeven_margin = 1.02f;
 constexpr int k_batch_breakeven_streak = 4;
 constexpr int k_batch_breakeven_cooldown = 32;
@@ -31,13 +29,6 @@ constexpr float k_cascade_min_depth_prob = 0.35f;
 constexpr float k_cascade_pass2_cost_frac = 0.05f;
 constexpr float k_cascade_optimistic_gain = 4.2f;
 constexpr float k_batch_probe_avg_prob = 0.20f;
-constexpr float k_accept_scale_min = 0.25f;
-constexpr float k_accept_scale_max = 2.0f;
-constexpr float k_accept_scale_alpha = 0.15f;
-constexpr float k_spill_row_slope = 0.20f;
-
-constexpr std::array<float, Timing::k_batch_tree_slots> k_tree_accept_prior = {
-    1.50f, 1.78f, 1.98f, 2.08f, 2.15f};
 
 constexpr std::array<float, Timing::k_chance_bins - 1> k_chance_edges = {
     0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f};
@@ -60,16 +51,7 @@ int chance_bin(float prob) noexcept {
     return bin;
 }
 
-float optimistic_tree_tokens(int nodes, float accept_scale) noexcept {
-    if (nodes <= 1) return 1.0f;
-    const float s = std::isfinite(accept_scale)
-                        ? std::clamp(accept_scale, k_accept_scale_min, k_accept_scale_max)
-                        : 1.0f;
-    const float n_draft = static_cast<float>(nodes - 1);
-    return 1.0f + s * 5.8f * (1.0f - 1.0f / (1.0f + 0.22f * n_draft));
-}
-
-float suffix_step_prob(const SuffixWideMatch& m, float accept_scale) noexcept {
+float suffix_step_prob(const SuffixWideMatch& m) noexcept {
     if (m.count <= 0 || m.match_len <= 0) return 0.0f;
     float base = 0.0f;
     if (m.from_corpus) {
@@ -93,15 +75,12 @@ float suffix_step_prob(const SuffixWideMatch& m, float accept_scale) noexcept {
             static_cast<float>(m.support) / static_cast<float>(m.total_ties);
         base *= (0.75f + 0.25f * std::clamp(tie_ratio, 0.0f, 1.0f));
     }
-    const float s = std::isfinite(accept_scale)
-                        ? std::clamp(accept_scale, k_accept_scale_min, k_accept_scale_max)
-                        : 1.0f;
-    return std::clamp(base * s, 0.0f, 0.99f);
+    return std::clamp(base, 0.0f, 0.99f);
 }
 
-float suffix_expected_tokens(const SuffixWideMatch& m, int draft_k, float accept_scale) noexcept {
+float suffix_expected_tokens(const SuffixWideMatch& m, int draft_k) noexcept {
     if (draft_k <= 0) return 1.0f;
-    const float p = suffix_step_prob(m, accept_scale);
+    const float p = suffix_step_prob(m);
     if (!(std::isfinite(p) && p > 0.0f)) return 1.0f;
     float sum = 1.0f;
     float surv = 1.0f;
@@ -129,65 +108,14 @@ std::optional<SpecMode> parse_spec_mode(std::string_view text) noexcept {
     return std::nullopt;
 }
 
-ArchPrior make_arch_prior(const ModelConfig& model, const gpu::Facts& facts,
-                          float offloaded_expert_frac) noexcept {
-    ArchPrior prior{};
-    if (model.is_moe()) {
-        prior.num_experts = std::max(1, model.experts);
-        prior.top_k_experts = std::clamp(model.top_k, 1, prior.num_experts);
-    }
-    prior.offloaded_expert_frac =
-        (std::isfinite(offloaded_expert_frac) && offloaded_expert_frac > 0.0f)
-            ? std::min(offloaded_expert_frac, 1.0f)
-            : 0.0f;
-    prior.has_recurrent_state = (model.gdn_v_heads > 0 || model.sliding_window > 0);
-    const int cc = facts.cc();
-    if (cc >= 120) {
-        prior.ridge_rows = 64;
-    } else if (cc >= 89) {
-        prior.ridge_rows = 32;
-    } else if (cc > 0) {
-        prior.ridge_rows = 24;
-    } else {
-        prior.ridge_rows = 32;
-    }
-    return prior;
-}
-
-float prior_verify_ratio(const ArchPrior& prior, int rows, float spill_miss_rate) noexcept {
+float cold_verify_ratio(bool is_moe, bool offloaded, int rows, float spill_miss_rate) noexcept {
     const int w = std::clamp(rows, 1, k_max_spec_step_rows);
     if (w <= 1) return 1.0f;
-
-    const double off = (std::isfinite(prior.offloaded_expert_frac) &&
-                        prior.offloaded_expert_frac > 0.0f)
-                           ? std::min(static_cast<double>(prior.offloaded_expert_frac), 1.0)
-                           : 0.0;
-    double moe_term = 0.0;
-    if (prior.num_experts > 1 && prior.top_k_experts > 0 &&
-        prior.top_k_experts < prior.num_experts) {
-        const double e = static_cast<double>(prior.num_experts);
-        const double k = static_cast<double>(prior.top_k_experts);
-        const double unhit = (e - k) / e;
-        const double unique_mult = (e / k) * (1.0 - std::pow(unhit, static_cast<double>(w)));
-        const double expert_slope = 0.035 + 0.085 * off;
-        moe_term = expert_slope * std::max(0.0, unique_mult - 1.0);
-    }
-
-    const int ridge = std::clamp(prior.ridge_rows > 0 ? prior.ridge_rows : 32, 8, 128);
-    const double base_row_slope =
-        0.008 + 0.012 * off + (prior.has_recurrent_state ? 0.003 : 0.0);
-    const int below_ridge = std::min(w - 1, ridge - 1);
-    const int above_ridge = std::max(0, w - ridge);
-    const double row_term =
-        base_row_slope * static_cast<double>(below_ridge) +
-        (base_row_slope + 0.25 / static_cast<double>(ridge)) * static_cast<double>(above_ridge);
-
-    double ratio = 1.0 + moe_term + row_term;
-    if (std::isfinite(spill_miss_rate) && spill_miss_rate > 0.0f) {
-        const double miss = std::min(static_cast<double>(spill_miss_rate), 1.0);
-        ratio *= (1.0 + static_cast<double>(k_spill_row_slope) * miss * static_cast<double>(w - 1));
-    }
-    return static_cast<float>(std::max(1.0, ratio));
+    const float slope = offloaded ? 0.14f : (is_moe ? 0.04f : 0.015f);
+    const float miss = (std::isfinite(spill_miss_rate) && spill_miss_rate > 0.0f)
+                           ? std::min(spill_miss_rate, 1.0f)
+                           : 0.0f;
+    return 1.0f + (slope + 0.15f * miss) * static_cast<float>(w - 1);
 }
 
 void LatencyTable::reset() noexcept {
@@ -255,8 +183,8 @@ bool LatencyTable::is_measured(LatencyKey key) const noexcept {
     return lookup(key) > 0.0f;
 }
 
-float LatencyTable::estimate_rows(int slots, int rows, bool is_tree, bool offloaded,
-                                  const ArchPrior& prior, float spill_miss_rate) const noexcept {
+float LatencyTable::estimate_rows(int slots, int rows, bool is_tree, bool is_moe, bool offloaded,
+                                  float spill_miss_rate) const noexcept {
     const int clamped_rows = std::clamp(rows, 1, k_max_spec_step_rows);
     const LatencyKey exact{slots, clamped_rows, is_tree, offloaded};
     if (const float direct = lookup(exact); direct > 0.0f) return direct;
@@ -302,12 +230,12 @@ float LatencyTable::estimate_rows(int slots, int rows, bool is_tree, bool offloa
             return lo_ms + slope * static_cast<float>(clamped_rows - lo_r);
         }
         if (lo_r > 0) {
-            return lo_ms * prior_verify_ratio(prior, clamped_rows, spill_miss_rate) /
-                   std::max(1e-6f, prior_verify_ratio(prior, lo_r, spill_miss_rate));
+            return lo_ms * cold_verify_ratio(is_moe, offloaded, clamped_rows, spill_miss_rate) /
+                   std::max(1e-6f, cold_verify_ratio(is_moe, offloaded, lo_r, spill_miss_rate));
         }
         if (hi_r > 0) {
-            return hi_ms * prior_verify_ratio(prior, clamped_rows, spill_miss_rate) /
-                   std::max(1e-6f, prior_verify_ratio(prior, hi_r, spill_miss_rate));
+            return hi_ms * cold_verify_ratio(is_moe, offloaded, clamped_rows, spill_miss_rate) /
+                   std::max(1e-6f, cold_verify_ratio(is_moe, offloaded, hi_r, spill_miss_rate));
         }
         return 0.0f;
     };
@@ -319,15 +247,9 @@ float LatencyTable::estimate_rows(int slots, int rows, bool is_tree, bool offloa
     return 0.0f;
 }
 
-void Timing::configure(const ArchPrior& p) noexcept {
-    prior = p;
-    prior.num_experts = std::max(1, prior.num_experts);
-    prior.top_k_experts = std::clamp(prior.top_k_experts, 1, prior.num_experts);
-    prior.offloaded_expert_frac =
-        (std::isfinite(prior.offloaded_expert_frac) && prior.offloaded_expert_frac > 0.0f)
-            ? std::min(prior.offloaded_expert_frac, 1.0f)
-            : 0.0f;
-    prior.ridge_rows = std::clamp(prior.ridge_rows > 0 ? prior.ridge_rows : 32, 8, 128);
+void Timing::configure(bool is_moe_model, bool has_offloaded) noexcept {
+    is_moe = is_moe_model;
+    offloaded_experts = has_offloaded;
     configured = true;
     reset();
 }
@@ -336,31 +258,30 @@ void Timing::reset() noexcept {
     latency.reset();
     scale_ms = 1.0f;
     draft_pass_ms = 0.0f;
-    draft_tree64_extra_ms = 0.0f;
     chain_step_ms = 0.0f;
     for (auto& row : chance_ok) row.fill(0.0f);
     for (auto& row : chance_trials) row.fill(0.0f);
-    tree_accept_ema = k_tree_accept_prior;
+    tree_accept_ema.fill(0.0f);
     tree_accept_samples.fill(0.0f);
     batch_low_breakeven_streak = 0;
     batch_plain_cooldown_rounds = 0;
 }
 
 float Timing::verify_ms(int slots, int rows, bool is_tree, bool deterministic,
-                           float spill_miss_rate) const noexcept {
+                        float spill_miss_rate) const noexcept {
     const int eff_slots = std::max(1, slots);
     const int eff_rows = std::clamp(rows, 1, k_max_spec_step_rows);
     if (deterministic) {
-        return std::max(1e-6f, prior_verify_ratio(prior, eff_rows, 0.0f));
+        return std::max(1e-6f, cold_verify_ratio(is_moe, offloaded_experts, eff_rows, 0.0f));
     }
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
-    if (const float est =
-            latency.estimate_rows(eff_slots, eff_rows, is_tree, offloaded, prior, spill_miss_rate);
+    if (const float est = latency.estimate_rows(eff_slots, eff_rows, is_tree, is_moe,
+                                                offloaded_experts, spill_miss_rate);
         std::isfinite(est) && est > 0.0f) {
         return est;
     }
     const float sc = (std::isfinite(scale_ms) && scale_ms > 0.0f) ? scale_ms : 1.0f;
-    return std::max(1e-6f, sc * prior_verify_ratio(prior, eff_rows, spill_miss_rate));
+    return std::max(1e-6f, sc * cold_verify_ratio(is_moe, offloaded_experts, eff_rows,
+                                                  spill_miss_rate));
 }
 
 float Timing::draft_cost_ms(int rows, bool is_tree, bool deterministic) const noexcept {
@@ -368,24 +289,12 @@ float Timing::draft_cost_ms(int rows, bool is_tree, bool deterministic) const no
     if (eff_rows <= 1) return 0.0f;
     const float base_v1 = verify_ms(1, 1, false, deterministic, 0.0f);
     if (deterministic) {
-        const float base_pass = k_prior_draft_pass_frac * base_v1;
-        if (is_tree && eff_rows > 16) {
-            const float extra = base_pass * static_cast<float>(eff_rows - 16) / 16.0f;
-            return base_pass + extra;
-        }
-        return base_pass;
+        return k_prior_draft_pass_frac * base_v1;
     }
-    const float pass_ms = (std::isfinite(draft_pass_ms) && draft_pass_ms > 0.0f)
-                              ? draft_pass_ms
-                              : (k_prior_draft_pass_frac * base_v1);
-    if (is_tree && eff_rows > 16) {
-        if (std::isfinite(draft_tree64_extra_ms) && draft_tree64_extra_ms > 0.0f) {
-            const float frac = std::clamp(static_cast<float>(eff_rows - 16) / 48.0f, 0.0f, 1.0f);
-            return pass_ms + frac * draft_tree64_extra_ms;
-        }
-        return pass_ms * (1.0f + static_cast<float>(eff_rows - 16) / 16.0f);
-    }
-    return pass_ms;
+    (void)is_tree;
+    return (std::isfinite(draft_pass_ms) && draft_pass_ms > 0.0f)
+               ? draft_pass_ms
+               : (k_prior_draft_pass_frac * base_v1);
 }
 
 float Timing::extra_ms(const RoundState& cur, const NextStep& next, bool deterministic,
@@ -453,14 +362,13 @@ int Timing::pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int
     }
     const float e_alt = exp_tokens_alt;
     const float e_full = std::max(e_alt, exp_tokens_full);
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
     if (!deterministic) {
         constexpr float k_evict_probe_delta = 0.15f;
-        if (!latency.is_measured({1, eff_alt, true, offloaded}) &&
+        if (!latency.is_measured({1, eff_alt, true, offloaded_experts}) &&
             (e_full - e_alt) < k_evict_probe_delta) {
             return eff_alt;
         }
-        if (!latency.is_measured({1, eff_full, true, offloaded}) &&
+        if (!latency.is_measured({1, eff_full, true, offloaded_experts}) &&
             (e_full - e_alt) >= k_evict_probe_delta) {
             return eff_full;
         }
@@ -471,7 +379,7 @@ int Timing::pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int
 }
 
 int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes,
-                                     bool deterministic) const noexcept {
+                                  bool deterministic) const noexcept {
     if (!deterministic && is_batch_spec_paused()) return 0;
     const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
     if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
@@ -479,87 +387,56 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes,
 
     const CanonicalBatchTreeWidths canon =
         canonical_batch_tree_widths(active_slots, k_max_rows, k_max_batch_tree_nodes);
-    std::array<int, 4> cands{};
-    std::array<int, 4> buckets{};
-    int cand_count = 0;
+    int min_k = 0;
+    int min_b = 0;
+    int cap_k = 0;
+    int cap_b = 0;
     for (int i = 0; i < canon.count; ++i) {
         const int k = canon.widths[static_cast<std::size_t>(i)];
         if (k < k_min_batch_tree_nodes || k > cap) continue;
-        cands[static_cast<std::size_t>(cand_count)] = k;
-        buckets[static_cast<std::size_t>(cand_count)] = canon.buckets[static_cast<std::size_t>(i)];
-        ++cand_count;
-    }
-    if (cand_count <= 1) return cand_count == 1 ? cands[0] : 0;
-
-    if (deterministic) {
-        int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
-        float best_rate = -1.0f;
-        for (int i = 0; i < cand_count; ++i) {
-            const int k = cands[static_cast<std::size_t>(i)];
-            const int b = buckets[static_cast<std::size_t>(i)];
-            const float acc =
-                k_tree_accept_prior[static_cast<std::size_t>(k - k_min_batch_tree_nodes)];
-            const float rate = (1.0f + acc) / std::max(1e-6f, prior_verify_ratio(prior, b, 0.0f));
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_k = k;
-            }
+        if (min_k == 0) {
+            min_k = k;
+            min_b = canon.buckets[static_cast<std::size_t>(i)];
         }
-        return best_k;
+        cap_k = k;
+        cap_b = canon.buckets[static_cast<std::size_t>(i)];
     }
+    if (cap_k == 0) return 0;
+    if (min_k == cap_k) return cap_k;
+    if (deterministic) return cap_k;
 
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
-    int probe_k = 0;
-    float min_probe_samples = k_tree_probe_samples;
-    for (int i = 0; i < cand_count; ++i) {
-        const int k = cands[static_cast<std::size_t>(i)];
-        if (active_slots < 4 && k < 5) continue;
+    const std::array<int, 2> pair_k{min_k, cap_k};
+    const std::array<int, 2> pair_b{min_b, cap_b};
+    for (int i = 0; i < 2; ++i) {
+        const int k = pair_k[static_cast<std::size_t>(i)];
+        const int b = pair_b[static_cast<std::size_t>(i)];
         const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
-        const int b = buckets[static_cast<std::size_t>(i)];
-        if (tree_accept_samples[ti] < min_probe_samples) {
-            min_probe_samples = tree_accept_samples[ti];
-            probe_k = k;
-        } else if (probe_k == 0 && !latency.is_measured({active_slots, b, true, offloaded})) {
-            probe_k = k;
+        if (tree_accept_samples[ti] < 1.0f ||
+            !latency.is_measured({active_slots, b, true, offloaded_experts})) {
+            return k;
         }
     }
-    if (probe_k > 0) return probe_k;
 
-    constexpr float k_c4_promote_hysteresis = 1.03f;
-    int best_k = cands[0];
-    float best_rate = -1.0f;
-    float k4_rate = -1.0f;
-    float prev_acc = 0.0f;
-    for (int i = 0; i < cand_count; ++i) {
-        const int k = cands[static_cast<std::size_t>(i)];
-        const int b = buckets[static_cast<std::size_t>(i)];
-        const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
-        const float acc = std::max(prev_acc, tree_accept_ema[ti]);
-        prev_acc = acc;
-        const float rate = (1.0f + acc) / verify_ms(active_slots, b, true, false, 0.0f);
-        if (k == k_min_batch_tree_nodes) k4_rate = rate;
-        const bool beats =
-            (active_slots >= 4 && k > k_min_batch_tree_nodes && k4_rate > 0.0f)
-                ? (rate > std::max(best_rate, k4_rate * k_c4_promote_hysteresis))
-                : (rate > best_rate);
-        if (beats) {
-            best_rate = rate;
-            best_k = k;
-        }
-    }
-    return best_k;
+    const auto lo_i = static_cast<std::size_t>(min_k - k_min_batch_tree_nodes);
+    const auto hi_i = static_cast<std::size_t>(cap_k - k_min_batch_tree_nodes);
+    const float lo_acc = tree_accept_ema[lo_i];
+    const float hi_acc = std::max(lo_acc, tree_accept_ema[hi_i]);
+    const float lo_rate = (1.0f + lo_acc) / verify_ms(active_slots, min_b, true, false, 0.0f);
+    const float hi_rate = (1.0f + hi_acc) / verify_ms(active_slots, cap_b, true, false, 0.0f);
+    return hi_rate >= lo_rate ? cap_k : min_k;
 }
 
 bool Timing::should_try_solo_cascade(float depth_prob, float exp_tokens_base, int base_nodes,
-                                        int cascade_nodes, bool deterministic,
-                                        float spill_miss_rate) const noexcept {
+                                     int cascade_nodes, bool deterministic,
+                                     float spill_miss_rate) const noexcept {
     if (!(std::isfinite(depth_prob) && depth_prob >= k_cascade_min_depth_prob) ||
         !(std::isfinite(exp_tokens_base) && exp_tokens_base > 1.0f) ||
         cascade_nodes <= base_nodes) {
         return false;
     }
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
-    if (!deterministic && !latency.is_measured({1, cascade_nodes, false, offloaded})) return true;
+    if (!deterministic && !latency.is_measured({1, cascade_nodes, false, offloaded_experts})) {
+        return true;
+    }
     const float opt_e = exp_tokens_base + depth_prob * k_cascade_optimistic_gain;
     const float c_base = verify_ms(1, base_nodes, true, deterministic, spill_miss_rate);
     const float c_cas = verify_ms(1, cascade_nodes, false, deterministic, spill_miss_rate) +
@@ -568,15 +445,16 @@ bool Timing::should_try_solo_cascade(float depth_prob, float exp_tokens_base, in
 }
 
 bool Timing::should_commit_solo_cascade(float exp_tokens_base, float exp_tokens_cascade,
-                                           int base_nodes, int cascade_nodes, bool deterministic,
-                                           float spill_miss_rate) const noexcept {
+                                        int base_nodes, int cascade_nodes, bool deterministic,
+                                        float spill_miss_rate) const noexcept {
     if (!(std::isfinite(exp_tokens_base) && exp_tokens_base > 0.0f) ||
         !(std::isfinite(exp_tokens_cascade) && exp_tokens_cascade > exp_tokens_base + 0.5f)) {
         return false;
     }
     const int bucket = std::clamp(cascade_nodes, base_nodes + 1, k_max_rows);
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
-    if (!deterministic && !latency.is_measured({1, bucket, false, offloaded})) return true;
+    if (!deterministic && !latency.is_measured({1, bucket, false, offloaded_experts})) {
+        return true;
+    }
     const float c_base = verify_ms(1, base_nodes, true, deterministic, spill_miss_rate);
     const float c_cas = verify_ms(1, bucket, false, deterministic, spill_miss_rate);
     return exp_tokens_cascade * c_base > exp_tokens_base * c_cas;
@@ -587,11 +465,12 @@ void Timing::observe_latency(int slots, int rows, bool is_tree, float ms,
     if (was_graph_capture || !(std::isfinite(ms) && ms > 0.0f)) return;
     const int eff_slots = std::max(1, slots);
     const int eff_rows = std::clamp(rows, 1, k_max_spec_step_rows);
-    const bool offloaded = prior.offloaded_expert_frac > 0.0f;
-    if (!latency.observe({eff_slots, eff_rows, is_tree, offloaded}, ms, was_graph_capture)) {
+    if (!latency.observe({eff_slots, eff_rows, is_tree, offloaded_experts}, ms,
+                         was_graph_capture)) {
         return;
     }
-    const float ratio = std::max(1e-6f, prior_verify_ratio(prior, eff_rows, spill_miss_rate));
+    const float ratio =
+        std::max(1e-6f, cold_verify_ratio(is_moe, offloaded_experts, eff_rows, spill_miss_rate));
     const float implied_scale = ms / ratio;
     if (eff_slots == 1 && std::isfinite(implied_scale) && implied_scale > 0.0f) {
         if (latency.round_count <= 1) {
@@ -602,22 +481,8 @@ void Timing::observe_latency(int slots, int rows, bool is_tree, float ms,
     }
 }
 
-void Timing::observe_draft_ms(int rows, bool is_tree, float draft_ms) noexcept {
+void Timing::observe_draft_ms(int /*rows*/, bool /*is_tree*/, float draft_ms) noexcept {
     if (!(std::isfinite(draft_ms) && draft_ms > 0.0f)) return;
-    if (is_tree && rows > 16) {
-        const float base = draft_pass_ms > 0.0f ? draft_pass_ms : 0.0f;
-        const float extra = std::max(0.0f, draft_ms - base);
-        if (extra > 0.0f) {
-            const float norm_extra =
-                extra * 48.0f / static_cast<float>(std::max(1, rows - 16));
-            draft_tree64_extra_ms =
-                (draft_tree64_extra_ms > 0.0f)
-                    ? ((1.0f - k_latency_alpha) * draft_tree64_extra_ms +
-                       k_latency_alpha * norm_extra)
-                    : norm_extra;
-        }
-        return;
-    }
     draft_pass_ms = (draft_pass_ms > 0.0f)
                         ? ((1.0f - k_latency_alpha) * draft_pass_ms + k_latency_alpha * draft_ms)
                         : draft_ms;
@@ -648,7 +513,7 @@ void Timing::observe_chain(std::span<const float> step_probs, int accepted_draft
 }
 
 void Timing::observe_batch_tree_accept(int tree_nodes,
-                                          float mean_accepted_drafts_per_slot) noexcept {
+                                       float mean_accepted_drafts_per_slot) noexcept {
     if (tree_nodes < k_min_batch_tree_nodes || tree_nodes > k_max_batch_tree_nodes ||
         !std::isfinite(mean_accepted_drafts_per_slot)) {
         return;
@@ -657,9 +522,12 @@ void Timing::observe_batch_tree_accept(int tree_nodes,
     const float clamped =
         std::clamp(mean_accepted_drafts_per_slot, 0.0f, static_cast<float>(tree_nodes - 1));
     const float samples = tree_accept_samples[ti];
-    const float weight =
-        std::max(k_tree_accept_alpha, 1.0f / (k_tree_accept_prior_weight + samples + 1.0f));
-    tree_accept_ema[ti] = (1.0f - weight) * tree_accept_ema[ti] + weight * clamped;
+    if (samples <= 0.0f) {
+        tree_accept_ema[ti] = clamped;
+    } else {
+        const float weight = std::max(k_tree_accept_alpha, 1.0f / (samples + 1.0f));
+        tree_accept_ema[ti] = (1.0f - weight) * tree_accept_ema[ti] + weight * clamped;
+    }
     tree_accept_samples[ti] = samples + 1.0f;
 }
 
@@ -720,18 +588,10 @@ StopList make_default_stops(SpecMode mode, int max_width, float min_prob, float 
 
 void DraftBudget::reset_slot(SpecMode mode, int max_width, float min_prob) noexcept {
     stops = make_default_stops(mode, max_width, min_prob);
-    accept_scale = 1.0f;
     wide_suffix_cap = k_suffix_wide_max_tokens;
     low_accept_streak = 0;
     cooldown_rounds = 0;
     spec_rounds = 0;
-}
-
-float DraftBudget::effective_accept_scale() const noexcept {
-    if (deterministic) return 1.0f;
-    return (std::isfinite(accept_scale) && accept_scale > 0.0f)
-               ? std::clamp(accept_scale, k_accept_scale_min, k_accept_scale_max)
-               : 1.0f;
 }
 
 bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep& next,
@@ -751,16 +611,14 @@ bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep&
         if (!(std::isfinite(next.step_prob) && next.step_prob >= 0.0f && next.step_prob <= 1.0f)) {
             return false;
         }
-        const float eff_p = next.step_prob * budget.effective_accept_scale();
-        return std::isfinite(eff_p) && eff_p >= mp->min_prob;
+        return next.step_prob >= mp->min_prob;
     }
     if (const auto* ts = std::get_if<ThroughputStop>(&rule)) {
         if (budget.timing == nullptr) return false;
         if (!(std::isfinite(ts->margin) && ts->margin >= 1.0f)) return false;
         if (!(std::isfinite(cur.exp_tokens) && cur.exp_tokens > 0.0f)) return false;
         if (!(std::isfinite(next.marginal_prob) && next.marginal_prob > 0.0f)) return false;
-        const float scale = budget.effective_accept_scale();
-        const float gain = next.marginal_prob * scale;
+        const float gain = next.marginal_prob;
         const float spill = budget.deterministic ? 0.0f : budget.spill_miss_rate;
         const float base_v = budget.timing->verify_ms(cur.slots, cur.width, cur.is_tree,
                                                       budget.deterministic, spill);
@@ -808,61 +666,23 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
     }
     if (cap_nodes < 4) return {};
 
-    int chosen_nodes = cap_nodes;
     const auto* ts = budget.stops.find<ThroughputStop>();
     const auto* mp = budget.stops.find<MinProbStop>();
-    if (ts != nullptr) {
-        if (budget.timing == nullptr || !(std::isfinite(ts->margin) && ts->margin >= 1.0f)) {
-            return {};
-        }
-        const float spill = budget.deterministic ? 0.0f : budget.spill_miss_rate;
-        const float scale = budget.effective_accept_scale();
-        const float plain_ms = budget.timing->verify_ms(1, 1, false, budget.deterministic, spill);
-        if (!(std::isfinite(plain_ms) && plain_ms > 0.0f)) return {};
-
-        std::array<int, 10> cands{};
-        int cand_n = 0;
-        for (int r : {4, 5, 8, 12, 16, 24, 32, 48, 64}) {
-            if (r <= cap_nodes) cands[static_cast<std::size_t>(cand_n++)] = r;
-        }
-        if (cand_n == 0 || cands[static_cast<std::size_t>(cand_n - 1)] != cap_nodes) {
-            cands[static_cast<std::size_t>(cand_n++)] = cap_nodes;
-        }
-
-        const float plain_rate = 1.0f / plain_ms;
-        int best_r = 0;
-        float best_rate = plain_rate;
-        for (int i = 0; i < cand_n; ++i) {
-            const int r = cands[static_cast<std::size_t>(i)];
-            const float v_ms = budget.timing->verify_ms(1, r, true, budget.deterministic, spill);
-            const float d_ms = budget.timing->draft_cost_ms(r, true, budget.deterministic);
-            const float total_ms = v_ms + d_ms;
-            if (!(std::isfinite(total_ms) && total_ms > 0.0f)) continue;
-            const float exp_toks = optimistic_tree_tokens(r, scale);
-            const float rate = exp_toks / total_ms;
-            if (!std::isfinite(rate)) continue;
-            if (best_r == 0) {
-                if (rate >= plain_rate * ts->margin) {
-                    best_r = r;
-                    best_rate = rate;
-                }
-            } else if (rate > best_rate) {
-                best_r = r;
-                best_rate = rate;
-            }
-        }
-        if (best_r < 4) return {};
-        chosen_nodes = best_r;
+    if (ts != nullptr && (budget.timing == nullptr || !(std::isfinite(ts->margin) && ts->margin >= 1.0f))) {
+        return {};
     }
 
+    const int chosen_nodes = cap_nodes;
     float min_node_p = 0.0f;
     float walk_min_cum = 0.0f;
     if (mp != nullptr) {
         if (!(std::isfinite(mp->min_prob) && mp->min_prob >= 0.0f && mp->min_prob <= 1.0f)) {
             return {};
         }
-        min_node_p = mp->min_prob;
-        walk_min_cum = mp->min_prob;
+        if (ts == nullptr) {
+            min_node_p = mp->min_prob;
+            walk_min_cum = mp->min_prob;
+        }
     }
 
     float walk_step_cost = 0.0f;
@@ -922,7 +742,6 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
         return plain;
     }
 
-    const float scale = budget.effective_accept_scale();
     const float spill = budget.deterministic ? 0.0f : budget.spill_miss_rate;
     const float margin = ts != nullptr ? ts->margin : 1.0f;
 
@@ -975,9 +794,9 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
             float best_rate = std::max(plain_rate, neural_rate) * margin;
             for (int k : {15, 31, 63, 127}) {
                 if (k > wide_cap_k) continue;
-                const float p = suffix_step_prob(sm, scale);
+                const float p = suffix_step_prob(sm);
                 if (mp != nullptr && p < mp->min_prob) continue;
-                const float e_suf = suffix_expected_tokens(sm, k, scale);
+                const float e_suf = suffix_expected_tokens(sm, k);
                 const float c_suf = verify_cost(1 + k, false) + k_suffix_lookup_ms;
                 if (!(std::isfinite(c_suf) && c_suf > 0.0f)) continue;
                 const float rate = e_suf / c_suf;
@@ -1003,12 +822,12 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
         if (sm.count > 0 && sm.match_len >= min_ml && max_decode_k > 0) {
             const int w_ml = sm.from_corpus ? 7 : 5;
             const int cap_k = std::min({sm.count, max_decode_k, sm.match_len >= w_ml ? max_decode_k : 3});
-            const float p = suffix_step_prob(sm, scale);
+            const float p = suffix_step_prob(sm);
             int best_k = 0;
             float best_rate = plain_rate * margin;
             for (int k = 1; k <= cap_k; ++k) {
                 if (mp != nullptr && std::pow(p, static_cast<float>(k)) < mp->min_prob) break;
-                const float e_suf = suffix_expected_tokens(sm, k, scale);
+                const float e_suf = suffix_expected_tokens(sm, k);
                 const float c_suf = verify_cost(1 + k, false) + k_suffix_lookup_ms;
                 if (!(std::isfinite(c_suf) && c_suf > 0.0f)) continue;
                 const float rate = e_suf / c_suf;
@@ -1040,7 +859,7 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
                           sm.match_len >= in.min_stochastic_suffix_len);
     if (strong_short && !in.neural_supports_tree) {
         const int suf_k = std::min(sm.count, max_decode_k);
-        const float e_suf = suffix_expected_tokens(sm, suf_k, scale);
+        const float e_suf = suffix_expected_tokens(sm, suf_k);
         const float c_suf = verify_cost(1 + suf_k, false) + k_suffix_lookup_ms;
         const float suf_rate = (std::isfinite(c_suf) && c_suf > 0.0f) ? (e_suf / c_suf) : 0.0f;
         const bool beats_neural = (ts == nullptr) ? true : (suf_rate >= neural_rate);
@@ -1096,7 +915,6 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
         return out;
     }
     const float min_prob = mp != nullptr ? mp->min_prob : 0.0f;
-    const float scale = budget.effective_accept_scale();
 
     std::array<StepCandidate, k_max_window_candidates> candidates{};
     int candidate_count = 0;
@@ -1114,13 +932,13 @@ BatchWindowPlan pick_batch_window(const DraftBudget& budget,
             joint_prob *= std::min(raw_p, 1.0f);
             if (!(std::isfinite(joint_prob) && joint_prob > 0.0f)) break;
             if (mp != nullptr && step_index >= k_spec_min_draft_tokens &&
-                (joint_prob * scale) < min_prob) {
+                joint_prob < min_prob) {
                 break;
             }
             if (candidate_count < k_max_window_candidates) {
                 candidates[static_cast<std::size_t>(candidate_count++)] = StepCandidate{
                     static_cast<int16_t>(slot_index), static_cast<int16_t>(step_index),
-                    std::min(1.0f, joint_prob * scale)};
+                    std::min(1.0f, joint_prob)};
             }
         }
     }
@@ -1296,14 +1114,6 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
     if (obs.draft_tokens > 0) {
         ++budget.spec_rounds;
         const int clamped_acc = std::clamp(obs.accepted_tokens, 0, obs.draft_tokens);
-        if (std::isfinite(obs.expected_accepted) && obs.expected_accepted > 0.1f) {
-            const float ratio = std::clamp(
-                static_cast<float>(clamped_acc) / obs.expected_accepted, k_accept_scale_min,
-                k_accept_scale_max);
-            const float cur = budget.effective_accept_scale();
-            budget.accept_scale = std::clamp(
-                cur + k_accept_scale_alpha * (ratio - cur), k_accept_scale_min, k_accept_scale_max);
-        }
         if (obs.is_wide_suffix) {
             if (clamped_acc * 4 >= obs.draft_tokens * 3) {
                 budget.wide_suffix_cap = std::min(k_suffix_wide_max_tokens,

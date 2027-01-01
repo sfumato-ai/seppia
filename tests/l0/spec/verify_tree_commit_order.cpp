@@ -743,7 +743,7 @@ void test_run_verify_prefill_forced_rollback_and_cascade_commit_only(GpuContext&
         MockVerify vm;
         vm.vcaps = spec::VerifyCaps::tree_greedy | spec::VerifyCaps::cascade_two_pass;
         spec::Timing timing{};
-        timing.configure(spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 32});
+        timing.configure(false, false);
         spec::DraftBudget budget{};
         budget.timing = &timing;
         budget.stops = spec::make_default_stops(spec::SpecMode::auto_pick, 16);
@@ -1051,7 +1051,7 @@ void test_zero_accept_streak_and_mid_tree_stop_gpu(GpuContext& ctx) {
 
         LinearMockDrafter dr;
         spec::Timing timing{};
-        timing.configure(spec::ArchPrior{.num_experts = 1, .top_k_experts = 1, .ridge_rows = 32});
+        timing.configure(false, false);
         spec::DraftBudget budget{};
         budget.timing = &timing;
         budget.reset_slot(mode, 16, 0.05f);
@@ -1090,7 +1090,6 @@ void test_zero_accept_streak_and_mid_tree_stop_gpu(GpuContext& ctx) {
         SEPPIA_TEST_EQ(vm.step_positions[7], 26);
         SEPPIA_TEST_EQ(cur_pos, 30);
         SEPPIA_TEST_EQ(slot0_pos, 30);
-        SEPPIA_TEST_CHECK(std::isfinite(budget.accept_scale));
         SEPPIA_TEST_CHECK(budget.cooldown_rounds >= 0);
         SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 6, false, false)));
     }

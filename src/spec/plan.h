@@ -54,18 +54,8 @@ enum class SpecMode : uint8_t {
 
 std::optional<SpecMode> parse_spec_mode(std::string_view text) noexcept;
 
-struct ArchPrior {
-    int num_experts = 1;
-    int top_k_experts = 1;
-    float offloaded_expert_frac = 0.0f;
-    bool has_recurrent_state = false;
-    int ridge_rows = 32;
-};
-static_assert(std::is_trivially_copyable_v<ArchPrior>);
-
-ArchPrior make_arch_prior(const ModelConfig& model, const gpu::Facts& facts,
-                          float offloaded_expert_frac = 0.0f) noexcept;
-float prior_verify_ratio(const ArchPrior& prior, int rows, float spill_miss_rate = 0.0f) noexcept;
+float cold_verify_ratio(bool is_moe, bool offloaded, int rows,
+                        float spill_miss_rate = 0.0f) noexcept;
 
 struct LatencyKey {
     int slots = 1;
@@ -75,7 +65,6 @@ struct LatencyKey {
 
     constexpr bool operator==(const LatencyKey&) const noexcept = default;
 };
-static_assert(std::is_trivially_copyable_v<LatencyKey>);
 
 struct LatencyTable {
     static constexpr int k_max_entries = 64;
@@ -99,10 +88,9 @@ struct LatencyTable {
     bool observe(LatencyKey key, float ms, bool was_graph_capture = false) noexcept;
     float lookup(LatencyKey key) const noexcept;
     bool is_measured(LatencyKey key) const noexcept;
-    float estimate_rows(int slots, int rows, bool is_tree, bool offloaded,
-                        const ArchPrior& prior, float spill_miss_rate) const noexcept;
+    float estimate_rows(int slots, int rows, bool is_tree, bool is_moe, bool offloaded,
+                        float spill_miss_rate) const noexcept;
 };
-static_assert(std::is_trivially_copyable_v<LatencyTable>);
 
 struct RoundState {
     int slots = 1;
@@ -111,7 +99,6 @@ struct RoundState {
     float draft_ms = 0.0f;
     bool is_tree = false;
 };
-static_assert(std::is_trivially_copyable_v<RoundState>);
 
 struct NextStep {
     int add_rows = 1;
@@ -120,7 +107,6 @@ struct NextStep {
     float extra_draft_ms = 0.0f;
     bool is_tree = false;
 };
-static_assert(std::is_trivially_copyable_v<NextStep>);
 
 struct Timing {
     static constexpr int k_max_rows = kernels::k_max_spec_verify_rows;
@@ -131,11 +117,11 @@ struct Timing {
     static constexpr int k_max_batch_tree_nodes = 8;
     static constexpr int k_batch_tree_slots = k_max_batch_tree_nodes - k_min_batch_tree_nodes + 1;
 
-    ArchPrior prior{};
+    bool is_moe = false;
+    bool offloaded_experts = false;
     LatencyTable latency{};
     float scale_ms = 1.0f;
     float draft_pass_ms = 0.0f;
-    float draft_tree64_extra_ms = 0.0f;
     float chain_step_ms = 0.0f;
     std::array<std::array<float, k_chance_bins>, 2> chance_ok{};
     std::array<std::array<float, k_chance_bins>, 2> chance_trials{};
@@ -145,11 +131,11 @@ struct Timing {
     int batch_plain_cooldown_rounds = 0;
     bool configured = false;
 
-    void configure(const ArchPrior& p) noexcept;
+    void configure(bool is_moe_model = false, bool has_offloaded = false) noexcept;
     void reset() noexcept;
 
     bool is_configured() const noexcept { return configured; }
-    bool has_offloaded_experts() const noexcept { return prior.offloaded_expert_frac > 0.0f; }
+    bool has_offloaded_experts() const noexcept { return offloaded_experts; }
     bool is_batch_spec_paused() const noexcept { return batch_plain_cooldown_rounds > 0; }
 
     float verify_ms(int slots, int rows, bool is_tree, bool deterministic,
@@ -183,7 +169,6 @@ struct Timing {
     void observe_batch_round(int active_slots, int committed_tokens, bool used_spec,
                              float round_ms) noexcept;
 };
-static_assert(std::is_trivially_copyable_v<Timing>);
 
 struct MaxWidthStop {
     int max_width = 16;
@@ -216,7 +201,6 @@ struct StopList {
         return nullptr;
     }
 };
-static_assert(std::is_trivially_copyable_v<StopList>);
 
 StopList make_default_stops(SpecMode mode, int max_width = k_max_spec_step_rows,
                             float min_prob = 0.05f, float margin = 1.05f) noexcept;
@@ -224,7 +208,6 @@ StopList make_default_stops(SpecMode mode, int max_width = k_max_spec_step_rows,
 struct DraftBudget {
     StopList stops{};
     Timing* timing = nullptr;
-    float accept_scale = 1.0f;
     float spill_miss_rate = 0.0f;
     bool deterministic = false;
     int wide_suffix_cap = k_suffix_wide_max_tokens;
@@ -234,9 +217,7 @@ struct DraftBudget {
 
     void reset_slot(SpecMode mode = SpecMode::auto_pick, int max_width = k_max_spec_step_rows,
                     float min_prob = 0.05f) noexcept;
-    float effective_accept_scale() const noexcept;
 };
-static_assert(std::is_trivially_copyable_v<DraftBudget>);
 
 enum class VerifyCaps : uint32_t {
     none = 0,
@@ -319,7 +300,6 @@ struct RoundObs {
     int verify_rows = 1;
     int draft_tokens = 0;
     int accepted_tokens = 0;
-    float expected_accepted = 0.0f;
     float round_ms = 0.0f;
     float verify_ms = 0.0f;
     float draft_ms = 0.0f;
