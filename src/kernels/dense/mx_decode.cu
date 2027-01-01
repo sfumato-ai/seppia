@@ -1810,13 +1810,13 @@ void dispatch_mx_evict_impl(const MxLaunchArgs& a) {
             return;
         case MxMmaPath::fallback_m8: {
             SEPPIA_CHECK(a.m <= k_max_decode_m, "dense::mx_mma: fallback_m8 requires m <= 8");
-            const char* const reason =
-                (k_fmt == QuantFormat::bf16)
-                    ? "dense::mx_mma using fallback_m8 for bf16 tensor_core path"
-                    : (!is_aligned_16(a.x_bf16)
-                           ? "dense::mx_mma fell back to fallback_m8 (unaligned activation x)"
-                           : "dense::mx_mma fell back to fallback_m8 (unaligned or narrow weight)");
-            perf::state().note("mx_mma_fallback_m8", reason);
+            if constexpr (k_fmt != QuantFormat::bf16) {
+                perf::state().note(
+                    "mx_mma_fallback_m8",
+                    !is_aligned_16(a.x_bf16)
+                        ? "dense::mx_mma fell back to fallback_m8 (unaligned activation x)"
+                        : "dense::mx_mma fell back to fallback_m8 (unaligned or narrow weight)");
+            }
             const int wpb = pick_mx_wpb(w0.rows, a.sms);
             const auto* x_u32 = static_cast<const uint32_t*>(a.x_bf16);
             if constexpr (k_pair) {
