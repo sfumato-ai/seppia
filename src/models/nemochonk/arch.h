@@ -359,6 +359,11 @@ constexpr KvLayerBytes single_layer_kv_bytes(kv::Format fmt, int tokens,
                 static_cast<std::size_t>(idx_hd)};
 }
 
+constexpr kv::Format resolve_mtp_kv_format(kv::Format trunk_fmt, bool has_fp8) noexcept {
+    if (kv::is_sealed(trunk_fmt)) return has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+    return trunk_fmt;
+}
+
 constexpr int adaptive_mtp_depth(int base_depth, int64_t ctx_tokens,
                                  bool max_tokens_explicit) noexcept {
     if (base_depth <= 0) return 0;

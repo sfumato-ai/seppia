@@ -164,6 +164,7 @@ static_assert(std::is_trivially_copyable_v<MtpFootprintSpec>);
 
 struct MtpFootprintPlan {
     MtpRingSizing ring{};
+    std::size_t slot0_bytes = 0;
     std::size_t extra_slot_bytes = 0;
     int max_neural_slots = 1;
 };
@@ -188,11 +189,15 @@ constexpr MtpFootprintPlan plan_mtp_footprint(const MtpFootprintSpec& in) noexce
             ? math::align_up(static_cast<std::size_t>(slot0_pages) * in.page_table_entry_bytes,
                              k_mtp_pool_align_bytes)
             : std::size_t{0};
+    const std::size_t slot0_bytes =
+        static_cast<std::size_t>(slot0_pages) * in.bytes_per_page + fixed_aligned + bt_bytes +
+        4u * k_mtp_pool_align_bytes;
     const std::size_t per_extra =
         static_cast<std::size_t>(extra_pages) * in.bytes_per_page + fixed_aligned + bt_bytes +
         4u * k_mtp_pool_align_bytes;
     return MtpFootprintPlan{
         .ring = ring,
+        .slot0_bytes = slot0_bytes,
         .extra_slot_bytes = per_extra,
         .max_neural_slots = eff_req,
     };

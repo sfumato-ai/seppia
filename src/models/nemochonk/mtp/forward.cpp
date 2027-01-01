@@ -59,11 +59,6 @@ constexpr uint64_t pack_horizon_bucket(uint8_t bucket) noexcept {
     return static_cast<uint64_t>(bucket & 0xFu) << 8u;
 }
 
-kv::Format resolve_mtp_kv_format(kv::Format trunk_fmt, bool has_fp8) noexcept {
-    if (kv::is_sealed(trunk_fmt)) return has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-    return trunk_fmt;
-}
-
 bool can_pack_draft_q4_0(const weights::Dense& src) noexcept {
     if (src.data == nullptr || src.rows <= 0 || src.cols <= 0 || (src.cols % 32) != 0) return false;
     if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;

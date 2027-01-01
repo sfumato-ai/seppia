@@ -1719,6 +1719,50 @@ void test_prefill_arena_reclaim_and_q8_footprint() {
                       (std::size_t{64} << 20) + kernels::dense::q8_workspace_bytes());
 }
 
+void test_mtp_runtime_workspace_accounting() {
+    SEPPIA_TEST_EQ(nc::resolve_mtp_kv_format(kv::Format::seal4, true), kv::Format::fp8);
+    SEPPIA_TEST_EQ(nc::resolve_mtp_kv_format(kv::Format::seal4, false), kv::Format::int8);
+    SEPPIA_TEST_EQ(nc::resolve_mtp_kv_format(kv::Format::bf16, true), kv::Format::bf16);
+
+    models::FootprintProbeInput in_none{};
+    in_none.config = nc::default_nano_model_config();
+    in_none.facts.cc_major = 8;
+    in_none.facts.cc_minor = 9;
+    in_none.facts.has_fp8 = true;
+    in_none.facts.vram_bytes = std::size_t{24} << 30;
+    in_none.profile.precision.kv = kv::Format::fp8;
+    in_none.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
+    in_none.has_drafter = false;
+
+    models::FootprintProbeInput in_mtp = in_none;
+    in_mtp.has_drafter = true;
+    in_mtp.profile.drafter = spec::Kind::mtp;
+
+    const mem::ModelFootprint fp_none = nc::family().probe_footprint(in_none);
+    const mem::ModelFootprint fp_mtp = nc::family().probe_footprint(in_mtp);
+
+    const int page_toks = kernels::attn::k_kv_page_tokens;
+    const nc::KvLayerBytes kb = nc::single_layer_kv_bytes(kv::Format::fp8, page_toks, in_mtp.config);
+    const std::size_t page_bytes = kb.k + kb.v + kb.aux + kb.pool;
+    const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
+        .fitted_ctx_tokens = 1048576,
+        .min_ctx_tokens = 64,
+        .page_tokens = page_toks,
+        .bytes_per_page = page_bytes,
+        .fixed_extra_slot_bytes =
+            static_cast<std::size_t>(in_mtp.config.hidden) * sizeof(uint16_t),
+        .page_table_entry_bytes = sizeof(int32_t),
+        .requested_slots = spec::k_mtp_max_neural_slots,
+        .usable_vram_bytes = in_mtp.facts.vram_bytes / 4u,
+        .total_vram_bytes = in_mtp.facts.vram_bytes,
+    });
+    SEPPIA_TEST_CHECK(mtp_plan.slot0_bytes > (std::size_t{512} << 20));
+    SEPPIA_TEST_CHECK(mtp_plan.slot0_bytes >= mtp_plan.extra_slot_bytes);
+    SEPPIA_TEST_CHECK(fp_mtp.decode_scratch_bytes >= fp_none.decode_scratch_bytes + mtp_plan.slot0_bytes);
+    SEPPIA_TEST_EQ(fp_mtp.drafter.neural_slot_bytes, mtp_plan.slot0_bytes);
+    SEPPIA_TEST_EQ(fp_mtp.drafter.storage.minimum_bytes, std::size_t{0});
+}
+
 }  // namespace
 
 int main() {
@@ -1742,5 +1786,6 @@ int main() {
     test_sidecar_gguf_mtp_expert_tiering_ssot();
     test_mtp_ring_ctx_and_slot_caps_pro6000_geometry();
     test_prefill_arena_reclaim_and_q8_footprint();
+    test_mtp_runtime_workspace_accounting();
     return 0;
 }

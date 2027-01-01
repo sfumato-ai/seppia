@@ -194,6 +194,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         arch.base.num_visits = arch.schedule.num_blocks();
         arch.base.full_visits = arch.schedule.num_dsa;
         arch.base.sliding_visits = 0;
+        arch.mtp.enabled = arch.base.has_mtp;
     }
 
     const ModelConfig& cfg = arch.base;
@@ -362,28 +363,52 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const kv::Format probe_kv_fmt = kv::is_supported_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
+    std::size_t mtp_runtime_bytes = 0;
     if (has_mtp) {
         const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
-        const KvLayerBytes mtp_page = single_layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
+        const kv::Format mtp_kv_fmt = resolve_mtp_kv_format(probe_kv_fmt, in.facts.has_fp8);
+        const KvLayerBytes mtp_page = single_layer_kv_bytes(mtp_kv_fmt, page_toks, cfg);
         const std::size_t mtp_page_bytes = mtp_page.k + mtp_page.v + mtp_page.aux + mtp_page.pool;
-        const std::size_t pending_h_bytes =
-            static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t);
+        const std::size_t hidden_u = static_cast<std::size_t>(std::max(1, cfg.hidden));
+        const std::size_t pending_h_bytes = hidden_u * sizeof(uint16_t);
+        const int mtp_fitted_ctx =
+            (in.profile.ctx.tokens > 0) ? std::max(64, in.profile.ctx.tokens)
+                                        : std::max(64, cfg.max_position_embeddings);
+        const std::size_t eff_vram_bytes =
+            in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
+                                 : in.facts.vram_bytes;
         const spec::MtpFootprintPlan mtp_plan = spec::plan_mtp_footprint(spec::MtpFootprintSpec{
-            .fitted_ctx_tokens = std::max(64, cfg.max_position_embeddings),
+            .fitted_ctx_tokens = mtp_fitted_ctx,
             .min_ctx_tokens = 64,
             .page_tokens = page_toks,
             .bytes_per_page = mtp_page_bytes,
             .fixed_extra_slot_bytes = pending_h_bytes,
             .page_table_entry_bytes = sizeof(int32_t),
             .requested_slots = spec::k_mtp_max_neural_slots,
-            .usable_vram_bytes = in.facts.vram_bytes / 4u,
-            .total_vram_bytes = in.facts.vram_bytes,
+            .usable_vram_bytes = eff_vram_bytes / 4u,
+            .total_vram_bytes = eff_vram_bytes,
         });
         fp.drafter.max_neural_slots = mtp_plan.max_neural_slots;
-        fp.drafter.neural_slot_bytes = mtp_plan.extra_slot_bytes;
+        fp.drafter.neural_slot_bytes = std::max(mtp_plan.extra_slot_bytes, mtp_plan.slot0_bytes);
+        const std::size_t mtp_io_bytes =
+            math::align_up(static_cast<std::size_t>(spec::k_suffix_max_tokens) * sizeof(int32_t),
+                           weights::k_align_bytes) +
+            math::align_up(static_cast<std::size_t>(spec::k_mtp_max_batch_slots) * hidden_u *
+                               sizeof(uint16_t),
+                           weights::k_align_bytes) +
+            math::align_up(static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float),
+                           weights::k_align_bytes) +
+            weights::k_align_bytes;
+        const std::size_t mtp_scratch_bytes =
+            math::align_up(static_cast<std::size_t>(spec::k_mtp_max_batch_observe_rows) *
+                               hidden_u * 8u * sizeof(uint16_t),
+                           weights::k_align_bytes);
+        mtp_runtime_bytes =
+            mem::sat_add(mtp_plan.slot0_bytes, mem::sat_add(mtp_io_bytes, mtp_scratch_bytes));
     }
     fp.decode_scratch_bytes =
-        mem::sat_add(fp.decode_scratch_bytes, seppia::kernels::dense::q8_workspace_bytes());
+        mem::sat_add(fp.decode_scratch_bytes,
+                     mem::sat_add(seppia::kernels::dense::q8_workspace_bytes(), mtp_runtime_bytes));
     const std::size_t prefill_taps_bytes =
         (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
