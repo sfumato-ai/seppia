@@ -3681,6 +3681,84 @@ void test_dflash2_retain_slot_prefix_wraparound_and_preproj(GpuContext& ctx) {
     ctx.sync();
 }
 
+void test_dflash2_bg_ctx_proj_int8_bf16_fail_closed_and_kv_parity(GpuContext& ctx) {
+    constexpr int k_h = 256, k_v = 512, k_ctx = 64, k_rows = 4;
+    test::TempDir tmp("dflash2_bg_ctx_proj_fail_closed");
+    Rng rng(1409);
+    write_mini_dflash2_checkpoint(tmp, 2, rng);
+
+    DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
+    spec::SharedWeights shared{};
+    shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                    weights::QuantFormat::bf16};
+    shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
+                      weights::QuantFormat::bf16};
+    shared.valid_vocab_size = k_v;
+
+    for (weights::QuantFormat fmt : {weights::QuantFormat::int8, weights::QuantFormat::bf16}) {
+        gpu::Facts facts = ctx.facts;
+        if (fmt == weights::QuantFormat::int8) facts.has_fp8 = false;
+
+        spec::Settings settings{};
+        settings.weights_path = tmp.path();
+        settings.weight_format = fmt;
+        settings.weight_format_explicit = true;
+
+        DFlash2 df_graph(settings, facts, false, tmp.path(), shared, k_ctx, ctx.stream.get());
+        DFlash2 df_eager(settings, facts, false, tmp.path(), shared, k_ctx, ctx.stream.get());
+        SEPPIA_TEST_EQ(df_graph.caps().bg_ctx_proj_max_rows, 0);
+        SEPPIA_TEST_CHECK(!df_graph.supports_bg_context_proj(1));
+        SEPPIA_TEST_CHECK(!df_graph.supports_bg_context_proj(k_rows));
+
+        const int tap_elems = df_graph.config().num_taps() * k_h;
+        DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, k_rows * tap_elems, 0.35)));
+        DeviceArray<int64_t> start_pos_d(std::vector<int64_t>{0});
+
+        SEPPIA_TEST_THROWS(
+            df_graph.emit_graph_context_proj(taps_d.get(), k_rows, ctx.stream.get()),
+            std::runtime_error);
+
+        spec::GraphStepIo bad_io{};
+        bad_io.taps_bf16_dev = taps_d.get();
+        bad_io.commit_start_pos_dev = start_pos_d.get();
+        bad_io.max_rows = k_rows;
+        bad_io.active_slots = 1;
+        bad_io.use_preprojected_ctx = true;
+        bad_io.skip_draft = true;
+        SEPPIA_TEST_THROWS(df_graph.emit_graph_draft_step(bad_io, ctx.stream.get()),
+                           std::runtime_error);
+
+        spec::GraphStepIo good_io = bad_io;
+        good_io.use_preprojected_ctx = false;
+        SEPPIA_TEST_CHECK(df_graph.emit_graph_draft_step(good_io, ctx.stream.get()));
+
+        const std::array<int32_t, k_rows> toks{10, 11, 12, 13};
+        df_eager.note_prompt(toks, taps_d.get(), 0, ctx.stream.get());
+        df_graph.save_checkpoint(ctx.stream.get());
+        df_eager.save_checkpoint(ctx.stream.get());
+        ctx.sync();
+
+        const auto graph_spans = df_graph.checkpoint_spans();
+        const auto eager_spans = df_eager.checkpoint_spans();
+        SEPPIA_TEST_CHECK(!graph_spans.read.empty() && !eager_spans.read.empty());
+        const std::size_t nbytes = graph_spans.read[0].row_bytes * graph_spans.read[0].rows;
+        SEPPIA_TEST_EQ(nbytes, eager_spans.read[0].row_bytes * eager_spans.read[0].rows);
+        std::vector<uint16_t> h_graph(nbytes / sizeof(uint16_t));
+        std::vector<uint16_t> h_eager(nbytes / sizeof(uint16_t));
+        CUDA_CHECK(cudaMemcpy(h_graph.data(), graph_spans.read[0].ptr, nbytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_eager.data(), eager_spans.read[0].ptr, nbytes,
+                              cudaMemcpyDeviceToHost));
+        int nonzero = 0;
+        for (std::size_t i = 0; i < h_graph.size(); ++i) {
+            if (h_graph[i] != 0) ++nonzero;
+            SEPPIA_TEST_EQ(h_graph[i], h_eager[i]);
+        }
+        SEPPIA_TEST_CHECK(nonzero > 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3721,5 +3799,6 @@ int main() {
         test_dflash2_batched_commit_zero_pageable_h2d(ctx);
         test_dflash2_bind_choice_embed_on_host_gpu(ctx);
         test_dflash2_retain_slot_prefix_wraparound_and_preproj(ctx);
+        test_dflash2_bg_ctx_proj_int8_bf16_fail_closed_and_kv_parity(ctx);
     });
 }

@@ -244,6 +244,58 @@ constexpr bool ring_prefix_overwritten(int slot_length, int prefix_tokens,
     return slot_length > safe_end;
 }
 
+struct BgCtxLayerSpec {
+    weights::Dense kv_proj{};
+    weights::Dense k_proj{};
+    weights::Dense v_proj{};
+    bool split_qkv = false;
+    bool kv_has_bias = false;
+    bool k_has_bias = false;
+    bool v_has_bias = false;
+};
+
+constexpr bool can_bg_ctx_proj_weight(const weights::Dense& w, bool has_bias, int rows,
+                                      bool require_pointers = true) noexcept {
+    if (rows <= 0 || has_bias || w.rows <= 0 || w.cols <= 0) return false;
+    if (require_pointers && w.data == nullptr) return false;
+    if (w.format == weights::QuantFormat::int4) {
+        return rows <= k_max_batch_draft_rows && (w.group_elems == 128 || w.group_elems == 32) &&
+               w.zeros == nullptr && w.row_map == nullptr && (w.cols % 128) == 0;
+    }
+    if (w.format == weights::QuantFormat::fp8) {
+        return w.layout == weights::DenseLayout::row_major &&
+               (!require_pointers || w.scales != nullptr) && (w.cols % 16) == 0;
+    }
+    return false;
+}
+
+constexpr int compute_bg_ctx_proj_max_rows(const weights::Dense& fc, bool fc_has_bias,
+                                           std::span<const BgCtxLayerSpec> layers, int max_rows,
+                                           bool require_pointers = true) noexcept {
+    if (layers.empty() || max_rows <= 0) return 0;
+    int contiguous = 0;
+    for (int r = 1; r <= max_rows; ++r) {
+        if (!can_bg_ctx_proj_weight(fc, fc_has_bias, r, require_pointers)) break;
+        bool all_ok = true;
+        for (const BgCtxLayerSpec& ly : layers) {
+            const bool ok = ly.split_qkv
+                                ? (can_bg_ctx_proj_weight(ly.k_proj, ly.k_has_bias, r,
+                                                          require_pointers) &&
+                                   can_bg_ctx_proj_weight(ly.v_proj, ly.v_has_bias, r,
+                                                          require_pointers))
+                                : can_bg_ctx_proj_weight(ly.kv_proj, ly.kv_has_bias, r,
+                                                         require_pointers);
+            if (!ok) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) break;
+        contiguous = r;
+    }
+    return contiguous;
+}
+
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;

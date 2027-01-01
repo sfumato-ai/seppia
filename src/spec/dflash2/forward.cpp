@@ -165,9 +165,9 @@ void stripped_dequant_linear_forward(const nn::Linear& lin, nn::Ctx& c,
     }
 }
 
-bool can_linear_forward_bg(const nn::Linear& lin, int rows) noexcept {
-    if (rows <= 0 || lin.has_bias() || lin.w.data == nullptr) return false;
-    return kernels::supports_int4_gemv(lin.w, rows) || can_fp8_a16_forward(lin, rows);
+bool can_linear_forward_bg(const nn::Linear& lin, int rows,
+                           bool require_pointers = true) noexcept {
+    return can_bg_ctx_proj_weight(lin.w, lin.has_bias(), rows, require_pointers);
 }
 
 void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
@@ -358,8 +358,13 @@ void project_kv_packed(const LayerWeights& ly, nn::Ctx& c, nn::Tensor<const __nv
     auto scope = c.scope();
     auto k_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
     auto v_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
-    linear_forward(ly.k_proj, c, x, k_tmp);
-    linear_forward(ly.v_proj, c, x, v_tmp);
+    if (bg) {
+        linear_forward_bg(ly.k_proj, c, x, k_tmp);
+        linear_forward_bg(ly.v_proj, c, x, v_tmp);
+    } else {
+        linear_forward(ly.k_proj, c, x, k_tmp);
+        linear_forward(ly.v_proj, c, x, v_tmp);
+    }
     if (!c.is_measuring()) {
         const std::size_t dst_pitch =
             static_cast<std::size_t>(2 * kv_dim) * sizeof(__nv_bfloat16);
@@ -1088,12 +1093,31 @@ int DFlash2::last_tap_layer() const noexcept {
     return max_layer;
 }
 
-bool DFlash2::supports_bg_context_proj(int rows) const noexcept {
-    if (ctx_kv_proj_dev_ == nullptr || rows <= 0 || rows > ctx_kv_proj_max_rows_ ||
-        w_.layers.empty()) {
-        return false;
+int compute_bg_ctx_proj_max_rows(const WeightSet& w, int max_rows,
+                                 bool require_pointers) noexcept {
+    if (w.layers.empty() || max_rows <= 0) return 0;
+    int contiguous = 0;
+    for (int r = 1; r <= max_rows; ++r) {
+        if (!can_linear_forward_bg(w.fc, r, require_pointers)) break;
+        bool all_ok = true;
+        for (const LayerWeights& ly : w.layers) {
+            const bool ok = ly.has_split_qkv()
+                                ? (can_linear_forward_bg(ly.k_proj, r, require_pointers) &&
+                                   can_linear_forward_bg(ly.v_proj, r, require_pointers))
+                                : can_linear_forward_bg(ly.kv_proj, r, require_pointers);
+            if (!ok) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) break;
+        contiguous = r;
     }
-    return can_linear_forward_bg(w_.fc, rows) && can_linear_forward_bg(w_.layers[0].kv_proj, rows);
+    return contiguous;
+}
+
+bool DFlash2::supports_bg_context_proj(int rows) const noexcept {
+    return ctx_kv_proj_dev_ != nullptr && rows > 0 && rows <= bg_ctx_proj_max_rows_;
 }
 
 int DFlash2::resolved_tree_target_nodes() const noexcept {
@@ -1120,7 +1144,7 @@ spec::Caps DFlash2::caps() const noexcept {
         .last_tap_layer = last_tap_layer(),
         .max_tokens = max_tokens_,
         .max_verify_nodes = max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1),
-        .bg_ctx_proj_max_rows = ctx_kv_proj_dev_ != nullptr ? ctx_kv_proj_max_rows_ : 0,
+        .bg_ctx_proj_max_rows = bg_ctx_proj_max_rows_,
         .placeholder_token_id = cfg_.mask_token_id,
         .vocab_size = cfg_.vocab_size,
         .fingerprint_hash = fingerprint_hash_,
@@ -1390,7 +1414,8 @@ void DFlash2::run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, in
 }
 
 void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) {
-    if (!supports_bg_context_proj(rows) || taps_dev == nullptr) return;
+    SEPPIA_CHECK(supports_bg_context_proj(rows) && taps_dev != nullptr,
+                 "dflash2::emit_graph_context_proj: unsupported bg context projection");
     nn::Ctx c = scratch_ctx(bg_stream);
     run_commit_proj(c, reinterpret_cast<const __nv_bfloat16*>(taps_dev), rows);
 }
@@ -1398,11 +1423,14 @@ void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream
 bool DFlash2::emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (io.active_slots <= 1) {
+        if (io.use_preprojected_ctx) {
+            SEPPIA_CHECK(supports_bg_context_proj(io.max_rows),
+                         "dflash2::emit_graph_draft_step: use_preprojected_ctx unsupported");
+        }
         nn::Ctx c = scratch_ctx(stream);
         if (io.taps_bf16_dev != nullptr && io.max_rows > 0 &&
-            io.max_rows <= ctx_kv_proj_max_rows_) {
-            if (io.use_preprojected_ctx && ctx_kv_proj_dev_ != nullptr &&
-                io.tree_commit_dev == nullptr) {
+            io.max_rows <= k_max_batch_draft_rows) {
+            if (io.use_preprojected_ctx && io.tree_commit_dev == nullptr) {
                 for (int l = 0; l < cfg_.num_layers; ++l) {
                     const LayerWeights& ly = w_.layers[static_cast<std::size_t>(l)];
                     const __nv_bfloat16* kv =

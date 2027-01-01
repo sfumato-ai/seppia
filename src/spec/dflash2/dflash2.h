@@ -58,6 +58,9 @@ struct WeightSet {
     std::vector<LayerWeights> layers;
 };
 
+int compute_bg_ctx_proj_max_rows(const WeightSet& w, int max_rows,
+                                 bool require_pointers = true) noexcept;
+
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
@@ -372,6 +375,7 @@ class DFlash2 final : public spec::Drafter, public spec::BatchDrafter {
     __nv_bfloat16* ctx_kv_proj_dev_ = nullptr;
     int ctx_kv_proj_layer_stride_elems_ = 0;
     int ctx_kv_proj_max_rows_ = 0;
+    int bg_ctx_proj_max_rows_ = 0;
     const uint16_t* preprojected_taps_dev_ = nullptr;
     int preprojected_rows_ = 0;
     bool embed_on_host_ = false;

@@ -2087,6 +2087,60 @@ void test_effective_draft_row_cap_and_ring_prefix_overwritten() {
     SEPPIA_TEST_CHECK(ring_prefix_overwritten(20, 4, 8));
 }
 
+void test_bg_ctx_proj_max_rows_matrix() {
+    alignas(256) static constexpr std::byte k_dummy[256]{};
+    auto make_w = [&](weights::QuantFormat fmt, int rows, int cols) {
+        weights::Dense w{};
+        w.data = k_dummy;
+        w.scales = (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int4)
+                       ? k_dummy
+                       : nullptr;
+        w.rows = rows;
+        w.cols = cols;
+        w.group_elems = (fmt == weights::QuantFormat::int4) ? 128 : 0;
+        w.format = fmt;
+        w.layout = weights::DenseLayout::row_major;
+        return w;
+    };
+
+    for (weights::QuantFormat fmt : {weights::QuantFormat::fp8, weights::QuantFormat::int4,
+                                     weights::QuantFormat::int8, weights::QuantFormat::bf16}) {
+        const bool expect_bg =
+            (fmt == weights::QuantFormat::fp8 || fmt == weights::QuantFormat::int4);
+        for (bool split_qkv : {false, true}) {
+            for (bool hetero_bad_l1 : {false, true}) {
+                const weights::Dense fc = make_w(fmt, 256, 512);
+                std::array<BgCtxLayerSpec, 2> layers{};
+                for (int l = 0; l < 2; ++l) {
+                    const weights::QuantFormat lfmt =
+                        (hetero_bad_l1 && l == 1) ? weights::QuantFormat::int8 : fmt;
+                    layers[static_cast<std::size_t>(l)].split_qkv = split_qkv;
+                    if (split_qkv) {
+                        layers[static_cast<std::size_t>(l)].k_proj = make_w(lfmt, 128, 256);
+                        layers[static_cast<std::size_t>(l)].v_proj = make_w(lfmt, 128, 256);
+                    } else {
+                        layers[static_cast<std::size_t>(l)].kv_proj = make_w(lfmt, 256, 256);
+                    }
+                }
+                const int bg_max = compute_bg_ctx_proj_max_rows(fc, false, layers, 64, true);
+                const int want_max = (expect_bg && !hetero_bad_l1) ? 64 : 0;
+                SEPPIA_TEST_EQ(bg_max, want_max);
+                for (int r : {1, 4, 8, 16, 32, 64}) {
+                    const bool ok =
+                        can_bg_ctx_proj_weight(fc, false, r, true) &&
+                        std::all_of(layers.begin(), layers.end(), [&](const BgCtxLayerSpec& ly) {
+                            return ly.split_qkv
+                                       ? (can_bg_ctx_proj_weight(ly.k_proj, false, r, true) &&
+                                          can_bg_ctx_proj_weight(ly.v_proj, false, r, true))
+                                       : can_bg_ctx_proj_weight(ly.kv_proj, false, r, true);
+                        });
+                    SEPPIA_TEST_EQ(r <= bg_max, ok);
+                }
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -2108,6 +2162,7 @@ int main() {
         test_solo_linear_step_cost_ratio_policy();
         test_pick_placement_embed_on_host();
         test_effective_draft_row_cap_and_ring_prefix_overwritten();
+        test_bg_ctx_proj_max_rows_matrix();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
         test_measured_placements();
