@@ -323,7 +323,8 @@ bool launch_mix_router_cl(int sms, const MixKernelArgs& ma, const RouterL2Args& 
     if constexpr (M <= 2 && !HasCopies) {
         return try_go(std::integral_constant<int, 32>{});
     } else {
-        return (sms >= 160 && try_go(std::integral_constant<int, 128>{})) ||
+        (void)sms;
+        return try_go(std::integral_constant<int, 128>{}) ||
                try_go(std::integral_constant<int, 32>{});
     }
 }

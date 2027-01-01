@@ -412,7 +412,15 @@ void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& 
     SEPPIA_CHECK(args.format == kv::Format::int8, "attn::prefill_lb: expected int8 KV format");
     using Codec = KvCodec<kv::Format::int8>;
     if (args.rel_proj != nullptr) {
-        if (facts.sms > 0 && facts.sms < 100 && args.tokens >= 512) {
+        constexpr int k_rows_320 = PfLbSmem<Codec, true, 320>::k_pf_rows;
+        constexpr int k_rows_384 = PfLbSmem<Codec, true, 384>::k_pf_rows;
+        const int rows = k_gqa * args.tokens;
+        const int ctas_320 = math::ceil_div(rows, k_rows_320) * k_hkv;
+        const int ctas_384 = math::ceil_div(rows, k_rows_384) * k_hkv;
+        const bool same_waves_more_ctas =
+            facts.sms > 0 && ctas_320 > ctas_384 &&
+            math::ceil_div(ctas_320, facts.sms) == math::ceil_div(ctas_384, facts.sms);
+        if (same_waves_more_ctas && args.tokens >= k_rows_384) {
             launch_prefill_lb<Codec, true, 320>(args, stream);
             return;
         }

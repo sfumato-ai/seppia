@@ -24,7 +24,7 @@ using namespace detail;
 
 constexpr int k_s8tc_topk_max_m = 128;
 constexpr int k_s8tc_topk_max_k = 64;
-constexpr int k_s8tc_topk_max_blocks = 256;
+constexpr int k_s8tc_topk_max_blocks = 512;
 
 template <bool KBlockMajor>
 __global__ void __launch_bounds__(128)

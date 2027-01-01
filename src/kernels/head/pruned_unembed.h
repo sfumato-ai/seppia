@@ -17,6 +17,9 @@ inline constexpr int k_max_batch_rows = 32;
 inline constexpr int k_max_top_k = 64;
 inline constexpr int k_k_tile_count = k_k_tile_hidden / 256;
 inline constexpr int k_max_ctas = 512;
+inline constexpr int k_min_pass1_ctas = 128;
+inline constexpr int k_default_pass1_ctas = 256;
+inline constexpr int k_pass1_waves_per_sm = 2;
 inline constexpr std::size_t k_align_bytes = 256;
 
 enum class MmaMode : uint8_t {
@@ -26,10 +29,10 @@ enum class MmaMode : uint8_t {
 };
 
 constexpr int default_pass1_ctas(int sms, MmaMode mma_mode = MmaMode::auto_select) noexcept {
-    if (sms <= 0) return 164;
-    const int n =
-        (mma_mode == MmaMode::b1_xor && sms * 2 > 164) ? sms : (sms * 2);
-    return n < k_max_ctas ? n : k_max_ctas;
+    if (sms <= 0) return k_default_pass1_ctas;
+    const int ctas =
+        (mma_mode == MmaMode::b1_xor && sms >= k_min_pass1_ctas) ? sms : (sms * k_pass1_waves_per_sm);
+    return ctas < k_max_ctas ? ctas : k_max_ctas;
 }
 
 constexpr MmaMode default_mma_mode(int cc_major) noexcept {

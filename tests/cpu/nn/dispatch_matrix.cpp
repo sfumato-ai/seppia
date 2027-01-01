@@ -1,4 +1,6 @@
 #include "kernels/attn/attn.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/weights.h"
@@ -2441,6 +2443,56 @@ void test_nvfp4_decode_step_chunking() {
     }
 }
 
+void test_gqa_decode_split_planner() {
+    namespace attn = kernels::attn;
+    namespace pruned = kernels::head::pruned;
+
+    SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(0, 1, 128), 1);
+    SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(2, 0, 128), 1);
+    SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(-2, 1, 128), 1);
+    SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(2, -1, 128), 1);
+
+    struct Expect {
+        int kv_heads;
+        int sms;
+        int want_m1;
+    };
+    for (const Expect& e : {Expect{2, 82, 64}, Expect{2, 128, 64}, Expect{2, 170, 64},
+                            Expect{2, 188, 64}, Expect{4, 82, 41}, Expect{4, 128, 64},
+                            Expect{4, 170, 64}, Expect{4, 188, 64}, Expect{8, 82, 21},
+                            Expect{8, 128, 32}, Expect{8, 170, 43}, Expect{8, 188, 47}}) {
+        SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(e.kv_heads, 1, e.sms), e.want_m1);
+        SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(e.kv_heads, 4, e.sms), e.want_m1);
+        SEPPIA_TEST_EQ(attn::plan_gqa_decode_splits(e.kv_heads, 8, e.sms), e.want_m1);
+    }
+
+    for (int sms : {82, 128, 170, 188}) {
+        for (int kv_heads : {2, 4, 8}) {
+            int prev_sp = attn::k_gqa_max_splits + 1;
+            const attn::GqaShape shape{kv_heads * 4, kv_heads, attn::k_gqa_head_dim};
+            for (int m : {1, 2, 4, 8, 16, 32, 64, 128}) {
+                const int sp = attn::plan_gqa_decode_splits(kv_heads, m, sms);
+                SEPPIA_TEST_CHECK(sp >= 1 && sp <= attn::k_gqa_max_splits);
+                SEPPIA_TEST_CHECK(sp <= prev_sp);
+                prev_sp = sp;
+                const std::size_t bytes = attn::gqa_decode_partials_bytes(m, shape, sp);
+                SEPPIA_TEST_CHECK(bytes > 0u && (bytes % 256u) == 0u);
+                const std::size_t max_bytes =
+                    attn::gqa_decode_partials_bytes(m, shape, attn::k_gqa_max_splits);
+                SEPPIA_TEST_CHECK(bytes <= max_bytes);
+            }
+        }
+    }
+
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(0, pruned::MmaMode::auto_select),
+                   pruned::k_default_pass1_ctas);
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(82, pruned::MmaMode::b1_xor), 164);
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(128, pruned::MmaMode::b1_xor), 128);
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(128, pruned::MmaMode::s8), 256);
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(170, pruned::MmaMode::s8), 340);
+    SEPPIA_TEST_EQ(pruned::default_pass1_ctas(188, pruned::MmaMode::s8), 376);
+}
+
 }  // namespace
 
 int main() {
@@ -2448,6 +2500,7 @@ int main() {
         test_sm120a_image_guard();
         test_attn_dispatch_matrix();
         test_decode_paged_splitk_planner_and_dispatch();
+        test_gqa_decode_split_planner();
         test_linear_dispatch_matrix();
         test_s8tc_large_m_uses_cublaslt_not_small_gemm();
         test_nvfp4_decode_step_chunking();
