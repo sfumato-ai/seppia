@@ -2,8 +2,9 @@
 #include "kernels/attn/mla_common.cuh"
 
 #include "core/check.h"
-#include "cuda/check.h"
 #include "core/math.h"
+#include "core/perf.h"
+#include "cuda/check.h"
 #include "kernels/common/dispatch.cuh"
 
 #include <cuda_bf16.h>
@@ -686,6 +687,17 @@ void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float s
                         Stream stream) {
     const std::size_t smem = dual_branch_smem_bytes(Split);
     const int splits = dual_branch_decode_pick_splits(args);
+    const std::size_t per_split_bytes =
+        static_cast<std::size_t>(args.batch) * static_cast<std::size_t>(args.q_heads) *
+        (static_cast<std::size_t>(k_latent_dim) * sizeof(float) + sizeof(float2));
+    if (splits == 1 && dual_branch_decode_max_splits(args.batch) > 1 &&
+        (args.split_scratch == nullptr || args.split_scratch_bytes < per_split_bytes * 2u)) {
+        perf::state().note(
+            "mla_decode_split_fallback",
+            args.split_scratch == nullptr
+                ? "mla::dual_branch_decode degraded to splits=1 (null split_scratch)"
+                : "mla::dual_branch_decode degraded to splits=1 (undersized split_scratch)");
+    }
     const unsigned h_groups = static_cast<unsigned>((args.q_heads + k_head_grp - 1) / k_head_grp);
     if (splits > 1) {
         if constexpr (Split) {

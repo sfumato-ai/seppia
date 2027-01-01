@@ -1489,6 +1489,9 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                                          gate_rs, scale_log2e, stream);
                 return;
             }
+            perf::state().note(
+                "gqa_fp8tc_fallback",
+                "gqa_prefill_sparse fp8 fell back to BF16-dequant u8 (GPU cc < 89 lacks FP8 TC)");
         }
         if constexpr (Tag::k_kind == GqaKvKind::int8 && !RotateQOut) {
             const int cc = args.cc > 0 ? args.cc : gqa_device_cc();

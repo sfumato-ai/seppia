@@ -371,6 +371,13 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         }
     }
 
+    const int split_batch =
+        (tokens < 4 || is_multi_slot) ? tokens : (cache.resident_hooks != nullptr ? 3 : 0);
+    auto split_ws =
+        (split_batch > 0)
+            ? c.alloc_ws(kernels::attn::mla::dual_branch_decode_scratch_bytes(split_batch, q_heads))
+            : Workspace{};
+
     if (!c.is_measuring()) {
         const kernels::rope::Params rp = to_rope_params(rope, head_dim);
         kernels::rope::Args rargs{};
@@ -524,6 +531,9 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         dargs.apply_inverse_rope = true;
         dargs.rope = rope;
         dargs.kv_format = cache.kv_format;
+        dargs.split_scratch = split_ws.data;
+        dargs.split_scratch_bytes = split_ws.bytes;
+        dargs.sms = f.sms;
         if (cache.resident_hooks != nullptr && tokens > 1 && !is_multi_slot &&
             cache.resident_hooks->on_run_prefill(dargs, c)) {
         } else if (tokens == 1 || is_multi_slot) {

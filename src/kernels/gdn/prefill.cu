@@ -3,6 +3,7 @@
 
 #include "cuda/check.h"
 #include "core/math.h"
+#include "core/perf.h"
 
 #include <cuda_fp16.h>
 
@@ -1427,6 +1428,18 @@ void dispatch_prefill_kernel(const Shape& shape, const __nv_bfloat16* q, const _
         launch_gdn_chunk_dv<32, StateT, OutT, k_tiled_heads, false>(
             shape, wv, v, v_stride, nullptr, nullptr, state_in, state_out, out, tokens, stream);
         return;
+    }
+
+    if (need > 0) {
+        perf::state().note(
+            "gdn_prefill_wy16_fallback",
+            workspace == nullptr
+                ? "gdn::prefill fell back from WY-16 to prefill_chunk32_kernel (null workspace)"
+                : (workspace_bytes < need
+                       ? "gdn::prefill fell back from WY-16 to prefill_chunk32_kernel (undersized "
+                         "workspace)"
+                       : "gdn::prefill fell back from WY-16 to prefill_chunk32_kernel (unaligned "
+                         "workspace)"));
     }
 
     const dim3 grid(static_cast<unsigned>(shape.v_heads),

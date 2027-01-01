@@ -1247,9 +1247,8 @@ void launch_mma_tm_evict(const __nv_bfloat16* x, int m, const WeightView& w, int
         const std::size_t need =
             split_k_bytes(out_rows, w.cols, m, sms, k_pair, k_gated_mix, has_clusters);
         if (ws.scratch == nullptr || ws.scratch_bytes < need) {
-            if (ws.scratch != nullptr && ws.scratch_bytes < need) {
-                note_fallback_once("splitk_workspace_too_small");
-            }
+            note_fallback_once(ws.scratch == nullptr ? "splitk_workspace_null"
+                                                     : "splitk_workspace_too_small");
             plan = {};
         }
     }
