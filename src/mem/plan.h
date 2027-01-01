@@ -316,6 +316,7 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    bool has_exl3_split_gu_moe = false;
     bool has_moe_lora = false;
     std::size_t (*measure_hybrid_stage_bytes)(std::span<const LayerExpertFootprint>,
                                               std::span<const int>) = nullptr;

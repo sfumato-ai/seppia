@@ -1075,6 +1075,12 @@ inline mem::ModelFootprint probe_standard_footprint(
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = infer_moe_expert_format(ti, bundle);
+                    if (fmt == weights::QuantFormat::exl3 &&
+                        (name.find("gate_proj") != std::string_view::npos ||
+                         name.find("gate_up") != std::string_view::npos ||
+                         name.find("ffn_gate") != std::string_view::npos)) {
+                        fp.has_exl3_split_gu_moe = true;
+                    }
                     if (!fmt.has_value() ||
                         !moe::supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
                         all_moe_cpu_miss_supported = false;

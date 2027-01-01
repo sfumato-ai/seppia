@@ -93,6 +93,23 @@ void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpe
     fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
     if (spec.min_prefill_chunk_tokens > 0) fp.min_prefill_chunk_tokens = spec.min_prefill_chunk_tokens;
     if (spec.min_verify_rows > 0) fp.min_verify_rows = spec.min_verify_rows;
+    if (fp.has_exl3_split_gu_moe && cfg.experts > 0 && cfg.top_k > 0 && cfg.hidden > 0) {
+        const auto plane_bytes = [&](int chunk) noexcept -> std::size_t {
+            if (chunk <= 0) return 0;
+            const std::size_t pairs =
+                mem::sat_mul(static_cast<std::size_t>(chunk), static_cast<std::size_t>(cfg.top_k));
+            const std::size_t raw = mem::sat_mul(
+                pairs, mem::sat_mul(static_cast<std::size_t>(cfg.hidden), sizeof(uint16_t)));
+            return mem::align_up_sat(raw, std::size_t{256});
+        };
+        const int min_chunk = fp.min_prefill_chunk_tokens > 0 ? fp.min_prefill_chunk_tokens
+                                                              : fp.max_prefill_chunk_tokens;
+        const int max_chunk = fp.max_prefill_chunk_tokens;
+        fp.prefill.minimum_bytes = mem::sat_add(fp.prefill.minimum_bytes, plane_bytes(min_chunk));
+        fp.prefill.preferred_bytes = std::max(
+            fp.prefill.minimum_bytes,
+            mem::sat_add(fp.prefill.preferred_bytes, plane_bytes(max_chunk)));
+    }
 }
 
 }  // namespace seppia::models
