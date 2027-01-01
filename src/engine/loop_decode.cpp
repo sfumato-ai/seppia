@@ -1682,7 +1682,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
             if (full_ms >= exec_ms && full_ms <= exec_ms + 20.0) round_ms = full_ms;
         } else if (plan.verify_bucket_rows > 0 && exec_ms >= 0.5) {
-            const float est_draft_ms = spec_timing_.draft_cost_ms(verify_rows, is_tree);
+            const float est_draft_ms = spec_timing_.draft_pass_cost_ms();
             if (std::isfinite(est_draft_ms) && est_draft_ms > 0.0f) {
                 round_ms = exec_ms + static_cast<double>(est_draft_ms);
             }

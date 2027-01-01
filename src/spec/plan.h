@@ -69,7 +69,6 @@ struct LatencyKey {
 struct LatencyTable {
     static constexpr int k_max_entries = 64;
     static constexpr int64_t k_stale_rounds = 64;
-    static constexpr uint8_t k_cold_capture_skips = 0;
 
     struct Entry {
         LatencyKey key{};
@@ -87,8 +86,7 @@ struct LatencyTable {
     bool observe(LatencyKey key, float ms, bool was_graph_capture = false) noexcept;
     float lookup(LatencyKey key) const noexcept;
     bool is_measured(LatencyKey key) const noexcept;
-    float estimate_rows(int slots, int rows, bool is_tree, bool is_moe, bool offloaded,
-                        float spill_miss_rate) const noexcept;
+    float estimate_rows(LatencyKey key, bool is_moe, float spill_miss_rate) const noexcept;
 };
 
 struct RoundState {
@@ -126,6 +124,8 @@ struct Timing {
     std::array<std::array<float, k_chance_bins>, 2> chance_trials{};
     std::array<float, k_batch_tree_slots> tree_accept_ema{};
     std::array<float, k_batch_tree_slots> tree_accept_samples{};
+    float cascade_gain_sum = 0.0f;
+    float cascade_trials = 0.0f;
     int batch_low_breakeven_streak = 0;
     int batch_plain_cooldown_rounds = 0;
     bool configured = false;
@@ -139,27 +139,25 @@ struct Timing {
 
     float verify_ms(int slots, int rows, bool is_tree,
                     float spill_miss_rate = 0.0f) const noexcept;
-    float draft_cost_ms(int rows, bool is_tree) const noexcept;
+    float chain_step_cost_ms() const noexcept;
+    float draft_pass_cost_ms() const noexcept;
     float extra_ms(const RoundState& cur, const NextStep& next,
                    float spill_miss_rate = 0.0f) const noexcept;
 
     float chain_chance_rate(int depth, float prob) const noexcept;
     float best_chained_rate() const noexcept;
+    float cascade_expected_gain(float exp_tokens_base) const noexcept;
 
     int pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int alt_nodes,
                             int full_nodes, float spill_miss_rate = 0.0f) const noexcept;
     int pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcept;
-    bool should_try_solo_cascade(float depth_prob, float exp_tokens_base, int base_nodes,
-                                 int cascade_nodes, float spill_miss_rate = 0.0f) const noexcept;
-    bool should_commit_solo_cascade(float exp_tokens_base, float exp_tokens_cascade,
-                                    int base_nodes, int cascade_nodes,
-                                    float spill_miss_rate = 0.0f) const noexcept;
 
     void observe_latency(int slots, int rows, bool is_tree, float ms,
                          bool was_graph_capture = false, float spill_miss_rate = 0.0f) noexcept;
     void observe_draft_ms(int rows, bool is_tree, float draft_ms) noexcept;
     void observe_chain(std::span<const float> step_probs, int accepted_drafts,
                        float draft_step_ms) noexcept;
+    void observe_cascade_gain(int extra_accepted) noexcept;
     void observe_batch_tree_accept(int tree_nodes, float mean_accepted_drafts_per_slot) noexcept;
     void observe_batch_round(int active_slots, int committed_tokens, bool used_spec,
                              float round_ms) noexcept;
@@ -187,14 +185,6 @@ struct StopList {
     void set(StopRule rule) noexcept;
     void clear() noexcept { count = 0; }
     std::span<const StopRule> span() const noexcept { return {items.data(), count}; }
-
-    template <class T>
-    const T* find() const noexcept {
-        for (uint8_t i = 0; i < count && i < k_max_rules; ++i) {
-            if (const auto* p = std::get_if<T>(&items[i])) return p;
-        }
-        return nullptr;
-    }
 };
 
 StopList make_default_stops(SpecMode mode, int max_width = k_max_spec_step_rows,
@@ -313,6 +303,10 @@ bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep&
                 const RoundState& cur) noexcept;
 bool should_continue(const DraftBudget& budget, const NextStep& next,
                      const RoundState& cur) noexcept;
+bool should_try_cascade(const DraftBudget& budget, float depth_prob, float exp_tokens_base,
+                        int base_nodes, int cascade_nodes) noexcept;
+bool should_commit_cascade(const DraftBudget& budget, float exp_tokens_base,
+                           float exp_tokens_cascade, int base_nodes, int cascade_nodes) noexcept;
 TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool greedy,
                       int max_tree_nodes = 16, int alt_tree_nodes = 0, int max_width = 4,
                       float tree_temp_greedy = 1.25f, float tree_temp_sampled = 1.60f,

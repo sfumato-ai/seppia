@@ -341,7 +341,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             .add_rows = 1,
             .marginal_prob = run_prob * budget->timing->best_chained_rate(),
             .step_prob = run_prob,
-            .extra_draft_ms = 0.0f,
+            .extra_draft_ms = budget->timing->chain_step_cost_ms(),
             .is_tree = false,
         };
         return should_continue(*budget, next, cur);
@@ -743,16 +743,15 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
         bool is_cascade = false;
         int cascade_k = 0;
+        int cascade_pass1_depth = 0;
         const bool want_cascade_probe =
             is_tree && neural != nullptr && ncaps.supports_cascade &&
             has_cap(caps, VerifyCaps::cascade_two_pass) && cascade_cap >= 12 &&
             pre_gate.allow_cascade && cfg.seal_wide_ready && max_wide_rows >= cascade_cap &&
             post_hook_rem_ctx >= cascade_cap && prop.tree_stats_dev != nullptr &&
             budget->timing != nullptr && high_accept_streak >= 2 && tree_meta.has_meta &&
-            tree_deep_prob(tree_meta.last) >= 0.45f &&
-            budget->timing->should_try_solo_cascade(tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
-                                                    active_full_tree, k_cascade_bucket,
-                                                    budget->spill_miss_rate);
+            should_try_cascade(*budget, tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
+                               active_full_tree, k_cascade_bucket);
         if (want_cascade_probe) {
             spec::TreeNodeStats fresh{};
             if (io.sync_and_read_tree_stats(fresh, cfg.stream)) {
@@ -764,9 +763,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             const float deep_p = tree_deep_prob(ts);
             const int pass1_depth = ts.spine_len - 1;
             if (ts.spine_len >= 6 && ts.spine_len <= cfg.max_decode_m &&
-                budget->timing->should_try_solo_cascade(deep_p, meta_full, active_full_tree,
-                                                        k_cascade_bucket,
-                                                        budget->spill_miss_rate)) {
+                should_try_cascade(*budget, deep_p, meta_full, active_full_tree,
+                                   k_cascade_bucket)) {
                 std::array<int32_t, 16> pass2_toks{};
                 std::array<float, 16> pass2_confs{};
                 const int pass2_cap =
@@ -797,12 +795,12 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                     const float spine_e = tree_exp_spine(ts);
                     const float base_spine_e = spine_e > 0.0f ? spine_e : meta_full;
                     const float exp_cascade = base_spine_e + deep_p * sum_p2;
-                    if (budget->timing->should_commit_solo_cascade(
-                            meta_full, exp_cascade, active_full_tree, k_cascade_bucket,
-                            budget->spill_miss_rate)) {
+                    if (should_commit_cascade(*budget, meta_full, exp_cascade, active_full_tree,
+                                              k_cascade_bucket)) {
                         is_tree = false;
                         is_cascade = true;
                         cascade_k = total_draft_k;
+                        cascade_pass1_depth = pass1_depth;
                         for (int i = 0; i < pass1_depth; ++i) {
                             draft_host[static_cast<std::size_t>(i)] =
                                 ts.spine_tokens[static_cast<std::size_t>(i + 1)];
@@ -1127,6 +1125,9 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             chain_probs = std::span<const float>(
                 prop.pass_stats.step_probs.data(),
                 static_cast<std::size_t>(prop.pass_stats.step_prob_count));
+        }
+        if (is_cascade && budget->timing != nullptr) {
+            budget->timing->observe_cascade_gain(std::max(0, accepted - cascade_pass1_depth));
         }
         observe_round(*budget, RoundObs{
                                    .slots = 1,

@@ -254,9 +254,12 @@ void test_constraint_forced_rollback_and_cascade_contracts() {
         timing.observe_latency(1, 8, true, 12.0f);
         timing.observe_latency(1, 16, false, 14.0f);
     }
-    SEPPIA_TEST_CHECK(timing.should_try_solo_cascade(tree_deep_prob(st), meta.ema_exp_full, 8, 16));
-    SEPPIA_TEST_CHECK(timing.should_commit_solo_cascade(meta.ema_exp_full, meta.ema_exp_full + 2.5f, 8, 16));
-    SEPPIA_TEST_CHECK(!timing.should_commit_solo_cascade(meta.ema_exp_full, meta.ema_exp_full + 0.1f, 8, 16));
+    DraftBudget b_cas{};
+    b_cas.timing = &timing;
+    b_cas.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.05f);
+    SEPPIA_TEST_CHECK(should_try_cascade(b_cas, tree_deep_prob(st), meta.ema_exp_full, 8, 16));
+    SEPPIA_TEST_CHECK(should_commit_cascade(b_cas, meta.ema_exp_full, meta.ema_exp_full + 2.5f, 8, 16));
+    SEPPIA_TEST_CHECK(!should_commit_cascade(b_cas, meta.ema_exp_full, meta.ema_exp_full + 0.1f, 8, 16));
 }
 
 #ifdef SEPPIA_HAS_CUDA

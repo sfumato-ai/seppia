@@ -164,10 +164,11 @@ void test_solo_tree_evict_and_cascade_cost() {
     SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(3.4f, 3.5f, 5, 8), 5);
     SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(2.0f, 5.0f, 5, 8), 8);
 
-    SEPPIA_TEST_CHECK(timing.should_try_solo_cascade(0.65f, 4.0f, 8, 16));
-    SEPPIA_TEST_CHECK(!timing.should_try_solo_cascade(0.10f, 4.0f, 8, 16));
-    SEPPIA_TEST_CHECK(timing.should_commit_solo_cascade(4.0f, 6.5f, 8, 16));
-    SEPPIA_TEST_CHECK(!timing.should_commit_solo_cascade(4.0f, 4.2f, 8, 16));
+    const DraftBudget b_cas = make_budget(&timing, 32, 0.05f, SpecMode::auto_pick);
+    SEPPIA_TEST_CHECK(should_try_cascade(b_cas, 0.65f, 4.0f, 8, 16));
+    SEPPIA_TEST_CHECK(!should_try_cascade(b_cas, 0.02f, 4.0f, 8, 16));
+    SEPPIA_TEST_CHECK(should_commit_cascade(b_cas, 4.0f, 6.5f, 8, 16));
+    SEPPIA_TEST_CHECK(!should_commit_cascade(b_cas, 4.0f, 4.2f, 8, 16));
 }
 
 void test_chain_calibration_and_tsan() {
