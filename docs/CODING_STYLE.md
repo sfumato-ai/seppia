@@ -388,6 +388,37 @@ struct l2::Persist;
 - **Zero silent fallbacks.** Every degraded path must emit one structured `[seppia:perf]` or `perf::state().note(...)` entry stating reason and impact, latched per request or via `std::call_once`.
 - **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, vectorize loads (`float4`, `uint4`), never use STL containers on device, and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on both CUDA `12.8` and `13.4`. Do not merge distinct hot `__global__` kernels with different tile shapes or MMA atoms into unreadable `if constexpr` mega-templates.
 
+### 5.1 CUDA Kernel Tile & Dispatch Parameters (`DON'T` vs `DO`)
+
+Inside a `__global__` kernel, tile/head dimensions (`k_bm`, `k_bn`, `k_bk`) MUST remain compile-time `template <int ...>` parameters so accumulators stay in registers and SMEM stays statically sized. On the **host launcher**, NEVER bury a shape-blind magic cutoff (`tr >= 128`, `tokens > 512`, `experts > 256`) inside `.cu` where callers, tests, and benchmarks cannot inspect or select tile variants — and never delete a faster tile variant globally just because a magic cutoff misfired on other shapes. Instead, expose a clean typed parameter (`enum class *Tile : uint8_t { auto_select, ... }`, defaulting to `auto_select`) backed by one pure host-callable physics selector (`pick_*_tile(shape, facts)` using tile fill ratio, CTA wave saturation vs `sm_count`, and L2 residency):
+
+```cpp
+// BAD — hidden magic cutoff buried inside .cu; untestable without shape hacks, breaks across models/GPUs
+void exl3_wgemm_down_v2(..., int tokens, const RouteWork& work, ...) {
+    const unsigned tr = compute_row_tiles(tokens, work);
+    const bool use_bm128 = (tr >= 128);  // fires at 40 pairs/expert on 512-expert MoE -> 69% dead zeros!
+    if (use_bm128) launch_down<128>(...);
+    else           launch_down<64>(...);
+}
+
+// GOOD — compile-time template inside __global__, explicit typed parameter + pure physics auto selector on host
+enum class Exl3DownTile : uint8_t { auto_select, bm64, bm128 };
+
+Exl3DownTile pick_exl3_down_tile(int tokens, const Shape& shape, const gpu::Facts& facts) noexcept;
+
+void exl3_wgemm_down_v2(..., int tokens, const RouteWork& work, ...,
+                        Exl3DownTile tile = Exl3DownTile::auto_select) {
+    const Exl3DownTile chosen =
+        (tile == Exl3DownTile::auto_select) ? pick_exl3_down_tile(tokens, work.shape, facts) : tile;
+    switch (chosen) {
+        case Exl3DownTile::bm64:  launch_down<64>(...);  break;
+        case Exl3DownTile::bm128: launch_down<128>(...); break;
+        case Exl3DownTile::auto_select: SEPPIA_CHECK(false, "unreachable");
+    }
+}
+// Tests & benchmarks explicitly verify bm64, bm128, and auto_select directly against FP64 oracle & sanitizers.
+```
+
 ---
 
 ## 6. Safety, Assertions, Concurrency, Tests & Hardware Proof Gates
