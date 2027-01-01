@@ -1159,11 +1159,12 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
             const bool was_reprobe = budget.reprobe_neural;
             budget.reprobe_neural = false;
             const float acc_f = static_cast<float>(clamped_acc);
-            if (budget.spec_rounds <= 1 || (was_reprobe && acc_f > budget.neural_accept_ema)) {
+            if (budget.spec_rounds <= 1) {
                 budget.neural_accept_ema = acc_f;
             } else {
+                const float upd_w = was_reprobe ? std::max(accept_w, 0.25f) : accept_w;
                 budget.neural_accept_ema =
-                    (1.0f - accept_w) * budget.neural_accept_ema + accept_w * acc_f;
+                    (1.0f - upd_w) * budget.neural_accept_ema + upd_w * acc_f;
             }
             const int warmup_rounds = obs.stochastic ? k_solo_stochastic_breakeven_warmup_rounds
                                                      : k_solo_breakeven_warmup_rounds;

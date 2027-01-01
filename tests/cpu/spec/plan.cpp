@@ -839,7 +839,7 @@ void test_offloaded_solo_breakeven_cold_probe_cooldown_and_recovery() {
                               .draft_ms = 1.0f});
     SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
     SEPPIA_TEST_CHECK(!b.reprobe_neural);
-    SEPPIA_TEST_CHECK(b.neural_accept_ema >= 1.99f);
+    SEPPIA_TEST_CHECK(b.neural_accept_ema > 1.20f && b.neural_accept_ema < 1.30f);
     for (int i = 0; i < 4; ++i) {
         off.observe_latency(1, 4, false, 18.0f);
     }
@@ -1856,6 +1856,38 @@ void test_traj_marginal_loser_converges() {
         const double plain_tps = 1000.0 / spiked_plain_ms;
         SEPPIA_TEST_CHECK(stats.tps >= 0.95 * plain_tps);
         SEPPIA_TEST_CHECK(stats.spec_rounds <= 50);
+        SEPPIA_TEST_CHECK(stats.first_cooldown >= 0 && stats.first_cooldown <= 16);
+    }
+
+    {
+        Timing timing{};
+        timing.configure(false, false);
+        DraftBudget budget{};
+        budget.timing = &timing;
+        budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        const RoundInput input{
+            .has_neural = true,
+            .max_decode_m = 8,
+            .rem_ctx_tokens = 4096,
+            .rem_gen_tokens = 1024,
+        };
+        uint64_t rng = 0x1111222233334444ULL;
+        const std::array<float, 4> acc_cdf{0.15f, 0.35f, 0.35f, 0.15f};
+        bool injected_reprobe_spike = false;
+        const TrajectoryStats stats = run_solo_trajectory(
+            budget, input, 200, 5.05f, 12.8f, 1.5f, 8, RoundKind::neural_linear, 0.08f, 23, 1.40f,
+            rng, [&](int, const RoundPlan&, uint64_t& s) {
+                if (budget.reprobe_neural && !injected_reprobe_spike) {
+                    injected_reprobe_spike = true;
+                    return 5;
+                }
+                return sample_cdf(acc_cdf, s);
+            });
+        const double spiked_plain_ms = 5.05 * (1.0 + 0.40 * static_cast<double>(200 / 23) / 200.0);
+        const double plain_tps = 1000.0 / spiked_plain_ms;
+        SEPPIA_TEST_CHECK(injected_reprobe_spike);
+        SEPPIA_TEST_CHECK(stats.tps >= 0.95 * plain_tps);
+        SEPPIA_TEST_CHECK(stats.spec_rounds <= 55);
         SEPPIA_TEST_CHECK(stats.first_cooldown >= 0 && stats.first_cooldown <= 16);
     }
 }
