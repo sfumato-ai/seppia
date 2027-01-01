@@ -1146,10 +1146,10 @@ void test_resident_solo_breakeven_cooldown_reprobe_and_no_double_draft() {
                               .round_ms = 14.0f,
                               .verify_ms = 14.0f,
                               .draft_ms = 0.0f});
-    SEPPIA_TEST_EQ(b.cooldown_rounds, 32);
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 64);
     SEPPIA_TEST_EQ(b.breakeven_low_streak, 0);
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 64; ++i) {
         const RoundPlan rp = pick_round(b, in);
         SEPPIA_TEST_EQ(rp.choice, RoundChoice::plain);
         SEPPIA_TEST_CHECK(rp.commit_neural_only);
@@ -1173,6 +1173,16 @@ void test_resident_solo_breakeven_cooldown_reprobe_and_no_double_draft() {
                               .draft_ms = 0.0f});
     SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
     SEPPIA_TEST_CHECK(!b.reprobe_neural);
+    SEPPIA_TEST_EQ(b.breakeven_low_streak, 2);
+
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 8,
+                              .draft_tokens = 3,
+                              .accepted_tokens = 1,
+                              .round_ms = 14.0f,
+                              .verify_ms = 14.0f,
+                              .draft_ms = 0.0f});
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
     SEPPIA_TEST_EQ(b.breakeven_low_streak, 3);
 
     observe_round(b, RoundObs{.slots = 1,
@@ -1182,10 +1192,10 @@ void test_resident_solo_breakeven_cooldown_reprobe_and_no_double_draft() {
                               .round_ms = 14.0f,
                               .verify_ms = 14.0f,
                               .draft_ms = 0.0f});
-    SEPPIA_TEST_EQ(b.cooldown_rounds, 32);
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 64);
     SEPPIA_TEST_EQ(b.breakeven_low_streak, 0);
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 64; ++i) {
         observe_round(b, RoundObs{.slots = 1,
                                   .verify_rows = 1,
                                   .draft_tokens = 0,
@@ -1203,9 +1213,9 @@ void test_resident_solo_breakeven_cooldown_reprobe_and_no_double_draft() {
                               .round_ms = 14.0f,
                               .verify_ms = 14.0f,
                               .draft_ms = 0.0f});
-    SEPPIA_TEST_EQ(b.cooldown_rounds, 32);
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 64);
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 64; ++i) {
         observe_round(b, RoundObs{.slots = 1,
                                   .verify_rows = 1,
                                   .draft_tokens = 0,
@@ -1607,87 +1617,605 @@ void test_round_kind_draft_delivery_and_constrain_round() {
     SEPPIA_TEST_CHECK(!req.constrain_round());
 }
 
-void test_solo_breakeven_hysteresis_and_resident_probe_thresholds() {
+void test_solo_breakeven_unbiased_ema_and_resident_probe() {
     const RoundInput in{
         .has_neural = true,
-        .max_decode_m = 8,
+        .max_decode_m = 16,
         .rem_ctx_tokens = 512,
         .rem_gen_tokens = 128,
     };
 
-    Timing t{};
-    t.configure(false, false);
-    DraftBudget b{};
-    b.timing = &t;
-    b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+    Timing timing{};
+    timing.configure(false, false);
+    DraftBudget budget{};
+    budget.timing = &timing;
+    budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
 
     for (int i = 0; i < 4; ++i) {
-        SEPPIA_TEST_EQ(pick_round(b, in).choice, RoundChoice::neural);
-        observe_round(b, RoundObs{.slots = 1,
-                                  .verify_rows = 8,
-                                  .draft_tokens = 7,
-                                  .accepted_tokens = 2,
-                                  .round_ms = 15.0f,
-                                  .verify_ms = 15.0f,
-                                  .draft_ms = 0.0f});
+        SEPPIA_TEST_EQ(pick_round(budget, in).choice, RoundChoice::neural);
+        observe_round(budget, RoundObs{.slots = 1,
+                                       .verify_rows = 16,
+                                       .draft_tokens = 15,
+                                       .accepted_tokens = 4,
+                                       .round_ms = 26.0f,
+                                       .verify_ms = 26.0f,
+                                       .draft_ms = 0.0f});
     }
-    SEPPIA_TEST_EQ(pick_round(b, in).choice, RoundChoice::plain);
+    SEPPIA_TEST_CHECK(budget.neural_accept_ema > 3.5f);
+    SEPPIA_TEST_EQ(pick_round(budget, in).choice, RoundChoice::plain);
 
-    observe_round(b, RoundObs{.slots = 1,
-                              .verify_rows = 1,
-                              .draft_tokens = 0,
-                              .accepted_tokens = 0,
-                              .round_ms = 0.0f,
-                              .verify_ms = 0.0f,
-                              .kind = RoundKind::plain});
-    SEPPIA_TEST_CHECK(!t.latency.is_measured({1, 1, false, false}));
-    SEPPIA_TEST_EQ(pick_round(b, in).choice, RoundChoice::plain);
+    observe_round(budget, RoundObs{.slots = 1,
+                                   .verify_rows = 1,
+                                   .draft_tokens = 0,
+                                   .accepted_tokens = 0,
+                                   .round_ms = 0.0f,
+                                   .verify_ms = 0.0f,
+                                   .kind = RoundKind::plain});
+    SEPPIA_TEST_CHECK(!timing.latency.is_measured({1, 1, false, false}));
+    SEPPIA_TEST_EQ(pick_round(budget, in).choice, RoundChoice::plain);
 
-    observe_round(b, RoundObs{.slots = 1,
-                              .verify_rows = 1,
-                              .draft_tokens = 0,
-                              .accepted_tokens = 0,
-                              .round_ms = 5.0f,
-                              .verify_ms = 5.0f,
-                              .kind = RoundKind::plain});
-    SEPPIA_TEST_CHECK(t.latency.is_measured({1, 1, false, false}));
+    observe_round(budget, RoundObs{.slots = 1,
+                                   .verify_rows = 1,
+                                   .draft_tokens = 0,
+                                   .accepted_tokens = 0,
+                                   .round_ms = 5.0f,
+                                   .verify_ms = 5.0f,
+                                   .kind = RoundKind::plain});
+    SEPPIA_TEST_CHECK(timing.latency.is_measured({1, 1, false, false}));
 
-    for (int i = 0; i < 8; ++i) {
-        observe_round(b, RoundObs{.slots = 1,
-                                  .verify_rows = 8,
-                                  .draft_tokens = 7,
-                                  .accepted_tokens = 2,
-                                  .round_ms = 15.0f,
-                                  .verify_ms = 15.0f,
-                                  .draft_ms = 0.0f});
+    for (int i = 0; i < 2; ++i) {
+        observe_round(budget, RoundObs{.slots = 1,
+                                       .verify_rows = 16,
+                                       .draft_tokens = 15,
+                                       .accepted_tokens = 4,
+                                       .round_ms = 26.0f,
+                                       .verify_ms = 26.0f,
+                                       .draft_ms = 0.0f});
     }
-    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
-    SEPPIA_TEST_EQ(b.breakeven_low_streak, 0);
+    SEPPIA_TEST_EQ(budget.breakeven_low_streak, 2);
 
-    for (int i = 0; i < 6; ++i) {
-        observe_round(b, RoundObs{.slots = 1,
-                                  .verify_rows = 8,
-                                  .draft_tokens = 7,
-                                  .accepted_tokens = 2,
-                                  .round_ms = 15.4f,
-                                  .verify_ms = 15.4f,
-                                  .draft_ms = 0.0f});
-    }
-    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
+    observe_round(budget, RoundObs{.slots = 1,
+                                   .verify_rows = 16,
+                                   .draft_tokens = 15,
+                                   .accepted_tokens = 4,
+                                   .round_ms = 24.4f,
+                                   .verify_ms = 24.4f,
+                                   .draft_ms = 0.0f});
+    SEPPIA_TEST_EQ(budget.breakeven_low_streak, 3);
+    SEPPIA_TEST_EQ(budget.cooldown_rounds, 0);
 
-    for (int i = 0; i < 6; ++i) {
-        t.observe_latency(1, 8, false, 16.5f);
+    observe_round(budget, RoundObs{.slots = 1,
+                                   .verify_rows = 16,
+                                   .draft_tokens = 15,
+                                   .accepted_tokens = 4,
+                                   .round_ms = 26.0f,
+                                   .verify_ms = 26.0f,
+                                   .draft_ms = 0.0f});
+    SEPPIA_TEST_EQ(budget.cooldown_rounds, 64);
+    SEPPIA_TEST_EQ(budget.breakeven_low_streak, 0);
+}
+
+struct TrajectoryStats {
+    double tps = 0.0;
+    int spec_rounds = 0;
+    int cooldowns = 0;
+    int first_cooldown = -1;
+    int width_flips = 0;
+};
+
+uint64_t next_u64(uint64_t& state) noexcept {
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+float unit_f32(uint64_t& state) noexcept {
+    return static_cast<float>(next_u64(state) >> 40) * (1.0f / 16777216.0f);
+}
+
+float jitter_ms(float base_ms, float frac, uint64_t& state) noexcept {
+    const float signed_u = 2.0f * unit_f32(state) - 1.0f;
+    return base_ms * (1.0f + frac * signed_u);
+}
+
+int sample_cdf(std::span<const float> weights, uint64_t& state) noexcept {
+    const float u = unit_f32(state);
+    float acc = 0.0f;
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        acc += weights[i];
+        if (u < acc) return static_cast<int>(i);
     }
-    for (int i = 0; i < 4; ++i) {
-        observe_round(b, RoundObs{.slots = 1,
-                                  .verify_rows = 8,
-                                  .draft_tokens = 7,
-                                  .accepted_tokens = 2,
-                                  .round_ms = 16.5f,
-                                  .verify_ms = 16.5f,
-                                  .draft_ms = 0.0f});
+    return static_cast<int>(weights.size()) - 1;
+}
+
+template <class AcceptFn>
+TrajectoryStats run_solo_trajectory(DraftBudget& budget, const RoundInput& input, int rounds,
+                                    float plain_ms, float verify_ms, float draft_ms,
+                                    int verify_rows, RoundKind spec_kind, float jitter_frac,
+                                    int spike_period, float spike_mult, uint64_t& rng,
+                                    AcceptFn&& draw_accept) {
+    TrajectoryStats out{};
+    double total_tokens = 0.0;
+    double total_ms = 0.0;
+    bool prev_was_plain = false;
+    bool was_in_cooldown = budget.cooldown_rounds > 0;
+
+    for (int r = 0; r < rounds; ++r) {
+        const RoundPlan plan = pick_round(budget, input);
+        const bool is_spike = (spike_period > 0) && ((r + 1) % spike_period == 0);
+        const float spike = is_spike ? spike_mult : 1.0f;
+
+        if (plan.choice == RoundChoice::plain) {
+            const float step_ms = jitter_ms(plain_ms, jitter_frac, rng) * spike;
+            const float obs_ms = prev_was_plain ? step_ms : 0.0f;
+            observe_round(budget, RoundObs{.slots = 1,
+                                           .verify_rows = 1,
+                                           .draft_tokens = 0,
+                                           .accepted_tokens = 0,
+                                           .round_ms = obs_ms,
+                                           .verify_ms = obs_ms,
+                                           .kind = RoundKind::plain,
+                                           .stochastic = input.stochastic});
+            prev_was_plain = true;
+            total_tokens += 1.0;
+            total_ms += static_cast<double>(step_ms);
+        } else {
+            const int draft_tokens = std::max(1, plan.draft_tokens);
+            const int accepted = std::clamp(draw_accept(r, plan, rng), 0, draft_tokens);
+            const float v_ms = jitter_ms(verify_ms, jitter_frac, rng) * spike;
+            const float d_ms =
+                (plan.choice == RoundChoice::suffix_wide || plan.choice == RoundChoice::suffix_short)
+                    ? 0.0f
+                    : jitter_ms(draft_ms, jitter_frac, rng);
+            const float step_ms = v_ms + d_ms;
+            const RoundKind kind = (plan.choice == RoundChoice::suffix_wide)
+                                       ? RoundKind::suffix_wide
+                                       : ((plan.choice == RoundChoice::suffix_short)
+                                              ? RoundKind::suffix_short
+                                              : spec_kind);
+            const int obs_rows = (plan.choice == RoundChoice::neural) ? verify_rows : plan.verify_rows;
+            observe_round(budget, RoundObs{.slots = 1,
+                                           .verify_rows = obs_rows,
+                                           .draft_tokens = draft_tokens,
+                                           .accepted_tokens = accepted,
+                                           .round_ms = step_ms,
+                                           .verify_ms = v_ms,
+                                           .draft_ms = d_ms,
+                                           .kind = kind,
+                                           .stochastic = input.stochastic});
+            prev_was_plain = false;
+            ++out.spec_rounds;
+            total_tokens += static_cast<double>(1 + accepted);
+            total_ms += static_cast<double>(step_ms);
+        }
+
+        const bool in_cooldown = budget.cooldown_rounds > 0;
+        if (in_cooldown && !was_in_cooldown) {
+            ++out.cooldowns;
+            if (out.first_cooldown < 0) out.first_cooldown = r;
+        }
+        was_in_cooldown = in_cooldown;
     }
-    SEPPIA_TEST_CHECK(b.cooldown_rounds > 0);
+
+    out.tps = total_ms > 0.0 ? (1000.0 * total_tokens / total_ms) : 0.0;
+    return out;
+}
+
+void test_traj_marginal_loser_converges() {
+    {
+        Timing timing{};
+        timing.configure(true, true);
+        DraftBudget budget{};
+        budget.timing = &timing;
+        budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        const RoundInput input{
+            .has_neural = true,
+            .max_decode_m = 8,
+            .rem_ctx_tokens = 4096,
+            .rem_gen_tokens = 1024,
+        };
+        uint64_t rng = 0x1111222233334444ULL;
+        const std::array<float, 4> acc_cdf{0.15f, 0.35f, 0.35f, 0.15f};
+        const TrajectoryStats stats = run_solo_trajectory(
+            budget, input, 200, 5.05f, 12.8f, 1.5f, 8, RoundKind::neural_linear, 0.08f, 23, 1.40f,
+            rng, [&](int, const RoundPlan&, uint64_t& s) { return sample_cdf(acc_cdf, s); });
+        const double spiked_plain_ms = 5.05 * (1.0 + 0.40 * static_cast<double>(200 / 23) / 200.0);
+        const double plain_tps = 1000.0 / spiked_plain_ms;
+        SEPPIA_TEST_CHECK(stats.tps >= 0.95 * plain_tps);
+        SEPPIA_TEST_CHECK(stats.spec_rounds <= 50);
+        SEPPIA_TEST_CHECK(stats.first_cooldown >= 0 && stats.first_cooldown <= 16);
+    }
+
+    {
+        Timing timing{};
+        timing.configure(false, false);
+        DraftBudget budget{};
+        budget.timing = &timing;
+        budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        const RoundInput input{
+            .has_neural = true,
+            .neural_supports_tree = true,
+            .max_decode_m = 16,
+            .rem_ctx_tokens = 4096,
+            .rem_gen_tokens = 1024,
+        };
+        uint64_t rng = 0x5555666677778888ULL;
+        const std::array<float, 5> acc_cdf{0.0f, 0.0f, 0.15f, 0.60f, 0.25f};
+        const TrajectoryStats stats = run_solo_trajectory(
+            budget, input, 200, 5.05f, 22.0f, 1.5f, 16, RoundKind::neural_tree, 0.08f, 23, 1.40f,
+            rng, [&](int, const RoundPlan&, uint64_t& s) { return sample_cdf(acc_cdf, s); });
+        const double spiked_plain_ms = 5.05 * (1.0 + 0.40 * static_cast<double>(200 / 23) / 200.0);
+        const double plain_tps = 1000.0 / spiked_plain_ms;
+        SEPPIA_TEST_CHECK(stats.tps >= 0.95 * plain_tps);
+        SEPPIA_TEST_CHECK(stats.spec_rounds <= 50);
+        SEPPIA_TEST_CHECK(stats.first_cooldown >= 0 && stats.first_cooldown <= 16);
+    }
+}
+
+void test_traj_noisy_winning_t06_no_false_cooldown() {
+    Timing timing{};
+    timing.configure(false, false);
+    DraftBudget budget{};
+    budget.timing = &timing;
+    budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+    const RoundInput input{
+        .has_neural = true,
+        .neural_supports_tree = true,
+        .stochastic = true,
+        .max_decode_m = 8,
+        .rem_ctx_tokens = 4096,
+        .rem_gen_tokens = 1024,
+    };
+    const std::array<float, 6> bimodal_cdf{0.28f, 0.10f, 0.12f, 0.18f, 0.16f, 0.16f};
+    uint64_t rng = 0x9999aaaabbbbccccULL;
+    const TrajectoryStats stats = run_solo_trajectory(
+        budget, input, 200, 5.0f, 9.5f, 1.5f, 8, RoundKind::neural_tree, 0.08f, 0, 1.0f, rng,
+        [&](int, const RoundPlan&, uint64_t& s) { return sample_cdf(bimodal_cdf, s); });
+    const double oracle_spec_tps = 1000.0 * (1.0 + 2.32) / (9.5 + 1.5);
+    SEPPIA_TEST_CHECK(stats.tps >= 0.93 * oracle_spec_tps);
+    SEPPIA_TEST_CHECK(stats.cooldowns <= 1);
+    SEPPIA_TEST_CHECK(200 - stats.spec_rounds <= 16);
+
+    {
+        Timing reprobe_timing{};
+        reprobe_timing.configure(false, false);
+        reprobe_timing.observe_latency(1, 1, false, 5.0f);
+        reprobe_timing.observe_latency(1, 8, true, 12.0f);
+
+        DraftBudget sampled_budget{};
+        sampled_budget.timing = &reprobe_timing;
+        sampled_budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        sampled_budget.spec_rounds = 10;
+        sampled_budget.neural_accept_ema = 1.0f;
+        sampled_budget.reprobe_neural = true;
+        observe_round(sampled_budget, RoundObs{.slots = 1,
+                                               .verify_rows = 8,
+                                               .draft_tokens = 7,
+                                               .accepted_tokens = 0,
+                                               .round_ms = 12.0f,
+                                               .verify_ms = 12.0f,
+                                               .kind = RoundKind::neural_tree,
+                                               .stochastic = true});
+        SEPPIA_TEST_EQ(sampled_budget.cooldown_rounds, 0);
+        SEPPIA_TEST_EQ(sampled_budget.breakeven_low_streak, 4);
+
+        DraftBudget greedy_budget{};
+        greedy_budget.timing = &reprobe_timing;
+        greedy_budget.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        greedy_budget.spec_rounds = 10;
+        greedy_budget.neural_accept_ema = 1.0f;
+        greedy_budget.reprobe_neural = true;
+        observe_round(greedy_budget, RoundObs{.slots = 1,
+                                              .verify_rows = 8,
+                                              .draft_tokens = 7,
+                                              .accepted_tokens = 0,
+                                              .round_ms = 12.0f,
+                                              .verify_ms = 12.0f,
+                                              .kind = RoundKind::neural_tree,
+                                              .stochastic = false});
+        SEPPIA_TEST_EQ(greedy_budget.cooldown_rounds, 64);
+    }
+}
+
+void test_traj_batch_c4_stability_and_tree_width() {
+    {
+        Timing timing{};
+        timing.configure(true, false);
+        timing.observe_latency(4, 4, false, 10.0f);
+        uint64_t rng = 0x13572468ace01357ULL;
+        const std::array<float, 4> acc4_cdf{0.25f, 0.35f, 0.35f, 0.05f};
+        const std::array<float, 6> acc8_cdf{0.25f, 0.10f, 0.15f, 0.15f, 0.20f, 0.15f};
+
+        double total_tokens = 0.0;
+        double total_ms = 0.0;
+        int cooldowns = 0;
+        bool was_paused = false;
+        int width8_after_warmup = 0;
+        int width_flips = 0;
+        int prev_width = 0;
+
+        for (int r = 0; r < 200; ++r) {
+            const int nodes = timing.pick_batch_tree_nodes(4, 8, true);
+            const bool is_spike = ((r + 1) % 19 == 0);
+            const float spike = is_spike ? 1.50f : 1.0f;
+            if (nodes == 0) {
+                const float ms = jitter_ms(10.0f, 0.08f, rng) * spike;
+                timing.observe_latency(4, 4, false, ms);
+                timing.observe_batch_round(4, 4, false, ms);
+                total_tokens += 4.0;
+                total_ms += static_cast<double>(ms);
+            } else {
+                if (r >= 12) {
+                    if (nodes == 8) ++width8_after_warmup;
+                    if (prev_width != 0 && prev_width != nodes) ++width_flips;
+                    prev_width = nodes;
+                }
+                const int bucket = (nodes == 4) ? 16 : 32;
+                const float base_ms = (nodes == 4) ? 12.5f : 15.0f;
+                const float ms = jitter_ms(base_ms, 0.08f, rng) * spike;
+                int sum_acc = 0;
+                for (int s = 0; s < 4; ++s) {
+                    sum_acc += (nodes == 4) ? sample_cdf(acc4_cdf, rng) : sample_cdf(acc8_cdf, rng);
+                }
+                const float mean_acc = static_cast<float>(sum_acc) / 4.0f;
+                timing.observe_latency(4, bucket, true, ms);
+                timing.observe_batch_tree_accept(nodes, mean_acc, true);
+                timing.observe_batch_round(4, 4 + sum_acc, true, ms);
+                total_tokens += static_cast<double>(4 + sum_acc);
+                total_ms += static_cast<double>(ms);
+            }
+            const bool paused = timing.is_batch_spec_paused();
+            if (paused && !was_paused) ++cooldowns;
+            was_paused = paused;
+        }
+        const double realized_tps = 1000.0 * total_tokens / total_ms;
+        const double oracle_tree8_tps = 1000.0 * (4.0 * (1.0 + 2.4)) / 15.0;
+        SEPPIA_TEST_CHECK(realized_tps >= 0.92 * oracle_tree8_tps);
+        SEPPIA_TEST_EQ(cooldowns, 0);
+        SEPPIA_TEST_CHECK(width8_after_warmup >= 160);
+        SEPPIA_TEST_CHECK(width_flips <= 3);
+    }
+
+    {
+        Timing timing{};
+        timing.configure(true, false);
+        timing.observe_latency(4, 4, false, 10.0f);
+        uint64_t rng = 0x2468000000000009ULL;
+        const std::array<float, 2> low_cdf{0.75f, 0.25f};
+
+        double total_tokens = 0.0;
+        double total_ms = 0.0;
+        int first_pause = -1;
+        int pause_transitions = 0;
+        bool was_paused = false;
+
+        for (int r = 0; r < 200; ++r) {
+            const int nodes = timing.pick_batch_tree_nodes(4, 8, false);
+            if (nodes == 0) {
+                const float ms = jitter_ms(10.0f, 0.06f, rng);
+                timing.observe_latency(4, 4, false, ms);
+                timing.observe_batch_round(4, 4, false, ms);
+                total_tokens += 4.0;
+                total_ms += static_cast<double>(ms);
+            } else {
+                const int bucket = (nodes == 4) ? 16 : 32;
+                const float ms = jitter_ms(14.0f, 0.06f, rng);
+                int sum_acc = 0;
+                for (int s = 0; s < 4; ++s) sum_acc += sample_cdf(low_cdf, rng);
+                timing.observe_latency(4, bucket, true, ms);
+                timing.observe_batch_tree_accept(nodes, static_cast<float>(sum_acc) / 4.0f, false);
+                timing.observe_batch_round(4, 4 + sum_acc, true, ms);
+                total_tokens += static_cast<double>(4 + sum_acc);
+                total_ms += static_cast<double>(ms);
+            }
+            const bool paused = timing.is_batch_spec_paused();
+            if (paused && !was_paused) {
+                ++pause_transitions;
+                if (first_pause < 0) first_pause = r;
+            }
+            was_paused = paused;
+        }
+        const double realized_tps = 1000.0 * total_tokens / total_ms;
+        const double plain_tps = 1000.0 * 4.0 / 10.0;
+        SEPPIA_TEST_CHECK(realized_tps >= 0.94 * plain_tps);
+        SEPPIA_TEST_CHECK(first_pause >= 0 && first_pause <= 12);
+        SEPPIA_TEST_CHECK(pause_transitions <= 6);
+    }
+}
+
+void test_traj_regime_switch_prose_code_prose() {
+    Timing timing{};
+    timing.configure(false, false);
+    timing.observe_latency(1, 1, false, 5.0f);
+    timing.observe_latency(1, 16, true, 9.5f);
+    timing.observe_latency(1, 16, false, 9.5f);
+    timing.observe_latency(1, 32, false, 11.0f);
+    timing.observe_latency(1, 64, false, 13.0f);
+    timing.observe_draft_ms(16, true, 1.5f);
+
+    DraftBudget budget{};
+    budget.timing = &timing;
+    budget.reset_slot(SpecMode::auto_pick, 128, 0.05f);
+
+    uint64_t rng = 0xfedcba9876543210ULL;
+    const double plain_tps = 1000.0 / 5.0;
+
+    RoundInput base{
+        .has_neural = true,
+        .neural_supports_tree = true,
+        .can_wide_verify = true,
+        .stochastic = false,
+        .max_decode_m = 16,
+        .max_wide_rows = 64,
+        .rem_ctx_tokens = 4096,
+        .rem_gen_tokens = 1024,
+        .neural_exp_tokens = 3.5f,
+    };
+
+    const TrajectoryStats p1 = run_solo_trajectory(
+        budget, base, 80, 5.0f, 9.5f, 1.5f, 16, RoundKind::neural_tree, 0.06f, 0, 1.0f, rng,
+        [](int, const RoundPlan&, uint64_t&) { return 1; });
+    SEPPIA_TEST_CHECK(p1.tps >= 0.92 * plain_tps);
+    SEPPIA_TEST_CHECK(budget.cooldown_rounds > 0);
+
+    RoundInput p2_input = base;
+    p2_input.suffix_match = SuffixWideMatch{.count = 32, .match_len = 16, .support = 1, .total_ties = 1};
+    int p2_exit_round = -1;
+    double p2_tokens = 0.0;
+    double p2_ms = 0.0;
+    for (int r = 0; r < 80; ++r) {
+        const RoundPlan plan = pick_round(budget, p2_input);
+        if (plan.choice == RoundChoice::plain) {
+            const float step_ms = jitter_ms(5.0f, 0.06f, rng);
+            observe_round(budget, RoundObs{.slots = 1,
+                                           .verify_rows = 1,
+                                           .draft_tokens = 0,
+                                           .accepted_tokens = 0,
+                                           .round_ms = step_ms,
+                                           .verify_ms = step_ms,
+                                           .kind = RoundKind::plain});
+            p2_tokens += 1.0;
+            p2_ms += static_cast<double>(step_ms);
+        } else {
+            if (p2_exit_round < 0) p2_exit_round = r;
+            const int draft_k = std::max(1, plan.draft_tokens);
+            const bool is_wide = (plan.choice == RoundChoice::suffix_wide);
+            const int acc = is_wide ? draft_k : 5;
+            const float v_ms = jitter_ms(is_wide ? 11.0f : 9.5f, 0.06f, rng);
+            const float d_ms = is_wide ? 0.0f : jitter_ms(1.5f, 0.06f, rng);
+            observe_round(budget, RoundObs{.slots = 1,
+                                           .verify_rows = is_wide ? plan.verify_rows : 16,
+                                           .draft_tokens = draft_k,
+                                           .accepted_tokens = acc,
+                                           .round_ms = v_ms + d_ms,
+                                           .verify_ms = v_ms,
+                                           .draft_ms = d_ms,
+                                           .kind = is_wide ? RoundKind::suffix_wide
+                                                           : RoundKind::neural_tree});
+            p2_tokens += static_cast<double>(1 + acc);
+            p2_ms += static_cast<double>(v_ms + d_ms);
+        }
+    }
+    const double p2_tps = 1000.0 * p2_tokens / p2_ms;
+    SEPPIA_TEST_CHECK(p2_exit_round >= 0 && p2_exit_round <= 66);
+    SEPPIA_TEST_CHECK(p2_tps >= 2.0 * plain_tps);
+    SEPPIA_TEST_CHECK(budget.wide_suffix_warm);
+
+    RoundInput p3_input = base;
+    p3_input.suffix_match = SuffixWideMatch{.count = 16, .match_len = 6, .support = 1, .total_ties = 1};
+    const TrajectoryStats p3 = run_solo_trajectory(
+        budget, p3_input, 80, 5.0f, 9.5f, 1.5f, 16, RoundKind::neural_tree, 0.06f, 0, 1.0f, rng,
+        [](int, const RoundPlan& plan, uint64_t&) {
+            return (plan.choice == RoundChoice::suffix_wide) ? 0 : 1;
+        });
+    SEPPIA_TEST_CHECK(p3.first_cooldown >= 0 && p3.first_cooldown <= 16);
+    SEPPIA_TEST_CHECK(p3.tps >= 0.92 * plain_tps);
+    SEPPIA_TEST_CHECK(!budget.wide_suffix_warm);
+}
+
+void test_traj_mixed_greedy_and_sampled_shared_timing() {
+    Timing shared{};
+    shared.configure(false, false);
+    shared.observe_latency(1, 1, false, 5.0f);
+    shared.observe_latency(1, 8, true, 9.5f);
+    shared.observe_draft_ms(8, true, 1.5f);
+
+    DraftBudget slot_a{};
+    slot_a.timing = &shared;
+    slot_a.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+
+    DraftBudget slot_b{};
+    slot_b.timing = &shared;
+    slot_b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+
+    const RoundInput greedy_in{
+        .has_neural = true,
+        .neural_supports_tree = true,
+        .stochastic = false,
+        .max_decode_m = 8,
+        .rem_ctx_tokens = 4096,
+        .rem_gen_tokens = 1024,
+    };
+    const RoundInput sampled_in{
+        .has_neural = true,
+        .neural_supports_tree = true,
+        .stochastic = true,
+        .max_decode_m = 8,
+        .rem_ctx_tokens = 4096,
+        .rem_gen_tokens = 1024,
+    };
+
+    uint64_t rng = 0x0102030405060708ULL;
+    const std::array<float, 3> loser_cdf{0.60f, 0.30f, 0.10f};
+    double a_tokens = 0.0;
+    double a_ms = 0.0;
+    int a_cooldowns = 0;
+
+    for (int r = 0; r < 200; ++r) {
+        const RoundPlan plan_a = pick_round(slot_a, greedy_in);
+        if (plan_a.choice == RoundChoice::plain) {
+            const float step_ms = jitter_ms(5.0f, 0.06f, rng);
+            observe_round(slot_a, RoundObs{.slots = 1,
+                                           .verify_rows = 1,
+                                           .draft_tokens = 0,
+                                           .accepted_tokens = 0,
+                                           .round_ms = step_ms,
+                                           .verify_ms = step_ms,
+                                           .kind = RoundKind::plain,
+                                           .stochastic = false});
+            a_tokens += 1.0;
+            a_ms += static_cast<double>(step_ms);
+        } else {
+            const float v_ms = jitter_ms(9.5f, 0.06f, rng);
+            const float d_ms = jitter_ms(1.5f, 0.06f, rng);
+            const int acc = 4;
+            observe_round(slot_a, RoundObs{.slots = 1,
+                                           .verify_rows = 8,
+                                           .draft_tokens = 7,
+                                           .accepted_tokens = acc,
+                                           .round_ms = v_ms + d_ms,
+                                           .verify_ms = v_ms,
+                                           .draft_ms = d_ms,
+                                           .kind = RoundKind::neural_tree,
+                                           .stochastic = false});
+            a_tokens += static_cast<double>(1 + acc);
+            a_ms += static_cast<double>(v_ms + d_ms);
+        }
+        if (slot_a.cooldown_rounds > 0) ++a_cooldowns;
+
+        const RoundPlan plan_b = pick_round(slot_b, sampled_in);
+        if (plan_b.choice == RoundChoice::plain) {
+            const float step_ms = jitter_ms(5.0f, 0.06f, rng);
+            observe_round(slot_b, RoundObs{.slots = 1,
+                                           .verify_rows = 1,
+                                           .draft_tokens = 0,
+                                           .accepted_tokens = 0,
+                                           .round_ms = step_ms,
+                                           .verify_ms = step_ms,
+                                           .kind = RoundKind::plain,
+                                           .stochastic = true});
+        } else {
+            const float v_ms = jitter_ms(9.5f, 0.06f, rng);
+            const float d_ms = jitter_ms(1.5f, 0.06f, rng);
+            const int acc = sample_cdf(loser_cdf, rng);
+            observe_round(slot_b, RoundObs{.slots = 1,
+                                           .verify_rows = 8,
+                                           .draft_tokens = 7,
+                                           .accepted_tokens = acc,
+                                           .round_ms = v_ms + d_ms,
+                                           .verify_ms = v_ms,
+                                           .draft_ms = d_ms,
+                                           .kind = RoundKind::neural_tree,
+                                           .stochastic = true});
+        }
+    }
+
+    const double greedy_oracle_tps = 1000.0 * (1.0 + 4.0) / (9.5 + 1.5);
+    const double slot_a_tps = 1000.0 * a_tokens / a_ms;
+    SEPPIA_TEST_CHECK(slot_a_tps >= 0.95 * greedy_oracle_tps);
+    SEPPIA_TEST_EQ(a_cooldowns, 0);
 }
 
 void test_batch_breakeven_margin_and_2sample_tree_probe() {
@@ -1805,9 +2333,14 @@ int main() {
         test_loopy_breakeven_vs_fixed_mode();
         test_timing_greedy_stochastic_isolation_and_reset();
         test_round_kind_draft_delivery_and_constrain_round();
-        test_solo_breakeven_hysteresis_and_resident_probe_thresholds();
+        test_solo_breakeven_unbiased_ema_and_resident_probe();
         test_batch_breakeven_margin_and_2sample_tree_probe();
         test_wide_suffix_cold_gate_and_warm_relaxation();
+        test_traj_marginal_loser_converges();
+        test_traj_noisy_winning_t06_no_false_cooldown();
+        test_traj_batch_c4_stability_and_tree_width();
+        test_traj_regime_switch_prose_code_prose();
+        test_traj_mixed_greedy_and_sampled_shared_timing();
         test_concurrent_tsan();
     });
 }
