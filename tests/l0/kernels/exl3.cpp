@@ -1410,13 +1410,14 @@ void test_moe_v2_per_expert_w13_suh(const gpu::Facts& facts, cudaStream_t stream
     }
 }
 
-void test_moe_v2_rot_pairs_and_down_tile128(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
+void test_moe_v2_rot_pairs_and_down_bm64_bm128(const gpu::Facts& facts, cudaStream_t stream,
+                                               bool fast) {
     LockGen gen(0xE13E9001ULL);
     const int experts = 4;
     const int hidden = 256;
     const int inter = 256;
     const int top_k = 2;
-    const int tokens = 200;  // 400 pairs -> exercises both full 128-row and partial tail tiles.
+    const int tokens = 520;  // 1040 pairs (avg_ppe=260 >= 256) exercises down_v2 k_bm=128 + tails.
     const int p_count = tokens * top_k;
     const std::vector<int> bit_list = fast ? std::vector<int>{2, 3} : std::vector<int>{2, 3, 4};
 
@@ -1558,6 +1559,10 @@ void test_moe_v2_rot_pairs_and_down_tile128(const gpu::Facts& facts, cudaStream_
             rw.tile_rows = k_tr;
             rw.shape = shape;
 
+            SEPPIA_TEST_EQ(kmoe::pick_exl3_down_tile(tokens, k_tr, shape),
+                           kmoe::Exl3DownTile::bm128);
+            SEPPIA_TEST_EQ(kmoe::pick_exl3_down_tile(tokens, 64, shape),
+                           kmoe::Exl3DownTile::bm64);
             uint16_t* const xh_u = split_gu ? d_xh_u_pairs.get() : nullptr;
             kmoe::exl3_prefill_rot_pairs(ex, d_x.get(), tokens, rw, d_xh_g_pairs.get(), xh_u,
                                          stream);
@@ -1567,6 +1572,16 @@ void test_moe_v2_rot_pairs_and_down_tile128(const gpu::Facts& facts, cudaStream_
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto h_act = d_act_bf.download();
             const auto h_down = d_down.download();
+
+            // Verify explicit bm64 and bm128 down_v2 paths match auto_select bit-for-bit.
+            kmoe::exl3_wgemm_down_v2(ex, d_axh.get(), tokens, rw, d_down_graph.get(), stream,
+                                     kmoe::Exl3DownTile::bm64);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            SEPPIA_TEST_CHECK(d_down_graph.download() == h_down);
+            kmoe::exl3_wgemm_down_v2(ex, d_axh.get(), tokens, rw, d_down_graph.get(), stream,
+                                     kmoe::Exl3DownTile::bm128);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            SEPPIA_TEST_CHECK(d_down_graph.download() == h_down);
 
             // Verify CUDA Graph capture & replay bit-exactness for rot_pairs + gu_v2_pairs + down_v2.
             if (bits == bit_list.front()) {
@@ -1946,6 +1961,8 @@ void test_moe_v2_sparse_512e_2048t_parity(const gpu::Facts& facts, cudaStream_t 
     kmoe::Workspace ws{d_rw.get(), d_rw.bytes(), nullptr, 0};
     kmoe::RouteWork rw = kmoe::bind_route_work(ws, tokens, shape);
     SEPPIA_TEST_EQ(rw.tile_rows, 128);
+    SEPPIA_TEST_EQ(kmoe::pick_exl3_down_tile(tokens, rw.tile_rows, shape),
+                   kmoe::Exl3DownTile::bm64);
     kmoe::route(d_idx.get(), tokens, rw, stream);
 
     DeviceArray<uint16_t> d_axh(static_cast<std::size_t>(p_count) * inter);
@@ -2205,7 +2222,7 @@ int main(int argc, char** argv) {
         test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get(), fast);
         test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(ctx.facts, ctx.stream.get());
         test_moe_v2_per_expert_w13_suh(ctx.facts, ctx.stream.get());
-        test_moe_v2_rot_pairs_and_down_tile128(ctx.facts, ctx.stream.get(), fast);
+        test_moe_v2_rot_pairs_and_down_bm64_bm128(ctx.facts, ctx.stream.get(), fast);
         test_moe_v2_sparse_512e_2048t_parity(ctx.facts, ctx.stream.get());
     });
 }

@@ -554,6 +554,24 @@ constexpr bool exl3_prefill_split_gu_suh(const Expert& expert) noexcept {
            (expert.exl3_flags & k_exl3_flag_shared_gu_suh) == 0u;
 }
 
+enum class Exl3DownTile : std::uint8_t {
+    auto_select,
+    bm64,
+    bm128,
+};
+
+constexpr Exl3DownTile pick_exl3_down_tile(int tokens, int tile_rows, const Shape& shape,
+                                           Exl3DownTile tile = Exl3DownTile::auto_select) noexcept {
+    if (tile != Exl3DownTile::auto_select) return tile;
+    if (tile_rows < 128 || tokens <= 0 || shape.top_k <= 0 || shape.experts <= 0) {
+        return Exl3DownTile::bm64;
+    }
+    return static_cast<std::int64_t>(tokens) * static_cast<std::int64_t>(shape.top_k) >=
+                   static_cast<std::int64_t>(shape.experts) * 256
+               ? Exl3DownTile::bm128
+               : Exl3DownTile::bm64;
+}
+
 constexpr std::size_t exl3_prefill_rot_pair_plane_bytes(int tokens, const Shape& shape) noexcept {
     if (tokens <= 0 || shape.top_k <= 0 || shape.hidden <= 0 || (shape.hidden % 128) != 0) {
         return 0;
@@ -582,6 +600,7 @@ void exl3_wgemm_gate_up_v2_pairs(const Expert& expert, const uint16_t* xh_g_pair
                                  uint16_t* opt_act_bf16 = nullptr);
 
 void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
-                        const RouteWork& work, uint16_t* down_bf16, Stream stream);
+                        const RouteWork& work, uint16_t* down_bf16, Stream stream,
+                        Exl3DownTile tile = Exl3DownTile::auto_select);
 
 }  // namespace seppia::kernels::moe

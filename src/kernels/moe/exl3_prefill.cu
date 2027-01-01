@@ -405,16 +405,17 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
     }
 }
 
-template <int K>
-__global__ void __launch_bounds__(256, 3)
+template <int K, int k_bm>
+__global__ void __launch_bounds__(256, (k_bm == 128) ? 2 : 3)
 exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
                                 const __half* __restrict__ act_xh,
                                 const __half* __restrict__ w2_svh,
                                 RouteWork work, __nv_bfloat16* __restrict__ down_bf16,
                                 int hidden, int inter) {
     static_assert(K == 2 || K == 3 || K == 4);
-    constexpr int k_bm = 64;
+    static_assert(k_bm == 64 || k_bm == 128);
     constexpr int k_mt = k_bm >> 4;
+    constexpr int k_a_iters = k_bm >> 6;
     constexpr int k_tw = tile_words<K>();
     constexpr int k_stage_u32 = 2 * 8 * k_tw;
     constexpr int k_stage_u4 = k_stage_u32 / 4;
@@ -463,11 +464,17 @@ exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
     for (int m0 = 0; m0 < td.pairs; m0 += k_bm) {
         const int cnt = (td.pairs - m0) < k_bm ? (td.pairs - m0) : k_bm;
 
-        const bool ok = (a_r0 < cnt);
-        const int sb = ok ? 16 : 0;
-        const __half* ptr =
-            ok ? (act_xh + static_cast<std::size_t>(td.pair_begin + m0 + a_r0) * inter + a_c8 * 8)
-               : act_xh;
+        int sb[k_a_iters];
+        const __half* ptr[k_a_iters];
+#pragma unroll
+        for (int ai = 0; ai < k_a_iters; ++ai) {
+            const int r = a_r0 + ai * 64;
+            const bool ok = (r < cnt);
+            sb[ai] = ok ? 16 : 0;
+            ptr[ai] = ok ? (act_xh + static_cast<std::size_t>(td.pair_begin + m0 + r) * inter +
+                            a_c8 * 8)
+                         : act_xh;
+        }
 
         float acc[k_mt][2][4];
 #pragma unroll
@@ -484,7 +491,11 @@ exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
             if (st < k_steps) {
-                cp_async16(&sm.p.sA[st][a_r0][col0], ptr + (sb ? st * 32 : 0), sb);
+#pragma unroll
+                for (int ai = 0; ai < k_a_iters; ++ai) {
+                    cp_async16(&sm.p.sA[st][a_r0 + ai * 64][col0],
+                               ptr[ai] + (sb[ai] ? st * 32 : 0), sb[ai]);
+                }
                 if (load_w) {
                     cp_async16(sm.p.sW[st] + w_u32,
                                w_base + static_cast<std::size_t>(st) * k_stage_u32 + w_u32, 16);
@@ -500,7 +511,11 @@ exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
             const int nxt = i + 2;
             if (nxt < k_steps) {
                 const int ns = nxt % 3;
-                cp_async16(&sm.p.sA[ns][a_r0][col0], ptr + (sb ? nxt * 32 : 0), sb);
+#pragma unroll
+                for (int ai = 0; ai < k_a_iters; ++ai) {
+                    cp_async16(&sm.p.sA[ns][a_r0 + ai * 64][col0],
+                               ptr[ai] + (sb[ai] ? nxt * 32 : 0), sb[ai]);
+                }
                 if (load_w) {
                     cp_async16(sm.p.sW[ns] + w_u32,
                                w_base + static_cast<std::size_t>(nxt) * k_stage_u32 + w_u32, 16);
@@ -771,7 +786,8 @@ void exl3_wgemm_gate_up_v2_pairs(const Expert& expert, const uint16_t* xh_g_pair
 }
 
 void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
-                        const RouteWork& work, uint16_t* down_bf16, cudaStream_t stream) {
+                        const RouteWork& work, uint16_t* down_bf16, cudaStream_t stream,
+                        Exl3DownTile tile) {
     SEPPIA_CHECK(tokens >= 0, "moe::exl3_wgemm_down_v2: negative tokens");
     if (tokens == 0) return;
     const Shape& s = work.shape;
@@ -785,15 +801,25 @@ void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int to
     SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(expert.w2) & 15u) == 0u &&
                      (reinterpret_cast<std::uintptr_t>(act_xh_f16) & 15u) == 0u,
                  "moe::exl3_wgemm_down_v2: cp.async inputs must be 16-byte aligned");
+    const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     const unsigned row_tiles = compute_row_tiles("moe::exl3_wgemm_down_v2", tokens, work);
     const dim3 grid(static_cast<unsigned>(s.hidden >> 7), row_tiles);
+    const bool use_bm128 = pick_exl3_down_tile(tokens, tr, s, tile) == Exl3DownTile::bm128;
     detail::dispatch_exl3_moe_bits(expert.exl3_w2_bits, [&](auto k_tag) {
         constexpr int K = decltype(k_tag)::value;
-        exl3_moe_prefill_down_v2_kernel<K><<<grid, 256, 0, stream>>>(
-            static_cast<const uint32_t*>(expert.w2),
-            reinterpret_cast<const __half*>(act_xh_f16),
-            static_cast<const __half*>(expert.w2_svh), work,
-            reinterpret_cast<__nv_bfloat16*>(down_bf16), s.hidden, s.inter);
+        auto* w2_ptr = static_cast<const uint32_t*>(expert.w2);
+        auto* act_ptr = reinterpret_cast<const __half*>(act_xh_f16);
+        auto* svh_ptr = static_cast<const __half*>(expert.w2_svh);
+        auto* out_ptr = reinterpret_cast<__nv_bfloat16*>(down_bf16);
+        if (use_bm128) {
+            exl3_moe_prefill_down_v2_kernel<K, 128>
+                <<<grid, 256, 0, stream>>>(w2_ptr, act_ptr, svh_ptr, work, out_ptr, s.hidden,
+                                           s.inter);
+        } else {
+            exl3_moe_prefill_down_v2_kernel<K, 64>
+                <<<grid, 256, 0, stream>>>(w2_ptr, act_ptr, svh_ptr, work, out_ptr, s.hidden,
+                                           s.inter);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
 }
