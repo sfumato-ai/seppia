@@ -457,6 +457,9 @@ struct State {
     cuda::Event draft_join_event;
     cuda::Event ev_flush_gdn_h2d_done;
     bool flush_gdn_h2d_in_flight = false;
+    cuda::Event ev_gdn_commit_fork;
+    cuda::Event ev_gdn_commit_done;
+    bool gdn_commit_in_flight = false;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
 
@@ -736,9 +739,21 @@ class Model final : public models::Model {
     cuda::GraphOutcome run_step_graph(const nn::StepKey& key, bool allow_graph,
                                               const nn::BatchRequest* batch_req = nullptr);
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
+    [[nodiscard]] bool use_async_gdn_commit() const noexcept {
+        return cfg_.facts.cc_major == 8 && state_ != nullptr && state_->aux_stream &&
+               state_->ev_gdn_commit_fork && state_->ev_gdn_commit_done &&
+               state_->dev_gdn_commit_descs[0] != nullptr;
+    }
+    void join_async_gdn_commit_if_needed(Stream s) noexcept {
+        if (state_ != nullptr && state_->gdn_commit_in_flight) {
+            state_->ev_gdn_commit_done.wait(s);
+            state_->gdn_commit_in_flight = false;
+        }
+    }
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
     void ensure_mega_rollback_arena();
+    void emit_mega_rollback_snapshot(const int64_t* pos_dev, int tree_m, Stream s) const;
     void snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s);
     void rollback_mega_truncated_state(const seppia::kernels::TreeCommit& keep_commit, int keep_tokens,
                                        int raw_tokens, int round_pos, Stream s);

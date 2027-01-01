@@ -96,11 +96,14 @@ __global__ void __launch_bounds__(Warps * 32, (Warps == 8 && ((!IsArgmax && (BT 
 s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int valid_vocab,
                           int m_total, int top_k, const int32_t* __restrict__ q8_qs,
                           const float2* __restrict__ q8_ds, float* __restrict__ stage_vals,
-                          int32_t* __restrict__ stage_ids) {
+                          int32_t* __restrict__ stage_ids,
+                          const int32_t* __restrict__ active_k_dev) {
     constexpr int k_warp_m = BT * 8;
     constexpr int k_cta_m = Warps * k_warp_m;
     __shared__ __align__(16) TopkWideSmem<Warps, BT, MaxK, IsArgmax> sm;
 
+    const int eff_k =
+        (!IsArgmax && active_k_dev != nullptr) ? common::effective_top_k(*active_k_dev, top_k) : top_k;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -123,9 +126,9 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
             best_i[bt][1] = 0x7FFFFFFF;
         }
     } else if (warp_active) {
-        for (int i = lane; i < loc_m * top_k; i += 32) {
-            const int pm = i / top_k;
-            const int pk = i - pm * top_k;
+        for (int i = lane; i < loc_m * eff_k; i += 32) {
+            const int pm = i / eff_k;
+            const int pk = i - pm * eff_k;
             sm.vals[warp][pm][pk] = -INFINITY;
             sm.ids[warp][pm][pk] = 0x7FFFFFFF;
         }
@@ -343,10 +346,10 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
                                     const float sv = sm.u.cand[warp][lane][k];
                                     if (common::topk_better(sv, row_id, kv, ki)) {
                                         common::insert_topk_smem(sm.vals[warp][cm],
-                                                                 sm.ids[warp][cm], top_k, sv,
+                                                                 sm.ids[warp][cm], eff_k, sv,
                                                                  row_id);
-                                        kv = sm.vals[warp][cm][top_k - 1];
-                                        ki = sm.ids[warp][cm][top_k - 1];
+                                        kv = sm.vals[warp][cm][eff_k - 1];
+                                        ki = sm.ids[warp][cm][eff_k - 1];
                                     }
                                 }
                                 sm.kth_v[warp][cm] = kv;
@@ -387,13 +390,13 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
             }
         }
     } else {
-        for (int i = lane; i < loc_m * top_k; i += 32) {
-            const int pm = i / top_k;
-            const int pk = i - pm * top_k;
+        for (int i = lane; i < loc_m * eff_k; i += 32) {
+            const int pm = i / eff_k;
+            const int pk = i - pm * eff_k;
             const std::size_t off =
                 (static_cast<std::size_t>(m_w + pm) * static_cast<std::size_t>(n_blocks) +
                  static_cast<std::size_t>(blk)) *
-                    static_cast<std::size_t>(top_k) +
+                    static_cast<std::size_t>(eff_k) +
                 static_cast<std::size_t>(pk);
             stage_vals[off] = sm.vals[warp][pm][pk];
             stage_ids[off] = sm.ids[warp][pm][pk];
@@ -404,7 +407,8 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
 template <int Warps, int BT, int MaxK, bool IsArgmax>
 void launch_s8tc_topk_wide(const uint8_t* w_tiles, int cols, int valid_vocab, int m, int top_k,
                            int n_blocks, const int32_t* q8_qs, const float2* q8_ds,
-                           float* stage_vals, int32_t* stage_ids, bool use_l2, Stream stream) {
+                           float* stage_vals, int32_t* stage_ids, bool use_l2, Stream stream,
+                           const int32_t* active_k_dev) {
     constexpr int k_cta_m = Warps * BT * 8;
     const dim3 grid(static_cast<unsigned>(n_blocks),
                     static_cast<unsigned>((m + k_cta_m - 1) / k_cta_m));
@@ -414,14 +418,14 @@ void launch_s8tc_topk_wide(const uint8_t* w_tiles, int cols, int valid_vocab, in
             set_smem_carveout_once(fn, 100);
         }
         fn<<<grid, Warps * 32, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds,
-                                            stage_vals, stage_ids);
+                                            stage_vals, stage_ids, active_k_dev);
     } else {
         auto fn = s8tc_q6k_topk_wide_kernel<Warps, BT, MaxK, IsArgmax, l2::Evict::none>;
         if constexpr (!IsArgmax) {
             set_smem_carveout_once(fn, 100);
         }
         fn<<<grid, Warps * 32, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds,
-                                            stage_vals, stage_ids);
+                                            stage_vals, stage_ids, active_k_dev);
     }
 }
 
@@ -481,18 +485,34 @@ s8tc_argmax_merge_kernel(const float* __restrict__ stage_vals,
     }
 }
 
+__device__ __forceinline__ void warp_bitonic_merge64_desc(float& v0, int32_t& i0, float& v1,
+                                                          int32_t& i1, int lane) {
+    if (common::topk_better(v1, i1, v0, i0)) {
+        const float tv = v0;
+        const int32_t ti = i0;
+        v0 = v1;
+        i0 = i1;
+        v1 = tv;
+        i1 = ti;
+    }
+    common::warp_bitonic_merge32_desc(v0, i0, lane);
+    common::warp_bitonic_merge32_desc(v1, i1, lane);
+}
+
 __global__ void __launch_bounds__(256)
 s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
                                  const int32_t* __restrict__ stage_ids, int num_chunks, int top_k,
-                                 int32_t* __restrict__ ids_out, float* __restrict__ vals_out) {
+                                 int32_t* __restrict__ ids_out, float* __restrict__ vals_out,
+                                 const int32_t* __restrict__ active_k_dev) {
     __shared__ float sm_v[8][32];
     __shared__ int32_t sm_i[8][32];
 
+    const int eff_k = (active_k_dev != nullptr) ? common::effective_top_k(*active_k_dev, top_k) : top_k;
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int total = num_chunks * top_k;
+    const int total = num_chunks * eff_k;
     const std::size_t row_base = static_cast<std::size_t>(m) * static_cast<std::size_t>(total);
 
     float cur_v = -INFINITY;
@@ -502,8 +522,8 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
         const bool in_b = idx < total;
         const float in_v = in_b ? __ldg(stage_vals + row_base + idx) : -INFINITY;
         const int32_t in_i = in_b ? __ldg(stage_ids + row_base + idx) : 0x7FFFFFFF;
-        const float kth_v = __shfl_sync(0xFFFFFFFFu, cur_v, top_k - 1);
-        const int32_t kth_i = __shfl_sync(0xFFFFFFFFu, cur_i, top_k - 1);
+        const float kth_v = __shfl_sync(0xFFFFFFFFu, cur_v, eff_k - 1);
+        const int32_t kth_i = __shfl_sync(0xFFFFFFFFu, cur_i, eff_k - 1);
         const bool pass =
             in_b && (in_i != 0x7FFFFFFF) && common::topk_better(in_v, in_i, kth_v, kth_i);
         if (__ballot_sync(0xFFFFFFFFu, pass) == 0u) continue;
@@ -515,7 +535,7 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
             cur_i = cand_i;
         }
         common::warp_bitonic_merge32_desc(cur_v, cur_i, lane);
-        if (lane >= top_k) {
+        if (lane >= eff_k) {
             cur_v = -INFINITY;
             cur_i = 0x7FFFFFFF;
         }
@@ -533,7 +553,7 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
                 cur_i = cand_i;
             }
             common::warp_bitonic_merge32_desc(cur_v, cur_i, lane);
-            if (lane >= top_k) {
+            if (lane >= eff_k) {
                 cur_v = -INFINITY;
                 cur_i = 0x7FFFFFFF;
             }
@@ -547,72 +567,171 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
         const std::size_t dst =
             static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(lane);
-        ids_out[dst] = (cur_i == 0x7FFFFFFF) ? -1 : cur_i;
-        vals_out[dst] = cur_v;
+        const bool keep = lane < eff_k;
+        ids_out[dst] = (keep && cur_i != 0x7FFFFFFF) ? cur_i : -1;
+        vals_out[dst] = keep ? cur_v : -INFINITY;
     }
 }
 
 __global__ void __launch_bounds__(256)
 s8tc_topk64_merge_kernel(const float* __restrict__ stage_vals,
                          const int32_t* __restrict__ stage_ids, int num_chunks, int top_k,
-                         int32_t* __restrict__ ids_out, float* __restrict__ vals_out) {
-    __shared__ float sm_vals[8][k_s8tc_topk_max_k];
-    __shared__ int32_t sm_ids[8][k_s8tc_topk_max_k];
+                         int32_t* __restrict__ ids_out, float* __restrict__ vals_out,
+                         const int32_t* __restrict__ active_k_dev) {
+    __shared__ float sm_v[8][k_s8tc_topk_max_k];
+    __shared__ int32_t sm_i[8][k_s8tc_topk_max_k];
 
+    const int eff_k = (active_k_dev != nullptr) ? common::effective_top_k(*active_k_dev, top_k) : top_k;
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int total = num_chunks * top_k;
+    const int total = num_chunks * eff_k;
     const std::size_t row_base = static_cast<std::size_t>(m) * static_cast<std::size_t>(total);
+    const std::size_t row_out = static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k);
 
-    for (int k = lane; k < top_k; k += 32) {
-        sm_vals[warp][k] = -INFINITY;
-        sm_ids[warp][k] = 0x7FFFFFFF;
+    if (eff_k <= 32) {
+        float cur_v = -INFINITY;
+        int32_t cur_i = 0x7FFFFFFF;
+        for (int base = warp * 32; base < total; base += 256) {
+            const int idx = base + lane;
+            const bool in_b = idx < total;
+            const float in_v = in_b ? __ldg(stage_vals + row_base + idx) : -INFINITY;
+            const int32_t in_i = in_b ? __ldg(stage_ids + row_base + idx) : 0x7FFFFFFF;
+            const float kth_v = __shfl_sync(0xFFFFFFFFu, cur_v, eff_k - 1);
+            const int32_t kth_i = __shfl_sync(0xFFFFFFFFu, cur_i, eff_k - 1);
+            const bool pass =
+                in_b && (in_i != 0x7FFFFFFF) && common::topk_better(in_v, in_i, kth_v, kth_i);
+            if (__ballot_sync(0xFFFFFFFFu, pass) == 0u) continue;
+            float cand_v = pass ? in_v : -INFINITY;
+            int32_t cand_i = pass ? in_i : 0x7FFFFFFF;
+            common::warp_bitonic_sort32_asc(cand_v, cand_i, lane);
+            if (common::topk_better(cand_v, cand_i, cur_v, cur_i)) {
+                cur_v = cand_v;
+                cur_i = cand_i;
+            }
+            common::warp_bitonic_merge32_desc(cur_v, cur_i, lane);
+            if (lane >= eff_k) {
+                cur_v = -INFINITY;
+                cur_i = 0x7FFFFFFF;
+            }
+        }
+        sm_v[warp][lane] = cur_v;
+        sm_i[warp][lane] = cur_i;
+        __syncthreads();
+
+        for (int stride = 4; stride >= 1; stride >>= 1) {
+            if (warp < stride) {
+                const float cand_v = sm_v[warp + stride][31 - lane];
+                const int32_t cand_i = sm_i[warp + stride][31 - lane];
+                if (common::topk_better(cand_v, cand_i, cur_v, cur_i)) {
+                    cur_v = cand_v;
+                    cur_i = cand_i;
+                }
+                common::warp_bitonic_merge32_desc(cur_v, cur_i, lane);
+                if (lane >= eff_k) {
+                    cur_v = -INFINITY;
+                    cur_i = 0x7FFFFFFF;
+                }
+                sm_v[warp][lane] = cur_v;
+                sm_i[warp][lane] = cur_i;
+            }
+            __syncthreads();
+        }
+
+        if (warp == 0) {
+            if (lane < top_k) {
+                const bool keep = lane < eff_k;
+                ids_out[row_out + static_cast<std::size_t>(lane)] =
+                    (keep && cur_i != 0x7FFFFFFF) ? cur_i : -1;
+                vals_out[row_out + static_cast<std::size_t>(lane)] = keep ? cur_v : -INFINITY;
+            }
+            if (32 + lane < top_k) {
+                ids_out[row_out + static_cast<std::size_t>(32 + lane)] = -1;
+                vals_out[row_out + static_cast<std::size_t>(32 + lane)] = -INFINITY;
+            }
+        }
+        return;
     }
-    __syncwarp();
+
+    float cur0_v = -INFINITY;
+    int32_t cur0_i = 0x7FFFFFFF;
+    float cur1_v = -INFINITY;
+    int32_t cur1_i = 0x7FFFFFFF;
+    const int kth_lane = eff_k - 33;
 
     for (int base = warp * 32; base < total; base += 256) {
         const int idx = base + lane;
         const bool in_b = idx < total;
-        const float v = in_b ? __ldg(stage_vals + row_base + idx) : -INFINITY;
-        const int32_t id = in_b ? __ldg(stage_ids + row_base + idx) : 0x7FFFFFFF;
-        const bool pass = in_b && (id != 0x7FFFFFFF) &&
-                          common::topk_better(v, id, sm_vals[warp][top_k - 1],
-                                              sm_ids[warp][top_k - 1]);
-        uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
-        while (mask != 0u) {
-            const int src = __ffs(static_cast<int>(mask)) - 1;
-            mask &= (mask - 1u);
-            const float sv = __shfl_sync(0xFFFFFFFFu, v, src);
-            const int32_t si = __shfl_sync(0xFFFFFFFFu, id, src);
-            if (lane == 0) {
-                common::insert_topk_smem(sm_vals[warp], sm_ids[warp], top_k, sv, si);
-            }
-            __syncwarp();
+        const float in_v = in_b ? __ldg(stage_vals + row_base + idx) : -INFINITY;
+        const int32_t in_i = in_b ? __ldg(stage_ids + row_base + idx) : 0x7FFFFFFF;
+        const float kth_v = __shfl_sync(0xFFFFFFFFu, cur1_v, kth_lane);
+        const int32_t kth_i = __shfl_sync(0xFFFFFFFFu, cur1_i, kth_lane);
+        const bool pass =
+            in_b && (in_i != 0x7FFFFFFF) && common::topk_better(in_v, in_i, kth_v, kth_i);
+        if (__ballot_sync(0xFFFFFFFFu, pass) == 0u) continue;
+        float cand_v = pass ? in_v : -INFINITY;
+        int32_t cand_i = pass ? in_i : 0x7FFFFFFF;
+        common::warp_bitonic_sort32_asc(cand_v, cand_i, lane);
+        if (common::topk_better(cand_v, cand_i, cur1_v, cur1_i)) {
+            cur1_v = cand_v;
+            cur1_i = cand_i;
+        }
+        common::warp_bitonic_merge32_desc(cur1_v, cur1_i, lane);
+        float rev1_v = __shfl_xor_sync(0xFFFFFFFFu, cur1_v, 31);
+        int32_t rev1_i = __shfl_xor_sync(0xFFFFFFFFu, cur1_i, 31);
+        warp_bitonic_merge64_desc(cur0_v, cur0_i, rev1_v, rev1_i, lane);
+        cur1_v = rev1_v;
+        cur1_i = rev1_i;
+        if (32 + lane >= eff_k) {
+            cur1_v = -INFINITY;
+            cur1_i = 0x7FFFFFFF;
         }
     }
+    sm_v[warp][lane] = cur0_v;
+    sm_i[warp][lane] = cur0_i;
+    sm_v[warp][32 + lane] = cur1_v;
+    sm_i[warp][32 + lane] = cur1_i;
     __syncthreads();
 
-    if (tid == 0) {
-        for (int w = 1; w < 8; ++w) {
-            for (int k = 0; k < top_k; ++k) {
-                const int32_t id = sm_ids[w][k];
-                if (id != 0x7FFFFFFF) {
-                    common::insert_topk_smem(sm_vals[0], sm_ids[0], top_k, sm_vals[w][k], id);
-                }
+    for (int stride = 4; stride >= 1; stride >>= 1) {
+        if (warp < stride) {
+            const float c0_v = sm_v[warp + stride][63 - lane];
+            const int32_t c0_i = sm_i[warp + stride][63 - lane];
+            const float c1_v = sm_v[warp + stride][31 - lane];
+            const int32_t c1_i = sm_i[warp + stride][31 - lane];
+            if (common::topk_better(c0_v, c0_i, cur0_v, cur0_i)) {
+                cur0_v = c0_v;
+                cur0_i = c0_i;
             }
+            if (common::topk_better(c1_v, c1_i, cur1_v, cur1_i)) {
+                cur1_v = c1_v;
+                cur1_i = c1_i;
+            }
+            warp_bitonic_merge64_desc(cur0_v, cur0_i, cur1_v, cur1_i, lane);
+            if (32 + lane >= eff_k) {
+                cur1_v = -INFINITY;
+                cur1_i = 0x7FFFFFFF;
+            }
+            sm_v[warp][lane] = cur0_v;
+            sm_i[warp][lane] = cur0_i;
+            sm_v[warp][32 + lane] = cur1_v;
+            sm_i[warp][32 + lane] = cur1_i;
         }
+        __syncthreads();
     }
-    __syncthreads();
 
-    for (int k = tid; k < top_k; k += 256) {
-        const std::size_t dst =
-            static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(k);
-        const int32_t out_i = sm_ids[0][k];
-        ids_out[dst] = (out_i == 0x7FFFFFFF) ? -1 : out_i;
-        vals_out[dst] = sm_vals[0][k];
+    if (warp == 0) {
+        ids_out[row_out + static_cast<std::size_t>(lane)] =
+            (cur0_i == 0x7FFFFFFF) ? -1 : cur0_i;
+        vals_out[row_out + static_cast<std::size_t>(lane)] = cur0_v;
+        if (32 + lane < top_k) {
+            const bool keep = (32 + lane) < eff_k;
+            ids_out[row_out + static_cast<std::size_t>(32 + lane)] =
+                (keep && cur1_i != 0x7FFFFFFF) ? cur1_i : -1;
+            vals_out[row_out + static_cast<std::size_t>(32 + lane)] =
+                keep ? cur1_v : -INFINITY;
+        }
     }
 }
 
@@ -649,7 +768,8 @@ std::size_t s8tc_q6k_topk_scratch_bytes(int m, int cols, int valid_vocab, int to
 
 void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid_vocab, int top_k,
                    int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
-                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                   const int32_t* active_k_dev) {
     SEPPIA_CHECK(x_bf16 && w.data && ids_out && scratch && (top_k == 1 || vals_out != nullptr),
                  "dense::s8tc_q6k_topk: null pointer");
     SEPPIA_CHECK(supports_s8tc_q6k_topk(w, m, top_k) && valid_vocab >= top_k &&
@@ -662,7 +782,7 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
     const int sms = facts.sms;
     const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     const bool use_wide = (m > 8);
-    const int mult_cap = (top_k == 1 || (top_k <= 32 && m <= 64)) ? 4 : 2;
+    const int mult_cap = (top_k == 1 || m <= 8 || (top_k <= 32 && m <= 64)) ? 4 : 2;
     const int n_blocks = choose_s8tc_topk_blocks(valid_vocab, sms, mult_cap);
 
     auto* base = static_cast<uint8_t*>(scratch);
@@ -693,56 +813,57 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
     const auto* w_tiles = static_cast<const uint8_t*>(w.data);
     if (!use_wide) {
         detail::launch_s8tc_q6k_topk_stage1(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks, q8_qs,
-                                            q8_ds, stage_vals, stage_ids, use_l2, stream);
+                                            q8_ds, stage_vals, stage_ids, use_l2, stream,
+                                            active_k_dev);
     } else if (top_k == 1) {
         if (m <= 16) {
             launch_s8tc_topk_wide<2, 1, 1, true>(w_tiles, w.cols, valid_vocab, m, 1, n_blocks,
                                                  q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                 stream);
+                                                 stream, nullptr);
         } else if (m <= 32) {
             launch_s8tc_topk_wide<4, 1, 1, true>(w_tiles, w.cols, valid_vocab, m, 1, n_blocks,
                                                  q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                 stream);
+                                                 stream, nullptr);
         } else if (m <= 64) {
             launch_s8tc_topk_wide<8, 1, 1, true>(w_tiles, w.cols, valid_vocab, m, 1, n_blocks,
                                                  q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                 stream);
+                                                 stream, nullptr);
         } else {
             launch_s8tc_topk_wide<8, 2, 1, true>(w_tiles, w.cols, valid_vocab, m, 1, n_blocks,
                                                  q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                 stream);
+                                                 stream, nullptr);
         }
     } else if (top_k <= 32) {
         if (m <= 16) {
             launch_s8tc_topk_wide<2, 1, 32, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         } else if (m <= 32) {
             launch_s8tc_topk_wide<4, 1, 32, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         } else if (m <= 64) {
             launch_s8tc_topk_wide<8, 1, 32, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         } else {
             launch_s8tc_topk_wide<8, 2, 32, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         }
     } else {
         if (m <= 16) {
             launch_s8tc_topk_wide<2, 1, 64, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         } else if (m <= 32) {
             launch_s8tc_topk_wide<4, 1, 64, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         } else {
             launch_s8tc_topk_wide<8, 1, 64, false>(w_tiles, w.cols, valid_vocab, m, top_k, n_blocks,
                                                    q8_qs, q8_ds, stage_vals, stage_ids, use_l2,
-                                                   stream);
+                                                   stream, active_k_dev);
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -752,10 +873,10 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
             stage_vals, stage_ids, n_blocks, ids_out, vals_out);
     } else if (top_k <= 32) {
         s8tc_topk32_merge_bitonic_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out);
+            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out, active_k_dev);
     } else {
         s8tc_topk64_merge_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out);
+            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out, active_k_dev);
     }
     CUDA_CHECK(cudaGetLastError());
 }

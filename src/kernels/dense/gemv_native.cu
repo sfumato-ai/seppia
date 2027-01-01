@@ -690,9 +690,9 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
 
     auto run_mma = [&]() {
         const int blocks_x = (rows + 15) / 16;
-        if constexpr (k_f != weights::QuantFormat::bf16 &&
-                      ((K == 2048 && SplitK == 4) || (K == 8192 && SplitK == 8))) {
-            if (facts.sms > 0 && blocks_x * SplitK < facts.sms) {
+        if constexpr ((K == 2048 && SplitK == 4) || (K == 8192 && SplitK == 8)) {
+            if ((k_f != weights::QuantFormat::bf16 || !use_pdl) && facts.sms > 0 &&
+                blocks_x * SplitK < facts.sms) {
                 launch_mma_sk<k_f, K, k_m, 16, Uq, E, Gather, k_evict>(rows, use_pdl, stream, wp,
                                                                        sc, epi, rm);
                 return;

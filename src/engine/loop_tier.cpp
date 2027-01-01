@@ -151,6 +151,7 @@ bool Loop::Impl::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_
     };
     const bool can_bg_park =
         !sync_disk && out_store_id == nullptr && device_ != nullptr &&
+        store_->kind() != tier::Kind::host_ram &&
         device_->supports_transfer(PageTransfer::Kind::snapshot) && bg_park_worker_.joinable();
     if (can_bg_park) {
         if (bg_park_has_matching_prefix(entry.tokens, entry.image_digests, entry.tenant_ns,

@@ -889,7 +889,8 @@ bool wants_hybrid_dflash2(spec::Kind kind, const spec::Settings& settings,
 
 TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win,
                                 int wide_max_tokens, std::span<int32_t> out_tokens,
-                                int32_t placeholder_id, int vocab_size) noexcept {
+                                int32_t placeholder_id, int vocab_size,
+                                bool allow_fast_jump) noexcept {
     TreeSuffixPlan plan{};
     const int wide_cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(std::max(0, wide_max_tokens))));
@@ -911,7 +912,8 @@ TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win,
                     (tree_wide_win >= 16 && m.match_len >= k_suffix_hint_min_match_len)));
         if (trigger) {
             int eff_win = tree_wide_win;
-            if (!m.from_corpus && m.match_len >= k_suffix_wide_min_match_len) {
+            if (allow_fast_jump && !m.from_corpus &&
+                m.match_len >= k_suffix_wide_min_match_len) {
                 if (m.count >= 64) {
                     eff_win = std::max(eff_win, std::min(128, wide_cap + 1));
                 } else if (m.count >= 32) {

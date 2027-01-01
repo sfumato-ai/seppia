@@ -521,6 +521,45 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
                     SEPPIA_TEST_EQ(s1[sz(k)], batch8_s8_ids[sz(r, k_inv) + sz(k)]);
                 }
             }
+
+            constexpr int k_stride = 64;
+            const std::size_t ws64_b = dense::s8tc_q6k_topk_scratch_bytes(8, cols, rows, k_stride);
+            DeviceArray<uint8_t> ws64(ws64_b);
+            DeviceArray<int32_t> act_ids(sz(8, k_stride));
+            DeviceArray<float> act_vals(sz(8, k_stride));
+            DeviceArray<int32_t> active_k_dev(1);
+            for (int eff_k : {1, 20, 40, 64}) {
+                const std::vector<int32_t> ek_h{eff_k};
+                active_k_dev.upload(ek_h);
+                dense::s8tc_q6k_topk(x_dev.get(), 8, w_s8.desc, rows, k_stride, act_ids.get(),
+                                     act_vals.get(), ws64.get(), ws64_b, ctx.facts, ctx.paths,
+                                     ctx.stream.get(), active_k_dev.get());
+                DeviceArray<int32_t> dir_ids(sz(8, eff_k));
+                DeviceArray<float> dir_vals(sz(8, eff_k));
+                const std::size_t dir_ws_b = dense::s8tc_q6k_topk_scratch_bytes(8, cols, rows, eff_k);
+                DeviceArray<uint8_t> dir_ws(dir_ws_b);
+                dense::s8tc_q6k_topk(x_dev.get(), 8, w_s8.desc, rows, eff_k, dir_ids.get(),
+                                     (eff_k == 1) ? nullptr : dir_vals.get(), dir_ws.get(), dir_ws_b,
+                                     ctx.facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto got_ids = act_ids.download();
+                const auto got_vals = act_vals.download();
+                const auto ref_ids = dir_ids.download();
+                const auto ref_vals = dir_vals.download();
+                for (int r = 0; r < 8; ++r) {
+                    for (int k = 0; k < eff_k; ++k) {
+                        const std::size_t go = sz(r, k_stride) + sz(k);
+                        const std::size_t ro = sz(r, eff_k) + sz(k);
+                        SEPPIA_TEST_EQ(got_ids[go], ref_ids[ro]);
+                        if (eff_k > 1) SEPPIA_TEST_EQ(got_vals[go], ref_vals[ro]);
+                    }
+                    for (int k = eff_k; k < k_stride; ++k) {
+                        const std::size_t go = sz(r, k_stride) + sz(k);
+                        SEPPIA_TEST_EQ(got_ids[go], -1);
+                        SEPPIA_TEST_CHECK(std::isinf(got_vals[go]) && got_vals[go] < 0.0f);
+                    }
+                }
+            }
         }
     }
     std::printf(

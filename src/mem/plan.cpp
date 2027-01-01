@@ -777,6 +777,8 @@ struct Planner {
         choice.id.extension = checked::narrow<uint64_t>(prefix_slots);
         const bool has_pinned_host_table =
             footprint.aux_mmap_bytes > 0 && policy.ple_io == PleIoPreference::ram;
+        const bool has_compact_drafter = draft != nullptr && draft->compact_tier >= 0;
+        const bool has_vram_codebooks = draft != nullptr && !draft->host_codebooks;
         const bool downgraded_host_table_mmap =
             footprint.aux_mmap_bytes > 0 && request.ple_io == PleIoPreference::auto_pick &&
             policy.ple_io == PleIoPreference::mmap;
@@ -797,6 +799,8 @@ struct Planner {
             .protected_work = {},
             .uses_kv_resident = uses_kv_resident,
             .has_pinned_host_table = has_pinned_host_table,
+            .has_compact_drafter = has_compact_drafter,
+            .has_vram_codebooks = has_vram_codebooks,
             .downgraded_host_table_mmap = downgraded_host_table_mmap,
             .allows_direct_dispatch = true,
             .vision_order = policy.vision_order,
@@ -914,9 +918,15 @@ struct Planner {
             const int has_checkpoint =
                 protect_checkpoint ? std::min(1, pool_candidate.checkpoint_slots) : 0;
             const int spec_verify_active = (protected_verify_rows >= 2) ? 1 : 0;
+            const int protected_prefill_chunk =
+                footprint.min_prefill_chunk_tokens > 0
+                    ? std::min(pool_candidate.prefill_chunk_tokens,
+                               footprint.min_prefill_chunk_tokens)
+                    : pool_candidate.prefill_chunk_tokens;
+            choice.preference.prefill_chunk_tokens = pool_candidate.prefill_chunk_tokens;
             if (auto_expand && spec_verify_target) {
                 choice.preference.protected_work = std::array<int, 7>{
-                    pool_candidate.prefill_chunk_tokens,
+                    protected_prefill_chunk,
                     checkpoint_slots_explicit ? has_checkpoint : spec_verify_active,
                     checkpoint_slots_explicit ? spec_verify_active : has_checkpoint,
                     protected_slots,
@@ -927,14 +937,14 @@ struct Planner {
             } else {
                 choice.preference.protected_work =
                     auto_expand
-                        ? std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                        ? std::array<int, 7>{protected_prefill_chunk,
                                              has_checkpoint,
                                              protected_slots,
                                              protected_verify_rows,
                                              std::min(protected_slots, pool_candidate.neural_slots),
                                              std::min(protected_slots, pool_candidate.suffix_slots),
                                              pool_candidate.kv.initial_mapped_pages}
-                        : std::array<int, 7>{pool_candidate.prefill_chunk_tokens,
+                        : std::array<int, 7>{protected_prefill_chunk,
                                              protected_slots,
                                              has_checkpoint,
                                              protected_verify_rows,
@@ -1121,21 +1131,37 @@ struct Planner {
                     eff_limits.auto_expand_slots &&
                     (!inventory.capacity.is_fully_resident ||
                      (can_dual_dispatch && !allow_dual_dispatch));
-                pool = fit_pool_config(
-                    eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, prefill_chunk,
-                    request.has_drafter,
-                    [&](const PoolConfig& candidate) {
-                        if (minimum_only &&
-                            (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
-                             candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
-                             candidate.suffix_slots > 1)) {
-                            return false;
-                        }
-                        return score_pool(candidate, false);
-                    },
-                    prepare_only ? PoolFitMode::prepare_only
-                                 : (suppress_auto_expand ? PoolFitMode::no_auto_expand
-                                                         : PoolFitMode::full));
+                auto fit_for_chunk = [&](int chunk) {
+                    return fit_pool_config(
+                        eff_limits, plan, base_geom, seal_tail_if_ckpt, !is_growing, chunk,
+                        request.has_drafter,
+                        [&](const PoolConfig& candidate) {
+                            if (minimum_only &&
+                                (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
+                                 candidate.max_spec_verify_rows > 0 ||
+                                 candidate.neural_slots > 1 || candidate.suffix_slots > 1)) {
+                                return false;
+                            }
+                            return score_pool(candidate, false);
+                        },
+                        prepare_only ? PoolFitMode::prepare_only
+                                     : (suppress_auto_expand ? PoolFitMode::no_auto_expand
+                                                             : PoolFitMode::full));
+                };
+                pool = fit_for_chunk(prefill_chunk);
+                const bool need_min_chunk =
+                    !pool.max_slots || pool.max_slots < active_target ||
+                    (fmt_has_checkpoints && pool.checkpoint_slots == 0);
+                if (need_min_chunk && footprint.min_prefill_chunk_tokens > 0 &&
+                    prefill_chunk > footprint.min_prefill_chunk_tokens) {
+                    const int min_chunk = std::min(ctx_tokens, footprint.min_prefill_chunk_tokens);
+                    const PoolConfig min_pool = fit_for_chunk(min_chunk);
+                    const auto rank_pool = [&](const PoolConfig& p) {
+                        return std::tuple{p.max_slots > 0, std::min(active_target, p.max_slots),
+                                          std::min(1, p.checkpoint_slots), p.max_spec_verify_rows};
+                    };
+                    if (rank_pool(min_pool) > rank_pool(pool)) pool = min_pool;
+                }
                 if (!pool.max_slots) return std::nullopt;
                 return pool;
             }
@@ -1320,6 +1346,10 @@ struct Planner {
             bound.can_have_pinned_host_table =
                 footprint.aux_mmap_bytes > 0 && spec.variant.ple_io == PleIoPreference::ram;
             bound.can_allow_direct_dispatch = true;
+            bound.can_have_compact_drafter =
+                spec.variant.drafter != nullptr && spec.variant.drafter->compact_tier >= 0;
+            bound.can_have_vram_codebooks =
+                spec.variant.drafter != nullptr && !spec.variant.drafter->host_codebooks;
             bound.must_use_kv_resident = is_resident;
             bound.min_working_set_order = spec.variant.working_set_order;
             bound.max_resident_experts = total_moe_experts;

@@ -204,6 +204,26 @@ ElasticOutcome apply_elastic(ElasticRequest req, const moe::CacheView& cache,
                 break;
             }
             case ElasticCmdKind::commit_vmm: {
+                if (req.shrink && !req.is_initial_map &&
+                    req.current_mapped_pages == state.outcome.plan.clamped_target_pages &&
+                    !cache.layers.empty() && state.outcome.plan.counts.size() == cache.live.size()) {
+                    std::size_t total_live = 0;
+                    std::size_t total_next = 0;
+                    std::size_t total_max = 0;
+                    for (std::size_t i = 0; i < cache.layers.size(); ++i) {
+                        total_live += static_cast<std::size_t>(std::max(0, cache.live[i]));
+                        total_next +=
+                            static_cast<std::size_t>(std::max(0, state.outcome.plan.counts[i]));
+                        total_max +=
+                            static_cast<std::size_t>(std::max(0, cache.layers[i].max_slots));
+                    }
+                    if (total_next > total_live && total_next < total_max &&
+                        (total_next - total_live) * 16u < total_max) {
+                        state.outcome.plan.is_noop = true;
+                        state.outcome.applied = false;
+                        return state.outcome;
+                    }
+                }
                 if (cmd.prepare_remap) invalidate_graphs();
                 try {
                     cuda::transfer_vmm(ordered, cmd.targets, pool);

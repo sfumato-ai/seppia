@@ -751,6 +751,7 @@ std::size_t s8tc_q6k_topk_scratch_bytes(int m, int cols, int valid_vocab, int to
 
 void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid_vocab, int top_k,
                    int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
-                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                   const int32_t* active_k_dev = nullptr);
 
 }  // namespace seppia::kernels::dense

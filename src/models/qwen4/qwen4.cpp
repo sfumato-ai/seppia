@@ -72,6 +72,8 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     state_->draft_fork_event = cuda::Event::create();
     state_->draft_join_event = cuda::Event::create();
     state_->ev_flush_gdn_h2d_done = cuda::Event::create();
+    state_->ev_gdn_commit_fork = cuda::Event::create();
+    state_->ev_gdn_commit_done = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
     state_->ev_ple_prev_done = cuda::Event::create();
     state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());

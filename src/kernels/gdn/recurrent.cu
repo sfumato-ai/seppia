@@ -912,7 +912,8 @@ __device__ __forceinline__ void init_conv_hist_solo(const float* __restrict__ pr
     }
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false,
+          bool k_stash_only = false>
 __global__ void __launch_bounds__(k_c16_threads, 3)
 conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
@@ -1007,7 +1008,7 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
 
     const float* const prev_cs =
         k_deferred_fold ? pick_bank(banks.conv_state[0], banks.conv_state[1], cur_bank ^ 1)
-                        : conv_state_in;
+                        : (k_stash_only ? banks.conv_state[0] : conv_state_in);
     float* const cur_cs =
         k_deferred_fold ? pick_bank(banks.conv_state[0], banks.conv_state[1], cur_bank) : nullptr;
     const __nv_bfloat16* const prev_cin =
@@ -1066,11 +1067,12 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
         }
     }
 
+    constexpr bool k_stash_banks = k_deferred_fold || k_stash_only;
     __nv_bfloat16* const cin_dst =
-        k_deferred_fold ? pick_bank(banks.conv_in[0], banks.conv_in[1], cur_bank) : conv_in_stash;
+        k_stash_banks ? pick_bank(banks.conv_in[0], banks.conv_in[1], cur_bank) : conv_in_stash;
     __nv_bfloat16* const qkv_dst =
-        k_deferred_fold ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], cur_bank)
-                        : qkv_conv_stash;
+        k_stash_banks ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], cur_bank)
+                      : qkv_conv_stash;
     const bool write_cin = (cin_dst != nullptr) && write_ch;
     const bool write_qkv = (qkv_dst != nullptr) && write_ch;
 
@@ -1101,7 +1103,7 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
             const std::size_t gh = static_cast<std::size_t>(base + c) * gate_stride + h;
             const __nv_bfloat16 a_raw = a[gh];
             const __nv_bfloat16 b_raw = b[gh];
-            if constexpr (k_deferred_fold) {
+            if constexpr (k_deferred_fold || k_stash_only) {
                 if (blockIdx.y == 0) {
                     const std::size_t st_gh =
                         static_cast<std::size_t>(base + c) * static_cast<std::size_t>(v_heads) + h;
@@ -1165,7 +1167,8 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
     pdl_trigger();
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false,
+          bool k_stash_only = false>
 __global__ void __launch_bounds__(k_c16_threads, 3)
 conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
@@ -1319,15 +1322,16 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const uint64_t save_slots_u64 = s_save_slots_u64;
 
     if (tid < k_conv_threads_cta) {
+        constexpr bool k_stash_banks = k_deferred_fold || k_stash_only;
         __nv_bfloat16* const cin_dst =
-            k_deferred_fold ? pick_bank(banks.conv_in[0], banks.conv_in[1], cur_bank)
-                            : conv_in_stash;
+            k_stash_banks ? pick_bank(banks.conv_in[0], banks.conv_in[1], cur_bank)
+                          : conv_in_stash;
         __nv_bfloat16* const qkv_dst =
-            k_deferred_fold ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], cur_bank)
-                            : qkv_conv_stash;
+            k_stash_banks ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], cur_bank)
+                          : qkv_conv_stash;
         const float* const prev_cs =
             k_deferred_fold ? pick_bank(banks.conv_state[0], banks.conv_state[1], cur_bank ^ 1)
-                            : conv_state_in;
+                            : (k_stash_only ? banks.conv_state[0] : conv_state_in);
         float* const cur_cs =
             k_deferred_fold ? pick_bank(banks.conv_state[0], banks.conv_state[1], cur_bank)
                             : nullptr;
@@ -1370,7 +1374,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
         const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
         const __nv_bfloat16 a_raw = a[gh];
         const __nv_bfloat16 b_raw = b[gh];
-        if constexpr (k_deferred_fold) {
+        if constexpr (k_deferred_fold || k_stash_only) {
             if (blockIdx.y == 0) {
                 const std::size_t st_gh =
                     static_cast<std::size_t>(t) * static_cast<std::size_t>(v_heads) + h;
@@ -2070,7 +2074,8 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
     bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
-    const TreeSpec* tree_spec, const DeferredConvBufs& banks_in, cudaStream_t stream, int ba_stride) {
+    const TreeSpec* tree_spec, const DeferredConvBufs& banks_in, cudaStream_t stream, int ba_stride,
+    bool deferred_fold) {
     SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid head counts");
     SEPPIA_CHECK(shape.head_dim == 128 && shape.conv_k == 4,
@@ -2101,11 +2106,12 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
 
     if (tree_spec == nullptr) {
         for_bools(
-            [&](auto tiled_c, auto q8_c, auto evict_c) {
+            [&](auto tiled_c, auto q8_c, auto evict_c, auto fold_c) {
+                constexpr bool k_fold = decltype(fold_c)::value;
                 CUDA_CHECK(pdl_launch(
                     conv1d_recurrent_deferred_norm_gated_128_g16_kernel<
                         decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
-                        true>,
+                        k_fold, !k_fold>,
                     grid, dim3(k_c16_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
                     static_cast<const float*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
                     static_cast<__nv_bfloat16*>(nullptr), a, b, a_log, dt_bias, a_is_neg_exp,
@@ -2114,7 +2120,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                     shape.v_per_k(), tokens, shape.rms_eps, banks,
                     shape.gate_act == GateAct::silu));
             },
-            shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+            shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2, deferred_fold);
         return emit_q8;
     }
 
@@ -2123,9 +2129,11 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     constexpr std::size_t k_tree_dyn_smem =
         static_cast<std::size_t>(k_gdn_max_tree_stack) * k_c16_rec_warps * 2 * 32 * sizeof(float4);
     for_bools(
-        [&](auto tiled_c, auto q8_c, auto evict_c) {
+        [&](auto tiled_c, auto q8_c, auto evict_c, auto fold_c) {
+            constexpr bool k_fold = decltype(fold_c)::value;
             auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<
-                decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value, true>;
+                decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value, k_fold,
+                !k_fold>;
             set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
             CUDA_CHECK(pdl_launch(
                 fn, grid, dim3(k_c16_threads), k_tree_dyn_smem, stream, use_pdl, qkv_raw,
@@ -2136,7 +2144,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                 shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, tree_spec, banks,
                 shape.gate_act == GateAct::silu));
         },
-        shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+        shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2, deferred_fold);
     return emit_q8;
 }
 

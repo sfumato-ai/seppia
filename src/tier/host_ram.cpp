@@ -22,6 +22,11 @@ namespace {
 
 AllocChunkFn make_cuda_chunk_allocator() {
     return [](std::size_t bytes, std::string* error_out) -> std::optional<ChunkBuffer> {
+        if (auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), error_out,
+                                        "tier_host_pin_fallback")) {
+            auto holder = std::make_shared<cuda::PinnedHost>(std::move(*pinned));
+            return ChunkBuffer{holder->data(), holder->bytes(), std::move(holder), true};
+        }
         try {
             auto holder = std::make_shared<cuda::PinnedHost>(cuda::PinnedHost::unpinned(bytes));
             return ChunkBuffer{holder->data(), holder->bytes(), std::move(holder), false};

@@ -519,7 +519,7 @@ static_assert(std::is_trivially_copyable_v<TreeSuffixPlan>);
 
 TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win, int wide_max_tokens,
                                 std::span<int32_t> out_tokens, int32_t placeholder_id = 0,
-                                int vocab_size = 0) noexcept;
+                                int vocab_size = 0, bool allow_fast_jump = true) noexcept;
 
 std::optional<spec::Footprint> probe_draft_footprint(
     const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,

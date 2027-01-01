@@ -651,6 +651,7 @@ inline void dispatch_s8tc_fmt(weights::QuantFormat fmt, const char* msg, Fn&& fn
 void launch_s8tc_q6k_topk_stage1(const uint8_t* w_tiles, int cols, int valid_vocab, int m,
                                  int top_k, int n_blocks, const int32_t* q8_qs,
                                  const float2* q8_ds, float* stage_vals, int32_t* stage_ids,
-                                 bool use_l2, Stream stream);
+                                 bool use_l2, Stream stream,
+                                 const int32_t* active_k_dev = nullptr);
 
 }  // namespace seppia::kernels::dense::detail

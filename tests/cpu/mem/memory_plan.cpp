@@ -6696,6 +6696,69 @@ void test_systemic_class_law3_four_tier_utilization_floors() {
     }
 }
 
+void test_dflash2_compact_and_vram_codebooks_rank_above_partial_moe_slots() {
+    const mem::HostSnapshot host = make_host(64, 48, false);
+    mem::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1750 * k_kib, 1400 * k_mib, 256 * k_mib);
+    fp.num_layers = 40;
+    fp.prefill = {256 * k_mib, 256 * k_mib};
+    fp.decode_scratch_bytes = 128 * k_mib;
+    fp.bytes_per_slot_state = 64 * k_mib;
+    fp.bytes_per_checkpoint = 64 * k_mib;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0};
+    fp.default_kv_format = kv::Format::fp8;
+    fp.drafter.max_neural_slots = 4;
+    fp.drafter.choices = {
+        spec::Placement{
+            .format = weights::QuantFormat::int8,
+            .host_codebooks = false,
+            .compact_tier = 0,
+            .device_bytes = 560 * k_mib,
+            .load_peak_bytes = 560 * k_mib,
+            .neural_slot_bytes = 32 * k_mib,
+            .max_neural_slots = 4,
+        },
+        spec::Placement{
+            .format = weights::QuantFormat::int8,
+            .host_codebooks = true,
+            .compact_tier = -1,
+            .device_bytes = 260 * k_mib,
+            .load_peak_bytes = 260 * k_mib,
+            .neural_slot_bytes = 32 * k_mib,
+            .max_neural_slots = 4,
+        },
+    };
+
+    mem::PlanRequest req{};
+    req.ctx = {mem::CtxMode::fixed, 131072};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.has_drafter = true;
+    req.vision_preference = gpu::VisionPreference::off;
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.pool_limits = mem::PoolLimits{
+        .max_slots = 2,
+        .recommended_max_slots = 2,
+        .target_active_slots = 2,
+        .checkpoint_slots = 1,
+        .target_checkpoint_slots = 1,
+        .max_spec_verify_rows = 32,
+        .max_neural_slots = 2,
+        .auto_expand_slots = false,
+        .use_multi_slot_spec = true,
+        .use_drafter_placement_neural_cap = true,
+    };
+
+    const std::array dev_partial{make_dev(0, 24, 15, false, false, true)};
+    const mem::MemoryPlan p_partial = mem::plan(dev_partial, host, fp, req);
+    SEPPIA_TEST_CHECK(p_partial.is_feasible);
+    SEPPIA_TEST_CHECK(p_partial.has_spilled_experts);
+    SEPPIA_TEST_CHECK(p_partial.drafter_placement.has_value());
+    SEPPIA_TEST_EQ(p_partial.drafter_placement->compact_tier, 0);
+    SEPPIA_TEST_CHECK(!p_partial.drafter_placement->host_codebooks);
+}
+
 }  // namespace
 
 void test_m5_dual_dispatch_graphs_monotonic_and_high_vram_parity() {
@@ -9670,5 +9733,6 @@ int main() {
         test_plan_bucketed_verify_rows_and_high_vram_parity();
         test_plan_drafter_embed_on_host_pairing_and_pin_cap();
         test_word_table_embed_lora_and_host_payload();
+        test_dflash2_compact_and_vram_codebooks_rank_above_partial_moe_slots();
     });
 }

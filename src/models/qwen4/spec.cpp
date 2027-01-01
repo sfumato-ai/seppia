@@ -205,7 +205,7 @@ class Qwen4Verify final : public models::ModelVerify {
         const bool sealed_kv_wide_ready =
             !kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
             (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows));
-        return plan_solo_verify_mode(SoloVerifyModeInput{
+        spec::VerifyMode vm = plan_solo_verify_mode(SoloVerifyModeInput{
             .supports_tree = supports_tree,
             .fast_greedy = fast_greedy,
             .fast_topk = fast_topk,
@@ -215,6 +215,8 @@ class Qwen4Verify final : public models::ModelVerify {
             .indexer_compress_ratio = rt_.model_.indexer_compress_ratio,
             .wants_sparse_qsa = rt_.wants_sparse_qsa(pos + k_max_decode_m),
         });
+        vm.allow_branching_tree = supports_tree;
+        return vm;
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
@@ -254,6 +256,7 @@ class Qwen4Verify final : public models::ModelVerify {
             const nn::StepKey key = rt.make_step_key(
                 1, static_cast<uint8_t>(head_kind), nn::StepKind::linear_decode,
                 rt.current_step_flags(paged_slot0, rt.wants_sparse_qsa(req.pos + 1), false), 1);
+            rt.join_async_gdn_commit_if_needed(stream);
             const cuda::GraphOutcome replay =
                 rt.run_step_graph(key, rt.allow_staged_ple_graph());
             if (st.has_ple && !ple_uva) {
@@ -380,9 +383,10 @@ class Qwen4Verify final : public models::ModelVerify {
                 is_mega ? nn::StepKind::solo_drafter_mega
                         : nn::StepKind::solo_verify_only,
                 tree_flags, 1, static_cast<uint8_t>(tree_ple_slot));
-            if (req.snap_mega_rollback) {
+            if (!is_mega && req.snap_mega_rollback) {
                 rt.snapshot_mega_rollback_state(req.pos, tree_m, stream);
             }
+            rt.join_async_gdn_commit_if_needed(stream);
             const cuda::GraphOutcome replay =
                 rt.run_step_graph(key, rt.allow_staged_ple_graph());
             if (st.has_ple && !ple_uva) {
@@ -424,6 +428,7 @@ class Qwen4Verify final : public models::ModelVerify {
             }
             cuda::sync_download(stream);
             st.step_io.in_flight = false;
+            outcome.stream_synced = true;
             const StepOutDev& out = *st.step_io.out_host();
             const int accepted = std::clamp(out.solo_out.accept.accepted, 0, tree_m - 1);
             outcome.accepted = accepted;
@@ -515,6 +520,7 @@ class Qwen4Verify final : public models::ModelVerify {
             d.supports_tree_mode() && req.path != spec::VerifyPath::wide &&
             req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
             tree_linear_bucket > rem_ctx;
+        rt.join_async_gdn_commit_if_needed(stream);
         const cuda::GraphOutcome replay =
             rt.run_step_graph(verify_key, !tree_ctx_tail_eager && rt.allow_staged_ple_graph());
         if (need_taps && overlap_ctx_proj && rt.drafter_ != nullptr && st.dev_taps != nullptr) {
@@ -544,6 +550,7 @@ class Qwen4Verify final : public models::ModelVerify {
             }
             cuda::sync_download(stream);
             st.step_io.in_flight = false;
+            outcome.stream_synced = true;
             const StepOutDev& out = *st.step_io.out_host();
             next_tok = out.argmax_tokens[0];
             (void)spec::match_wide_slice(
@@ -573,6 +580,7 @@ class Qwen4Verify final : public models::ModelVerify {
                                        cudaMemcpyDeviceToHost, stream));
             cuda::sync_download(stream);
             st.step_io.in_flight = false;
+            outcome.stream_synced = true;
             accepted = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
             next_tok = st.host_accept_pinned->next;
             outcome.rng_counter_after = rng.counter;
@@ -623,6 +631,7 @@ class Qwen4Verify final : public models::ModelVerify {
                                        sizeof(nn::SlotError), cudaMemcpyDeviceToHost, stream));
             cuda::sync_download(stream);
             st.step_io.in_flight = false;
+            outcome.stream_synced = true;
             if (*st.host_solo_error_pinned != nn::SlotError::none) {
                 throw std::runtime_error("invalid_logits");
             }
@@ -650,16 +659,19 @@ class Qwen4Verify final : public models::ModelVerify {
             rt.shift_slot_ple_prev(0, sc.batch_tokens);
             return;
         }
-        if (st.num_gdn > 0) {
+        const bool is_tree = spec::is_tree_path(sc.path);
+        const bool is_mega = (sc.path == spec::VerifyPath::mega);
+        const bool async_gdn = (st.num_gdn > 0) && rt.use_async_gdn_commit();
+        if (async_gdn) {
+            st.pending_gdn.reset();
+        } else if (st.num_gdn > 0) {
             st.pending_gdn.arm_solo(last_next_gdn_bank_, sc.tree_commit, sc.round_pos);
         } else {
             st.pending_gdn.reset();
         }
 
-        const bool is_tree = spec::is_tree_path(sc.path);
-        const bool is_mega = (sc.path == spec::VerifyPath::mega);
         if (!is_mega) {
-            if (is_tree) {
+            if (is_tree || async_gdn) {
                 upload_flush_staged(st, st.host_flush_tree_commit_pinned, st.dev_flush_tree_commit,
                                     sc.tree_commit, stream);
             }
@@ -679,6 +691,40 @@ class Qwen4Verify final : public models::ModelVerify {
                                              sc.round_pos, stream);
         }
 
+        if (async_gdn) {
+            const seppia::kernels::TreeCommit* commit_ptr = nullptr;
+            if (is_mega && !sc.truncated) {
+                commit_ptr = &st.step_out_dev->tree_commit;
+            } else if (is_mega && sc.truncated) {
+                if (st.flush_gdn_h2d_in_flight && st.ev_flush_gdn_h2d_done) {
+                    cuda::sync_stage(st.ev_flush_gdn_h2d_done);
+                    st.flush_gdn_h2d_in_flight = false;
+                }
+                *st.host_flush_tree_commit_pinned = sc.tree_commit;
+                CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit,
+                                           st.host_flush_tree_commit_pinned,
+                                           sizeof(seppia::kernels::TreeCommit),
+                                           cudaMemcpyHostToDevice, stream));
+                if (st.ev_flush_gdn_h2d_done) {
+                    st.ev_flush_gdn_h2d_done.record(stream);
+                    st.flush_gdn_h2d_in_flight = true;
+                }
+                commit_ptr = st.dev_flush_tree_commit;
+            } else {
+                commit_ptr = st.dev_flush_tree_commit;
+            }
+            const seppia::kernels::gdn::HeadMap head_map = first_gdn_head_map(*rt.weights_);
+            const seppia::kernels::gdn::Shape shape = make_gdn_shape(
+                rt.model_, st.gdn_rec.size(), rt.cfg_.facts.l2_bytes, head_map, 1,
+                rt.cfg_.profile.precision.paths.l2_persist_state);
+            st.ev_gdn_commit_fork.record(stream);
+            st.ev_gdn_commit_fork.wait(st.aux_stream.get());
+            seppia::kernels::gdn::commit_all_layers(shape, st.dev_gdn_commit_descs[0], st.num_gdn,
+                                                    commit_ptr, 0, st.aux_stream.get());
+            st.ev_gdn_commit_done.record(st.aux_stream.get());
+            st.gdn_commit_in_flight = true;
+        }
+
         rt.shift_slot_ple_prev(0, sc.batch_tokens);
         if (last_tree_ctx_preproj_) {
             const uint16_t* const taps = taps_ptr();
@@ -690,7 +736,11 @@ class Qwen4Verify final : public models::ModelVerify {
             }
         }
         if (sc.is_terminal) {
-            rt.flush_pending_gdn_if_needed(stream);
+            if (async_gdn) {
+                rt.join_async_gdn_commit_if_needed(stream);
+            } else {
+                rt.flush_pending_gdn_if_needed(stream);
+            }
         }
     }
 

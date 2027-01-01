@@ -356,19 +356,23 @@ constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept
 inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd, int max_tokens,
                               std::span<int32_t> out_tokens, float temperature) noexcept {
     if (temperature > 0.0f || max_tokens < k_suffix_aimd_min_tokens) return 0;
+    const bool sampled_wide = (temperature < 0.0f);
     const int base_win = aimd.window_tokens();
-    const int fast_win = std::min(max_tokens, std::max(base_win, k_suffix_wide_max_tokens));
+    const int fast_win =
+        sampled_wide ? base_win : std::min(max_tokens, std::max(base_win, k_suffix_wide_max_tokens));
     const int probe_cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(fast_win)));
     if (probe_cap < k_suffix_aimd_min_tokens) return 0;
     const SuffixWideMatch m =
         suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
     if (!m.is_strong_wide(base_win) || m.count < k_suffix_aimd_min_tokens) return 0;
-    const int eff_win = (!m.from_corpus && m.match_len >= 12 && m.count >= 64)
-                            ? fast_win
-                            : ((!m.from_corpus && m.match_len >= 8 && m.count >= 32)
-                                   ? std::min(fast_win, std::max(base_win, 32))
-                                   : base_win);
+    const int eff_win = sampled_wide
+                            ? base_win
+                            : ((!m.from_corpus && m.match_len >= 12 && m.count >= 64)
+                                   ? fast_win
+                                   : ((!m.from_corpus && m.match_len >= 8 && m.count >= 32)
+                                          ? std::min(fast_win, std::max(base_win, 32))
+                                          : base_win));
     const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));
     return std::min(m.count, cap);
 }

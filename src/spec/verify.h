@@ -42,7 +42,8 @@ class DraftHostIo {
     int download_draft(const Proposal& prop, int max_tokens, std::span<int32_t> out_tokens,
                        Stream stream);
     void queue_tree_meta(const Proposal& prop, Stream stream);
-    bool sync_and_read_tree_meta(TreeDraftMeta& out, Stream stream);
+    bool sync_and_read_tree_meta(TreeDraftMeta& out, Stream stream,
+                                 bool already_synced = false);
 
   private:
     struct Block {

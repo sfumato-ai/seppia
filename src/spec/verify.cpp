@@ -193,16 +193,20 @@ void DraftHostIo::queue_tree_meta(const spec::Proposal& prop, Stream stream) {
     tree_meta_queued_ = true;
 }
 
-bool DraftHostIo::sync_and_read_tree_meta(spec::TreeDraftMeta& out, Stream stream) {
+bool DraftHostIo::sync_and_read_tree_meta(spec::TreeDraftMeta& out, Stream stream,
+                                          bool already_synced) {
     if (last_tree_meta_dev_ == nullptr) return false;
     if (stream != nullptr) {
         ensure_pinned();
-        if (!tree_meta_queued_) {
+        const bool was_queued = tree_meta_queued_;
+        if (!was_queued) {
             CUDA_CHECK(cudaMemcpyAsync(&block_->tree_meta, last_tree_meta_dev_,
                                        sizeof(spec::TreeDraftMeta), cudaMemcpyDeviceToHost,
                                        static_cast<cudaStream_t>(stream)));
         }
-        cuda::sync_download(stream);
+        if (!already_synced || !was_queued) {
+            cuda::sync_download(stream);
+        }
         tree_meta_in_flight_ = false;
         out = block_->tree_meta;
         tree_meta_queued_ = false;
@@ -782,7 +786,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             tree_meta.harvest(out.tree_meta);
         } else if (tree_meta_queued) {
             spec::TreeDraftMeta fresh{};
-            if (io.sync_and_read_tree_meta(fresh, cfg.stream)) {
+            if (io.sync_and_read_tree_meta(fresh, cfg.stream, out.stream_synced)) {
                 tree_meta.harvest(fresh);
             }
             tree_meta_queued = false;

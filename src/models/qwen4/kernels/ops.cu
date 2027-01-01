@@ -265,10 +265,10 @@ hc_pre_mix_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __r
 
 
 __global__ void __launch_bounds__(k_threads)
-ple_gate_value_kernel(const __nv_bfloat16* __restrict__ key_normed,
+ple_gate_value_kernel(const __nv_bfloat16* key_normed,
                       const __nv_bfloat16* __restrict__ query_normed,
                       const __nv_bfloat16* __restrict__ value,
-                      __nv_bfloat16* __restrict__ gated_out, int hc_count, int hidden,
+                      __nv_bfloat16* gated_out, int hc_count, int hidden,
                       float inv_sqrt_hidden) {
     __shared__ float smem[k_threads >> 5];
     const int tc = static_cast<int>(blockIdx.x);

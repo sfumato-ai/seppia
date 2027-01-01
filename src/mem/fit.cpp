@@ -294,6 +294,9 @@ ChoiceRank choice_rank(const Choice& choice) noexcept {
     rank.tier_order = pref.tier_order;
     rank.has_pinned_host_table = pref.has_pinned_host_table;
     rank.allows_direct_dispatch = pref.allows_direct_dispatch;
+    rank.has_compact_drafter = pref.has_compact_drafter;
+    rank.has_vram_codebooks = pref.has_vram_codebooks;
+    rank.prefill_chunk_tokens = pref.prefill_chunk_tokens;
     rank.working_set_order = pref.working_set_order;
     rank.resident_experts = cap.resident_experts;
     rank.min_cached_slots = cap.min_cached_slots;

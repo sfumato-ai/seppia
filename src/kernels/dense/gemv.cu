@@ -699,28 +699,38 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                                          stream, epi, q8_ws);
         return;
     }
+    const bool use_pdl_native = (paths.pdl) && facts.has_pdl;
     if (m >= 2 && m <= k_max_decode_m && w.layout == weights::DenseLayout::row_major &&
-        k != 3072 && w.format != weights::QuantFormat::bf16) {
+        k != 3072 && (w.format != weights::QuantFormat::bf16 || !use_pdl_native)) {
         const int row_tiles = (w.rows + 15) / 16;
         const int target_sms = (facts.sms > 0) ? facts.sms : 128;
         if (row_tiles < target_sms) {
-            const bool use_pdl = (paths.pdl) && facts.has_pdl;
+            const bool use_pdl = use_pdl_native;
             const bool use_l2 =
                 (paths.l2_evict_first) && facts.has_l2_evict_first;
-            const int sk4 = pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4);
-            const int sk2 =
-                (sk4 == 0 || row_tiles * sk4 < target_sms)
-                    ? pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 2)
-                    : 0;
-            if (sk2 > sk4 && sk2 > 1) {
-                launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
-                                                 use_l2, stream, epi, q8_ws);
-                return;
-            }
-            if (sk4 > 1) {
-                launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                 use_l2, stream, epi, q8_ws);
-                return;
+            if (w.format == weights::QuantFormat::bf16) {
+                const int sk4 = pick_bf16_fused_split_k(w.rows, k, target_sms);
+                if (sk4 > 1) {
+                    launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
+                                                     use_l2, stream, epi, q8_ws);
+                    return;
+                }
+            } else {
+                const int sk4 = pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4);
+                const int sk2 =
+                    (sk4 == 0 || row_tiles * sk4 < target_sms)
+                        ? pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 2)
+                        : 0;
+                if (sk2 > sk4 && sk2 > 1) {
+                    launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
+                                                     use_l2, stream, epi, q8_ws);
+                    return;
+                }
+                if (sk4 > 1) {
+                    launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
+                                                     use_l2, stream, epi, q8_ws);
+                    return;
+                }
             }
         }
     }

@@ -294,8 +294,10 @@ void Model::populate_gdn_commit_descs() {
 }
 
 void Model::flush_pending_gdn_if_needed(Stream stream) {
-    if (!state_ || !state_->pending_gdn.has_pending()) return;
+    if (!state_) return;
     Stream s = stream != nullptr ? stream : stream_.get();
+    join_async_gdn_commit_if_needed(s);
+    if (!state_->pending_gdn.has_pending()) return;
     const bool l2_persist_on =
         cfg_.profile.precision.paths.l2_persist_state;
     const seppia::kernels::gdn::HeadMap head_map = first_gdn_head_map(*weights_);
@@ -650,6 +652,7 @@ void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
     const int src = state_->slots.resolve_phys_slot(src_ref);
     if (dst == src) return;
     Stream s = stream_.get();
+    if (dst == 0 || src == 0) join_async_gdn_commit_if_needed(s);
     flush_pending_gdn_if_needed(s);
     const auto du = static_cast<std::size_t>(dst);
     const auto su = static_cast<std::size_t>(src);

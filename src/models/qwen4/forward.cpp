@@ -1913,8 +1913,8 @@ void Model::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
     auto key = run_linear_bf16_prepared(c, lw.ple.key, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
     auto val = run_linear_bf16_prepared(c, lw.ple.value, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
     auto query = c.alloc<__nv_bfloat16>(tokens, hc_dim);
-    auto gated = c.alloc<__nv_bfloat16>(tokens, hc_dim);
-    auto gated_norm = c.alloc<__nv_bfloat16>(tokens, hc_dim);
+    auto gated = key;
+    auto gated_norm = query;
     if (c.is_measuring()) return;
 
     kernels::grouped_rms_norm_bf16(key.data, lw.ple.norm_key, key.data, tokens, hc_count, hidden,
@@ -1997,6 +1997,10 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
     const bool ba_is_mx = seppia::kernels::dense::supports_mx_mma(lw.gdn.ba, tokens, cfg_.facts,
                                                           cfg_.profile.precision.paths);
     const int eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 128;
+    const bool qkvz_no_splitk =
+        qkvz_is_fp8_a16 || qkvz_is_mx || dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens, eff_sms);
+    const bool ba_no_splitk =
+        ba_is_fp8_a16 || ba_is_mx || dense_no_splitk_non_fp8(lw.gdn.ba, tokens, eff_sms);
     const bool can_par_ba =
         !is_prefill && state_->aux_stream && merged_qkvz && merged_ba && !merged_qkvz_ba &&
         (seppia::kernels::dense::is_native_format(lw.gdn.qkv_z.format) || q8_x) &&
@@ -2006,9 +2010,7 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
         !(lw.gdn.ba.format == weights::QuantFormat::fp8 && tokens > k_fp8_decode_strip_m) &&
         dense_has_fast_decode(lw.gdn.qkv_z, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
         dense_has_fast_decode(lw.gdn.ba, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
-        (qkvz_is_fp8_a16 || qkvz_is_mx ||
-         dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens, eff_sms)) &&
-        (ba_is_fp8_a16 || ba_is_mx || dense_no_splitk_non_fp8(lw.gdn.ba, tokens, eff_sms));
+        (qkvz_no_splitk || ba_no_splitk);
     constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
     const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
     const bool par_ba = can_par_ba && !c.is_measuring();
@@ -2131,7 +2133,8 @@ nn::Tensor<__nv_bfloat16> Model::run_gdn_layer(
                           shape, qkv_in, qkv_stride, lw.gdn.conv_w, a_ptr, b_ptr, lw.gdn.a_log,
                           lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, z_in, z_stride, lw.gdn.norm_w,
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
-                          deferred->tree_spec, banks, c.stream, ba_stride);
+                          deferred->tree_spec, banks, c.stream, ba_stride,
+                          !use_async_gdn_commit());
         }
         emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr, is_prefill);
         return out;
@@ -2369,18 +2372,8 @@ nn::Tensor<__nv_bfloat16> Model::run_qsa_layer(
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
     const int qsa_eff_sms = cfg_.facts.sms > 0 ? cfg_.facts.sms : 128;
     const auto is_par_idx_w = [&](const weights::Dense& w) noexcept {
-        const int fp8_chk_m =
-            (!is_prefill && tokens <= k_max_step_rows) ? std::min(tokens, k_fp8_decode_strip_m)
-                                                       : tokens;
-        const bool w_no_splitk =
-            (w.format == weights::QuantFormat::fp8)
-                ? fp8_no_splitk(w, fp8_chk_m, cfg_.facts)
-                : (seppia::kernels::dense::supports_mx_mma(w, tokens, cfg_.facts,
-                                                   cfg_.profile.precision.paths)
-                       ? mx_no_splitk(w, tokens, cfg_.facts, cfg_.profile.precision.paths)
-                       : dense_no_splitk_non_fp8(w, tokens, qsa_eff_sms));
-        return is_par_dense_fmt(w.format) && (seppia::kernels::dense::is_native_format(w.format) || q8_x) &&
-               w_no_splitk &&
+        return is_par_dense_fmt(w.format) &&
+               (seppia::kernels::dense::is_native_format(w.format) || q8_x) &&
                dense_has_fast_decode(w, tokens, cfg_.facts, cfg_.profile.precision.paths);
     };
     const int qkv_fp8_chk_m =
@@ -3405,6 +3398,10 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
     const BatchStepSlots* const batch_slots_ptr = is_batch ? &batch_slots_val : nullptr;
 
     if (!c.is_measuring()) {
+        if (is_solo_mega && state_->step_in_dev != nullptr) {
+            emit_mega_rollback_snapshot(&state_->step_in_dev->solo_args.commit_pos0, rows,
+                                        c.stream);
+        }
         if (is_batch && state_->slots.dev_block_tables != nullptr &&
             state_->slots.max_pages_per_slot > 0) {
             seppia::kernels::attn::patch_block_tables(state_->slots.dev_block_tables,
@@ -3650,6 +3647,7 @@ cuda::GraphOutcome Model::run_step_graph(const nn::StepKey& key, bool allow_grap
           batch_req != nullptr && batch_req->is_spec_verify()));
     models::StepMetric metric = models::StepMetric::decode;
     if (key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_drafter_mega)) {
+        ensure_mega_rollback_arena();
         metric = models::StepMetric::mega_graph;
     } else if (key.step_kind == static_cast<uint8_t>(nn::StepKind::batch_verify) &&
                step_key_batch_tree(key)) {
@@ -3721,6 +3719,54 @@ void Model::ensure_mega_rollback_arena() {
     }
     state_->mega_seal_win_bak =
         layout.seal_bytes > 0 ? state_->mega_rollback_arena.at(layout.seal_offset) : nullptr;
+}
+
+void Model::emit_mega_rollback_snapshot(const int64_t* pos_dev, int tree_m, Stream s) const {
+    if (!state_->mega_rollback_arena) return;
+    Stream stream = s ? s : stream_.get();
+    const bool sealed = kv::is_sealed(state_->kv.format);
+    const int n_full = state_->kv.num_layers;
+    const std::size_t ple_b = state_->has_ple && state_->ple_conv != nullptr
+                                  ? static_cast<std::size_t>(state_->ple_conv_slot_stride) *
+                                        sizeof(float)
+                                  : 0;
+    const std::size_t qsa_b = n_full > 0
+                                  ? static_cast<std::size_t>(state_->qsa_tail_slot_stride) *
+                                        sizeof(float)
+                                  : 0;
+    const std::size_t seal_b =
+        (sealed && n_full > 0)
+            ? static_cast<std::size_t>(n_full) * 2u * static_cast<std::size_t>(model_.kv_heads) *
+                  static_cast<std::size_t>(kv::k_seal_ring_tokens) *
+                  static_cast<std::size_t>(model_.head_dim) * sizeof(uint16_t)
+            : 0;
+    if (ple_b == 0 && qsa_b == 0 && seal_b == 0) return;
+
+    if (ple_b > 0 && state_->mega_ple_conv_bak != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(state_->mega_ple_conv_bak, state_->ple_conv, ple_b,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    if (qsa_b > 0) {
+        for (int f = 0; f < n_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (state_->qsa_k_tail[f] != nullptr && state_->mega_qsa_tail_bak[fi] != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->mega_qsa_tail_bak[fi], state_->qsa_k_tail[f],
+                                           qsa_b, cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+    }
+    if (seal_b > 0 && state_->mega_seal_win_bak != nullptr) {
+        seppia::kernels::attn::GqaSealWinCopy wc{
+            .pos_dev = pos_dev,
+            .total_tokens = tree_m,
+            .layers = n_full,
+            .backup_base = state_->mega_seal_win_bak,
+            .shape = gqa_shape_of(model_),
+        };
+        std::copy_n(state_->kv.k_win_ptrs.data(), n_full, wc.k_win);
+        std::copy_n(state_->kv.v_win_ptrs.data(), n_full, wc.v_win);
+        seppia::kernels::attn::gqa_backup_seal_win(wc, stream);
+    }
 }
 
 void Model::snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s) {

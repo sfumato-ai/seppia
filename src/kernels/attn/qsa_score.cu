@@ -20,10 +20,11 @@ constexpr int k_score_pf_bm = 64;
 constexpr int k_score_pf_bn = 64;
 constexpr int k_score_pf_min_m = 64;
 
+template <bool Paged>
 __device__ __forceinline__ int qsa_map_pool_block(const int32_t* __restrict__ block_table,
                                                   int max_pages, int bpp_shift, int bpp_mask,
                                                   int b) {
-    if (block_table == nullptr) return b;
+    if constexpr (!Paged) return b;
     const int lp = b >> bpp_shift;
     const int phys_page = (lp >= 0 && lp < max_pages) ? __ldg(block_table + lp) : 0;
     return (phys_page << bpp_shift) | (b & bpp_mask);
@@ -31,15 +32,18 @@ __device__ __forceinline__ int qsa_map_pool_block(const int32_t* __restrict__ bl
 
 __device__ __forceinline__ float load_qsa_weight(const uint16_t* __restrict__ q_weights_bf16,
                                                  int mi, int q_heads, int h) {
-    if (q_weights_bf16 == nullptr) return 1.0f;
     return __bfloat162float(
         __ushort_as_bfloat16(__ldg(q_weights_bf16 + static_cast<std::size_t>(mi) * q_heads + h)));
 }
 
-__device__ __forceinline__ float finalize_qsa_score(float total, float eff_scale,
-                                                    bool has_weights) {
+template <bool HasWeights>
+__device__ __forceinline__ float finalize_qsa_score(float total, float eff_scale) {
     const float s = total * eff_scale;
-    return has_weights ? (s + 0.0f) : (fmaxf(s, 0.0f) + 0.0f);
+    if constexpr (HasWeights) {
+        return s + 0.0f;
+    } else {
+        return fmaxf(s, 0.0f) + 0.0f;
+    }
 }
 
 __device__ __forceinline__ void stage_qsa_q_head(uint16_t* dst, const uint16_t* __restrict__ q_idx,
@@ -59,6 +63,7 @@ __device__ __forceinline__ void stage_qsa_q_head(uint16_t* dst, const uint16_t* 
     cp_async_commit();
 }
 
+template <bool HasWeights, bool Paged>
 __global__ void __launch_bounds__(k_score_tc_nt, 3)
 qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            const uint8_t* __restrict__ k_pool_fp8,
@@ -124,7 +129,8 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
             const int b = b_base + r;
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (b < n_blocks_max) {
-                const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
+                const int pb =
+                    qsa_map_pool_block<Paged>(block_table, max_pages, bpp_shift, bpp_mask, b);
                 raw = __ldg(reinterpret_cast<const uint4*>(
                     k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16));
             }
@@ -140,7 +146,6 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
         }
 
-        const bool has_weights = (q_weights_bf16 != nullptr);
         float total[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         if (q_resident) {
             __syncthreads();
@@ -158,16 +163,26 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                     mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
                     mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
                 }
-                const int mi0 = m_base + gid;
-                const int mi1 = mi0 + 8;
-                const float wh[2] = {
-                    (mi0 < m) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h) : 0.0f,
-                    (mi1 < m) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h) : 0.0f};
+                if constexpr (HasWeights) {
+                    const int mi0 = m_base + gid;
+                    const int mi1 = mi0 + 8;
+                    const float wh[2] = {
+                        (mi0 < m) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h) : 0.0f,
+                        (mi1 < m) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h) : 0.0f};
 #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
+                    for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        total[nt][e] = fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
+                        for (int e = 0; e < 4; ++e) {
+                            total[nt][e] = fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            total[nt][e] += fmaxf(dot[nt][e], 0.0f);
+                        }
                     }
                 }
             }
@@ -193,16 +208,26 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                     mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
                     mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
                 }
-                const int mi0 = m_base + gid;
-                const int mi1 = mi0 + 8;
-                const float wh[2] = {
-                    (mi0 < m) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h) : 0.0f,
-                    (mi1 < m) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h) : 0.0f};
+                if constexpr (HasWeights) {
+                    const int mi0 = m_base + gid;
+                    const int mi1 = mi0 + 8;
+                    const float wh[2] = {
+                        (mi0 < m) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h) : 0.0f,
+                        (mi1 < m) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h) : 0.0f};
 #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
+                    for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        total[nt][e] = fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
+                        for (int e = 0; e < 4; ++e) {
+                            total[nt][e] = fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            total[nt][e] += fmaxf(dot[nt][e], 0.0f);
+                        }
                     }
                 }
                 if (h + 1 < q_heads) {
@@ -221,7 +246,7 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                 const int b = b_base + warp * 16 + nt * 8 + t4 * 2 + (e & 1);
                 if (b < n_blocks_r[r]) {
                     scores[static_cast<std::size_t>(mi) * max_blocks + b] =
-                        finalize_qsa_score(total[nt][e], eff_scale, has_weights);
+                        finalize_qsa_score<HasWeights>(total[nt][e], eff_scale);
                 }
             }
         }
@@ -300,7 +325,7 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
         const int b = b_base + r;
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (b < n_blocks_max) {
-            const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
+            const int pb = qsa_map_pool_block<true>(block_table, max_pages, bpp_shift, bpp_mask, b);
             raw = __ldg(reinterpret_cast<const uint4*>(
                 k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16));
         }
@@ -351,8 +376,10 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
             }
         }
         const float wh[2] = {
-            (mi0 < m) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h) : 0.0f,
-            (mi1 < m) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h) : 0.0f};
+            (mi0 < m && has_weights) ? load_qsa_weight(q_weights_bf16, mi0, q_heads, h)
+                                     : (mi0 < m ? 1.0f : 0.0f),
+            (mi1 < m && has_weights) ? load_qsa_weight(q_weights_bf16, mi1, q_heads, h)
+                                     : (mi1 < m ? 1.0f : 0.0f)};
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
@@ -375,7 +402,8 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
             const int b = b_base + wn * 32 + nt * 8 + t4 * 2 + (e & 1);
             if (b < n_blocks_r[r]) {
                 scores[static_cast<std::size_t>(mi) * max_blocks + b] =
-                    finalize_qsa_score(total[nt][e], eff_scale, has_weights);
+                    has_weights ? finalize_qsa_score<true>(total[nt][e], eff_scale)
+                                : finalize_qsa_score<false>(total[nt][e], eff_scale);
             }
         }
     }
@@ -411,11 +439,33 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         const int max_x = std::max(k_score_tc_max_x_decode, sms * 2);
         const int x_blocks = std::min(raw_x, max_x);
         const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(grid_y));
-        qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, stream>>>(
-            static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,
-            eff_scale, args.m, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
-            max_blocks, scores, fused_aux_base, args.tree_mode, args.tree_spec, args.block_table,
-            args.max_pages, bpp_shift, bpp_mask);
+        const bool has_w = (args.q_weights_bf16 != nullptr);
+        const bool paged = (args.block_table != nullptr);
+        if (has_w && paged) {
+            qsa_score_blocks_tc_kernel<true, true><<<grid, k_score_tc_nt, 0, stream>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,
+                eff_scale, args.m, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
+                max_blocks, scores, fused_aux_base, args.tree_mode, args.tree_spec,
+                args.block_table, args.max_pages, bpp_shift, bpp_mask);
+        } else if (has_w) {
+            qsa_score_blocks_tc_kernel<true, false><<<grid, k_score_tc_nt, 0, stream>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,
+                eff_scale, args.m, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
+                max_blocks, scores, fused_aux_base, args.tree_mode, args.tree_spec,
+                args.block_table, args.max_pages, bpp_shift, bpp_mask);
+        } else if (paged) {
+            qsa_score_blocks_tc_kernel<false, true><<<grid, k_score_tc_nt, 0, stream>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,
+                eff_scale, args.m, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
+                max_blocks, scores, fused_aux_base, args.tree_mode, args.tree_spec,
+                args.block_table, args.max_pages, bpp_shift, bpp_mask);
+        } else {
+            qsa_score_blocks_tc_kernel<false, false><<<grid, k_score_tc_nt, 0, stream>>>(
+                static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,
+                eff_scale, args.m, args.q_heads, args.compress_ratio, args.pos0, args.pos_dev,
+                max_blocks, scores, fused_aux_base, args.tree_mode, args.tree_spec,
+                args.block_table, args.max_pages, bpp_shift, bpp_mask);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 }

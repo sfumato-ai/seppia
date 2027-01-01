@@ -174,6 +174,7 @@ struct VerifyStepOutcome {
     bool used_device_overlap = false;
     bool is_tree_actual = false;
     bool tree_meta_ready = false;
+    bool stream_synced = false;
     spec::TreeDraftMeta tree_meta{};
     spec::Proposal overlapped_prop{};
 };
@@ -302,7 +303,9 @@ struct WideVerifyConfig {
         const int min_cap = out_raw_tokens != nullptr ? max_decode_m : min_wide_draft_tokens;
         if (cap < min_cap) return 0;
         int raw = drafter.wide_draft_tokens(draft_out.first(static_cast<std::size_t>(cap)),
-                                            allow_sampled ? 0.0f : temperature);
+                                            (allow_sampled && temperature > 0.0f)
+                                                ? -temperature
+                                                : (allow_sampled ? 0.0f : temperature));
         if (constraint != nullptr && raw > 0) {
             raw = clip_constrained_draft(
                 constraint,

@@ -489,23 +489,74 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
     }
 }
 
-int compute_s8tc_split_k(int n_tiles, int n_blks, int m, int eff_sms,
-                         bool has_split_scratch) noexcept {
+int pick_wave_balanced_split_k(int n_tiles, int n_blks, int max_sk, int eff_sms) noexcept {
+    if (max_sk < 2 || n_tiles <= 0 || n_blks < 64) return 1;
+    if ((n_tiles % eff_sms) == 0) return 1;
+    const int waves1 = (n_tiles + eff_sms - 1) / eff_sms;
+    if (n_tiles * 100 >= waves1 * eff_sms * 88) return 1;
+    int best_sk = 1;
+    int best_score = (n_tiles * 1000) / (waves1 * eff_sms);
+    for (int cand : {2, 4}) {
+        if (cand > max_sk || n_blks < cand * 16) continue;
+        const int ctas = n_tiles * cand;
+        if (ctas > eff_sms * 8) continue;
+        const int waves = (ctas + eff_sms - 1) / eff_sms;
+        int score = (ctas * 1000) / (waves * eff_sms);
+        if (ctas >= eff_sms * 3 && n_blks >= cand * 24) score += 60;
+        if ((n_blks % cand) == 0) score += 20;
+        if (score > best_score) {
+            best_score = score;
+            best_sk = cand;
+        }
+    }
+    return best_sk;
+}
+
+int compute_s8tc_split_k(int n_tiles, int n_blks, int m, int eff_sms, bool has_split_scratch,
+                         bool use_pdl) noexcept {
+    const bool allow_wave_sk = !use_pdl;
+    const int max_tiles = allow_wave_sk ? (3 * eff_sms) : eff_sms;
+    const int min_blks = (n_tiles >= eff_sms) ? 64 : 32;
     const bool partial_wave = (n_tiles < eff_sms) && (n_tiles * 2 > eff_sms);
-    if (m <= 0 || m > 32 || n_tiles <= 0 || n_tiles >= eff_sms || !has_split_scratch ||
-        n_tiles > k_q8_done_max_tiles || n_blks < 32) {
+    if (m <= 0 || m > 32 || n_tiles <= 0 || n_tiles >= max_tiles || !has_split_scratch ||
+        n_tiles > k_q8_done_max_tiles || n_blks < min_blks) {
         return 1;
     }
     const std::size_t elem_stride = static_cast<std::size_t>(32) * 16u;
     const int max_sk_mem = static_cast<int>(
         k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
     const int max_sk = std::min({16, n_blks / 4, max_sk_mem});
+    if (n_tiles >= eff_sms) {
+        return pick_wave_balanced_split_k(n_tiles, n_blks, max_sk, eff_sms);
+    }
     const int target_ctas =
         partial_wave ? (eff_sms * 4)
                      : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2));
     int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
     if (split_k == 1 && max_sk >= 2) split_k = 2;
     return split_k;
+}
+
+S8tcPath pick_s8tc_path_impl(const weights::Dense& w, int m, int sms, bool has_split_scratch,
+                             bool use_pdl) noexcept {
+    if (m <= 0 || w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map != nullptr ||
+        s8tc_matrix_bytes(w.format, w.rows, w.cols) == 0) {
+        return S8tcPath::none;
+    }
+    const int n_tiles = (w.rows + 15) >> 4;
+    const int n_blks = w.cols >> 5;
+    const int eff_sms = std::max(1, sms);
+    if (compute_s8tc_split_k(n_tiles, n_blks, m, eff_sms, has_split_scratch, use_pdl) > 1) {
+        if (m == 1) return S8tcPath::splitk_bt1_m1;
+        if (m <= 8) return S8tcPath::splitk_bt1;
+        if (m <= 16) return S8tcPath::splitk_bt2;
+        if (m <= 24) return S8tcPath::splitk_bt3;
+        return S8tcPath::splitk_bt4;
+    }
+    if (m <= 8) return S8tcPath::bt1;
+    if (m <= 16) return S8tcPath::bt2;
+    if (m <= 24) return S8tcPath::bt3;
+    return S8tcPath::bt4;
 }
 
 template <weights::QuantFormat Fmt, l2::Evict Evict>
@@ -518,11 +569,11 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     const int n_blks = w.cols >> 5;
     const int eff_sms = std::max(1, sms);
     const bool has_split = (split_partial != nullptr && split_done != nullptr);
-    const S8tcPath path = pick_s8tc_path(w, m, out_f32 != nullptr, sms, has_split);
+    const S8tcPath path = pick_s8tc_path_impl(w, m, sms, has_split, use_pdl);
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
 
     auto launch_sk = [&](auto bt_c, auto out_c, auto m1_c) {
-        const int split_k = compute_s8tc_split_k(n_tiles, n_blks, m, eff_sms, has_split);
+        const int split_k = compute_s8tc_split_k(n_tiles, n_blks, m, eff_sms, has_split, use_pdl);
         const std::size_t elem_stride = static_cast<std::size_t>(m) * 16u;
         SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *
                              elem_stride <=
@@ -626,24 +677,7 @@ void launch_s8tc_gemv_evict(const weights::Dense& w, int m, const int32_t* q8_qs
 
 S8tcPath pick_s8tc_path(const weights::Dense& w, int m, bool /*out_f32*/, int sms,
                         bool has_split_scratch) noexcept {
-    if (m <= 0 || w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map != nullptr ||
-        s8tc_matrix_bytes(w.format, w.rows, w.cols) == 0) {
-        return S8tcPath::none;
-    }
-    const int n_tiles = (w.rows + 15) >> 4;
-    const int n_blks = w.cols >> 5;
-    const int eff_sms = std::max(1, sms);
-    if (compute_s8tc_split_k(n_tiles, n_blks, m, eff_sms, has_split_scratch) > 1) {
-        if (m == 1) return S8tcPath::splitk_bt1_m1;
-        if (m <= 8) return S8tcPath::splitk_bt1;
-        if (m <= 16) return S8tcPath::splitk_bt2;
-        if (m <= 24) return S8tcPath::splitk_bt3;
-        return S8tcPath::splitk_bt4;
-    }
-    if (m <= 8) return S8tcPath::bt1;
-    if (m <= 16) return S8tcPath::bt2;
-    if (m <= 24) return S8tcPath::bt3;
-    return S8tcPath::bt4;
+    return pick_s8tc_path_impl(w, m, sms, has_split_scratch, true);
 }
 
 namespace detail {

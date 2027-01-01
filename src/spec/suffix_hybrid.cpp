@@ -43,8 +43,10 @@ int SuffixHybridDrafter::wide_draft_tokens(std::span<int32_t> out_tokens,
                                            float temperature) const noexcept {
     if (cfg_.override_mode == HybridOverride::tree_hint_or_wide && tree_mode_enabled_ &&
         inner_->supports_tree_mode()) {
+        const bool allow_fast_jump = (temperature >= 0.0f);
         return dflash2::plan_tree_suffix(solo_suffix(), tree_wide_win_, wide_max_tokens_,
-                                         out_tokens, placeholder_id_, cfg_.tree_vocab_size)
+                                         out_tokens, placeholder_id_, cfg_.tree_vocab_size,
+                                         allow_fast_jump)
             .wide_tokens;
     }
     return lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, out_tokens, temperature);

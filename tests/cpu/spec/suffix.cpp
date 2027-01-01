@@ -1462,6 +1462,12 @@ void test_suffix_aimd() {
     idx_long.append(0, long_stream);
     seppia::spec::SuffixAimd fresh_aimd;
     SEPPIA_TEST_EQ(
+        seppia::spec::lookup_wide_suffix(idx_long, fresh_aimd, seppia::spec::k_suffix_wide_max_tokens, out, -0.7f),
+        fresh_aimd.window_tokens());
+    SEPPIA_TEST_EQ(
+        seppia::spec::lookup_wide_suffix(idx_long, fresh_aimd, seppia::spec::k_suffix_wide_max_tokens, out, 0.5f),
+        0);
+    SEPPIA_TEST_EQ(
         seppia::spec::lookup_wide_suffix(idx_long, fresh_aimd, seppia::spec::k_suffix_wide_max_tokens, out, 0.0f),
         seppia::spec::k_suffix_wide_max_tokens);
     SEPPIA_TEST_EQ(out[0], 4000);
@@ -1636,6 +1642,11 @@ void test_dflash2_tree_suffix_plan() {
         const TreeSuffixPlan p128_cap32 =
             plan_tree_suffix(idx128, 8, 31, probe, k_mask, k_vocab);
         SEPPIA_TEST_EQ(p128_cap32.wide_tokens, 31);
+
+        const TreeSuffixPlan p128_no_jump =
+            plan_tree_suffix(idx128, 8, seppia::spec::k_suffix_wide_max_tokens, probe, k_mask,
+                             k_vocab, false);
+        SEPPIA_TEST_EQ(p128_no_jump.wide_tokens, 15);
     }
 
     {

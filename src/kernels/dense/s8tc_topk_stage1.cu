@@ -165,10 +165,11 @@ __global__ void __launch_bounds__(256, 3)
 s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int valid_vocab,
                            int m_total, int top_k, const int32_t* __restrict__ q8_qs,
                            const float2* __restrict__ q8_ds, float* __restrict__ stage_vals,
-                           int32_t* __restrict__ stage_ids) {
+                           int32_t* __restrict__ stage_ids,
+                           const int32_t* __restrict__ active_k_dev) {
     constexpr int k_warps = 8;
     constexpr int k_threads = 256;
-    __shared__ int32_t sm_qs[64][8][9];
+    __shared__ int32_t sm_qs[64][8][8];
     __shared__ float sm_d[64][8];
     __shared__ float sm_red[2][k_warps][8][17];
     __shared__ float sm_vals[8][MaxK];
@@ -176,21 +177,22 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
     __shared__ float sm_kth_v[8];
     __shared__ int32_t sm_kth_i[8];
 
+    const int eff_k = (active_k_dev != nullptr) ? common::effective_top_k(*active_k_dev, top_k) : top_k;
     const int tid = static_cast<int>(threadIdx.x);
     const int nblocks = cols >> 5;
     for (int i = tid; i < m_total * nblocks * 8; i += k_threads) {
         const int pm = i / (nblocks * 8);
         const int rem = i - pm * (nblocks * 8);
-        sm_qs[rem >> 3][pm][rem & 7] = __ldg(q8_qs + i);
+        sm_qs[rem >> 3][pm][(rem & 7) ^ (pm & 4)] = __ldg(q8_qs + i);
     }
     for (int i = tid; i < m_total * nblocks; i += k_threads) {
         const int pm = i / nblocks;
         const int pb = i - pm * nblocks;
         sm_d[pb][pm] = __ldg(&q8_ds[i].x);
     }
-    for (int i = tid; i < m_total * top_k; i += k_threads) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
+    for (int i = tid; i < m_total * eff_k; i += k_threads) {
+        const int pm = i / eff_k;
+        const int pk = i - pm * eff_k;
         sm_vals[pm][pk] = -INFINITY;
         sm_ids[pm][pk] = 0x7FFFFFFF;
     }
@@ -248,9 +250,10 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
                 const float2 f1 = __half22float2(cur.sc1);
 
                 const uint32_t b0 =
-                    (gid < m_total) ? static_cast<uint32_t>(sm_qs[blk][gid][gth]) : 0u;
+                    (gid < m_total) ? static_cast<uint32_t>(sm_qs[blk][gid][gth ^ (gid & 4)]) : 0u;
                 const uint32_t b1 =
-                    (gid < m_total) ? static_cast<uint32_t>(sm_qs[blk][gid][gth + 4]) : 0u;
+                    (gid < m_total) ? static_cast<uint32_t>(sm_qs[blk][gid][(gth + 4) ^ (gid & 4)])
+                                    : 0u;
                 int32_t s[4] = {0, 0, 0, 0};
                 const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
                 mma_m16n8k32_s8(s, a_lo, b0, 0u);
@@ -301,11 +304,11 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
                     while (bits != 0u) {
                         const int k = __ffs(static_cast<int>(bits)) - 1;
                         bits &= (bits - 1u);
-                        common::insert_topk_smem(sm_vals[mi], sm_ids[mi], top_k,
+                        common::insert_topk_smem(sm_vals[mi], sm_ids[mi], eff_k,
                                                  sm_red[st][0][mi][k], r0 + k);
                     }
-                    sm_kth_v[mi] = sm_vals[mi][top_k - 1];
-                    sm_kth_i[mi] = sm_ids[mi][top_k - 1];
+                    sm_kth_v[mi] = sm_vals[mi][eff_k - 1];
+                    sm_kth_i[mi] = sm_ids[mi][eff_k - 1];
                 }
             }
         }
@@ -314,13 +317,13 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
 
     const int n_blocks = static_cast<int>(gridDim.x);
     const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < m_total * top_k; i += k_threads) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
+    for (int i = tid; i < m_total * eff_k; i += k_threads) {
+        const int pm = i / eff_k;
+        const int pk = i - pm * eff_k;
         const std::size_t off =
             (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
              static_cast<std::size_t>(blk)) *
-                static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(eff_k) +
             static_cast<std::size_t>(pk);
         stage_vals[off] = sm_vals[pm][pk];
         stage_ids[off] = sm_ids[pm][pk];
@@ -332,7 +335,8 @@ __global__ void __launch_bounds__(128, (BT >= 8) ? 2 : 4)
 s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int valid_vocab,
                             int m_total, int top_k, const int32_t* __restrict__ q8_qs,
                             const float2* __restrict__ q8_ds, float* __restrict__ stage_vals,
-                            int32_t* __restrict__ stage_ids) {
+                            int32_t* __restrict__ stage_ids,
+                            const int32_t* __restrict__ active_k_dev) {
     constexpr int k_warps = 4;
     constexpr int k_threads = 128;
     constexpr int k_m_tile = BT * 8;
@@ -342,6 +346,7 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
     __shared__ float sm_kth_v[k_m_tile];
     __shared__ int32_t sm_kth_i[k_m_tile];
 
+    const int eff_k = (active_k_dev != nullptr) ? common::effective_top_k(*active_k_dev, top_k) : top_k;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -351,9 +356,9 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
     if (m_base >= m_total) return;
     const int m_rem = min(k_m_tile, m_total - m_base);
 
-    for (int i = tid; i < m_rem * top_k; i += k_threads) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
+    for (int i = tid; i < m_rem * eff_k; i += k_threads) {
+        const int pm = i / eff_k;
+        const int pk = i - pm * eff_k;
         sm_vals[pm][pk] = -INFINITY;
         sm_ids[pm][pk] = 0x7FFFFFFF;
     }
@@ -445,11 +450,11 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
                     while (bits != 0u) {
                         const int k = __ffs(static_cast<int>(bits)) - 1;
                         bits &= (bits - 1u);
-                        common::insert_topk_smem(sm_vals[slot], sm_ids[slot], top_k,
+                        common::insert_topk_smem(sm_vals[slot], sm_ids[slot], eff_k,
                                                  sm_red[st][0][mi][k], r0 + k);
                     }
-                    sm_kth_v[slot] = sm_vals[slot][top_k - 1];
-                    sm_kth_i[slot] = sm_ids[slot][top_k - 1];
+                    sm_kth_v[slot] = sm_vals[slot][eff_k - 1];
+                    sm_kth_i[slot] = sm_ids[slot][eff_k - 1];
                 }
             }
         }
@@ -458,13 +463,13 @@ s8tc_q6k_topk_stage1_kernel(const uint8_t* __restrict__ w_tiles, int cols, int v
 
     const int n_blocks = static_cast<int>(gridDim.x);
     const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < m_rem * top_k; i += k_threads) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
+    for (int i = tid; i < m_rem * eff_k; i += k_threads) {
+        const int pm = i / eff_k;
+        const int pk = i - pm * eff_k;
         const std::size_t off =
             (static_cast<std::size_t>(m_base + pm) * static_cast<std::size_t>(n_blocks) +
              static_cast<std::size_t>(blk)) *
-                static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(eff_k) +
             static_cast<std::size_t>(pk);
         stage_vals[off] = sm_vals[pm][pk];
         stage_ids[off] = sm_ids[pm][pk];
@@ -489,7 +494,8 @@ void launch_s8tc_argmax_bt(const uint8_t* w_tiles, int cols, int valid_vocab, in
 template <int BT, int MaxK>
 void launch_s8tc_topk_cfg(const uint8_t* w_tiles, int cols, int valid_vocab, int m, int top_k,
                           int n_blocks, const int32_t* q8_qs, const float2* q8_ds,
-                          float* stage_vals, int32_t* stage_ids, bool use_l2, Stream stream) {
+                          float* stage_vals, int32_t* stage_ids, bool use_l2, Stream stream,
+                          const int32_t* active_k_dev) {
     if constexpr (BT == 1) {
         if ((cols >> 5) <= 64) {
             const dim3 grid(static_cast<unsigned>(n_blocks));
@@ -497,12 +503,12 @@ void launch_s8tc_topk_cfg(const uint8_t* w_tiles, int cols, int valid_vocab, int
                 auto fn = s8tc_q6k_topk_b8_8w_kernel<MaxK, l2::Evict::first>;
                 set_smem_carveout_once(fn, 100);
                 fn<<<grid, 256, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds,
-                                             stage_vals, stage_ids);
+                                             stage_vals, stage_ids, active_k_dev);
             } else {
                 auto fn = s8tc_q6k_topk_b8_8w_kernel<MaxK, l2::Evict::none>;
                 set_smem_carveout_once(fn, 100);
                 fn<<<grid, 256, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds,
-                                             stage_vals, stage_ids);
+                                             stage_vals, stage_ids, active_k_dev);
             }
             return;
         }
@@ -513,12 +519,12 @@ void launch_s8tc_topk_cfg(const uint8_t* w_tiles, int cols, int valid_vocab, int
         auto fn = s8tc_q6k_topk_stage1_kernel<BT, MaxK, l2::Evict::first>;
         set_smem_carveout_once(fn, 100);
         fn<<<grid, 128, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds, stage_vals,
-                                     stage_ids);
+                                     stage_ids, active_k_dev);
     } else {
         auto fn = s8tc_q6k_topk_stage1_kernel<BT, MaxK, l2::Evict::none>;
         set_smem_carveout_once(fn, 100);
         fn<<<grid, 128, 0, stream>>>(w_tiles, cols, valid_vocab, m, top_k, q8_qs, q8_ds, stage_vals,
-                                     stage_ids);
+                                     stage_ids, active_k_dev);
     }
 }
 
@@ -529,16 +535,16 @@ namespace detail {
 void launch_s8tc_q6k_topk_stage1(const uint8_t* w_tiles, int cols, int valid_vocab, int m,
                                  int top_k, int n_blocks, const int32_t* q8_qs,
                                  const float2* q8_ds, float* stage_vals, int32_t* stage_ids,
-                                 bool use_l2, Stream stream) {
+                                 bool use_l2, Stream stream, const int32_t* active_k_dev) {
     if (top_k == 1) {
         launch_s8tc_argmax_bt<1>(w_tiles, cols, valid_vocab, m, n_blocks, q8_qs, q8_ds, stage_vals,
                                  stage_ids, use_l2, stream);
     } else if (top_k <= 32) {
         launch_s8tc_topk_cfg<1, 32>(w_tiles, cols, valid_vocab, m, top_k, n_blocks, q8_qs, q8_ds,
-                                    stage_vals, stage_ids, use_l2, stream);
+                                    stage_vals, stage_ids, use_l2, stream, active_k_dev);
     } else {
         launch_s8tc_topk_cfg<1, 64>(w_tiles, cols, valid_vocab, m, top_k, n_blocks, q8_qs, q8_ds,
-                                    stage_vals, stage_ids, use_l2, stream);
+                                    stage_vals, stage_ids, use_l2, stream, active_k_dev);
     }
 }
 

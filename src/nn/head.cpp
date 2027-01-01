@@ -312,7 +312,7 @@ void LmHead::topk(Ctx& c, Tensor<const Bf16> x, const HeadTopkArgs& args) const 
             if (c.is_measuring()) return;
             kernels::dense::s8tc_q6k_topk(x.data, x.rows, w, eff_vocab, top_k, args.ids_out,
                                           top_k == 1 ? nullptr : args.vals_out, ws.data, ws.bytes,
-                                          f, p, c.stream);
+                                          f, p, c.stream, args.active_k_dev);
             if (args.vals_out != nullptr && top_k > 1 &&
                 (output_multiplier != 1.0f || softcap > 0.0f)) {
                 kernels::head::apply_logit_softcap(

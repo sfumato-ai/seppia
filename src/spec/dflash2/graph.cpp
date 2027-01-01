@@ -749,6 +749,18 @@ void run_draft_graph(const Config& cfg, const WeightSet& w, const nn::Embedding&
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
             }
+        } else if (cfg.output_multiplier == 1.0f && pre_cap <= 0.0f &&
+                   seppia::kernels::dense::supports_s8tc_q6k_topk(hw, num_pred, top_k)) {
+            auto ws = c.alloc_ws(seppia::kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                num_pred, hidden, v.valid_vocab, top_k));
+            if (!c.is_measuring()) {
+                SEPPIA_CHECK(lm_head.facts != nullptr && lm_head.paths != nullptr,
+                             "dflash2::run_draft_graph: missing gpu facts/paths");
+                seppia::kernels::dense::s8tc_q6k_topk(
+                    pred_hidden.data, num_pred, hw, v.valid_vocab, top_k, cand_ids.data,
+                    unary_logits.data, ws.data, ws.bytes, *lm_head.facts, *lm_head.paths,
+                    c.stream);
+            }
         } else if (kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
             const int n_blocks = q6k_topk_blocks(v.valid_vocab);
             const int n_q8_blocks = hidden >> 5;
