@@ -526,17 +526,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const std::size_t ptr_pool_bytes = math::align_up(
         active_sets * count_block_ptrs_per_set(arch) * sizeof(const float*), k_align_bytes);
 
-    const int max_topk = std::max(seppia::kernels::head::pruned::k_max_top_k,
-                                  seppia::kernels::dense::k_gemv_topk_max_k);
-    const std::size_t ctrl_bytes =
-        math::align_up(sizeof(int64_t), k_align_bytes) + math::align_up(8 * sizeof(int64_t), k_align_bytes) +
-        math::align_up(8 * sizeof(int32_t), k_align_bytes) +
-        math::align_up(static_cast<std::size_t>(max_topk) * sizeof(int32_t), k_align_bytes) +
-        math::align_up(static_cast<std::size_t>(max_topk) * sizeof(float), k_align_bytes) +
-        math::align_up(sizeof(int32_t), k_align_bytes) +
-        math::align_up(8 * sizeof(int32_t), k_align_bytes) +
-        math::align_up(sizeof(seppia::kernels::head::Acceptance), k_align_bytes) +
-        2 * undo_bytes(arch) + (enable_spec ? backup_bytes(arch) : 0);
+    const std::size_t ctrl_bytes = measure_ctrl_bytes(arch, enable_spec);
 
     const std::size_t ckpt_logits_bytes =
         math::align_up(static_cast<std::size_t>(arch.logits_stride) * sizeof(float), k_align_bytes);
@@ -595,9 +585,9 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
 
     const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
     const std::size_t placed_fixed = placed.total_bytes - std::max(pf_bytes, dec_bytes);
-    SEPPIA_CHECK(placed_fixed <=
+    SEPPIA_CHECK(placed_fixed ==
                      measure_scratch_fixed_bytes(arch, enable_spec, sc->counters_total_bytes),
-                 "inkling2: ScratchArena fixed slots exceeded measure_scratch_fixed_bytes SSOT");
+                 "inkling2: ScratchArena fixed slots diverged from measure_scratch_fixed_bytes SSOT");
     SEPPIA_CHECK(decode_scratch_bytes <= estimate_decode_scratch_bytes(arch, max_m),
                  "inkling2: ScratchArena decode scratch exceeded estimate_decode_scratch_bytes SSOT");
     sc->arena.resize(placed, stream);
@@ -625,41 +615,29 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
 
     {
         Bump b = Bump::over(slot_ptr(ctrl), ctrl_bytes);
-        sc->pos_dev = b.alloc<int64_t>(1);
-        sc->token_dev = b.alloc<int64_t>(8);
-        sc->sampled_dev = b.alloc<int32_t>(8);
-        sc->topk_ids_dev = b.alloc<int32_t>(static_cast<std::size_t>(max_topk));
-        sc->topk_vals_dev = b.alloc<float>(static_cast<std::size_t>(max_topk));
-        sc->verify_width_dev = b.alloc<int32_t>(1);
-        sc->host_draft_tokens_dev = b.alloc<int32_t>(8);
-        sc->accept_result_dev = b.alloc<seppia::kernels::head::Acceptance>(1);
-        const std::size_t conv_row_floats = 2u * static_cast<std::size_t>(arch.kv_dim()) +
-                                            2u * static_cast<std::size_t>(arch.hidden);
+        const CtrlLayout lo = layout_ctrl(b, arch, enable_spec);
+        SEPPIA_CHECK(b.used_bytes(k_align_bytes) == ctrl_bytes,
+                     "inkling2: ScratchArena ctrl layout size mismatch");
+        sc->pos_dev = lo.pos_dev;
+        sc->token_dev = lo.token_dev;
+        sc->sampled_dev = lo.sampled_dev;
+        sc->topk_ids_dev = lo.topk_ids_dev;
+        sc->topk_vals_dev = lo.topk_vals_dev;
+        sc->verify_width_dev = lo.verify_width_dev;
+        sc->host_draft_tokens_dev = lo.host_draft_tokens_dev;
+        sc->accept_result_dev = lo.accept_result_dev;
         for (int i = 0; i < 2; ++i) {
-            sc->undo[static_cast<std::size_t>(i)].conv =
-                b.alloc<float>(static_cast<std::size_t>(arch.visits) * conv_row_floats);
-            sc->undo[static_cast<std::size_t>(i)].k = b.alloc<uint16_t>(
-                static_cast<std::size_t>(arch.sliding_visits) *
-                static_cast<std::size_t>(arch.kv_dim()));
-            sc->undo[static_cast<std::size_t>(i)].v = b.alloc<uint16_t>(
-                static_cast<std::size_t>(arch.sliding_visits) *
-                static_cast<std::size_t>(arch.kv_dim()));
-            sc->undo[static_cast<std::size_t>(i)].pos =
-                b.alloc<int64_t>(static_cast<std::size_t>(arch.sliding_visits));
+            const auto idx = static_cast<std::size_t>(i);
+            sc->undo[idx].conv = lo.undo[idx].conv;
+            sc->undo[idx].k = lo.undo[idx].k;
+            sc->undo[idx].v = lo.undo[idx].v;
+            sc->undo[idx].pos = lo.undo[idx].pos;
         }
         if (enable_spec) {
-            const std::array<int, 4> conv_cols{arch.kv_dim(), arch.kv_dim(), arch.hidden,
-                                               arch.hidden};
-            for (int i = 0; i < 4; ++i) {
-                sc->backup.conv[i] = b.alloc<float>(static_cast<std::size_t>(arch.visits) * 3u *
-                                                    static_cast<std::size_t>(conv_cols[i]));
-            }
-            sc->backup.k = b.alloc<uint16_t>(static_cast<std::size_t>(arch.sliding_visits) * 8u *
-                                             static_cast<std::size_t>(arch.kv_dim()));
-            sc->backup.v = b.alloc<uint16_t>(static_cast<std::size_t>(arch.sliding_visits) * 8u *
-                                             static_cast<std::size_t>(arch.kv_dim()));
-            sc->backup.pos =
-                b.alloc<int64_t>(static_cast<std::size_t>(arch.sliding_visits) * 8u);
+            std::copy_n(lo.backup.conv.data(), 4, sc->backup.conv);
+            sc->backup.k = lo.backup.k;
+            sc->backup.v = lo.backup.v;
+            sc->backup.pos = lo.backup.pos;
         }
     }
 

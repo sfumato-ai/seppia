@@ -5,6 +5,7 @@
 #include "models/common/footprint.h"
 #include "weights/bundle.h"
 #include "models/common/registry.h"
+#include "core/layout.h"
 #include "models/inkling2/arch.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
@@ -2220,6 +2221,74 @@ void test_safetensors_cpu_miss_footprint_matrix() {
     SEPPIA_TEST_CHECK(!fp_exl3_bad.supports_cpu_miss_compute);
 }
 
+void test_inkling2_scratch_ctrl_layout_exact_ssot() {
+    namespace i2 = seppia::models::inkling2;
+    ModelConfig dyn_cfg = ModelConfig::inkling2_mini();
+    dyn_cfg.num_layers = 12;
+    dyn_cfg.num_visits = 12;
+    dyn_cfg.full_visits = 4;
+    dyn_cfg.sliding_visits = 8;
+    dyn_cfg.hidden = 512;
+    dyn_cfg.inter_size = 1024;
+    dyn_cfg.q_heads = 8;
+    dyn_cfg.kv_heads = 2;
+    dyn_cfg.head_dim = 64;
+    dyn_cfg.vocab_size = 2048;
+    dyn_cfg.loop_start = 2;
+    dyn_cfg.loop_end = 10;
+    dyn_cfg.loop_passes = 2;
+    const std::array<i2::ArchParams, 2> archs{
+        i2::ArchParams::production(),
+        i2::ArchParams::from_config(dyn_cfg),
+    };
+
+    for (const i2::ArchParams& arch : archs) {
+        for (bool enable_spec : {false, true}) {
+            const std::size_t ctrl_bytes = i2::measure_ctrl_bytes(arch, enable_spec);
+            SEPPIA_TEST_CHECK(ctrl_bytes > 0u);
+            std::vector<std::byte> storage(ctrl_bytes + i2::k_scratch_align_bytes);
+            const auto raw = reinterpret_cast<std::uintptr_t>(storage.data());
+            const auto aligned = math::align_up(raw, i2::k_scratch_align_bytes);
+            Bump over = Bump::over(reinterpret_cast<void*>(aligned), ctrl_bytes);
+            const i2::CtrlLayout lo = i2::layout_ctrl(over, arch, enable_spec);
+            SEPPIA_TEST_EQ(over.used_bytes(i2::k_scratch_align_bytes), ctrl_bytes);
+            SEPPIA_TEST_CHECK(lo.host_draft_tokens_dev != nullptr);
+            SEPPIA_TEST_CHECK(lo.accept_result_dev != nullptr);
+            SEPPIA_TEST_EQ(lo.backup.pos != nullptr, enable_spec);
+
+            constexpr std::size_t k_align = i2::k_scratch_align_bytes;
+            const std::size_t counters = 4u * k_align;
+            const int max_m = enable_spec ? i2::k_decode_widths.back() : 1;
+            const std::size_t active_sets = 1u + (enable_spec ? i2::k_decode_widths.size() : 1u);
+            const std::size_t ptr_pool = math::align_up(
+                active_sets * i2::count_block_ptrs_per_set(arch) * sizeof(const float*), k_align);
+            const std::size_t ckpt_logits = math::align_up(
+                static_cast<std::size_t>(arch.logits_stride) * sizeof(float), k_align);
+            const std::size_t bm = math::align_up(
+                static_cast<std::size_t>(max_m) *
+                    seppia::kernels::head::bitmask_stride_words(arch.vocab_unpadded) *
+                    sizeof(uint32_t),
+                k_align);
+            std::array<layout::Slot, 10> slots{};
+            slots[0] = {counters, 0, 100, k_align};
+            slots[1] = {ctrl_bytes, 0, 100, k_align};
+            slots[2] = {ptr_pool, 0, 100, k_align};
+            slots[3] = {ckpt_logits, 0, 100, k_align};
+            slots[4] = {bm, 0, 100, k_align};
+            for (std::size_t s = 0; s < i2::k_decode_widths.size(); ++s) {
+                const std::size_t out_b =
+                    (s == 0 || enable_spec)
+                        ? i2::measure_decode_out(i2::k_decode_widths[s], s > 0, arch)
+                        : 0u;
+                slots[5u + s] = {out_b, 0, 100, k_align};
+            }
+            const layout::Placement placed = layout::pack_slots(slots, k_align);
+            SEPPIA_TEST_EQ(placed.total_bytes,
+                           i2::measure_scratch_fixed_bytes(arch, enable_spec, counters));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2244,5 +2313,6 @@ int main() {
         test_overlaid_weight_stream();
         test_tensor_conservation_zero_silent_drops();
         test_safetensors_cpu_miss_footprint_matrix();
+        test_inkling2_scratch_ctrl_layout_exact_ssot();
     });
 }
