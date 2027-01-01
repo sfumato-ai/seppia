@@ -283,6 +283,7 @@ class KvPool {
     void verify_invariants() const;
 
   private:
+    friend struct KvPoolEvictTestAccess;
     static constexpr int32_t k_invalid_node = -1;
 
     struct PageSlot {
@@ -377,7 +378,10 @@ class KvPool {
     int32_t node_depth_tokens_locked(int32_t node_id) const noexcept;
     bool is_strict_ancestor_node_locked(int32_t ancestor_id, int32_t descendant_id) const noexcept;
     int32_t node_lca_depth_tokens_locked(int32_t a, int32_t b) const;
-    int evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pinned);
+    int evict_one_checkpoint_leaf_locked(int need_pages, int32_t protected_ckpt,
+                                         bool skip_active_pinned,
+                                         std::vector<KvEvictedCheckpoint>* out_evicted = nullptr,
+                                         int32_t extra_protected_node = k_invalid_node);
     int evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool skip_active_pinned,
                                          std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
     CheckpointAttach attach_seal_checkpoint_locked(std::unique_lock<std::mutex>& lock,

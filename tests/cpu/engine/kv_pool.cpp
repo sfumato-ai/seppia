@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <random>
 #include <span>
@@ -20,6 +21,26 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace seppia::engine {
+
+struct KvPoolEvictTestAccess {
+    static int evict_pages(KvPool& pool, int need_pages, int32_t protected_ckpt,
+                           KvEvictMode evict_policy,
+                           std::vector<KvEvictedCheckpoint>* out_evicted,
+                           int32_t extra_protected_node) {
+        std::lock_guard lock(pool.mu_);
+        return pool.evict_pages_locked(need_pages, protected_ckpt, evict_policy, out_evicted,
+                                       extra_protected_node);
+    }
+
+    static int32_t checkpoint_owner_node(const KvPool& pool, int32_t ckpt_slot) {
+        std::lock_guard lock(pool.mu_);
+        return pool.checkpoints_[static_cast<std::size_t>(ckpt_slot)].owner_radix_node;
+    }
+};
+
+}  // namespace seppia::engine
 
 namespace {
 
@@ -1784,6 +1805,268 @@ void test_issue647_alternating_ab_ckpt2_and_c3_state_invariants() {
     }
 }
 
+void test_non_sealed_checkpoint_eviction_protection_and_out_evicted() {
+    for (const nn::BranchMode mode : {nn::BranchMode::checkpointed, nn::BranchMode::any_page}) {
+        auto make_two_ckpt_pool = [&]() {
+            KvPoolConfig cfg{};
+            cfg.page_tokens = 16;
+            cfg.min_prefix_align_tokens = 16;
+            cfg.max_slots = 4;
+            cfg.reserved_max_pages = 16;
+            cfg.mapped_pages = 16;
+            cfg.checkpoint_slots = 4;
+            cfg.branch_mode = mode;
+            cfg.kv_format = kv::Format::fp8;
+            return KvPool(cfg);
+        };
+
+        const auto toks_a = make_tokens(48, 1000);
+        const auto toks_b = make_tokens(48, 5000);
+
+        {
+            KvPool pool = make_two_ckpt_pool();
+            insert_prompt(pool, 1, toks_a, {}, 0, true);
+            insert_prompt(pool, 2, toks_b, {}, 0, true);
+
+            const int32_t ckpt_a = pool.find_checkpoint_slot(toks_a, {}, 0);
+            const int32_t ckpt_b = pool.find_checkpoint_slot(toks_b, {}, 0);
+            SEPPIA_TEST_CHECK(ckpt_a >= 0 && ckpt_b >= 0 && ckpt_a != ckpt_b);
+
+            std::vector<KvEvictedCheckpoint> evicted;
+            const int freed = KvPoolEvictTestAccess::evict_pages(
+                pool, 1, ckpt_a, KvEvictMode::all, &evicted, -1);
+            SEPPIA_TEST_CHECK(freed >= 1);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_a, {}, 0), ckpt_a);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_b, {}, 0), int32_t{-1});
+            SEPPIA_TEST_EQ(evicted.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(evicted[0].checkpoint_slot, ckpt_b);
+            SEPPIA_TEST_EQ(evicted[0].matched_tokens, 48);
+            SEPPIA_TEST_EQ(evicted[0].page_ids.size(), std::size_t{3});
+            SEPPIA_TEST_CHECK(evicted[0].tokens == toks_b);
+            pool.verify_invariants();
+        }
+
+        {
+            KvPool pool = make_two_ckpt_pool();
+            insert_prompt(pool, 1, toks_a, {}, 0, true);
+            insert_prompt(pool, 2, toks_b, {}, 0, true);
+
+            const int32_t ckpt_a = pool.find_checkpoint_slot(toks_a, {}, 0);
+            const int32_t ckpt_b = pool.find_checkpoint_slot(toks_b, {}, 0);
+            const int32_t node_a = KvPoolEvictTestAccess::checkpoint_owner_node(pool, ckpt_a);
+            SEPPIA_TEST_CHECK(ckpt_a >= 0 && ckpt_b >= 0 && node_a > 0);
+
+            std::vector<KvEvictedCheckpoint> evicted;
+            const int freed = KvPoolEvictTestAccess::evict_pages(
+                pool, 2, -1, KvEvictMode::all, &evicted, node_a);
+            SEPPIA_TEST_CHECK(freed >= 2);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_a, {}, 0), ckpt_a);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_b, {}, 0), int32_t{-1});
+            SEPPIA_TEST_EQ(evicted.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(evicted[0].checkpoint_slot, ckpt_b);
+            SEPPIA_TEST_EQ(evicted[0].matched_tokens, 48);
+            SEPPIA_TEST_CHECK(evicted[0].tokens == toks_b);
+            pool.verify_invariants();
+        }
+
+        {
+            KvPool pool = make_two_ckpt_pool();
+            insert_prompt(pool, 1, toks_a, {}, 0, true);
+            insert_prompt(pool, 2, toks_b, {}, 0, true);
+
+            const int32_t ckpt_a = pool.find_checkpoint_slot(toks_a, {}, 0);
+            const int32_t ckpt_b = pool.find_checkpoint_slot(toks_b, {}, 0);
+            const int32_t node_b = KvPoolEvictTestAccess::checkpoint_owner_node(pool, ckpt_b);
+            SEPPIA_TEST_CHECK(ckpt_a >= 0 && ckpt_b >= 0 && node_b > 0);
+
+            std::vector<KvEvictedCheckpoint> evicted;
+            const int freed = KvPoolEvictTestAccess::evict_pages(
+                pool, 2, ckpt_a, KvEvictMode::all, &evicted, node_b);
+            SEPPIA_TEST_EQ(freed, 0);
+            SEPPIA_TEST_CHECK(evicted.empty());
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_a, {}, 0), ckpt_a);
+            SEPPIA_TEST_EQ(pool.find_checkpoint_slot(toks_b, {}, 0), ckpt_b);
+            pool.verify_invariants();
+        }
+    }
+}
+
+void test_kv_pool_reclaim_unlock_toctou_admit_cow_and_reserve() {
+    struct HookReclaimer final : KvReclaimer {
+        KvPool* pool = nullptr;
+        std::function<void()> on_quiesce;
+        int calls = 0;
+
+        void quiesce_reclaim() override {
+            ++calls;
+            auto hook = std::move(on_quiesce);
+            on_quiesce = nullptr;
+            if (hook) {
+                std::exception_ptr err;
+                std::thread mutator([&] {
+                    try {
+                        hook();
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                });
+                mutator.join();
+                if (err) std::rethrow_exception(err);
+            }
+            const auto batch = pool->begin_reclaim();
+            if (!batch.pages.empty()) pool->finish_reclaim(batch.pages);
+        }
+    };
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 16;
+        cfg.mapped_pages = 16;
+        cfg.checkpoint_slots = 2;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
+        cfg.kv_format = kv::Format::seal4;
+        KvPool pool(cfg);
+        HookReclaimer reclaimer;
+        reclaimer.pool = &pool;
+        pool.set_reclaimer(&reclaimer);
+
+        const auto toks_a = make_tokens(64, 2000);
+        const int32_t s_init = pool.admit_slot(1, PrefixMatch{}, 4, 0);
+        SEPPIA_TEST_CHECK(s_init >= 0);
+        (void)pool.seal_pages(s_init, toks_a);
+        const auto attached = pool.attach_checkpoint(s_init, toks_a, {}, false, false);
+        SEPPIA_TEST_CHECK(attached.checkpoint_slot >= 0);
+        pool.release_slot(s_init);
+        reclaimer.quiesce_reclaim();
+
+        const int avail = pool.stats().free_pages;
+        SEPPIA_TEST_CHECK(avail > 0);
+        const int32_t s_drain = pool.admit_slot(2, PrefixMatch{}, avail, 0);
+        SEPPIA_TEST_CHECK(s_drain >= 0);
+        pool.release_slot(s_drain);
+        SEPPIA_TEST_EQ(pool.page_state_counts()[static_cast<std::size_t>(PageState::free)], 0);
+        SEPPIA_TEST_CHECK(
+            pool.page_state_counts()[static_cast<std::size_t>(PageState::invalidating)] > 0);
+
+        auto query = toks_a;
+        query.push_back(9999);
+        const PrefixMatch match = pool.match_prefix(query);
+        SEPPIA_TEST_EQ(match.checkpoint_slot, attached.checkpoint_slot);
+        SEPPIA_TEST_CHECK(!match.checkpoint_tail_pages.empty());
+
+        reclaimer.calls = 0;
+        reclaimer.on_quiesce = [&] { pool.discard_checkpoint(attached.checkpoint_slot); };
+        const int32_t admitted = pool.admit_slot(3, match, 1, 0);
+        SEPPIA_TEST_EQ(admitted, int32_t{-1});
+        SEPPIA_TEST_CHECK(reclaimer.calls >= 1);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 4;
+        cfg.mapped_pages = 4;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+        HookReclaimer reclaimer;
+        reclaimer.pool = &pool;
+        pool.set_reclaimer(&reclaimer);
+
+        const auto toks = make_tokens(32, 3000);
+        const int32_t s0 = pool.admit_slot(1, PrefixMatch{}, 2, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, toks);
+
+        const int32_t s1 = pool.admit_slot(2, PrefixMatch{}, 2, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        pool.release_slot(s1);
+        SEPPIA_TEST_EQ(pool.page_state_counts()[static_cast<std::size_t>(PageState::free)], 0);
+        SEPPIA_TEST_CHECK(
+            pool.page_state_counts()[static_cast<std::size_t>(PageState::invalidating)] > 0);
+
+        reclaimer.calls = 0;
+        reclaimer.on_quiesce = [&] { pool.release_slot(s0); };
+        const CowPlan plan = pool.cow_page(s0, 0);
+        SEPPIA_TEST_CHECK(!plan.is_ok);
+        SEPPIA_TEST_CHECK(!plan.is_copied);
+        SEPPIA_TEST_CHECK(!pool.is_slot_active(s0));
+        SEPPIA_TEST_CHECK(reclaimer.calls >= 1);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 4;
+        cfg.mapped_pages = 4;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+        HookReclaimer reclaimer;
+        reclaimer.pool = &pool;
+        pool.set_reclaimer(&reclaimer);
+
+        const auto toks = make_tokens(48, 4000);
+        const int32_t s0 = pool.admit_slot(1, PrefixMatch{}, 3, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, std::span<const int32_t>(toks.data(), 16));
+
+        const int32_t s1 = pool.admit_slot(2, PrefixMatch{}, 1, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        pool.release_slot(s1);
+        SEPPIA_TEST_EQ(pool.page_state_counts()[static_cast<std::size_t>(PageState::free)], 0);
+        SEPPIA_TEST_CHECK(
+            pool.page_state_counts()[static_cast<std::size_t>(PageState::invalidating)] > 0);
+
+        reclaimer.calls = 0;
+        reclaimer.on_quiesce = [&] { (void)pool.seal_pages(s0, toks); };
+        const CowPlan plan = pool.cow_page(s0, 0);
+        SEPPIA_TEST_CHECK(!plan.is_ok);
+        SEPPIA_TEST_CHECK(reclaimer.calls >= 1);
+        pool.release_slot(s0);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 4;
+        cfg.mapped_pages = 4;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+        HookReclaimer reclaimer;
+        reclaimer.pool = &pool;
+        pool.set_reclaimer(&reclaimer);
+
+        const int32_t s0 = pool.admit_slot(1, PrefixMatch{}, 2, 0);
+        const int32_t s1 = pool.admit_slot(2, PrefixMatch{}, 2, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0 && s1 >= 0);
+        pool.release_slot(s1);
+        SEPPIA_TEST_EQ(pool.page_state_counts()[static_cast<std::size_t>(PageState::free)], 0);
+        SEPPIA_TEST_CHECK(
+            pool.page_state_counts()[static_cast<std::size_t>(PageState::invalidating)] > 0);
+
+        reclaimer.calls = 0;
+        reclaimer.on_quiesce = [&] { pool.release_slot(s0); };
+        std::vector<KvStepAllocation> allocs;
+        const KvStepReserveRequest req{s0, 1};
+        SEPPIA_TEST_CHECK(
+            !pool.try_reserve_step(std::span<const KvStepReserveRequest>(&req, 1), allocs));
+        SEPPIA_TEST_CHECK(!pool.is_slot_active(s0));
+        SEPPIA_TEST_CHECK(reclaimer.calls >= 1);
+        pool.verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1808,5 +2091,7 @@ int main() {
         test_take_freed_pages_tracks_release_trim_and_evict();
         test_checkpointed_multiturn_cow_shrink_tier_and_12thread_tsan();
         test_issue647_alternating_ab_ckpt2_and_c3_state_invariants();
+        test_non_sealed_checkpoint_eviction_protection_and_out_evicted();
+        test_kv_pool_reclaim_unlock_toctou_admit_cow_and_reserve();
     });
 }

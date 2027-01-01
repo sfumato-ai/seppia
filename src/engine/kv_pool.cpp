@@ -447,16 +447,21 @@ int32_t KvPool::node_lca_depth_tokens_locked(int32_t a, int32_t b) const {
     return 0;
 }
 
-int KvPool::evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pinned) {
+int KvPool::evict_one_checkpoint_leaf_locked(int need_pages, int32_t protected_ckpt,
+                                             bool skip_active_pinned,
+                                             std::vector<KvEvictedCheckpoint>* out_evicted,
+                                             int32_t extra_protected_node) {
     if (kv::is_sealed(cfg_.kv_format)) return 0;
     int32_t victim_node = k_invalid_node;
     bool victim_pinned = true;
     bool victim_intermediate = false;
     uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
     for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        if (c == protected_ckpt) continue;
         const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(c)];
         if (!ckpt.is_restorable() || ckpt.owner_radix_node <= 0) continue;
         const int32_t owner_id = ckpt.owner_radix_node;
+        if (extra_protected_node > 0 && owner_id == extra_protected_node) continue;
         const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
         if (!owner.is_alive || owner.child_count > 0 || owner.self_pin_count > 0) continue;
         const bool is_pinned = is_checkpoint_pinned_by_active_slot_locked(c);
@@ -477,9 +482,9 @@ int KvPool::evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pi
     const int node_pages = static_cast<int>(nodes_[static_cast<std::size_t>(victim_node)].pages.size());
     const int reclaimed_before = free_page_count_ + retiring_page_count_;
     if (cfg_.branch_mode == nn::BranchMode::any_page && need_pages < node_pages) {
-        trim_leaf_tail_locked(victim_node, need_pages);
+        trim_leaf_tail_locked(victim_node, need_pages, out_evicted);
     } else {
-        evict_leaf_node_locked(victim_node);
+        evict_leaf_node_locked(victim_node, out_evicted);
     }
     return (free_page_count_ + retiring_page_count_) - reclaimed_before;
 }
@@ -917,7 +922,9 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictMo
                 kv::is_sealed(cfg_.kv_format)
                     ? evict_one_seal_checkpoint_locked(protected_ckpt, skip_active_pinned,
                                                        out_evicted)
-                    : evict_one_checkpoint_leaf_locked(need_pages - reclaimed, skip_active_pinned);
+                    : evict_one_checkpoint_leaf_locked(need_pages - reclaimed, protected_ckpt,
+                                                       skip_active_pinned, out_evicted,
+                                                       extra_protected_node);
             if (freed <= 0) break;
             reclaimed += freed;
         }
@@ -1119,28 +1126,35 @@ int32_t KvPool::admit_slot(uint64_t request_id, const PrefixMatch& match, int in
             return -1;
         }
     }
-    if (match.checkpoint_slot >= 0) {
-        if (match.checkpoint_slot >= cfg_.checkpoint_slots) return -1;
-        const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(match.checkpoint_slot)];
-        if (!ckpt.is_restorable() || ckpt.epoch > match.match_epoch) return -1;
-        if (ckpt.sealed_pages > 0 &&
-            (ckpt.owner_radix_node <= 0 ||
-             !nodes_[static_cast<std::size_t>(ckpt.owner_radix_node)].is_alive)) {
-            return -1;
-        }
-    }
     const int tail_copy_pages = static_cast<int>(match.checkpoint_tail_pages.size());
-    if (tail_copy_pages > 0) {
-        if (match.checkpoint_slot < 0) return -1;
-        for (int32_t pid : match.checkpoint_tail_pages) {
-            if (pid < 0 || pid >= mapped_pages_) return -1;
-            const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-            if (ps.state != PageState::active_private ||
-                ps.checkpoint_slot != match.checkpoint_slot || ps.epoch > match.match_epoch) {
-                return -1;
+    const auto checkpoint_and_tail_valid = [&]() noexcept -> bool {
+        if (match.checkpoint_slot >= 0) {
+            if (match.checkpoint_slot >= cfg_.checkpoint_slots) return false;
+            const CheckpointSlot& ckpt =
+                checkpoints_[static_cast<std::size_t>(match.checkpoint_slot)];
+            if (!ckpt.is_restorable() || ckpt.epoch > match.match_epoch) return false;
+            if (ckpt.sealed_pages > 0 &&
+                (ckpt.owner_radix_node <= 0 ||
+                 ckpt.owner_radix_node >= static_cast<int32_t>(nodes_.size()) ||
+                 !nodes_[static_cast<std::size_t>(ckpt.owner_radix_node)].is_alive)) {
+                return false;
             }
         }
-    }
+        if (tail_copy_pages > 0) {
+            if (match.checkpoint_slot < 0) return false;
+            for (int32_t pid : match.checkpoint_tail_pages) {
+                if (pid < 0 || pid >= mapped_pages_) return false;
+                const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+                if (ps.state != PageState::active_private ||
+                    ps.checkpoint_slot != match.checkpoint_slot || ps.epoch > match.match_epoch) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    if (!checkpoint_and_tail_valid()) return -1;
+
     const int total_extra_pages = tail_copy_pages + initial_extra_pages;
     for (int32_t pid : match.page_ids) pin_page_locked(pid);
     struct PinRollback {
@@ -1154,11 +1168,10 @@ int32_t KvPool::admit_slot(uint64_t request_id, const PrefixMatch& match, int in
         }
     } pin_rollback{*this, match.page_ids, false};
 
-    if (!ensure_free_pages_locked(lock, total_extra_pages,
-                                  tail_copy_pages > 0 ? match.checkpoint_slot : -1,
-                                  evict_policy)) {
+    if (!ensure_free_pages_locked(lock, total_extra_pages, match.checkpoint_slot, evict_policy)) {
         return -1;
     }
+    if (!checkpoint_and_tail_valid()) return -1;
 
     const int32_t slot_id = alloc_slot_id_locked(preferred_slot_id);
     if (slot_id < 0) return -1;
@@ -1190,18 +1203,25 @@ bool KvPool::try_reserve_step(std::span<const KvStepReserveRequest> requests,
                               KvEvictMode evict_policy) {
     std::unique_lock<std::mutex> lock(mu_);
     int total_needed = 0;
+    std::vector<std::pair<int32_t, uint64_t>> expected_orders;
+    expected_orders.reserve(requests.size());
     for (const KvStepReserveRequest& r : requests) {
         require_arg(r.extra_pages >= 0, "KvPool::try_reserve_step: extra_pages must be >= 0");
         if (r.extra_pages == 0) continue;
         check_slot_active_locked(r.slot_id, "try_reserve_step");
         if (r.extra_pages > std::numeric_limits<int>::max() - total_needed) return false;
         total_needed += r.extra_pages;
+        expected_orders.emplace_back(r.slot_id, slots_[static_cast<std::size_t>(r.slot_id)].admit_order);
     }
     if (total_needed == 0) {
         out_allocs.clear();
         return true;
     }
     if (!ensure_free_pages_locked(lock, total_needed, -1, evict_policy)) return false;
+    for (const auto& [slot_id, order] : expected_orders) {
+        const ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
+        if (!slot.is_active || slot.admit_order != order) return false;
+    }
 
     out_allocs.clear();
     out_allocs.reserve(static_cast<std::size_t>(total_needed));
@@ -1249,31 +1269,61 @@ CowPlan KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx,
                              KvEvictMode evict_policy) {
     std::unique_lock<std::mutex> lock(mu_);
     check_slot_active_locked(slot_id, "cow_page");
-    ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
-    const int32_t slot_page_count = static_cast<int32_t>(slot.pages.size());
-    if (logical_page_idx < 0 || logical_page_idx >= slot_page_count) {
+    const uint64_t expected_admit_order = slots_[static_cast<std::size_t>(slot_id)].admit_order;
+    const int32_t initial_page_count =
+        static_cast<int32_t>(slots_[static_cast<std::size_t>(slot_id)].pages.size());
+    if (logical_page_idx < 0 || logical_page_idx >= initial_page_count) {
         throw std::out_of_range("KvPool::cow_page: logical_page_idx out of bounds");
     }
-    const int32_t end_idx = std::min(slot_page_count, std::max(logical_page_idx + 1, slot.sealed_pages));
-    std::vector<int32_t> to_clone;
-    to_clone.reserve(static_cast<std::size_t>(end_idx - logical_page_idx));
-    for (int32_t idx = logical_page_idx; idx < end_idx; ++idx) {
-        const int32_t pid = slot.pages[static_cast<std::size_t>(idx)];
-        const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
-        if (ps.refcount > 1 || ps.radix_node != k_invalid_node) {
-            to_clone.push_back(idx);
+
+    const auto collect_to_clone = [&]() {
+        const ActiveSlot& s = slots_[static_cast<std::size_t>(slot_id)];
+        const int32_t count = static_cast<int32_t>(s.pages.size());
+        const int32_t end_idx = std::min(count, std::max(logical_page_idx + 1, s.sealed_pages));
+        std::vector<int32_t> indices;
+        indices.reserve(static_cast<std::size_t>(end_idx - logical_page_idx));
+        for (int32_t idx = logical_page_idx; idx < end_idx; ++idx) {
+            const int32_t pid = s.pages[static_cast<std::size_t>(idx)];
+            const PageSlot& ps = pages_[static_cast<std::size_t>(pid)];
+            if (ps.refcount > 1 || ps.radix_node != k_invalid_node) {
+                indices.push_back(idx);
+            }
         }
-    }
-    const int32_t first_old_pid = slot.pages[static_cast<std::size_t>(logical_page_idx)];
-    if (to_clone.empty()) {
-        slot.sealed_pages = std::min(slot.sealed_pages, logical_page_idx);
-        return CowPlan{first_old_pid, first_old_pid, false, true, {}};
-    }
-    const int need = static_cast<int>(to_clone.size());
-    if (!ensure_free_pages_locked(lock, need, -1, evict_policy)) {
-        return CowPlan{first_old_pid, -1, false, false, {}};
+        return indices;
+    };
+
+    std::vector<int32_t> to_clone = collect_to_clone();
+    for (;;) {
+        ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
+        if (!slot.is_active || slot.admit_order != expected_admit_order ||
+            logical_page_idx >= static_cast<int32_t>(slot.pages.size())) {
+            return CowPlan{-1, -1, false, false, {}};
+        }
+        const int32_t first_old_pid = slot.pages[static_cast<std::size_t>(logical_page_idx)];
+        if (to_clone.empty()) {
+            slot.sealed_pages = std::min(slot.sealed_pages, logical_page_idx);
+            return CowPlan{first_old_pid, first_old_pid, false, true, {}};
+        }
+        const int need = static_cast<int>(to_clone.size());
+        if (free_page_count_ >= need) break;
+        if (!ensure_free_pages_locked(lock, need, -1, evict_policy)) {
+            const ActiveSlot& post = slots_[static_cast<std::size_t>(slot_id)];
+            const int32_t pid_after =
+                (post.is_active && post.admit_order == expected_admit_order &&
+                 logical_page_idx < static_cast<int32_t>(post.pages.size()))
+                    ? post.pages[static_cast<std::size_t>(logical_page_idx)]
+                    : -1;
+            return CowPlan{pid_after, -1, false, false, {}};
+        }
+        const ActiveSlot& post = slots_[static_cast<std::size_t>(slot_id)];
+        if (!post.is_active || post.admit_order != expected_admit_order ||
+            logical_page_idx >= static_cast<int32_t>(post.pages.size())) {
+            return CowPlan{-1, -1, false, false, {}};
+        }
+        to_clone = collect_to_clone();
     }
 
+    ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
     CowPlan res{};
     res.is_copied = true;
     res.is_ok = true;
@@ -1478,6 +1528,7 @@ CheckpointAttach KvPool::attach_seal_checkpoint_locked(
     if (prefix_len <= 0 || (prefix_len % cfg_.page_tokens) != 0) return {};
     const int32_t total_pages = prefix_len / cfg_.page_tokens;
     const ActiveSlot& slot = slots_[static_cast<std::size_t>(slot_id)];
+    const uint64_t expected_admit_order = slot.admit_order;
     if (static_cast<int32_t>(slot.pages.size()) < total_pages) return {};
 
     const int32_t sealable_tokens = std::max(0, prefix_len - kv::k_seal_eff_tail_tokens);
@@ -1573,6 +1624,11 @@ CheckpointAttach KvPool::attach_seal_checkpoint_locked(
         (void)ensure_free_pages_locked(lock, tail_count - victim_tail_pages, victim_ckpt,
                                        evict_policy, &res.extra_evicted, sealed_node_id);
     }
+    if (!slots_[static_cast<std::size_t>(slot_id)].is_active ||
+        slots_[static_cast<std::size_t>(slot_id)].admit_order != expected_admit_order ||
+        static_cast<int32_t>(slots_[static_cast<std::size_t>(slot_id)].pages.size()) < total_pages) {
+        return res;
+    }
     if (sealed_node_id > 0 &&
         (sealed_node_id >= static_cast<int32_t>(nodes_.size()) ||
          !nodes_[static_cast<std::size_t>(sealed_node_id)].is_alive)) {
@@ -1612,6 +1668,13 @@ CheckpointAttach KvPool::attach_seal_checkpoint_locked(
             if (it != free_checkpoint_slots_.end()) free_checkpoint_slots_.erase(it);
         }
         if (!ensure_free_pages_locked(lock, tail_count, -1, KvEvictMode::none)) {
+            free_checkpoint_slots_.push_back(victim_ckpt);
+            return res;
+        }
+        if (!slots_[static_cast<std::size_t>(slot_id)].is_active ||
+            slots_[static_cast<std::size_t>(slot_id)].admit_order != expected_admit_order ||
+            static_cast<int32_t>(slots_[static_cast<std::size_t>(slot_id)].pages.size()) <
+                total_pages) {
             free_checkpoint_slots_.push_back(victim_ckpt);
             return res;
         }
