@@ -593,10 +593,13 @@ StopList make_default_stops(SpecMode mode, int max_width, float min_prob, float 
 
 void DraftBudget::reset_slot(SpecMode mode, int max_width, float min_prob) noexcept {
     stops = make_default_stops(mode, max_width, min_prob);
+    neural_accept_ema = 1.5f;
     wide_suffix_cap = k_suffix_wide_max_tokens;
     low_accept_streak = 0;
+    breakeven_low_streak = 0;
     cooldown_rounds = 0;
     spec_rounds = 0;
+    reprobe_neural = false;
 }
 
 bool allow_step(const StopRule& rule, const DraftBudget& budget, const NextStep& next,
@@ -723,7 +726,10 @@ TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool gr
 }
 
 RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
-    RoundPlan plain{.choice = RoundChoice::plain, .draft_tokens = 0, .verify_rows = 1};
+    RoundPlan plain{.choice = RoundChoice::plain,
+                    .draft_tokens = 0,
+                    .verify_rows = 1,
+                    .commit_neural_only = in.has_neural};
     if (budget.stops.count == 0 || budget.stops.count > StopList::k_max_rules) return plain;
     if (in.rem_ctx_tokens <= 1 || in.rem_gen_tokens <= 1) return plain;
     if (budget.cooldown_rounds > 0) return plain;
@@ -762,15 +768,19 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
         std::clamp(std::min(in.max_decode_m, hard_max_rows) - 1, 0, k_max_spec_step_rows - 1);
 
     float neural_rate = 0.0f;
+    int neural_verify_rows = 1;
     if (in.has_neural && max_decode_k > 0) {
         const float n_exp =
-            (std::isfinite(in.neural_exp_tokens) && in.neural_exp_tokens > 1.0f)
+            (std::isfinite(in.neural_exp_tokens) && in.neural_exp_tokens >= 1.0f)
                 ? in.neural_exp_tokens
-                : 2.2f;
-        const int n_rows = 1 + max_decode_k;
-        const float n_v = verify_cost(n_rows, in.neural_supports_tree);
+                : std::max(1.0f, 1.0f + budget.neural_accept_ema);
+        neural_verify_rows = in.neural_supports_tree
+                                 ? (1 + max_decode_k)
+                                 : mem::pick_verify_bucket_rows(1 + max_decode_k);
+        const float n_v = verify_cost(neural_verify_rows, in.neural_supports_tree);
         const float n_d = budget.timing != nullptr
-                              ? budget.timing->draft_cost_ms(n_rows, in.neural_supports_tree)
+                              ? budget.timing->draft_cost_ms(neural_verify_rows,
+                                                             in.neural_supports_tree)
                               : 0.0f;
         const float n_total = n_v + n_d;
         if (std::isfinite(n_total) && n_total > 0.0f) {
@@ -851,6 +861,11 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
     }
 
     if (max_decode_k <= 0) return plain;
+
+    if (ts != nullptr && budget.timing != nullptr && budget.timing->has_offloaded_experts() &&
+        !budget.timing->latency.is_measured({1, 1, false, true})) {
+        return plain;
+    }
 
     const bool strong_short =
         !in.stochastic ? sm.is_strong()
@@ -1103,6 +1118,46 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                 budget.wide_suffix_cap =
                     std::max(k_min_wide_draft_tokens, budget.wide_suffix_cap / 2);
             }
+        } else if (!obs.is_suffix) {
+            constexpr float k_neural_accept_alpha = 0.25f;
+            const bool was_reprobe = budget.reprobe_neural;
+            budget.reprobe_neural = false;
+            const float acc_f = static_cast<float>(clamped_acc);
+            if (budget.spec_rounds <= 1 || (was_reprobe && acc_f > budget.neural_accept_ema)) {
+                budget.neural_accept_ema = acc_f;
+            } else {
+                budget.neural_accept_ema = (1.0f - k_neural_accept_alpha) * budget.neural_accept_ema +
+                                           k_neural_accept_alpha * acc_f;
+            }
+            if (obs.slots == 1 && !obs.was_graph_capture && budget.timing != nullptr &&
+                budget.timing->has_offloaded_experts()) {
+                if (budget.stops.find<ThroughputStop>() != nullptr) {
+                    const float plain_ms = budget.timing->latency.lookup({1, 1, false, true});
+                    const float spec_v = budget.timing->latency.lookup(
+                        {1, obs.verify_rows, obs.is_tree, true});
+                    if (plain_ms > 0.0f && spec_v > 0.0f) {
+                        const float eff_spec_v =
+                            (was_reprobe && std::isfinite(obs.verify_ms) && obs.verify_ms > 0.0f)
+                                ? std::min(spec_v, obs.verify_ms)
+                                : spec_v;
+                        const float measured_draft =
+                            (std::isfinite(obs.draft_ms) && obs.draft_ms > 0.0f) ? obs.draft_ms
+                                                                                 : 0.0f;
+                        const float total_ms = eff_spec_v + measured_draft;
+                        const float eff_exp = 1.0f + std::max(budget.neural_accept_ema, acc_f);
+                        if (std::isfinite(total_ms) && total_ms > 0.0f &&
+                            (eff_exp / total_ms) < (1.0f / plain_ms)) {
+                            ++budget.breakeven_low_streak;
+                            if (budget.breakeven_low_streak >= 2 || was_reprobe) {
+                                budget.cooldown_rounds = 16;
+                                budget.breakeven_low_streak = 0;
+                            }
+                        } else {
+                            budget.breakeven_low_streak = 0;
+                        }
+                    }
+                }
+            }
         }
         if (clamped_acc == 0) {
             ++budget.low_accept_streak;
@@ -1115,6 +1170,9 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         }
     } else if (budget.cooldown_rounds > 0) {
         --budget.cooldown_rounds;
+        if (budget.cooldown_rounds == 0) {
+            budget.reprobe_neural = true;
+        }
     }
 }
 

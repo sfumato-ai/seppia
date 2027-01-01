@@ -204,10 +204,13 @@ struct DraftBudget {
     StopList stops{};
     Timing* timing = nullptr;
     float spill_miss_rate = 0.0f;
+    float neural_accept_ema = 1.5f;
     int wide_suffix_cap = k_suffix_wide_max_tokens;
     int low_accept_streak = 0;
+    int breakeven_low_streak = 0;
     int cooldown_rounds = 0;
     int spec_rounds = 0;
+    bool reprobe_neural = false;
 
     void reset_slot(SpecMode mode = SpecMode::auto_pick, int max_width = k_max_spec_step_rows,
                     float min_prob = 0.05f) noexcept;
@@ -300,6 +303,7 @@ struct RoundObs {
     float draft_step_ms = 0.0f;
     float spill_miss_rate = -1.0f;
     bool is_tree = false;
+    bool is_suffix = false;
     bool is_wide_suffix = false;
     bool was_graph_capture = false;
     std::span<const float> chain_step_probs{};

@@ -396,7 +396,9 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                               : std::min(cfg.max_decode_m, suffix->max_tokens() + 1);
         const float neural_exp =
             tree_meta.has_meta ? std::max(1.5f, tree_meta.ema_exp_full)
-                               : (tree_cut.target_nodes >= 4 ? 3.5f : 2.2f);
+                               : (tree_cut.target_nodes >= 4
+                                      ? 3.5f
+                                      : std::max(1.0f, 1.0f + budget->neural_accept_ema));
         const RoundInput in{
             .has_neural = neural != nullptr,
             .neural_supports_tree = neural != nullptr && ncaps.supports_tree &&
@@ -422,16 +424,29 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         host_suffix_k = 0;
 
         DraftArgs args = make_draft_args(next_pos);
-        if (suffix == nullptr) {
-            prop = emit_neural(args);
+        const bool can_wide_now =
+            suffix != nullptr && !forced_mode &&
+            has_cap(caps, VerifyCaps::wide_linear_verify) && cfg.seal_wide_ready &&
+            cfg.max_wide_rows > cfg.max_decode_m &&
+            (constraint == nullptr || (!constraint->is_active() &&
+                                       constraint->pending_forced_tokens().empty() &&
+                                       !constraint->may_activate_within(k_min_wide_draft_tokens)));
+        SuffixWideMatch sm{};
+        const RoundPlan rplan = plan_suffix_round(next_pos, can_wide_now, args.tree_cut, sm);
+
+        if (rplan.choice == RoundChoice::plain) {
+            if (neural != nullptr) {
+                (void)emit_neural(DraftArgs{.commit_only = true});
+            }
+            prop = Proposal{.mode = Mode::greedy_only, .max_tokens = 0, .host_count = 0};
             queue_proposal_sidecars(prop);
             return;
         }
 
         if (neural != nullptr && ncaps.supports_graft_suffix) {
-            SuffixMatch graft_m{};
-            if (sp.temperature <= 0.0f) {
-                graft_m = suffix->slot(0).lookup(std::min(ncaps.max_tokens, k_suffix_max_tokens));
+            if (suffix != nullptr && sp.temperature <= 0.0f) {
+                const SuffixMatch graft_m =
+                    suffix->slot(0).lookup(std::min(ncaps.max_tokens, k_suffix_max_tokens));
                 if (graft_m.is_strong()) {
                     args.suffix_hint_len = graft_m.match_len;
                     args.suffix_hint_tokens = std::span<const int32_t>(
@@ -443,15 +458,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             return;
         }
 
-        const bool can_wide_now =
-            !forced_mode && has_cap(caps, VerifyCaps::wide_linear_verify) && cfg.seal_wide_ready &&
-            cfg.max_wide_rows > cfg.max_decode_m &&
-            (constraint == nullptr || (!constraint->is_active() &&
-                                       constraint->pending_forced_tokens().empty() &&
-                                       !constraint->may_activate_within(k_min_wide_draft_tokens)));
-        SuffixWideMatch sm{};
-        const RoundPlan rplan = plan_suffix_round(next_pos, can_wide_now, args.tree_cut, sm);
-        if (rplan.choice == RoundChoice::suffix_wide || rplan.choice == RoundChoice::suffix_short) {
+        if (suffix != nullptr &&
+            (rplan.choice == RoundChoice::suffix_wide || rplan.choice == RoundChoice::suffix_short)) {
             const int max_copy =
                 std::min({rplan.draft_tokens, sm.count, static_cast<int>(host_suffix_draft.size())});
             host_suffix_k = max_copy;
@@ -478,7 +486,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             return;
         }
 
-        if (rplan.pass_suffix_hint && sm.count > 0) {
+        if (suffix != nullptr && rplan.pass_suffix_hint && sm.count > 0) {
             const int hint_cap = std::max(0, ncaps.max_suffix_hint_tokens);
             const int hint_n = std::min(sm.count, hint_cap);
             for (int i = 0; i < hint_n; ++i) {
@@ -1131,6 +1139,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                                    .draft_step_ms = prop.pass_stats.draft_step_ms,
                                    .spill_miss_rate = obs_spill_miss,
                                    .is_tree = is_tree || out.is_tree_actual,
+                                   .is_suffix = has_host_suffix || is_wide,
                                    .is_wide_suffix = is_wide,
                                    .was_graph_capture = out.was_graph_capture,
                                    .chain_step_probs = chain_probs,

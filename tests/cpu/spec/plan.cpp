@@ -681,6 +681,91 @@ void test_pick_batch_window_caps_and_offload_probing() {
     SEPPIA_TEST_EQ(bucket_wide_draft_tokens(127, 64), 63);
 }
 
+void test_offloaded_solo_breakeven_cold_probe_cooldown_and_recovery() {
+    Timing off{};
+    off.configure(true, true);
+    DraftBudget b{};
+    b.timing = &off;
+    b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+
+    RoundInput in{};
+    in.has_neural = true;
+    in.neural_supports_tree = false;
+    in.can_wide_verify = false;
+    in.stochastic = true;
+    in.max_decode_m = 3;
+    in.max_wide_rows = 3;
+    in.rem_ctx_tokens = 256;
+    in.rem_gen_tokens = 256;
+
+    const RoundPlan r0 = pick_round(b, in);
+    SEPPIA_TEST_EQ(r0.choice, RoundChoice::plain);
+    SEPPIA_TEST_CHECK(r0.commit_neural_only);
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 1,
+                              .draft_tokens = 0,
+                              .accepted_tokens = 0,
+                              .round_ms = 10.0f,
+                              .verify_ms = 10.0f});
+    SEPPIA_TEST_CHECK(off.latency.is_measured({1, 1, false, true}));
+
+    const RoundPlan r1 = pick_round(b, in);
+    SEPPIA_TEST_EQ(r1.choice, RoundChoice::neural);
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 4,
+                              .draft_tokens = 2,
+                              .accepted_tokens = 1,
+                              .round_ms = 35.0f,
+                              .verify_ms = 35.0f,
+                              .draft_ms = 1.0f});
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
+    SEPPIA_TEST_EQ(b.breakeven_low_streak, 1);
+
+    const RoundPlan r2 = pick_round(b, in);
+    SEPPIA_TEST_EQ(r2.choice, RoundChoice::neural);
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 4,
+                              .draft_tokens = 2,
+                              .accepted_tokens = 1,
+                              .round_ms = 35.0f,
+                              .verify_ms = 35.0f,
+                              .draft_ms = 1.0f});
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 16);
+    SEPPIA_TEST_CHECK(std::fabs(b.neural_accept_ema - 1.0f) < 1e-5f);
+
+    for (int i = 0; i < 16; ++i) {
+        const RoundPlan rp = pick_round(b, in);
+        SEPPIA_TEST_EQ(rp.choice, RoundChoice::plain);
+        SEPPIA_TEST_CHECK(rp.commit_neural_only);
+        observe_round(b, RoundObs{.slots = 1,
+                                  .verify_rows = 1,
+                                  .draft_tokens = 0,
+                                  .accepted_tokens = 0,
+                                  .round_ms = 10.0f,
+                                  .verify_ms = 10.0f});
+    }
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
+    SEPPIA_TEST_CHECK(b.reprobe_neural);
+
+    const RoundPlan reprobe = pick_round(b, in);
+    SEPPIA_TEST_EQ(reprobe.choice, RoundChoice::neural);
+    observe_round(b, RoundObs{.slots = 1,
+                              .verify_rows = 4,
+                              .draft_tokens = 2,
+                              .accepted_tokens = 2,
+                              .round_ms = 18.0f,
+                              .verify_ms = 18.0f,
+                              .draft_ms = 1.0f});
+    SEPPIA_TEST_EQ(b.cooldown_rounds, 0);
+    SEPPIA_TEST_CHECK(!b.reprobe_neural);
+    SEPPIA_TEST_CHECK(b.neural_accept_ema >= 1.99f);
+    for (int i = 0; i < 4; ++i) {
+        off.observe_latency(1, 4, false, 18.0f);
+    }
+    const RoundPlan recovered = pick_round(b, in);
+    SEPPIA_TEST_EQ(recovered.choice, RoundChoice::neural);
+}
+
 void test_concurrent_tsan() {
     constexpr int k_threads = 8;
     std::barrier sync_point(k_threads);
@@ -735,6 +820,7 @@ int main() {
         test_draft_budget_online_adaptation_and_cooldown();
         test_pick_round_suffix_vs_neural_crossover_and_boundaries();
         test_pick_batch_window_caps_and_offload_probing();
+        test_offloaded_solo_breakeven_cold_probe_cooldown_and_recovery();
         test_concurrent_tsan();
     });
 }

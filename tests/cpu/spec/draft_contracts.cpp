@@ -349,6 +349,157 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
         SEPPIA_TEST_EQ(st.finish, FinishReason::cancelled);
         SEPPIA_TEST_CHECK(seen >= 1);
     }
+
+    {
+        struct FakeClockSink final : public RoundSink {
+            std::chrono::steady_clock::time_point cur{std::chrono::milliseconds(1000)};
+            std::chrono::steady_clock::time_point now() override { return cur; }
+            void advance_ms(int ms) noexcept { cur += std::chrono::milliseconds(ms); }
+        } sink;
+
+        class OffloadedMtpMock final : public spec::Drafter {
+          public:
+            std::array<int32_t, 2> dummy_toks{21, 22};
+            int propose_commit_only = 0;
+            int advance_commit_only = 0;
+            int advance_neural = 0;
+            int expected_next_pos = 4;
+            bool kv_hole_detected = false;
+
+            spec::Caps caps() const noexcept override {
+                spec::Caps c{};
+                c.kind = spec::Kind::mtp;
+                c.name = "mock-mtp";
+                c.max_tokens = 2;
+                c.max_verify_nodes = 3;
+                c.has_taps = true;
+                return c;
+            }
+            spec::Proposal proposal_buffers() const noexcept override { return {}; }
+            void reset(Stream) override {}
+            void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+            spec::Proposal propose(int32_t, int token_pos, const spec::DraftArgs& args,
+                                   Stream) override {
+                expected_next_pos = token_pos;
+                if (args.commit_only) {
+                    ++propose_commit_only;
+                    return spec::Proposal{.mode = spec::Mode::greedy_only,
+                                          .max_tokens = 0,
+                                          .host_count = 0};
+                }
+                return spec::Proposal{.mode = spec::Mode::greedy_only,
+                                      .tokens_dev = dummy_toks.data(),
+                                      .max_tokens = 2,
+                                      .host_count = 2};
+            }
+            spec::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
+                                   const uint16_t*, int first_verified_pos,
+                                   const spec::DraftArgs& args, Stream) override {
+                if (first_verified_pos != expected_next_pos + 1) {
+                    kv_hole_detected = true;
+                }
+                expected_next_pos = first_verified_pos + static_cast<int>(verified_tokens.size()) - 1;
+                if (args.commit_only) {
+                    ++advance_commit_only;
+                    return spec::Proposal{.mode = spec::Mode::greedy_only,
+                                          .max_tokens = 0,
+                                          .host_count = 0};
+                }
+                ++advance_neural;
+                return spec::Proposal{.mode = spec::Mode::greedy_only,
+                                      .tokens_dev = dummy_toks.data(),
+                                      .max_tokens = 2,
+                                      .host_count = 2};
+            }
+            void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                              Stream) override {}
+            void save_checkpoint(Stream) override {}
+            void restore_checkpoint(Stream) override {}
+            spec::CheckpointSpans checkpoint_spans() override { return {}; }
+            bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+        } dr;
+
+        class OffloadedVerifyModel final : public VerifyModel {
+          public:
+            FakeClockSink* clock = nullptr;
+            int step_idx = 0;
+            std::vector<int> seen_m;
+            bool fast_phase = false;
+
+            VerifyCaps caps(const Sampling&, bool) const noexcept override {
+                return VerifyCaps::device_draft_handoff;
+            }
+            VerifyStepOutcome verify_step(const VerifyStepRequest& req, Drafter*) override {
+                ++step_idx;
+                seen_m.push_back(req.m);
+                if (step_idx >= 19) fast_phase = true;
+                VerifyStepOutcome out{};
+                out.verified_rows = req.m;
+                out.emitted_filled = true;
+                if (req.m <= 1) {
+                    clock->advance_ms(10);
+                    out.accepted = 0;
+                    out.next_token = 30;
+                    out.emitted[0] = 30;
+                } else if (!fast_phase) {
+                    clock->advance_ms(35);
+                    out.accepted = 1;
+                    out.next_token = 31;
+                    out.emitted[0] = 21;
+                    out.emitted[1] = 31;
+                } else {
+                    clock->advance_ms(16);
+                    out.accepted = 2;
+                    out.next_token = 32;
+                    out.emitted[0] = 21;
+                    out.emitted[1] = 22;
+                    out.emitted[2] = 32;
+                }
+                return out;
+            }
+            void commit_and_overlap(const StateCommit&, FunctionRef<void()> overlap_fn) override {
+                if (overlap_fn) overlap_fn();
+            }
+        } vm;
+        vm.clock = &sink;
+
+        Timing off_timing{};
+        off_timing.configure(true, true);
+        DraftBudget b{};
+        b.timing = &off_timing;
+        b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+
+        const std::array<int32_t, 64> forced_seq = [] {
+            std::array<int32_t, 64> a{};
+            a.fill(30);
+            return a;
+        }();
+        Sampling sp_off{};
+        sp_off.temperature = 0.0f;
+        sp_off.forced = forced_seq;
+        const VerifyConfig cfg{
+            .budget = &b,
+            .vocab_size = 100,
+            .max_ctx_tokens = 256,
+            .max_decode_m = 3,
+            .max_wide_rows = 3,
+            .has_offloaded_experts = true,
+        };
+        const Stats st = run_verify(vm, cfg, nullptr, 4, 40, sp_off, {}, Sources{&dr, nullptr}, {},
+                                    {}, {}, &sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 40);
+        SEPPIA_TEST_CHECK(!dr.kv_hole_detected);
+        SEPPIA_TEST_EQ(dr.propose_commit_only, 1);
+        SEPPIA_TEST_CHECK(off_timing.latency.is_measured({1, 1, false, true}));
+        SEPPIA_TEST_CHECK(!vm.seen_m.empty() && vm.seen_m[0] == 1);
+        SEPPIA_TEST_CHECK(vm.seen_m.size() >= 19 && vm.seen_m[1] == 3);
+        SEPPIA_TEST_CHECK(dr.advance_commit_only >= 16);
+        int late_neural_steps = 0;
+        for (std::size_t i = 18; i < vm.seen_m.size(); ++i) {
+            if (vm.seen_m[i] == 3) ++late_neural_steps;
+        }
+        SEPPIA_TEST_CHECK(late_neural_steps >= 3);
+    }
 }
 #endif
 
