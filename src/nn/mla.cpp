@@ -352,6 +352,7 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
                                          kernels::dense::DenseEpilogue{.preserve_f32 = true});
                 }
             } else {
+                auto iw_scope = c.scope();
                 auto iw_ws = c.alloc_ws(blas_workspace_bytes);
                 if (!c.is_measuring()) {
                     kernels::blas::bf16_gemm(x.data, hidden, indexer_w_proj.data, hidden,
@@ -371,175 +372,187 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const Bf16> x, DualLatentCacheV
         }
     }
 
-    const int split_batch =
-        (tokens < 4 || is_multi_slot) ? tokens : (cache.resident_hooks != nullptr ? 3 : 0);
-    auto split_ws =
-        (split_batch > 0)
-            ? c.alloc_ws(kernels::attn::mla::dual_branch_decode_scratch_bytes(split_batch, q_heads))
-            : Workspace{};
+    {
+        auto attn_sc = c.scope();
+        const bool has_resident_prefill =
+            (cache.resident_hooks != nullptr) ||
+            (c.is_measuring() && cache.kv_resident_prefill_stage_bytes > 0);
+        const int split_batch =
+            (tokens < 4 || is_multi_slot) ? tokens : (has_resident_prefill ? 3 : 0);
+        auto split_ws = (split_batch > 0)
+                            ? c.alloc_ws(kernels::attn::mla::dual_branch_decode_scratch_bytes(
+                                  split_batch, q_heads))
+                            : Workspace{};
 
-    if (!c.is_measuring()) {
-        const kernels::rope::Params rp = to_rope_params(rope, head_dim);
-        kernels::rope::Args rargs{};
-        rargs.q = detail::as_bf16(q_buf.data);
-        rargs.k = (update_cache && kv_lat.data != nullptr) ? detail::as_bf16(kv_lat.data) : nullptr;
-        rargs.tokens = tokens;
-        rargs.q_heads = q_heads;
-        rargs.kv_heads = (rargs.k != nullptr) ? 1 : 0;
-        rargs.q_row_stride = q_heads * head_dim;
-        rargs.k_row_stride = head_dim;
-        if (pos_i64_dev != nullptr) {
-            rargs.pos_offset = 0;
-            rargs.positions = pos_i64_dev;
-            rargs.pos_stride = 1;
+        if (c.is_measuring()) {
+            if (cache.kv_resident_prefill_stage_bytes > 0 && tokens > 1 && !is_multi_slot) {
+                auto stg_sc = c.scope();
+                (void)c.alloc_ws(cache.kv_resident_prefill_stage_bytes);
+            }
         } else {
-            rargs.pos_offset = pos_base;
-        }
-        rargs.rope_offset = head_dim - rope_dim;
-        rargs.inverse = false;
-        rargs.params = rp;
-        kernels::rope::apply_interleaved(rargs, c.stream);
-
-        if (update_cache && kv_lat.data != nullptr && cache.window_ring != nullptr) {
-            if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
-                kernels::attn::mla::pack_window_fp16(kv_lat.data, tokens, pos_base,
-                                                     cache.ring_slots, cache.window_ring, c.stream,
-                                                     pos_dev, cache.batch_slot_ids,
-                                                     cache.window_slot_stride_bytes);
-            } else {
-                kernels::attn::mla::pack_window_fp8(kv_lat.data, tokens, pos_base,
-                                                    cache.ring_slots, cache.window_ring, c.stream,
-                                                    pos_dev, cache.batch_slot_ids,
-                                                    cache.window_slot_stride_bytes);
-            }
-        }
-
-        const std::int32_t* active_sel = external_selected_indices;
-        if (run_indexer) {
-            kernels::rope::Args iargs{};
-            iargs.q = detail::as_bf16(iq_buf.data);
-            iargs.tokens = tokens;
-            iargs.q_heads = indexer_heads;
-            iargs.q_row_stride = indexer_heads * indexer_head_dim;
+            const kernels::rope::Params rp = to_rope_params(rope, head_dim);
+            kernels::rope::Args rargs{};
+            rargs.q = detail::as_bf16(q_buf.data);
+            rargs.k = (update_cache && kv_lat.data != nullptr) ? detail::as_bf16(kv_lat.data) : nullptr;
+            rargs.tokens = tokens;
+            rargs.q_heads = q_heads;
+            rargs.kv_heads = (rargs.k != nullptr) ? 1 : 0;
+            rargs.q_row_stride = q_heads * head_dim;
+            rargs.k_row_stride = head_dim;
             if (pos_i64_dev != nullptr) {
-                iargs.pos_offset = 0;
-                iargs.positions = pos_i64_dev;
-                iargs.pos_stride = 1;
+                rargs.pos_offset = 0;
+                rargs.positions = pos_i64_dev;
+                rargs.pos_stride = 1;
             } else {
-                iargs.pos_offset = pos_base;
+                rargs.pos_offset = pos_base;
             }
-            iargs.rope_offset = indexer_head_dim - rope_dim;
-            iargs.inverse = false;
-            iargs.params = to_rope_params(rope, indexer_head_dim);
-            kernels::rope::apply_interleaved(iargs, c.stream);
+            rargs.rope_offset = head_dim - rope_dim;
+            rargs.inverse = false;
+            rargs.params = rp;
+            kernels::rope::apply_interleaved(rargs, c.stream);
 
-            const std::int32_t* active_clen_dev =
+            if (update_cache && kv_lat.data != nullptr && cache.window_ring != nullptr) {
+                if (cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16) {
+                    kernels::attn::mla::pack_window_fp16(kv_lat.data, tokens, pos_base,
+                                                         cache.ring_slots, cache.window_ring, c.stream,
+                                                         pos_dev, cache.batch_slot_ids,
+                                                         cache.window_slot_stride_bytes);
+                } else {
+                    kernels::attn::mla::pack_window_fp8(kv_lat.data, tokens, pos_base,
+                                                        cache.ring_slots, cache.window_ring, c.stream,
+                                                        pos_dev, cache.batch_slot_ids,
+                                                        cache.window_slot_stride_bytes);
+                }
+            }
+
+            const std::int32_t* active_sel = external_selected_indices;
+            if (run_indexer) {
+                kernels::rope::Args iargs{};
+                iargs.q = detail::as_bf16(iq_buf.data);
+                iargs.tokens = tokens;
+                iargs.q_heads = indexer_heads;
+                iargs.q_row_stride = indexer_heads * indexer_head_dim;
+                if (pos_i64_dev != nullptr) {
+                    iargs.pos_offset = 0;
+                    iargs.positions = pos_i64_dev;
+                    iargs.pos_stride = 1;
+                } else {
+                    iargs.pos_offset = pos_base;
+                }
+                iargs.rope_offset = indexer_head_dim - rope_dim;
+                iargs.inverse = false;
+                iargs.params = to_rope_params(rope, indexer_head_dim);
+                kernels::rope::apply_interleaved(iargs, c.stream);
+
+                const std::int32_t* active_clen_dev =
+                    (pos_dev != nullptr)
+                        ? (cache.post_compress_len_dev != nullptr ? cache.post_compress_len_dev
+                                                                  : cache.compress_len_dev)
+                        : nullptr;
+                const int l2_thresh = candidate_topk_blocks * candidate_block_size;
+                const auto sel_mode = (cache.compress_len > l2_thresh)
+                                          ? kernels::attn::sparse_indexer::IndexMode::level2
+                                          : ((cache.compress_len > indexer_topk)
+                                                 ? kernels::attn::sparse_indexer::IndexMode::level1
+                                                 : kernels::attn::sparse_indexer::IndexMode::full);
+                const int tile_step = std::max(1, score_tile_tokens);
+                for (int t0 = 0; t0 < tokens; t0 += tile_step) {
+                    const int tn = std::min(tile_step, tokens - t0);
+                    kernels::attn::sparse_indexer::SelectArgs sargs{};
+                    sargs.iq_bf16 = iq_buf.data +
+                                    static_cast<std::size_t>(t0) * indexer_heads * indexer_head_dim;
+                    sargs.iw_f32 = iw_buf.data + static_cast<std::size_t>(t0) * indexer_heads;
+                    sargs.ik_cache = cache.indexer_k;
+                    sargs.block_table = cache.block_table;
+                    sargs.batch_slot_ids =
+                        cache.batch_slot_ids != nullptr ? (cache.batch_slot_ids + t0) : nullptr;
+                    sargs.block_table_stride = cache.block_table_stride;
+                    sargs.scratch_scores = score_scratch.data;
+                    sargs.out_indices = sel_dst + static_cast<std::size_t>(t0) * indexer_topk;
+                    sargs.candidate_block_mask =
+                        (candidate_block_mask != nullptr && !is_multi_slot)
+                            ? (candidate_block_mask +
+                               static_cast<std::size_t>(t0) * candidate_mask_stride)
+                            : candidate_block_mask;
+                    sargs.out_candidate_block_mask =
+                        (out_candidate_block_mask != nullptr && !is_multi_slot)
+                            ? (out_candidate_block_mask +
+                               static_cast<std::size_t>(t0) * candidate_mask_stride)
+                            : out_candidate_block_mask;
+                    sargs.candidate_mask_stride = candidate_mask_stride;
+                    sargs.tokens = tn;
+                    sargs.heads = indexer_heads;
+                    sargs.head_dim = indexer_head_dim;
+                    sargs.compress_len = cache.compress_len;
+                    sargs.compress_len_dev = active_clen_dev;
+                    sargs.max_compress_len =
+                        (active_clen_dev != nullptr && cache.max_compress_len > 0)
+                            ? cache.max_compress_len
+                            : score_scratch.cols;
+                    sargs.pos_base = pos_base + t0;
+                    sargs.pos_dev = pos_dev != nullptr ? (pos_dev + t0) : nullptr;
+                    sargs.compress_ratio = cache.compress_ratio;
+                    sargs.top_k = indexer_topk;
+                    sargs.page_tokens = cache.page_tokens;
+                    sargs.candidate_block_size = candidate_block_size;
+                    sargs.candidate_topk_blocks = candidate_topk_blocks;
+                    sargs.scratch_stride = score_scratch.cols;
+                    sargs.kv_format = cache.kv_format;
+                    sargs.mode = sel_mode;
+                    kernels::attn::sparse_indexer::score_and_select(sargs, c.stream);
+                }
+                active_sel = sel_dst;
+            }
+
+            if (cache.resident_hooks != nullptr) {
+                cache.resident_hooks->on_before_attn(active_sel, tokens, indexer_topk, cache,
+                                                     c.stream);
+            }
+
+            kernels::attn::mla::DualBranchArgs dargs{};
+            dargs.q_bf16 = q_buf.data;
+            dargs.window_cache = cache.window_ring;
+            dargs.compressed_cache = cache.compressed_kv;
+            dargs.selected_indices = active_sel;
+            dargs.block_table = cache.block_table;
+            dargs.res_table = cache.res_table;
+            dargs.res_table_pages = cache.res_table_pages;
+            dargs.attn_sink = attn_sink;
+            dargs.out_bf16 = o_attn.data;
+            dargs.batch = tokens;
+            dargs.q_heads = q_heads;
+            dargs.head_dim = head_dim;
+            dargs.rope_dim = rope_dim;
+            dargs.window_size = window_size;
+            dargs.ring_slots = cache.ring_slots;
+            dargs.max_selected = indexer_topk;
+            dargs.page_tokens = cache.page_tokens;
+            dargs.compress_ratio = cache.compress_ratio;
+            dargs.pos_base = pos_base;
+            dargs.pos_dev = pos_dev;
+            dargs.compress_len = cache.compress_len;
+            dargs.compress_len_dev =
                 (pos_dev != nullptr)
                     ? (cache.post_compress_len_dev != nullptr ? cache.post_compress_len_dev
                                                               : cache.compress_len_dev)
                     : nullptr;
-            const int l2_thresh = candidate_topk_blocks * candidate_block_size;
-            const auto sel_mode = (cache.compress_len > l2_thresh)
-                                      ? kernels::attn::sparse_indexer::IndexMode::level2
-                                      : ((cache.compress_len > indexer_topk)
-                                             ? kernels::attn::sparse_indexer::IndexMode::level1
-                                             : kernels::attn::sparse_indexer::IndexMode::full);
-            const int tile_step = std::max(1, score_tile_tokens);
-            for (int t0 = 0; t0 < tokens; t0 += tile_step) {
-                const int tn = std::min(tile_step, tokens - t0);
-                kernels::attn::sparse_indexer::SelectArgs sargs{};
-                sargs.iq_bf16 = iq_buf.data +
-                                static_cast<std::size_t>(t0) * indexer_heads * indexer_head_dim;
-                sargs.iw_f32 = iw_buf.data + static_cast<std::size_t>(t0) * indexer_heads;
-                sargs.ik_cache = cache.indexer_k;
-                sargs.block_table = cache.block_table;
-                sargs.batch_slot_ids =
-                    cache.batch_slot_ids != nullptr ? (cache.batch_slot_ids + t0) : nullptr;
-                sargs.block_table_stride = cache.block_table_stride;
-                sargs.scratch_scores = score_scratch.data;
-                sargs.out_indices = sel_dst + static_cast<std::size_t>(t0) * indexer_topk;
-                sargs.candidate_block_mask =
-                    (candidate_block_mask != nullptr && !is_multi_slot)
-                        ? (candidate_block_mask +
-                           static_cast<std::size_t>(t0) * candidate_mask_stride)
-                        : candidate_block_mask;
-                sargs.out_candidate_block_mask =
-                    (out_candidate_block_mask != nullptr && !is_multi_slot)
-                        ? (out_candidate_block_mask +
-                           static_cast<std::size_t>(t0) * candidate_mask_stride)
-                        : out_candidate_block_mask;
-                sargs.candidate_mask_stride = candidate_mask_stride;
-                sargs.tokens = tn;
-                sargs.heads = indexer_heads;
-                sargs.head_dim = indexer_head_dim;
-                sargs.compress_len = cache.compress_len;
-                sargs.compress_len_dev = active_clen_dev;
-                sargs.max_compress_len =
-                    (active_clen_dev != nullptr && cache.max_compress_len > 0)
-                        ? cache.max_compress_len
-                        : score_scratch.cols;
-                sargs.pos_base = pos_base + t0;
-                sargs.pos_dev = pos_dev != nullptr ? (pos_dev + t0) : nullptr;
-                sargs.compress_ratio = cache.compress_ratio;
-                sargs.top_k = indexer_topk;
-                sargs.page_tokens = cache.page_tokens;
-                sargs.candidate_block_size = candidate_block_size;
-                sargs.candidate_topk_blocks = candidate_topk_blocks;
-                sargs.scratch_stride = score_scratch.cols;
-                sargs.kv_format = cache.kv_format;
-                sargs.mode = sel_mode;
-                kernels::attn::sparse_indexer::score_and_select(sargs, c.stream);
+            dargs.batch_slot_ids = cache.batch_slot_ids;
+            dargs.window_slot_stride_bytes = cache.window_slot_stride_bytes;
+            dargs.block_table_stride = cache.block_table_stride;
+            dargs.is_bidirectional_block = is_bidirectional_block;
+            dargs.apply_inverse_rope = true;
+            dargs.rope = rope;
+            dargs.kv_format = cache.kv_format;
+            dargs.split_scratch = split_ws.data;
+            dargs.split_scratch_bytes = split_ws.bytes;
+            dargs.sms = f.sms;
+            if (cache.resident_hooks != nullptr && tokens > 1 && !is_multi_slot &&
+                cache.resident_hooks->on_run_prefill(dargs, c)) {
+            } else if (tokens == 1 || is_multi_slot) {
+                kernels::attn::mla::dual_branch_decode(dargs, c.stream);
+            } else {
+                kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
             }
-            active_sel = sel_dst;
-        }
-
-        if (cache.resident_hooks != nullptr) {
-            cache.resident_hooks->on_before_attn(active_sel, tokens, indexer_topk, cache, c.stream);
-        }
-
-        kernels::attn::mla::DualBranchArgs dargs{};
-        dargs.q_bf16 = q_buf.data;
-        dargs.window_cache = cache.window_ring;
-        dargs.compressed_cache = cache.compressed_kv;
-        dargs.selected_indices = active_sel;
-        dargs.block_table = cache.block_table;
-        dargs.res_table = cache.res_table;
-        dargs.res_table_pages = cache.res_table_pages;
-        dargs.attn_sink = attn_sink;
-        dargs.out_bf16 = o_attn.data;
-        dargs.batch = tokens;
-        dargs.q_heads = q_heads;
-        dargs.head_dim = head_dim;
-        dargs.rope_dim = rope_dim;
-        dargs.window_size = window_size;
-        dargs.ring_slots = cache.ring_slots;
-        dargs.max_selected = indexer_topk;
-        dargs.page_tokens = cache.page_tokens;
-        dargs.compress_ratio = cache.compress_ratio;
-        dargs.pos_base = pos_base;
-        dargs.pos_dev = pos_dev;
-        dargs.compress_len = cache.compress_len;
-        dargs.compress_len_dev =
-            (pos_dev != nullptr)
-                ? (cache.post_compress_len_dev != nullptr ? cache.post_compress_len_dev
-                                                          : cache.compress_len_dev)
-                : nullptr;
-        dargs.batch_slot_ids = cache.batch_slot_ids;
-        dargs.window_slot_stride_bytes = cache.window_slot_stride_bytes;
-        dargs.block_table_stride = cache.block_table_stride;
-        dargs.is_bidirectional_block = is_bidirectional_block;
-        dargs.apply_inverse_rope = true;
-        dargs.rope = rope;
-        dargs.kv_format = cache.kv_format;
-        dargs.split_scratch = split_ws.data;
-        dargs.split_scratch_bytes = split_ws.bytes;
-        dargs.sms = f.sms;
-        if (cache.resident_hooks != nullptr && tokens > 1 && !is_multi_slot &&
-            cache.resident_hooks->on_run_prefill(dargs, c)) {
-        } else if (tokens == 1 || is_multi_slot) {
-            kernels::attn::mla::dual_branch_decode(dargs, c.stream);
-        } else {
-            kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
         }
     }
 

@@ -51,6 +51,7 @@ struct DualLatentCacheView {
     int compress_ratio = 2;
     kernels::attn::mla::LatentKvFormat kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
     MlaResidentHooks* resident_hooks = nullptr;
+    std::size_t kv_resident_prefill_stage_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<DualLatentCacheView>);
 

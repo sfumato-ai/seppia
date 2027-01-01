@@ -182,6 +182,7 @@ enum ForwardFlag : std::uint32_t {
     k_fwd_record_taps = 1u << 6,
     k_fwd_logits_last_row_only = 1u << 7,
     k_fwd_allow_prompt_skip = 1u << 8,
+    k_fwd_kv_resident = 1u << 9,
 };
 using ForwardFlags = std::uint32_t;
 

@@ -6,7 +6,6 @@
 #include "weights/bundle.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/arch.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "test_support.h"

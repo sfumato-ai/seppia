@@ -1,11 +1,13 @@
 #include "cuda/arena.h"
-#include "cuda/probe.h"
-#include "cuda/check.h"
-#include "cuda/heap.h"
-#include "core/math.h"
 #include "cuda/buffer.h"
+#include "cuda/check.h"
+#include "cuda/graph.h"
+#include "cuda/heap.h"
+#include "cuda/probe.h"
 #include "cuda/stream.h"
 #include "cuda/vmm.h"
+#include "core/math.h"
+#include "gpu_support.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
@@ -798,11 +800,11 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
                                   &reservoir);
 
     if (!spill->is_fallback_vmm()) {
-        std::size_t free0 = 0, total0 = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free0, &total0));
+        test::VramScope vram(std::size_t{2} << 20);
 
         auto& ledger = cuda::memory_ledger();
         const mem::Resource dev_res{mem::ResourceKind::device, 0};
+        const std::size_t owned0 = ledger.probe(dev_res).value().account.owned_bytes;
         for (int cycle = 0; cycle < 3; ++cycle) {
             ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
             const std::size_t owned_before = ledger.probe(dev_res).value().account.owned_bytes;
@@ -832,10 +834,15 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
 
         reservoir.clear();
         cuda::sync_setup(ctx.stream.get());
-        std::size_t free1 = 0, total1 = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free1, &total1));
-        const std::size_t leak = free0 > free1 ? (free0 - free1) : 0;
-        SEPPIA_TEST_CHECK(leak <= (std::size_t{2} << 20));
+        cuda::trim_device_mem_pools(nullptr);
+        SEPPIA_TEST_EQ(ledger.probe(dev_res).value().account.owned_bytes, owned0);
+        vram.check_clean("spill_moe vmm lend/reclaim");
+    }
+
+    {
+        test::VramScope leak_scope(std::size_t{2} << 20);
+        cuda::DeviceBuffer held(std::size_t{1} << 20);
+        SEPPIA_TEST_THROWS(leak_scope.check_clean("spill_moe negative leak check"), test::Failure);
     }
 
     auto fb_spill = Spill::create(syn.make_config(/*use_vmm=*/false), ctx.facts,

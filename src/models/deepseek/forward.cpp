@@ -859,6 +859,11 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                         cache_view.compress_ratio;
                     cache_view.max_compress_len = cache_view.compress_len;
                 }
+                if (c.is_measuring() && has_forward_flag(args.flags, k_fwd_kv_resident) &&
+                    is_prefill) {
+                    cache_view.kv_resident_prefill_stage_bytes =
+                        models::KvResident::k_transient_prefill_stage_budget_bytes;
+                }
             }
             int32_t* sel_slot = args.ext_shared_sel_dev != nullptr
                                     ? args.ext_shared_sel_dev
@@ -1029,24 +1034,22 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
                                   int max_ctx_tokens, int max_step_rows, bool kv_resident_active) {
     SEPPIA_CHECK(max_chunk_tokens > 0, "deepseek::measure_scratch_bytes: max_chunk_tokens <= 0");
     weights::edit::Plan empty_edit{};
-    auto probe = [&](int t, bool last_row_only) -> std::size_t {
+    auto probe = [&](int t, bool is_prefill, bool last_row_only) -> std::size_t {
         nn::Ctx c = nn::Ctx::measure();
         ForwardArgs args{};
         args.tokens = t;
         args.max_ctx_tokens = max_ctx_tokens;
         args.flags = k_fwd_embed | k_fwd_head | k_fwd_record_taps |
+                     (is_prefill ? k_fwd_prefill : k_fwd_none) |
+                     ((is_prefill && kv_resident_active) ? k_fwd_kv_resident : k_fwd_none) |
                      (last_row_only ? k_fwd_logits_last_row_only : k_fwd_none);
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
-        if (kv_resident_active) {
-            auto stg_sc = c.scope();
-            (void)c.alloc_ws(models::KvResident::k_transient_prefill_stage_budget_bytes);
-        }
         return c.total_bytes();
     };
     const int step_rows = std::max(seppia::kernels::dense::k_max_decode_m, std::max(1, max_step_rows));
-    std::size_t peak = probe(step_rows, false);
+    std::size_t peak = probe(step_rows, false, false);
     for (int g : nn::prefill_measure_grid(max_chunk_tokens)) {
-        peak = std::max(peak, probe(g, g > step_rows));
+        peak = std::max(peak, probe(g, true, g > step_rows));
     }
     return peak;
 }
