@@ -12,7 +12,7 @@ Do not accept messy code merely because it works, and **never protect legacy cod
 
 ### 1.1 How Agents Fuck It Up vs. How To Unfuck It (Mandatory Examples)
 
-Every builder and auditor MUST catch and reject these six recurring slop patterns on sight:
+Every builder and auditor MUST catch and reject these seven recurring slop patterns on sight:
 
 #### Pattern 1 — Callback Bags & Manual `void* self` C-Vtables (INSTANT BLOCK)
 **How it gets fucked up:** Putting 5–26 `std::function` fields (`ElasticStepHostOps`, `ReclaimHostOps`, `LoopHostOps`, `AdminDeps`) or a manual C-vtable (`struct Target { void* self; R (*fn)(void*, ...); }`, `struct MtpOps`) into a struct just to share a loop or run a CPU mock test. It turns 100 lines of direct code into 500 lines of nested lambdas and unreadable indirection.
@@ -170,6 +170,36 @@ switch (pick_linear_path(lin.w, phase, rows, facts)) {
 **How it gets fucked up:** Comparing `if (self == &st.decode_graph)` 15 times in `perf.cpp`, keeping write-only `SlotState` / dead `nn::CodedTensor` / single-value `lora::Apply` at 87 sites, or pasting `static_assert(!std::is_polymorphic_v<T>)` under every trivial POD.
 
 **How to unfuck it from zero:** Index fixed counters by `enum class GraphKind : uint8_t { decode, spec, mega, wide_suffix, batch_tree, count }` + `std::array<GraphStats, ...>`. Delete dead wrappers and single-value enums in the same commit. Only write `static_assert` for real ABI/kernel layout invariants (`sizeof`, `alignof`, `is_trivially_copyable_v` on GPU-uploaded PODs).
+
+#### Pattern 7 — Shadow-Boolean Pileups & Self-Blocking Probe Guards (INSTANT BLOCK)
+**How it gets fucked up:** When fixing a timing, state-transition, or probe bug in a loop, agents tack on 2–4 overlapping booleans (`prev_had_drafter`, `ran_neural_propose`, `did_neural_observe`, `!plan.record_taps`) instead of modeling the single true state. Overlapping booleans create impossible states (4 bools = 16 combinations when only 3 are real), drift out of sync across early returns, and silently cause **self-blocking deadlocks** where a guard (`if (!plan.record_taps)`) prevents a pending probe (`need_plain_probe`) from ever recording its measurement.
+
+```cpp
+// BAD — 4 overlapping shadow booleans + self-blocking probe deadlock
+bool prev_had_drafter_ = false;
+bool ran_neural_propose = false;
+bool did_neural_observe = false;
+// ... 200 lines of branches mutating each bool in different places ...
+if (ran_plain && !prev_had_drafter_ && !ran_neural_propose && !did_neural_observe && !plan.record_taps) {
+    plan.record_plain_ms(dt); // DEADLOCK: DFlash2 keeps plan.record_taps == true while waiting for a plain probe!
+}
+```
+
+**How to unfuck it from zero:**
+1. **Replace overlapping booleans with ONE small `enum class`** that names every real mutually exclusive state (impossible states become unrepresentable).
+2. **State is written in ONE place at step end** (never patched across 4 `if` branches).
+3. **Mandatory Liveness Check on every probe/warmup gate (`need_*_probe`, `wait_for_*`, `*_warm_ema`):** Before merging any guard that blocks a measurement or transition, prove the blocked path can still satisfy the condition that unblocks it (e.g., if `need_plain_probe` is true, the plain probe MUST be allowed to record `plain_ms` even for tap-based drafters).
+
+```cpp
+// GOOD — 1 small 3-state enum, written once at step end, zero impossible states, zero deadlock
+enum class PrevStepKind : uint8_t { none, plain, with_drafter };
+PrevStepKind prev_step_ = PrevStepKind::none;
+
+if (step_kind == PrevStepKind::plain && prev_step_ == PrevStepKind::plain) {
+    plan.record_plain_ms(dt);
+}
+prev_step_ = step_kind;
+```
 
 ---
 
