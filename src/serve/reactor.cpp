@@ -1214,6 +1214,9 @@ struct AsyncServer::Impl {
             }
             Conn& c = *it->second;
             if (item.request_gen != c.request_gen) {
+                if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
+                    AsyncResponseHandle::Inbox::cleanup_item(item);
+                }
                 continue;
             }
             if (c.phase == Conn::Phase::lingering_close) {
@@ -1382,7 +1385,8 @@ struct AsyncServer::Impl {
                        item.kind == AsyncResponseHandle::Inbox::Kind::response) {
                 if (const auto it = shard.conns.find(item.conn_id); it != shard.conns.end()) {
                     Conn& c = *it->second;
-                    if (c.phase == Conn::Phase::waiting_dispatch) {
+                    if (item.request_gen == c.request_gen &&
+                        c.phase == Conn::Phase::waiting_dispatch) {
                         c.disconnect = {};
                         c.keep_alive = false;
                         try {
@@ -1392,6 +1396,12 @@ struct AsyncServer::Impl {
                     }
                 }
             } else {
+                if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect) {
+                    if (const auto it = shard.conns.find(item.conn_id);
+                        it != shard.conns.end() && item.request_gen != it->second->request_gen) {
+                        continue;
+                    }
+                }
                 AsyncResponseHandle::Inbox::cleanup_item(item);
             }
         }

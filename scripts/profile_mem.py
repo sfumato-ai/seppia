@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse, contextlib, ctypes, json, os, platform, shutil, signal, subprocess, sys, tempfile, time
+import argparse, contextlib, ctypes, functools, json, os, platform, shutil, signal, subprocess, sys, tempfile, time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -174,12 +174,8 @@ def detect_systemd_mode() -> str | None:
         return "user"
     return "sudo-system" if shutil.which("sudo") and subprocess.run(["sudo", "-n", "systemd-run", f"--uid={os.getuid()}", f"--gid={os.getgid()}", *base], capture_output=True, timeout=10.0).returncode == 0 else None
 
-_OPTIONAL_SYSTEMD_PROPS_CACHE: dict[str, tuple[str, ...]] = {}
-
+@functools.lru_cache(maxsize=None)
 def _optional_systemd_props(mode: str) -> tuple[str, ...]:
-    cached = _OPTIONAL_SYSTEMD_PROPS_CACHE.get(mode)
-    if cached is not None:
-        return cached
     prefix = (
         ["systemd-run", "--user", "--scope", "--quiet"]
         if mode == "user"
@@ -190,9 +186,7 @@ def _optional_systemd_props(mode: str) -> tuple[str, ...]:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             if subprocess.run([*prefix, "-p", prop, "--", "/bin/true"], capture_output=True, timeout=10.0).returncode == 0:
                 supported.extend(["-p", prop])
-    res = tuple(supported)
-    _OPTIONAL_SYSTEMD_PROPS_CACHE[mode] = res
-    return res
+    return tuple(supported)
 
 def wrap_ram_cap(cmd: list[str], ram_cap: str, mode: str, unit: str, snap_path: Path) -> tuple[list[str], Path]:
     uid = os.getuid()
