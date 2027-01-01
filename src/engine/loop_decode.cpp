@@ -1693,7 +1693,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
             plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots;
         const bool is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes;
         double round_ms = exec_ms;
-        if (plan.use_spec && has_batch_prev_step_end_) {
+        if (has_batch_prev_step_end_) {
             const double full_ms =
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
             if (full_ms >= exec_ms && full_ms <= exec_ms + 20.0) round_ms = full_ms;
@@ -1705,7 +1705,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
         }
         if (round_ms >= spec::k_min_gate_timing_ms) {
             gate_step_ms = round_ms;
-            if (plan.active_decode_count != 1) {
+            if (plan.active_decode_count != 1 && (plan.use_spec || has_batch_prev_step_end_)) {
                 spec_timing_.observe_latency(plan.active_decode_count, verify_rows, is_tree,
                                              static_cast<float>(round_ms),
                                              batch_result.was_graph_capture, spill_miss_rate_);

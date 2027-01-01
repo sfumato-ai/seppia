@@ -1389,11 +1389,11 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
 
     const models::Family* fam = models::find_family(models::ArchFamily::muse_glimmer);
     SEPPIA_TEST_CHECK(fam != nullptr);
-    SEPPIA_TEST_EQ(fam->caps.max_verify_nodes, 64);
-    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::fp8), 64);
-    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::bf16), 64);
-    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::seal4), 48);
-    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::seal2), 48);
+    SEPPIA_TEST_EQ(fam->caps.max_verify_nodes, 16);
+    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::fp8), 16);
+    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::bf16), 16);
+    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::seal4), 16);
+    SEPPIA_TEST_EQ(mg::max_solo_tree_nodes(kv::Format::seal2), 16);
     models::DetectedModel det{};
     det.family = models::ArchFamily::muse_glimmer;
     det.config = arch.to_model_config();

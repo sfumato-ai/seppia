@@ -89,8 +89,8 @@ inline constexpr int k_max_seal_verify_nodes = kv::k_seal_max_exact_verify_rows;
 
 constexpr int max_solo_tree_nodes(kv::Format kv_fmt) noexcept {
     return kv::is_sealed(kv_fmt)
-               ? std::min(k_max_tree_nodes, k_max_seal_verify_nodes)
-               : k_max_tree_nodes;
+               ? std::min(k_max_decode_m, k_max_seal_verify_nodes)
+               : k_max_decode_m;
 }
 
 inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
@@ -477,7 +477,7 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
 }
 
 inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
-inline constexpr std::array<int, 4> k_solo_tree_widths{8, 16, 48, 64};
+inline constexpr std::array<int, 3> k_solo_tree_widths{8, 12, 16};
 
 enum StepFlags : uint8_t {
     k_step_paged_kv = 1u << 0,

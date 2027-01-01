@@ -57,6 +57,7 @@ struct DraftBudget {
     int cooldown_rounds = 0;
     int spec_rounds = 0;
     bool reprobe_neural = false;
+    bool wide_suffix_warm = false;
 
     void reset_slot(SpecMode mode = SpecMode::auto_pick, int max_width = k_max_spec_step_rows,
                     float min_prob = 0.05f) noexcept;

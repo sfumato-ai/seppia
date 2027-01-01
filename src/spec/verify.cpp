@@ -321,7 +321,7 @@ PhaseStep run_m1_decode_step(
     VerifySession& s, const float* m1_logits, std::span<const int32_t> forced_tokens, int round_pos,
     std::chrono::steady_clock::time_point round_t0,
     std::chrono::steady_clock::time_point& prev_round_end, double& non_compute_ms,
-    FunctionRef<std::chrono::steady_clock::time_point()> clock_now,
+    bool& prev_round_was_plain, FunctionRef<std::chrono::steady_clock::time_point()> clock_now,
     FunctionRef<void(std::span<const int32_t>, const uint16_t*, int, int)> advance_round) {
     const bool forced_mode = !forced_tokens.empty();
     const int32_t single_tok =
@@ -337,11 +337,22 @@ PhaseStep run_m1_decode_step(
         commit_slot0_modifiers(s.cfg, std::span<const int32_t>(&single_tok, 1));
     }
     const auto round_t1 = clock_now();
+    constexpr double k_max_plain_gap_ms = 50.0;
     const double raw_ms =
         std::chrono::duration<double, std::milli>(round_t1 - round_t0).count();
+    const double full_plain_ms =
+        std::chrono::duration<double, std::milli>(round_t1 - prev_round_end).count() -
+        non_compute_ms;
     prev_round_end = round_t1;
     non_compute_ms = 0.0;
-    const float plain_ms = raw_ms >= k_min_gate_timing_ms ? static_cast<float>(raw_ms) : 0.0f;
+    const double measured_plain_ms =
+        (prev_round_was_plain && full_plain_ms >= raw_ms &&
+         full_plain_ms <= raw_ms + k_max_plain_gap_ms)
+            ? full_plain_ms
+            : 0.0;
+    const float plain_ms =
+        measured_plain_ms >= k_min_gate_timing_ms ? static_cast<float>(measured_plain_ms) : 0.0f;
+    prev_round_was_plain = true;
     observe_round(s.budget, RoundObs{
                                 .slots = 1,
                                 .verify_rows = 1,
@@ -840,6 +851,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
     auto prev_round_end = clock_now();
     double non_compute_ms = 0.0;
+    bool prev_round_was_plain = false;
     auto time_non_compute = [&](auto&& fn) -> bool {
         const auto t0 = clock_now();
         const bool keep = fn();
@@ -890,7 +902,12 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             const PhaseStep pf_step = run_pending_forced_step(
                 session, suffix_placeholder, round_pos, rem_gen, rem_ctx, propose_round);
             if (pf_step == PhaseStep::break_loop) break;
-            if (pf_step == PhaseStep::continue_loop) continue;
+            if (pf_step == PhaseStep::continue_loop) {
+                prev_round_was_plain = false;
+                prev_round_end = clock_now();
+                non_compute_ms = 0.0;
+                continue;
+            }
         }
 
         if (sink != nullptr &&
@@ -1038,7 +1055,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         if (m1_logits != nullptr) {
             const PhaseStep m1_step = run_m1_decode_step(
                 session, m1_logits, sampling.forced, round_pos, round_t0, prev_round_end,
-                non_compute_ms, clock_now, advance_round);
+                non_compute_ms, prev_round_was_plain, clock_now, advance_round);
             if (m1_step == PhaseStep::break_loop) break;
             continue;
         }
@@ -1208,8 +1225,11 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         const double full_round_ms =
             std::chrono::duration<double, std::milli>(verify_t1 - prev_round_end).count() -
             non_compute_ms;
+        const bool use_full_plain =
+            (round_draft_tokens == 0) && prev_round_was_plain &&
+            full_round_ms >= raw_verify_ms && full_round_ms <= raw_verify_ms + k_max_round_gap_ms;
         const double raw_round_ms =
-            (round_draft_tokens > 0 && full_round_ms >= raw_verify_ms &&
+            ((round_draft_tokens > 0 || use_full_plain) && full_round_ms >= raw_verify_ms &&
              full_round_ms <= raw_verify_ms + k_max_round_gap_ms)
                 ? full_round_ms
                 : std::chrono::duration<double, std::milli>(verify_t1 - round_t0).count();
@@ -1219,10 +1239,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             (!out.was_graph_capture && raw_round_ms >= k_min_gate_timing_ms)
                 ? static_cast<float>(raw_round_ms)
                 : 0.0f;
+        const double obs_raw_verify_ms =
+            (round_draft_tokens == 0) ? (use_full_plain ? full_round_ms : 0.0) : raw_verify_ms;
         const float verify_ms =
-            (!out.was_graph_capture && raw_verify_ms >= k_min_gate_timing_ms)
-                ? static_cast<float>(raw_verify_ms)
+            (!out.was_graph_capture && obs_raw_verify_ms >= k_min_gate_timing_ms)
+                ? static_cast<float>(obs_raw_verify_ms)
                 : 0.0f;
+        prev_round_was_plain = !out.was_graph_capture && (round_draft_tokens == 0);
         std::span<const float> chain_probs{};
         if (!is_wide && !is_tree && !has_host_suffix && round_draft_tokens > 0 &&
             prop.pass_stats.step_prob_count > 0) {

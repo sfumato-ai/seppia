@@ -18,15 +18,18 @@ constexpr float k_scale_alpha = 0.25f;
 constexpr float k_chance_decay = 0.98f;
 constexpr float k_chance_prior_trials = 8.0f;
 constexpr float k_tree_accept_alpha = 0.20f;
-constexpr float k_batch_breakeven_margin = 1.00f;
+constexpr float k_tree_probe_samples = 2.0f;
+constexpr float k_batch_breakeven_margin = 0.96f;
 constexpr int k_batch_breakeven_streak = 4;
 constexpr int k_batch_breakeven_cooldown = 32;
 constexpr int k_solo_breakeven_warmup_rounds = 2;
 constexpr int k_solo_breakeven_streak = 4;
+constexpr float k_solo_breakeven_hysteresis = 1.04f;
 constexpr int k_solo_cooldown_rounds = 16;
 constexpr int k_solo_reprobe_cooldown_rounds = 32;
-constexpr int k_resident_probe_min_rounds = 8;
-constexpr float k_resident_probe_max_accept = 2.2f;
+constexpr int k_resident_probe_min_rounds = 4;
+constexpr float k_resident_probe_max_accept = 3.0f;
+constexpr int k_suffix_wide_min_match_len = 12;
 constexpr float k_overhead_spike_clamp = 1.75f;
 constexpr float k_prior_chain_step_frac = 0.15f;
 constexpr float k_prior_draft_pass_frac = 0.12f;
@@ -391,13 +394,6 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes, bool stochast
     if (is_batch_spec_paused()) return 0;
     const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
     if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
-    if (active_slots >= 4) {
-        const int plain_bucket = mem::pick_slot_bucket(active_slots);
-        if (!latency.is_measured({active_slots, active_slots, false, offloaded_experts}) &&
-            !latency.is_measured({active_slots, plain_bucket, false, offloaded_experts})) {
-            return 0;
-        }
-    }
 
     const CanonicalBatchTreeWidths canon =
         canonical_batch_tree_widths(active_slots, k_max_rows, k_max_batch_tree_nodes);
@@ -425,7 +421,7 @@ int Timing::pick_batch_tree_nodes(int active_slots, int max_nodes, bool stochast
         const int k = pair_k[static_cast<std::size_t>(i)];
         const int b = pair_b[static_cast<std::size_t>(i)];
         const auto ti = static_cast<std::size_t>(k - k_min_batch_tree_nodes);
-        if (tree_accept_samples[regime][ti] < 1.0f ||
+        if (tree_accept_samples[regime][ti] < k_tree_probe_samples ||
             !latency.is_measured({active_slots, b, true, offloaded_experts})) {
             return k;
         }
@@ -571,6 +567,7 @@ void DraftBudget::reset_slot(SpecMode mode, int max_width, float min_prob) noexc
     cooldown_rounds = 0;
     spec_rounds = 0;
     reprobe_neural = false;
+    wide_suffix_warm = false;
 }
 
 bool should_continue(const DraftBudget& budget, const NextStep& next,
@@ -793,9 +790,12 @@ RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept {
                                        k_suffix_wide_max_tokens);
         const int wide_cap_k = std::min({hard_max_rows - 1, in.max_wide_rows - 1, dyn_cap, sm.count});
         const bool strong_wide =
-            sm.from_corpus ? (sm.match_len >= 10)
-                           : (sm.match_len >= 10 || (sm.match_len >= 8 && sm.count >= 16) ||
-                              (sm.match_len >= 6 && sm.count >= 32));
+            (in.has_neural && in.neural_supports_tree)
+                ? (budget.wide_suffix_warm ? (sm.match_len >= 6)
+                                           : (sm.match_len >= k_suffix_wide_min_match_len))
+                : (sm.from_corpus ? (sm.match_len >= 10)
+                                  : (sm.match_len >= 10 || (sm.match_len >= 8 && sm.count >= 16) ||
+                                     (sm.match_len >= 6 && sm.count >= 32)));
         if (strong_wide && wide_cap_k >= k_min_wide_draft_tokens) {
             const float p = suffix_step_prob(sm);
             if (!stops.use_min_prob() || p >= stops.min_prob) {
@@ -1130,6 +1130,9 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
         ++budget.spec_rounds;
         const int clamped_acc = std::clamp(obs.accepted_tokens, 0, obs.draft_tokens);
         if (is_wide_suffix) {
+            if (clamped_acc >= k_min_wide_draft_tokens) {
+                budget.wide_suffix_warm = true;
+            }
             if (clamped_acc * 4 >= obs.draft_tokens * 3) {
                 budget.wide_suffix_cap = std::min(k_suffix_wide_max_tokens,
                                                   std::max(31, budget.wide_suffix_cap * 2 + 1));
@@ -1175,7 +1178,7 @@ void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept {
                         const float total_ms = eff_spec_v + eff_draft;
                         const float eff_exp = 1.0f + budget.neural_accept_ema;
                         if (std::isfinite(total_ms) && total_ms > 0.0f &&
-                            (eff_exp / total_ms) < (1.0f / plain_ms)) {
+                            (eff_exp / total_ms) * k_solo_breakeven_hysteresis < (1.0f / plain_ms)) {
                             if (was_reprobe) {
                                 if (clamped_acc == 0) {
                                     budget.cooldown_rounds = k_solo_reprobe_cooldown_rounds;

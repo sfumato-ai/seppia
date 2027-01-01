@@ -395,6 +395,8 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
                                       .max_tokens = 2,
                                       .host_count = 2};
             }
+            FakeClockSink* clock = nullptr;
+            int commit_only_ms = 0;
             spec::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
                                    const uint16_t*, int first_verified_pos,
                                    const spec::DraftArgs& args, Stream) override {
@@ -404,6 +406,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
                 expected_next_pos = first_verified_pos + static_cast<int>(verified_tokens.size()) - 1;
                 if (args.commit_only) {
                     ++advance_commit_only;
+                    if (clock != nullptr && commit_only_ms > 0) clock->advance_ms(commit_only_ms);
                     return spec::Proposal{.mode = spec::Mode::greedy_only,
                                           .max_tokens = 0,
                                           .host_count = 0};
@@ -488,17 +491,20 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
             .max_wide_rows = 3,
             .has_offloaded_experts = true,
         };
+        dr.clock = &sink;
+        dr.commit_only_ms = 3;
         const Stats st = run_verify(vm, cfg, nullptr, 4, 40, sp_off, {}, Sources{&dr, nullptr}, {},
                                     {}, {}, &sink);
         SEPPIA_TEST_EQ(st.generated_tokens, 40);
         SEPPIA_TEST_CHECK(!dr.kv_hole_detected);
         SEPPIA_TEST_EQ(dr.propose_commit_only, 1);
         SEPPIA_TEST_CHECK(off_timing.latency.is_measured({1, 1, false, true}));
-        SEPPIA_TEST_CHECK(!vm.seen_m.empty() && vm.seen_m[0] == 1);
-        SEPPIA_TEST_CHECK(vm.seen_m.size() >= 19 && vm.seen_m[1] == 3);
+        SEPPIA_TEST_CHECK(off_timing.latency.lookup({1, 1, false, true}) >= 12.5f);
+        SEPPIA_TEST_CHECK(vm.seen_m.size() >= 20 && vm.seen_m[0] == 1 && vm.seen_m[1] == 1 &&
+                          vm.seen_m[2] == 3);
         SEPPIA_TEST_CHECK(dr.advance_commit_only >= 16);
         int late_neural_steps = 0;
-        for (std::size_t i = 18; i < vm.seen_m.size(); ++i) {
+        for (std::size_t i = 19; i < vm.seen_m.size(); ++i) {
             if (vm.seen_m[i] == 3) ++late_neural_steps;
         }
         SEPPIA_TEST_CHECK(late_neural_steps >= 3);

@@ -138,7 +138,7 @@ void test_batch_tree_widths_and_cooldown() {
 
     Timing timing{};
     timing.configure(true, false);
-    SEPPIA_TEST_EQ(timing.pick_batch_tree_nodes(4, 8), 0);
+    SEPPIA_TEST_CHECK(timing.pick_batch_tree_nodes(4, 8) >= 4);
     timing.observe_latency(4, 4, false, 10.0f);
     SEPPIA_TEST_CHECK(timing.pick_batch_tree_nodes(4, 8) >= 4);
     for (int i = 0; i < 4; ++i) {
