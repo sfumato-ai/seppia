@@ -477,7 +477,7 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
 }
 
 inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
-inline constexpr std::array<int, 7> k_solo_tree_widths{8, 12, 16, 24, 32, 48, 64};
+inline constexpr std::array<int, 4> k_solo_tree_widths{8, 16, 48, 64};
 
 enum StepFlags : uint8_t {
     k_step_paged_kv = 1u << 0,

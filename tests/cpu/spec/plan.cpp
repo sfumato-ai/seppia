@@ -120,63 +120,61 @@ void test_cold_verify_ratio_monotone() {
     SEPPIA_TEST_CHECK(cold_verify_ratio(true, true, 8, 0.5f) > r_off8);
 }
 
-void test_determinism_lock_solo_and_batch() {
-    Timing a{};
-    Timing b{};
-    a.configure(true, false);
-    b.configure(true, false);
+void test_t0_adapts_to_measured_latency_and_spill() {
+    Timing t{};
+    t.configure(false, false);
+    t.observe_latency(1, 1, false, 10.0f);
+    t.observe_latency(1, 12, true, 12.0f);
+    t.observe_latency(1, 16, true, 14.0f);
+    t.observe_latency(1, 32, true, 28.0f);
 
-    for (int i = 0; i < 8; ++i) {
-        b.observe_latency(1, 1, false, 5.0f);
-        b.observe_latency(1, 8, true, 40.0f);
-        b.observe_latency(1, 16, true, 90.0f);
-        b.observe_draft_ms(64, true, 25.0f);
-        b.observe_batch_round(4, 4, true, 100.0f);
+    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(3.4f, 3.6f, 12, 32), 12);
+    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(2.0f, 5.2f, 12, 32), 32);
+
+    Timing dense_c4{};
+    dense_c4.configure(false, false);
+    const std::array<float, 6> hi_p{0.85f, 0.70f, 0.55f, 0.35f, 0.20f, 0.10f};
+    std::array<SlotDraftCandidate, 4> c4{};
+    for (int i = 0; i < 4; ++i) {
+        c4[static_cast<std::size_t>(i)] = SlotDraftCandidate{i, 6, 6, true, false, hi_p.data()};
     }
+    DraftBudget b_dense{};
+    b_dense.timing = &dense_c4;
+    b_dense.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
 
-    DraftBudget ba{};
-    ba.timing = &a;
-    ba.stops = make_default_stops(SpecMode::auto_pick, 64);
-    ba.deterministic = true;
+    SEPPIA_TEST_CHECK(!pick_batch_window(b_dense, c4, 32).use_spec);
+    SEPPIA_TEST_EQ(dense_c4.pick_batch_tree_nodes(4, 8), 0);
 
-    DraftBudget bb{};
-    bb.timing = &b;
-    bb.stops = make_default_stops(SpecMode::auto_pick, 64);
-    bb.spill_miss_rate = 0.90f;
-    bb.cooldown_rounds = 12;
-    bb.deterministic = true;
+    dense_c4.observe_latency(4, 4, false, 10.0f);
+    dense_c4.observe_latency(4, 8, false, 12.0f);
+    dense_c4.observe_latency(4, 12, false, 14.0f);
+    dense_c4.observe_latency(4, 16, false, 15.0f);
+    dense_c4.observe_latency(4, 20, false, 28.0f);
+    dense_c4.observe_latency(4, 24, false, 36.0f);
+    dense_c4.observe_latency(4, 32, false, 48.0f);
 
-    const TreeCut cut_a = pick_tree_cut(ba, VerifyCaps::tree_greedy, true, 16, 5, 4);
-    const TreeCut cut_b = pick_tree_cut(bb, VerifyCaps::tree_greedy, true, 16, 5, 4);
-    SEPPIA_TEST_EQ(cut_a.target_nodes, cut_b.target_nodes);
-    SEPPIA_TEST_EQ(cut_a.alt_nodes, cut_b.alt_nodes);
-    SEPPIA_TEST_CHECK(std::fabs(cut_a.walk_step_cost - cut_b.walk_step_cost) < 1e-6f);
+    const BatchWindowPlan bw_dense = pick_batch_window(b_dense, c4, 32);
+    SEPPIA_TEST_CHECK(bw_dense.use_spec);
+    SEPPIA_TEST_EQ(bw_dense.verify_bucket_rows, 16);
 
-    const std::array<float, 4> probs{0.92f, 0.88f, 0.80f, 0.72f};
-    const std::array<SlotDraftCandidate, 2> slots{
-        SlotDraftCandidate{0, 4, 4, true, false, probs.data()},
-        SlotDraftCandidate{1, 4, 4, true, false, probs.data()},
-    };
-    const BatchWindowPlan bw_a = pick_batch_window(ba, slots, 16);
-    const BatchWindowPlan bw_b = pick_batch_window(bb, slots, 16);
-    SEPPIA_TEST_EQ(bw_a.use_spec, bw_b.use_spec);
-    SEPPIA_TEST_EQ(bw_a.total_rows, bw_b.total_rows);
-    SEPPIA_TEST_EQ(bw_a.chosen_drafts[0], bw_b.chosen_drafts[0]);
-    SEPPIA_TEST_EQ(bw_a.chosen_drafts[1], bw_b.chosen_drafts[1]);
-
-    const int cooldown_before = bb.cooldown_rounds;
-    observe_round(bb, RoundObs{.slots = 1,
-                               .verify_rows = 8,
-                               .draft_tokens = 7,
-                               .accepted_tokens = 0,
-                               .verify_ms = 20.0f});
-    SEPPIA_TEST_EQ(bb.cooldown_rounds, cooldown_before);
+    Timing off{};
+    off.configure(true, true);
+    DraftBudget b_off{};
+    b_off.timing = &off;
+    b_off.stops = make_default_stops(SpecMode::auto_pick, 32, 0.05f, 1.02f);
+    b_off.spill_miss_rate = 0.45f;
+    SEPPIA_TEST_CHECK(!pick_batch_window(b_off, c4, 32).use_spec);
+    off.observe_latency(4, 4, false, 10.0f);
+    const BatchWindowPlan bw_off = pick_batch_window(b_off, c4, 32);
+    SEPPIA_TEST_CHECK(bw_off.use_spec);
+    SEPPIA_TEST_CHECK(bw_off.verify_bucket_rows <= 20);
+    SEPPIA_TEST_CHECK(off.verify_ms(1, 8, false, 0.45f) > off.verify_ms(1, 8, false, 0.0f));
 }
 
 void test_fixed_graph_tree_cut_and_measured_evict() {
     Timing t{};
     t.configure(false, false);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 4; ++i) {
         t.observe_latency(1, 1, false, 10.0f);
         t.observe_latency(1, 8, true, 11.0f);
         t.observe_latency(1, 16, true, 12.0f);
@@ -188,7 +186,6 @@ void test_fixed_graph_tree_cut_and_measured_evict() {
     DraftBudget b_auto{};
     b_auto.timing = &t;
     b_auto.stops = make_default_stops(SpecMode::auto_pick, 64, 0.05f, 1.05f);
-    b_auto.deterministic = false;
 
     const TreeCut cut = pick_tree_cut(b_auto, VerifyCaps::tree_greedy, false, 64, 5, 4);
     SEPPIA_TEST_EQ(cut.target_nodes, 64);
@@ -197,8 +194,8 @@ void test_fixed_graph_tree_cut_and_measured_evict() {
     SEPPIA_TEST_CHECK(cut.walk_step_cost >= 0.01f);
     SEPPIA_TEST_CHECK(cut.walk_c0 >= 0.50f && cut.walk_c0 <= 0.99f);
 
-    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(2.8f, 3.0f, 16, 64, false), 16);
-    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(2.0f, 5.0f, 16, 64, false), 64);
+    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(2.8f, 3.0f, 16, 64), 16);
+    SEPPIA_TEST_EQ(t.pick_solo_tree_rows(2.0f, 5.0f, 16, 64), 64);
 
     DraftBudget fixed_b{};
     fixed_b.timing = &t;
@@ -380,20 +377,23 @@ void test_timing_cold_start_and_nan_inf_hygiene() {
     t.configure(false, false);
     SEPPIA_TEST_CHECK(std::fabs(t.scale_ms - 1.0f) < 1e-6f);
 
-    t.observe_latency(1, 1, false, 5000.0f);
-    t.observe_latency(1, 1, false, 4000.0f);
+    t.observe_latency(1, 1, false, 9999.0f, true);
     SEPPIA_TEST_EQ(t.latency.round_count, 0);
     SEPPIA_TEST_CHECK(std::fabs(t.scale_ms - 1.0f) < 1e-6f);
     SEPPIA_TEST_CHECK(!t.latency.is_measured({1, 1, false, false}));
 
-    t.observe_latency(1, 1, false, 9999.0f, true);
-    SEPPIA_TEST_EQ(t.latency.round_count, 0);
-    SEPPIA_TEST_CHECK(std::fabs(t.scale_ms - 1.0f) < 1e-6f);
-
     t.observe_latency(1, 1, false, 10.0f);
     SEPPIA_TEST_EQ(t.latency.round_count, 1);
     SEPPIA_TEST_CHECK(std::fabs(t.scale_ms - 10.0f) < 1e-5f);
-    SEPPIA_TEST_CHECK(std::fabs(t.verify_ms(1, 1, false, false) - 10.0f) < 1e-5f);
+    SEPPIA_TEST_CHECK(std::fabs(t.verify_ms(1, 1, false) - 10.0f) < 1e-5f);
+
+    Timing unmeasured_batch{};
+    unmeasured_batch.configure(false, false);
+    unmeasured_batch.observe_latency(1, 1, false, 10.0f);
+    for (int i = 0; i < 8; ++i) {
+        unmeasured_batch.observe_batch_round(4, 4, true, 50.0f);
+    }
+    SEPPIA_TEST_CHECK(!unmeasured_batch.is_batch_spec_paused());
 
     for (float bad : {qnan, pinf, ninf, 0.0f, -1.0f}) {
         t.observe_latency(1, 1, false, bad);
@@ -413,36 +413,44 @@ void test_timing_cold_start_and_nan_inf_hygiene() {
 void test_latency_table_lru_eviction_staleness_and_neighbors() {
     LatencyTable tbl{};
 
-    auto record_warm = [&](LatencyKey k, float ms) {
-        SEPPIA_TEST_CHECK(!tbl.observe(k, 999.0f));
-        SEPPIA_TEST_CHECK(!tbl.observe(k, 888.0f));
-        SEPPIA_TEST_CHECK(tbl.observe(k, ms));
-    };
-
     for (int r = 1; r <= LatencyTable::k_max_entries; ++r) {
-        record_warm(LatencyKey{1, r, false, false}, 10.0f + static_cast<float>(r));
+        SEPPIA_TEST_CHECK(tbl.observe(LatencyKey{1, r, false, false}, 10.0f + static_cast<float>(r)));
     }
     SEPPIA_TEST_EQ(tbl.count, LatencyTable::k_max_entries);
     SEPPIA_TEST_CHECK(tbl.is_measured(LatencyKey{1, 1, false, false}));
+    SEPPIA_TEST_CHECK(tbl.is_measured(LatencyKey{1, 2, false, false}));
 
     const LatencyKey key65{1, 65, false, false};
-    record_warm(key65, 75.0f);
+    SEPPIA_TEST_CHECK(tbl.observe(key65, 75.0f));
     SEPPIA_TEST_EQ(tbl.count, LatencyTable::k_max_entries);
     SEPPIA_TEST_CHECK(tbl.is_measured(key65));
-    SEPPIA_TEST_CHECK(!tbl.is_measured(LatencyKey{1, 1, false, false}));
+    SEPPIA_TEST_CHECK(tbl.is_measured(LatencyKey{1, 1, false, false}));
+    SEPPIA_TEST_CHECK(!tbl.is_measured(LatencyKey{1, 2, false, false}));
 
     LatencyTable stale{};
+    const LatencyKey k_base1{1, 1, false, false};
+    const LatencyKey k_base4{4, 4, false, false};
     const LatencyKey k_old{1, 4, false, false};
     const LatencyKey k_keep{1, 8, false, false};
-    for (int i = 0; i < 3; ++i) (void)stale.observe(k_old, 12.0f);
+    SEPPIA_TEST_CHECK(stale.observe(k_base1, 8.0f));
+    SEPPIA_TEST_CHECK(stale.observe(k_base4, 14.0f));
+    SEPPIA_TEST_CHECK(stale.observe(k_old, 12.0f));
     SEPPIA_TEST_CHECK(stale.is_measured(k_old));
     for (int i = 0; i < LatencyTable::k_stale_rounds + 3; ++i) (void)stale.observe(k_keep, 16.0f);
     SEPPIA_TEST_CHECK(!stale.is_measured(k_old));
     SEPPIA_TEST_CHECK(stale.is_measured(k_keep));
+    SEPPIA_TEST_CHECK(stale.is_measured(k_base1));
+    SEPPIA_TEST_CHECK(stale.is_measured(k_base4));
+
+    LatencyTable sep{};
+    SEPPIA_TEST_CHECK(sep.observe({1, 8, false, false}, 10.0f));
+    SEPPIA_TEST_CHECK(sep.observe({1, 8, true, false}, 19.0f));
+    SEPPIA_TEST_CHECK(std::fabs(sep.estimate_rows(1, 8, false, false, false, 0.0f) - 10.0f) < 1e-4f);
+    SEPPIA_TEST_CHECK(std::fabs(sep.estimate_rows(1, 8, true, false, false, 0.0f) - 19.0f) < 1e-4f);
 
     LatencyTable interp{};
-    for (int i = 0; i < 3; ++i) (void)interp.observe({1, 8, false, false}, 10.0f);
-    for (int i = 0; i < 3; ++i) (void)interp.observe({1, 16, false, false}, 18.0f);
+    SEPPIA_TEST_CHECK(interp.observe({1, 8, false, false}, 10.0f));
+    SEPPIA_TEST_CHECK(interp.observe({1, 16, false, false}, 18.0f));
     const float mid12 = interp.estimate_rows(1, 12, false, false, false, 0.0f);
     SEPPIA_TEST_CHECK(std::fabs(mid12 - 14.0f) < 1e-4f);
     const float extrap24 = interp.estimate_rows(1, 24, false, false, false, 0.0f);
@@ -477,8 +485,7 @@ void test_pick_tree_cut_boundaries_and_walk_params() {
     DraftBudget b_cool = b_flat;
     b_cool.cooldown_rounds = 4;
     SEPPIA_TEST_EQ(pick_tree_cut(b_cool, VerifyCaps::tree_greedy, false, 64).target_nodes, 0);
-    b_cool.deterministic = true;
-    SEPPIA_TEST_CHECK(pick_tree_cut(b_cool, VerifyCaps::tree_greedy, true, 64).target_nodes >= 4);
+    SEPPIA_TEST_EQ(pick_tree_cut(b_cool, VerifyCaps::tree_greedy, true, 64).target_nodes, 0);
     DraftBudget b_cap = b_flat;
     b_cap.stops.set(MaxWidthStop{3});
     SEPPIA_TEST_EQ(pick_tree_cut(b_cap, VerifyCaps::tree_greedy, false, 64).target_nodes, 0);
@@ -690,10 +697,9 @@ void test_concurrent_tsan() {
                 DraftBudget budget{};
                 budget.timing = &local;
                 budget.stops = make_default_stops(SpecMode::auto_pick, 64);
-                budget.deterministic = (t % 3 == 0);
                 for (int r = 0; r < 64; ++r) {
                     const TreeCut cut = pick_tree_cut(budget, VerifyCaps::tree_greedy,
-                                                      budget.deterministic, 32, 5, 4);
+                                                      (t % 3) == 0, 32, 5, 4);
                     SEPPIA_TEST_CHECK(cut.target_nodes >= 4 && cut.target_nodes <= 32);
                     observe_round(budget, RoundObs{.slots = 1,
                                                    .verify_rows = cut.target_nodes,
@@ -718,7 +724,7 @@ int main() {
         test_stop_list_dedup_and_fail_closed();
         test_nan_and_inf_fail_closed();
         test_cold_verify_ratio_monotone();
-        test_determinism_lock_solo_and_batch();
+        test_t0_adapts_to_measured_latency_and_spill();
         test_fixed_graph_tree_cut_and_measured_evict();
         test_auto_spec_budget_above_16();
         test_suffix_vs_neural_timing_routing();

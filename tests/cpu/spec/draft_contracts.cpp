@@ -304,12 +304,10 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
         vm.throw_on_step = 1;
         DraftBudget b{};
         b.stops = make_default_stops(SpecMode::auto_pick, 16);
-        b.deterministic = false;
         const VerifyConfig cfg{.budget = &b, .vocab_size = 100, .max_ctx_tokens = 64, .max_decode_m = 4};
         SEPPIA_TEST_THROWS(
             (void)run_verify(vm, cfg, nullptr, 4, 8, sp, {}, Sources{&mock, nullptr}, {}, {}, {}),
             std::runtime_error);
-        SEPPIA_TEST_CHECK(!b.deterministic);
         SEPPIA_TEST_CHECK(b.timing == nullptr);
     }
 
@@ -439,7 +437,7 @@ void test_zero_accept_streak_loopy_and_auto_pick() {
                                       .round_ms = 12.0f,
                                       .verify_ms = 10.0f});
             SEPPIA_TEST_CHECK(b.cooldown_rounds >= 0);
-            SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 8, false, false)));
+            SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 8, false)));
         }
 
         for (int r = 0; r < 4; ++r) {

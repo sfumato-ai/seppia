@@ -21,12 +21,11 @@ using namespace seppia;
 using namespace seppia::spec;
 
 DraftBudget make_budget(Timing* timing, int max_width = k_max_spec_step_rows,
-                        float min_prob = 0.05f, bool deterministic = false,
+                        float min_prob = 0.05f,
                         SpecMode mode = SpecMode::auto_pick) {
     DraftBudget b{};
     b.timing = timing;
     b.stops = make_default_stops(mode, max_width, min_prob, 1.02f);
-    b.deterministic = deterministic;
     return b;
 }
 
@@ -109,7 +108,7 @@ void test_offloaded_moe_guard_and_batch_window() {
 
     Timing res_timing{};
     res_timing.configure(false, false);
-    const DraftBudget res_budget = make_budget(&res_timing, 32, 0.15f, true, SpecMode::loopy);
+    const DraftBudget res_budget = make_budget(&res_timing, 32, 0.15f, SpecMode::loopy);
     const BatchWindowPlan resident_plan = pick_batch_window(res_budget, resident_slots, 32);
     SEPPIA_TEST_CHECK(resident_plan.use_spec);
     for (int slot_idx = 0; slot_idx < 4; ++slot_idx) {
@@ -120,7 +119,7 @@ void test_offloaded_moe_guard_and_batch_window() {
 
     Timing off_timing{};
     off_timing.configure(true, true);
-    const DraftBudget off_budget = make_budget(&off_timing, 32, 0.15f, true, SpecMode::loopy);
+    const DraftBudget off_budget = make_budget(&off_timing, 32, 0.15f, SpecMode::loopy);
     const BatchWindowPlan offloaded_plan = pick_batch_window(off_budget, resident_slots, 32);
     SEPPIA_TEST_CHECK(offloaded_plan.use_spec);
     SEPPIA_TEST_EQ(offloaded_plan.total_rows, 20);
@@ -139,36 +138,36 @@ void test_batch_tree_widths_and_cooldown() {
 
     Timing timing{};
     timing.configure(true, false);
-    for (int i = 0; i < 6; ++i) {
-        timing.observe_latency(4, 4, false, 10.0f);
-    }
+    SEPPIA_TEST_EQ(timing.pick_batch_tree_nodes(4, 8), 0);
+    timing.observe_latency(4, 4, false, 10.0f);
+    SEPPIA_TEST_CHECK(timing.pick_batch_tree_nodes(4, 8) >= 4);
     for (int i = 0; i < 4; ++i) {
         timing.observe_batch_round(4, 4, true, 12.0f);
     }
     SEPPIA_TEST_CHECK(timing.is_batch_spec_paused());
-    SEPPIA_TEST_EQ(timing.pick_batch_tree_nodes(4, 8, false), 0);
-    SEPPIA_TEST_CHECK(timing.pick_batch_tree_nodes(4, 8, true) >= 4);
+    SEPPIA_TEST_EQ(timing.pick_batch_tree_nodes(4, 8), 0);
     for (int i = 0; i < 32; ++i) {
         timing.observe_batch_round(4, 4, false, 10.0f);
     }
     SEPPIA_TEST_CHECK(!timing.is_batch_spec_paused());
+    SEPPIA_TEST_CHECK(timing.pick_batch_tree_nodes(4, 8) >= 4);
 }
 
 void test_solo_tree_evict_and_cascade_cost() {
     Timing timing{};
     timing.configure(true, true);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 4; ++i) {
         timing.observe_latency(1, 5, true, 10.0f);
         timing.observe_latency(1, 8, true, 20.0f);
         timing.observe_latency(1, 16, false, 24.0f);
     }
-    SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(3.4f, 3.5f, 5, 8, false), 5);
-    SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(2.0f, 5.0f, 5, 8, false), 8);
+    SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(3.4f, 3.5f, 5, 8), 5);
+    SEPPIA_TEST_EQ(timing.pick_solo_tree_rows(2.0f, 5.0f, 5, 8), 8);
 
-    SEPPIA_TEST_CHECK(timing.should_try_solo_cascade(0.65f, 4.0f, 8, 16, false));
-    SEPPIA_TEST_CHECK(!timing.should_try_solo_cascade(0.10f, 4.0f, 8, 16, false));
-    SEPPIA_TEST_CHECK(timing.should_commit_solo_cascade(4.0f, 6.5f, 8, 16, false));
-    SEPPIA_TEST_CHECK(!timing.should_commit_solo_cascade(4.0f, 4.2f, 8, 16, false));
+    SEPPIA_TEST_CHECK(timing.should_try_solo_cascade(0.65f, 4.0f, 8, 16));
+    SEPPIA_TEST_CHECK(!timing.should_try_solo_cascade(0.10f, 4.0f, 8, 16));
+    SEPPIA_TEST_CHECK(timing.should_commit_solo_cascade(4.0f, 6.5f, 8, 16));
+    SEPPIA_TEST_CHECK(!timing.should_commit_solo_cascade(4.0f, 4.2f, 8, 16));
 }
 
 void test_chain_calibration_and_tsan() {
@@ -193,7 +192,7 @@ void test_chain_calibration_and_tsan() {
             sync_point.arrive_and_wait();
             try {
                 Timing local = timing;
-                DraftBudget b = make_budget(&local, 64, 0.05f, (t % 2) == 0);
+                DraftBudget b = make_budget(&local, 64, 0.05f);
                 for (int r = 0; r < 64; ++r) {
                     const TreeCut cut =
                         pick_tree_cut(b, VerifyCaps::tree_greedy, true, 16, 5, 4);

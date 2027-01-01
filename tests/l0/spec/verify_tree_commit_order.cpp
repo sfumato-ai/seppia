@@ -1091,7 +1091,7 @@ void test_zero_accept_streak_and_mid_tree_stop_gpu(GpuContext& ctx) {
         SEPPIA_TEST_EQ(cur_pos, 30);
         SEPPIA_TEST_EQ(slot0_pos, 30);
         SEPPIA_TEST_CHECK(budget.cooldown_rounds >= 0);
-        SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 6, false, false)));
+        SEPPIA_TEST_CHECK(std::isfinite(timing.verify_ms(1, 6, false)));
     }
 
     {

@@ -1416,7 +1416,6 @@ void test_suffix_wide_pick_round() {
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
     budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
-    budget.deterministic = true;
 
     seppia::spec::RoundInput in{
         .has_neural = true,
@@ -1521,7 +1520,6 @@ void test_suffix_extreme_token_ids_and_empty_through_pick_round() {
     seppia::spec::DraftBudget budget{};
     budget.timing = &timing;
     budget.stops = seppia::spec::make_default_stops(seppia::spec::SpecMode::auto_pick, 128);
-    budget.deterministic = true;
 
     std::array<int32_t, seppia::spec::k_suffix_wide_max_tokens> probe{};
     {

@@ -401,8 +401,12 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     const nn::BranchMode branch_mode = batch_branch_mode(num_swa_, kv_.format);
     const int reported_ckpt_slots = batch_checkpoint_slots(
         batch_pool_initialized_, slots_.checkpoint_slots, num_swa_, kv_.format);
+    const int planned_verify_rows =
+        cfg_.memory_plan.pool.max_spec_verify_rows > 0
+            ? std::min(batch_logits_rows_, cfg_.memory_plan.pool.max_spec_verify_rows)
+            : batch_logits_rows_;
     const int reported_verify_rows =
-        batch_pool_initialized_ ? std::min(batch_logits_rows_, nn::k_max_spec_verify_rows)
+        batch_pool_initialized_ ? std::min(planned_verify_rows, nn::k_max_spec_verify_rows)
                                 : nn::k_max_spec_verify_rows;
     return nn::BatchSpec{
         .branch_mode = branch_mode,

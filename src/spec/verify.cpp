@@ -240,9 +240,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     } else if (!budget->timing->is_configured()) {
         budget->timing->configure(false, cfg.has_offloaded_experts);
     }
-    const bool prev_budget_det = budget->deterministic;
-    const core::ScopeExit restore_budget_det([budget, prev_budget_det, &local_timing]() noexcept {
-        budget->deterministic = prev_budget_det;
+    const core::ScopeExit restore_budget_timing([budget, &local_timing]() noexcept {
         if (budget->timing == &local_timing) budget->timing = nullptr;
     });
     update_slot0_positions(cfg, start_pos);
@@ -299,7 +297,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     vm.prepare_session(sampling, neural);
     const VerifyCaps caps = vm.caps(sampling, has_modifiers);
     const bool greedy_det = (sp.temperature <= 0.0f);
-    budget->deterministic = greedy_det;
     const bool supports_tree =
         neural != nullptr && ncaps.supports_tree &&
         (has_cap(caps, VerifyCaps::tree_greedy) || has_cap(caps, VerifyCaps::tree_topk) ||
@@ -524,7 +521,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     propose_round(anchor, pos);
 
     int high_accept_streak = 0;
-    int cold_offloaded_spec_skips = cfg.has_offloaded_experts ? 4 : 0;
     const int max_before_round_tokens = std::max(cfg.max_wide_rows, cfg.max_decode_m);
     std::array<int32_t, k_max_spec_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_spec_step_rows> draft_host{};
@@ -684,7 +680,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, full_tree_nodes, k_min_wide_draft_tokens, k_cascade_bucket);
         const bool constrain_round = pre_gate.constrain_round;
-        const bool gate_spec = budget->deterministic || (budget->cooldown_rounds <= 0);
+        const bool gate_spec = (budget->cooldown_rounds <= 0);
 
         int wide_k = 0;
         const int max_wide_rows = cfg.max_wide_rows;
@@ -733,7 +729,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             evict_tree_nodes < active_full_tree && tree_meta.has_meta && budget->timing != nullptr) {
             tree_m = budget->timing->pick_solo_tree_rows(tree_meta.ema_exp_alt,
                                                          tree_meta.ema_exp_full, evict_tree_nodes,
-                                                         active_full_tree, greedy_det,
+                                                         active_full_tree,
                                                          budget->spill_miss_rate);
         }
 
@@ -747,7 +743,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             budget->timing != nullptr && high_accept_streak >= 2 && tree_meta.has_meta &&
             tree_deep_prob(tree_meta.last) >= 0.45f &&
             budget->timing->should_try_solo_cascade(tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
-                                                    active_full_tree, k_cascade_bucket, greedy_det,
+                                                    active_full_tree, k_cascade_bucket,
                                                     budget->spill_miss_rate);
         if (want_cascade_probe) {
             spec::TreeNodeStats fresh{};
@@ -761,7 +757,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             const int pass1_depth = ts.spine_len - 1;
             if (ts.spine_len >= 6 && ts.spine_len <= cfg.max_decode_m &&
                 budget->timing->should_try_solo_cascade(deep_p, meta_full, active_full_tree,
-                                                        k_cascade_bucket, greedy_det,
+                                                        k_cascade_bucket,
                                                         budget->spill_miss_rate)) {
                 std::array<int32_t, 16> pass2_toks{};
                 std::array<float, 16> pass2_confs{};
@@ -794,7 +790,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                     const float base_spine_e = spine_e > 0.0f ? spine_e : meta_full;
                     const float exp_cascade = base_spine_e + deep_p * sum_p2;
                     if (budget->timing->should_commit_solo_cascade(
-                            meta_full, exp_cascade, active_full_tree, k_cascade_bucket, greedy_det,
+                            meta_full, exp_cascade, active_full_tree, k_cascade_bucket,
                             budget->spill_miss_rate)) {
                         is_tree = false;
                         is_cascade = true;
@@ -1124,20 +1120,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                 prop.pass_stats.step_probs.data(),
                 static_cast<std::size_t>(prop.pass_stats.step_prob_count));
         }
-        float obs_round_ms = round_ms;
-        float obs_verify_ms = verify_ms;
-        if (round_draft_tokens > 0 && cold_offloaded_spec_skips > 0) {
-            --cold_offloaded_spec_skips;
-            obs_round_ms = 0.0f;
-            obs_verify_ms = 0.0f;
-        }
         observe_round(*budget, RoundObs{
                                    .slots = 1,
                                    .verify_rows = exec_rows,
                                    .draft_tokens = round_draft_tokens,
                                    .accepted_tokens = accepted,
-                                   .round_ms = obs_round_ms,
-                                   .verify_ms = obs_verify_ms,
+                                   .round_ms = round_ms,
+                                   .verify_ms = verify_ms,
                                    .draft_ms = prop.pass_stats.draft_ms,
                                    .draft_step_ms = prop.pass_stats.draft_step_ms,
                                    .spill_miss_rate = obs_spill_miss,

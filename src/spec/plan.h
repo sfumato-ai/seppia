@@ -69,14 +69,13 @@ struct LatencyKey {
 struct LatencyTable {
     static constexpr int k_max_entries = 64;
     static constexpr int64_t k_stale_rounds = 64;
-    static constexpr uint8_t k_cold_capture_skips = 2;
+    static constexpr uint8_t k_cold_capture_skips = 0;
 
     struct Entry {
         LatencyKey key{};
         float ema_ms = 0.0f;
         float samples = 0.0f;
         int64_t seen_round = 0;
-        uint8_t cold_skips = 0;
         bool occupied = false;
     };
 
@@ -138,26 +137,22 @@ struct Timing {
     bool has_offloaded_experts() const noexcept { return offloaded_experts; }
     bool is_batch_spec_paused() const noexcept { return batch_plain_cooldown_rounds > 0; }
 
-    float verify_ms(int slots, int rows, bool is_tree, bool deterministic,
+    float verify_ms(int slots, int rows, bool is_tree,
                     float spill_miss_rate = 0.0f) const noexcept;
-    float draft_cost_ms(int rows, bool is_tree, bool deterministic) const noexcept;
-    float extra_ms(const RoundState& cur, const NextStep& next, bool deterministic,
+    float draft_cost_ms(int rows, bool is_tree) const noexcept;
+    float extra_ms(const RoundState& cur, const NextStep& next,
                    float spill_miss_rate = 0.0f) const noexcept;
 
     float chain_chance_rate(int depth, float prob) const noexcept;
     float best_chained_rate() const noexcept;
 
     int pick_solo_tree_rows(float exp_tokens_alt, float exp_tokens_full, int alt_nodes,
-                            int full_nodes, bool deterministic = false,
-                            float spill_miss_rate = 0.0f) const noexcept;
-    int pick_batch_tree_nodes(int active_slots, int max_nodes,
-                              bool deterministic = false) const noexcept;
+                            int full_nodes, float spill_miss_rate = 0.0f) const noexcept;
+    int pick_batch_tree_nodes(int active_slots, int max_nodes) const noexcept;
     bool should_try_solo_cascade(float depth_prob, float exp_tokens_base, int base_nodes,
-                                 int cascade_nodes, bool deterministic = false,
-                                 float spill_miss_rate = 0.0f) const noexcept;
+                                 int cascade_nodes, float spill_miss_rate = 0.0f) const noexcept;
     bool should_commit_solo_cascade(float exp_tokens_base, float exp_tokens_cascade,
                                     int base_nodes, int cascade_nodes,
-                                    bool deterministic = false,
                                     float spill_miss_rate = 0.0f) const noexcept;
 
     void observe_latency(int slots, int rows, bool is_tree, float ms,
@@ -209,7 +204,6 @@ struct DraftBudget {
     StopList stops{};
     Timing* timing = nullptr;
     float spill_miss_rate = 0.0f;
-    bool deterministic = false;
     int wide_suffix_cap = k_suffix_wide_max_tokens;
     int low_accept_streak = 0;
     int cooldown_rounds = 0;

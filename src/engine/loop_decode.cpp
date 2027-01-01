@@ -125,7 +125,6 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
     discard_pending_batch_draft();
     active_req.solo_spec_tried = true;
     spec::DraftBudget& solo_budget = slot_budget(active_req.slot_id, active_req.req->id);
-    solo_budget.deterministic = (active_req.req->sampling.temperature <= 0.0f);
     const int page_tokens = kv_pool_.config().page_tokens;
     int budget_tokens =
         active_req.req->max_new_tokens - static_cast<int>(active_req.req->committed_gen.size());
@@ -625,14 +624,7 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
         return 0;
     }
     const int n = static_cast<int>(active_indices.size());
-    bool all_greedy = (n > 0);
-    for (int i = 0; i < n; ++i) {
-        if (active_[active_indices[static_cast<std::size_t>(i)]]->req->sampling.temperature > 0.0f) {
-            all_greedy = false;
-            break;
-        }
-    }
-    if (!all_greedy && spec_timing_.is_batch_spec_paused()) return 0;
+    if (spec_timing_.is_batch_spec_paused()) return 0;
     const int max_nodes = spec::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
                                                  live_has_offloaded_experts());
     if (max_nodes < 4 || n * max_nodes > eff_verify_cap) return 0;
@@ -669,7 +661,7 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
         min_slot_cap = std::min(min_slot_cap, cap_tokens);
     }
     const int nodes =
-        spec_timing_.pick_batch_tree_nodes(n, std::min(max_nodes, min_slot_cap + 1), all_greedy);
+        spec_timing_.pick_batch_tree_nodes(n, std::min(max_nodes, min_slot_cap + 1));
     return (nodes >= 4 && n * nodes <= eff_verify_cap) ? nodes : 0;
 }
 
@@ -1086,15 +1078,6 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
 
     const int active_decode_count = static_cast<int>(plan.decode_indices.size());
     plan.active_decode_count = active_decode_count;
-    bool all_slots_greedy = (active_decode_count > 0);
-    for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
-        if (active_[plan.decode_indices[static_cast<std::size_t>(decode_index)]]
-                ->req->sampling.temperature > 0.0f) {
-            all_slots_greedy = false;
-            break;
-        }
-    }
-    plan.all_slots_greedy = all_slots_greedy;
     plan.bucket_slots = mem::pick_slot_bucket(active_decode_count, batch_spec_.max_slots);
     const int page_tokens = kv_pool_.config().page_tokens;
     spec::BatchDrafter* const bd = batch_drafter();
@@ -1131,7 +1114,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         cfg_.use_multi_slot_spec && (plan.max_neural_slots > 0 || plan.max_suffix_slots > 0) &&
         (plan.drafter_max_tokens > 0 || suffix_max_tokens > 0) &&
         eff_verify_cap > active_decode_count &&
-        (all_slots_greedy || !(active_decode_count >= 2 && spec_timing_.is_batch_spec_paused()));
+        !(active_decode_count >= 2 && spec_timing_.is_batch_spec_paused());
     plan.stride_tokens = std::max(1, suffix_max_tokens);
 
     std::array<int, nn::k_max_active_slots> max_allowed_drafts{};
@@ -1143,8 +1126,6 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
         const ActiveReq& ar = *active_[plan.decode_indices[didx]];
-        spec::DraftBudget& sbudget = slot_budget(ar.slot_id, ar.req->id);
-        sbudget.deterministic = (ar.req->sampling.temperature <= 0.0f);
         const int cap_limit = (ar.slot_id >= 0 && ar.slot_id < plan.max_suffix_slots)
                                   ? suffix_max_tokens
                                   : plan.drafter_max_tokens;
@@ -1519,7 +1500,6 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         batch_budget.stops =
             spec::make_default_stops(cfg_.spec_mode, plan.max_verify_rows, default_min_prob());
         batch_budget.spill_miss_rate = spill_miss_rate_;
-        batch_budget.deterministic = all_slots_greedy;
         window_plan =
             allow_spec ? spec::pick_batch_window(batch_budget, cand_span, plan.max_verify_rows,
                                                  batch_spec_.max_slots)
@@ -1702,8 +1682,7 @@ void Loop::Impl::step_decode(const DecodeStepPlan& plan) {
                 std::chrono::duration<double, std::milli>(step_t1 - batch_prev_step_end_).count();
             if (full_ms >= exec_ms && full_ms <= exec_ms + 20.0) round_ms = full_ms;
         } else if (plan.verify_bucket_rows > 0 && exec_ms >= 0.5) {
-            const float est_draft_ms =
-                spec_timing_.draft_cost_ms(verify_rows, is_tree, plan.all_slots_greedy);
+            const float est_draft_ms = spec_timing_.draft_cost_ms(verify_rows, is_tree);
             if (std::isfinite(est_draft_ms) && est_draft_ms > 0.0f) {
                 round_ms = exec_ms + static_cast<double>(est_draft_ms);
             }
@@ -1872,8 +1851,6 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         }
         emit.grammar_rejected =
             emit.keep_going && (committed_tokens < static_cast<int>(token_slice.size()));
-        spec::DraftBudget& sbudget = slot_budget(ar.slot_id, ar.req->id);
-        sbudget.deterministic = (ar.req->sampling.temperature <= 0.0f);
         if (plan.use_spec && plan.slot_inputs[didx].draft_tokens > 0) {
             ++ar.req->stats.spec_rounds;
             ar.req->stats.spec_draft_tokens += plan.slot_inputs[didx].draft_tokens;
@@ -1891,30 +1868,8 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
                 k_slot_accept_decay * ar.slot_accept_ok + static_cast<float>(accepted_drafts);
             ar.slot_accept_trials = k_slot_accept_decay * ar.slot_accept_trials +
                                     static_cast<float>(std::min(proposed, accepted_drafts + 1));
-            spec::observe_round(
-                sbudget,
-                spec::RoundObs{
-                    .slots = active_decode_count,
-                    .verify_rows =
-                        plan.verify_bucket_rows > 0 ? plan.verify_bucket_rows : plan.bucket_slots,
-                    .draft_tokens = proposed,
-                    .accepted_tokens = accepted_drafts,
-                    .round_ms = 0.0f,
-                    .verify_ms = 0.0f,
-                    .is_tree = plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes,
-                    .was_graph_capture = batch_result.was_graph_capture,
-                });
         } else if (has_spec_source() && !emit.grammar_rejected && committed_tokens > 0) {
             ++ar.req->stats.spec_plain_rounds;
-            spec::observe_round(
-                sbudget,
-                spec::RoundObs{
-                    .slots = active_decode_count,
-                    .verify_rows = plan.bucket_slots,
-                    .draft_tokens = 0,
-                    .accepted_tokens = 0,
-                    .was_graph_capture = batch_result.was_graph_capture,
-                });
         }
         if (ar.req->stats.spec_rounds > 0) {
             step_spec_rounds_sum += ar.req->stats.spec_rounds;
@@ -1984,7 +1939,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
     if (live_has_offloaded_experts()) {
         update_spill_miss_rate(runtime_.spill_stats().miss_frac_ema);
     }
-    if (active_decode_count >= 2 && step_round_ms > 0.0 && !plan.all_slots_greedy) {
+    if (active_decode_count >= 2 && step_round_ms > 0.0) {
         spec_timing_.observe_batch_round(active_decode_count, total_committed_tokens, plan.use_spec,
                                          static_cast<float>(step_round_ms));
     }
