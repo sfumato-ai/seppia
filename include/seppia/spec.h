@@ -135,6 +135,7 @@ struct Placement {
     weights::QuantFormat format = weights::QuantFormat::bf16;
     weights::QuantFormat codebook_format = weights::QuantFormat::bf16;
     bool host_codebooks = false;
+    bool embed_on_host = false;
     int compact_tier = -1;
     int full_ring_cap = 0;
     std::size_t device_bytes = 0;

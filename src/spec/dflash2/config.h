@@ -443,9 +443,27 @@ struct PlacementInput {
     }
 };
 
+enum class PlacementMatchKind : std::uint8_t {
+    none,
+    exact,
+    uva_subset,
+    embed_stage_readmit,
+};
+
+struct PlacementMatch {
+    PlacementMatchKind kind = PlacementMatchKind::none;
+    std::size_t index = 0;
+};
+
 using MeasurePlacementsFn = std::vector<spec::Placement> (*)(const PlacementInput&);
 std::vector<spec::Placement> measure_placements(const PlacementInput& in);
 spec::Placement resize_placement(const Config& cfg, spec::Placement choice, int max_ctx_tokens);
+std::optional<std::size_t> readmit_placement(std::span<const spec::Placement> layout,
+                                             const spec::Placement& grant,
+                                             bool allow_host_codebooks) noexcept;
+PlacementMatch pick_placement(std::span<const spec::Placement> layout,
+                              std::span<const spec::Placement> alt_layout,
+                              const spec::Placement& grant, bool runtime_embed_on_host) noexcept;
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 

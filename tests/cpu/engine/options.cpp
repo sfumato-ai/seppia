@@ -2610,6 +2610,7 @@ std::vector<spec::Placement> measure_fixture_drafter(const spec::dflash2::Placem
     return {{.format = in.format,
              .codebook_format = in.format,
              .host_codebooks = host,
+             .embed_on_host = in.embed_on_host,
              .full_ring_cap = in.full_ring_cap,
              .device_bytes = bytes,
              .load_peak_bytes = bytes + test_fixtures::k_mib,

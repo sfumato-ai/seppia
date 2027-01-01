@@ -1328,11 +1328,28 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
     fp.drafter.storage = {};
     const int cap = std::min(limit.tokens, input.full_ring_cap);
     mem::MemoryPlan rejected{};
+    const bool can_host_embed = fp.supports_embed_host && fp.embed_bytes > 0;
+    const bool measure_host_embed =
+        can_host_embed && (!req.is_embed_host.has_value() || *req.is_embed_host);
+    const bool measure_gpu_embed =
+        !req.is_embed_host.has_value() || !*req.is_embed_host || !can_host_embed;
     for (const auto format : spec::dflash2_formats(settings.weight_format,
                                                    settings.weight_format_explicit)) {
         input.format = format;
-        auto choices = hw.measure_drafter(input);
+        std::vector<spec::Placement> choices;
+        if (measure_gpu_embed) {
+            input.embed_on_host = false;
+            auto gpu_choices = hw.measure_drafter(input);
+            choices.insert(choices.end(), gpu_choices.begin(), gpu_choices.end());
+        }
+        if (measure_host_embed) {
+            input.embed_on_host = true;
+            auto host_choices = hw.measure_drafter(input);
+            choices.insert(choices.end(), host_choices.begin(), host_choices.end());
+        }
         if (choices.empty()) continue;
+        const bool has_host_embed_choices =
+            std::ranges::any_of(choices, &spec::Placement::embed_on_host);
         fp.drafter.choices = std::move(choices);
         auto plan = mem::plan(hw.devices, hw.host, fp, req);
         if (limit.is_auto() && config.has_full_attention_layer() &&
@@ -1365,7 +1382,9 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
         }
         const auto& choice = plan.drafter_placement;
         if (!choice || choice->format != format ||
-            (input.host_codebooks && choice->host_codebooks != *input.host_codebooks)) {
+            (input.host_codebooks && choice->host_codebooks != *input.host_codebooks) ||
+            ((has_host_embed_choices || !plan.is_embed_host) &&
+             choice->embed_on_host != plan.is_embed_host)) {
             throw std::logic_error("DFlash2: selected placement differs from request");
         }
         return plan;

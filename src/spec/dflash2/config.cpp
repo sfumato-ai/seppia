@@ -132,6 +132,66 @@ spec::Placement resize_placement(const Config& cfg, spec::Placement choice, int 
     return choice;
 }
 
+std::optional<std::size_t> readmit_placement(std::span<const spec::Placement> layout,
+                                             const spec::Placement& grant,
+                                             bool allow_host_codebooks) noexcept {
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        const spec::Placement& c = layout[i];
+        if ((!allow_host_codebooks && c.host_codebooks) || c.source_id != grant.source_id ||
+            c.format != grant.format || c.full_ring_cap != grant.full_ring_cap ||
+            c.neural_slot_bytes != grant.neural_slot_bytes ||
+            c.max_neural_slots != grant.max_neural_slots) {
+            continue;
+        }
+        if (c.device_bytes <= grant.device_bytes && c.load_peak_bytes <= grant.load_peak_bytes &&
+            c.pinned_host_bytes <= grant.pinned_host_bytes) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+PlacementMatch pick_placement(std::span<const spec::Placement> layout,
+                              std::span<const spec::Placement> alt_layout,
+                              const spec::Placement& grant,
+                              bool runtime_embed_on_host) noexcept {
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        if (layout[i] == grant) {
+            return {PlacementMatchKind::exact, i};
+        }
+    }
+    if (runtime_embed_on_host == grant.embed_on_host) {
+        return {};
+    }
+    const bool authentic = std::ranges::any_of(
+        alt_layout, [&](const spec::Placement& c) noexcept { return c == grant; });
+    if (!authentic) {
+        return {};
+    }
+    if (!runtime_embed_on_host && grant.embed_on_host) {
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            const spec::Placement& c = layout[i];
+            if (c.source_id == grant.source_id && c.format == grant.format &&
+                c.codebook_format == grant.codebook_format &&
+                c.host_codebooks == grant.host_codebooks &&
+                c.compact_tier == grant.compact_tier &&
+                c.full_ring_cap == grant.full_ring_cap &&
+                c.neural_slot_bytes == grant.neural_slot_bytes &&
+                c.max_neural_slots == grant.max_neural_slots &&
+                c.device_bytes <= grant.device_bytes &&
+                c.load_peak_bytes <= grant.load_peak_bytes &&
+                c.pinned_host_bytes <= grant.pinned_host_bytes) {
+                return {PlacementMatchKind::uva_subset, i};
+            }
+        }
+        return {};
+    }
+    if (const auto idx = readmit_placement(layout, grant, true)) {
+        return {PlacementMatchKind::embed_stage_readmit, *idx};
+    }
+    return {};
+}
+
 void Config::validate() const {
     SEPPIA_CHECK(hidden_size > 0 && (hidden_size % 8) == 0,
                  "dflash2: hidden_size must be positive and divisible by 8");

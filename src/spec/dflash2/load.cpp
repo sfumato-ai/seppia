@@ -785,6 +785,7 @@ Layout measure_layout(const Config& cfg, const weights::checkpoint::Bundle& bund
                     .format = in.format,
                     .codebook_format = fmt,
                     .host_codebooks = host,
+                    .embed_on_host = in.embed_on_host,
                     .compact_tier = tier,
                     .full_ring_cap = in.full_ring_cap,
                     .device_bytes = bytes + compact.bytes,
@@ -817,37 +818,46 @@ const Candidate* choose_direct(const Layout& layout, std::size_t free_bytes,
     return smallest;
 }
 
-const Candidate* re_admit(const Layout& layout, const spec::Placement& grant,
-                          bool allow_host) {
-    for (const auto& candidate : layout) {
-        const auto& c = candidate.choice;
-        if ((!allow_host && c.host_codebooks) || c.source_id != grant.source_id ||
-            c.format != grant.format || c.full_ring_cap != grant.full_ring_cap ||
-            c.neural_slot_bytes != grant.neural_slot_bytes ||
-            c.max_neural_slots != grant.max_neural_slots) continue;
-        if (c.device_bytes <= grant.device_bytes && c.load_peak_bytes <= grant.load_peak_bytes &&
-            c.pinned_host_bytes <= grant.pinned_host_bytes) return &candidate;
+std::vector<spec::Placement> extract_placements(const Layout& layout) {
+    std::vector<spec::Placement> choices;
+    choices.reserve(layout.size());
+    for (const auto& candidate : layout) choices.push_back(candidate.choice);
+    return choices;
+}
+
+const Candidate* re_admit(const Layout& layout, const spec::Placement& grant, bool allow_host) {
+    const auto choices = extract_placements(layout);
+    if (const auto idx = readmit_placement(choices, grant, allow_host)) {
+        return &layout[*idx];
     }
     return nullptr;
 }
 
-const Candidate* bind_choice(const Layout& layout, const Config& cfg, const weights::checkpoint::Bundle& bundle,
-                             const PlacementInput& in, int valid_vocab, const spec::Placement& grant) {
-    for (const auto& candidate : layout) {
-        if (candidate.choice == grant) return &candidate;
-    }
-    if (in.embed_on_host) {
-        auto mapped = in;
-        mapped.embed_on_host = false;
-        const auto prior = measure_layout(cfg, bundle, mapped, valid_vocab);
-        for (const auto& candidate : prior) {
-            if (candidate.choice == grant) {
-                perf::state().note("dflash2_embed_stage", "rechecked placement for staged embeddings");
-                return re_admit(layout, grant, true);
-            }
+const Candidate* bind_choice(const Layout& layout, const Config& cfg,
+                             const weights::checkpoint::Bundle& bundle, const PlacementInput& in,
+                             int valid_vocab, const spec::Placement& grant) {
+    const auto choices = extract_placements(layout);
+    auto match = pick_placement(choices, {}, grant, in.embed_on_host);
+    if (match.kind == PlacementMatchKind::exact) return &layout[match.index];
+    if (in.embed_on_host != grant.embed_on_host) {
+        auto alt = in;
+        alt.embed_on_host = grant.embed_on_host;
+        const auto alt_choices = extract_placements(measure_layout(cfg, bundle, alt, valid_vocab));
+        match = pick_placement(choices, alt_choices, grant, in.embed_on_host);
+        if (match.kind == PlacementMatchKind::uva_subset) return &layout[match.index];
+        if (match.kind == PlacementMatchKind::embed_stage_readmit) {
+            perf::state().note("dflash2_embed_stage", "rechecked placement for staged embeddings");
+            return &layout[match.index];
+        }
+        if (in.embed_on_host && !grant.embed_on_host &&
+            std::ranges::any_of(alt_choices,
+                                [&](const spec::Placement& c) noexcept { return c == grant; })) {
+            perf::state().note("dflash2_embed_stage", "rechecked placement for staged embeddings");
+            return nullptr;
         }
     }
-    throw std::runtime_error("dflash2: placement does not match checkpoint, target or requested shape");
+    throw std::runtime_error(
+        "dflash2: placement does not match checkpoint, target or requested shape");
 }
 
 std::filesystem::path meta_path(const weights::checkpoint::Meta& meta) {
