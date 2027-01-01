@@ -51,6 +51,7 @@ struct MtpSoloSampleParams {
     float temperature = 0.0f;
     float top_p = 1.0f;
     uint64_t seed = 0;
+    uint64_t rng_counter = 0;
 };
 static_assert(std::is_trivially_copyable_v<MtpSoloSampleParams>);
 
@@ -72,8 +73,8 @@ class MtpBackend final : public spec::MtpBackend {
     void observe_tokens(std::span<const int32_t> tokens) noexcept override;
     void stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
                           nn::TapScalar* dst_dev) override;
-    void stage_solo_sampling(float temperature, uint64_t seed, int steps, int32_t top_k,
-                             float top_p, Stream stream) override;
+    void stage_solo_sampling(float temperature, uint64_t seed, uint64_t rng_counter, int steps,
+                             int32_t top_k, float top_p, Stream stream) override;
     void on_reset(Stream stream) noexcept override;
     void on_clear_caches() noexcept override;
     spec::MtpBuffers buffers() const noexcept override;

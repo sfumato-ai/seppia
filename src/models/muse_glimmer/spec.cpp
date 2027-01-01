@@ -191,6 +191,9 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                 out.emitted[static_cast<std::size_t>(i)] = m_.host_tree_emitted_pinned_[i];
             }
             out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
+            if (req.sampling.temperature > 0.0f) {
+                out.rng_counter_after = req.rng.counter + static_cast<uint64_t>(out.accepted + 1);
+            }
         } else if (fast_greedy) {
             if (k_draft == 0) {
                 CUDA_CHECK(cudaMemcpyAsync(m_.host_out_token_pinned_, m_.dev_argmax_,
@@ -280,6 +283,7 @@ class MuseGlimmerVerify final : public models::ModelVerify {
                 out.next_token = res.emitted[static_cast<std::size_t>(out.accepted)];
                 out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
                 out.emitted_filled = true;
+                out.rng_counter_after = res.rng_counter_after;
                 return out;
             }
             out.accepted = res.accepted;

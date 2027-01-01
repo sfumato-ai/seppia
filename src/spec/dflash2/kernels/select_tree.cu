@@ -1,4 +1,5 @@
 #include "spec/dflash2/kernels/select.cuh"
+#include "kernels/common/numerics.cuh"
 
 #include <cmath>
 #include <cstddef>
@@ -197,6 +198,16 @@ __device__ __forceinline__ void fill_tree_stats(int actual_nodes,
     }
 }
 
+__device__ __forceinline__ float apply_dice_logit(float sc, int32_t cand_tok, bool use_dice,
+                                                  uint64_t rng_seed, uint64_t rng_counter,
+                                                  int depth, float raw_temp) {
+    if (!use_dice || cand_tok < 0 || cand_tok == 0x7FFFFFFF) return sc;
+    const float g = seppia::kernels::gumbel(rng_seed, rng_counter + static_cast<uint64_t>(depth),
+                                            0u, static_cast<uint32_t>(cand_tok));
+    const float d = seppia::kernels::dice_score(sc, g, raw_temp);
+    return isfinite(d) ? d : sc;
+}
+
 template <QuantFormat Fmt, int MaxNodes, bool IsSolo>
 __device__ __forceinline__ void selector_tree_impl(
     const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
@@ -240,6 +251,13 @@ __device__ __forceinline__ void selector_tree_impl(
 
     const float raw_temp = IsSolo ? pdl_ldg_dep_f32(&solo_params->temperature)
                                   : pdl_ldg_dep_f32(&batch_params->in.temperatures[bi]);
+    const bool use_dice = (raw_temp > 0.0f);
+    const uint64_t rng_seed =
+        IsSolo ? seppia::kernels::pdl_load_gpu_relaxed_u64(&solo_params->seed)
+               : seppia::kernels::pdl_load_gpu_relaxed_u64(&batch_params->in.rng_seeds[bi]);
+    const uint64_t rng_counter =
+        IsSolo ? seppia::kernels::pdl_load_gpu_relaxed_u64(&solo_params->rng_counter)
+               : seppia::kernels::pdl_load_gpu_relaxed_u64(&batch_params->in.rng_counters[bi]);
     const float tree_temp = IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_cut.temperature)
                                    : ((raw_temp <= 0.0f) ? 1.25f : 1.60f);
     const float depth_decay =
@@ -301,13 +319,14 @@ __device__ __forceinline__ void selector_tree_impl(
                     const std::size_t c_idx =
                         static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
                         static_cast<std::size_t>(c);
-                    const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
-                                                         pdl_ldg_dep_i32(cand_ids + c_idx),
+                    const int32_t cand_tok = pdl_ldg_dep_i32(cand_ids + c_idx);
+                    const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok,
                                                          succ_vocab, rank, lane);
                     if (lane == 0) {
                         float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                         if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
-                        sm_scores[c] = sc;
+                        sm_scores[c] = apply_dice_logit(sc, cand_tok, use_dice, rng_seed,
+                                                        rng_counter, s, raw_temp);
                     }
                 }
                 __syncthreads();
@@ -376,13 +395,14 @@ __device__ __forceinline__ void selector_tree_impl(
                 const std::size_t c_idx =
                     slot_c_base + static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
                     static_cast<std::size_t>(c);
-                const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
-                                                     pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
-                                                     rank, lane);
+                const int32_t cand_tok = pdl_ldg_dep_i32(cand_ids + c_idx);
+                const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok,
+                                                     succ_vocab, rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
-                    sm_scores[c] = sc;
+                    sm_scores[c] =
+                        apply_dice_logit(sc, cand_tok, use_dice, rng_seed, rng_counter, s, raw_temp);
                 }
             }
             __syncthreads();

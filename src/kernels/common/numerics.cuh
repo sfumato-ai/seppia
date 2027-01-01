@@ -273,11 +273,45 @@ __device__ __forceinline__ void rope_rotate_pair(float x0, float x1, float ce, f
     y1 = fmaf(x0, se, x1 * ce);
 }
 
+inline constexpr float k_dice_alpha = 2.0f;
+inline constexpr float k_dice_sigma = 2.0f;
+
 __host__ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
+}
+
+__host__ __device__ __forceinline__ uint64_t random64(uint64_t seed, uint64_t counter, uint32_t row,
+                                                      uint32_t index) {
+    const uint64_t k = splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
+    return splitmix64(k ^ ((static_cast<uint64_t>(row) << 32) | index));
+}
+
+__host__ __device__ __forceinline__ uint32_t random_bits(uint64_t seed, uint64_t counter,
+                                                         uint32_t row, uint32_t index) {
+    return static_cast<uint32_t>(random64(seed, counter, row, index) >> 40);
+}
+
+// 64-bit floating-point uniform preserves 24 significant bits down to 2^-64 for exact far-tail Gumbel draws.
+__device__ __forceinline__ float gumbel(uint64_t seed, uint64_t counter, uint32_t row,
+                                        uint32_t token_id) {
+    const uint64_t k = random64(seed, counter, row, token_id);
+    const int z = min(__clzll(static_cast<long long>(k)), 40);
+    const float m =
+        static_cast<float>(static_cast<uint32_t>(k >> (40 - z))) + (z == 40 ? 0.5f : 0.0f);
+    const float v = m * __int_as_float((127 - 24 - z) << 23);
+    const float e = v < 0.5f ? -log1pf(-v) : -logf(1.0f - v);
+    return -logf(e);
+}
+
+__device__ __forceinline__ float dice_score(float draft_logit, float gumbel_noise, float temp,
+                                            float alpha = k_dice_alpha,
+                                            float sigma = k_dice_sigma) {
+    if (!(temp > 0.0f)) return draft_logit;
+    const float inv_sigma = (sigma > 0.0f) ? (1.0f / sigma) : 1.0f;
+    return fmaf(alpha, draft_logit, temp * gumbel_noise) * inv_sigma;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000

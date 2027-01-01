@@ -272,7 +272,8 @@ void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_de
                         const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
                         const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
                         int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream,
-                        float* top_prob_out_dev = nullptr);
+                        float* top_prob_out_dev = nullptr,
+                        const uint64_t* rng_counter_dev = nullptr);
 
 inline constexpr int k_max_pruned_topk = 64;
 

@@ -87,6 +87,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      int32_t* __restrict__ draft_count_out, float* __restrict__ draft_confidences_out,
                      float conf_threshold, const int32_t* __restrict__ top_k_dev,
                      const float* __restrict__ top_p_dev, const uint64_t* __restrict__ seed_dev,
+                     const uint64_t* __restrict__ rng_counter_dev,
                      int32_t* __restrict__ sparse_ids_out, float* __restrict__ sparse_probs_out,
                      float step_cost_ratio, float c0_ratio,
                      const spec::TreeCut* __restrict__ tree_cut_dev, uint32_t zero_opaque) {
@@ -163,25 +164,20 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                                          : 1.0f;
                 const uint64_t seed =
                     seed_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_u64(seed_dev) : 0ULL;
+                const uint64_t counter =
+                    (rng_counter_dev != nullptr
+                         ? seppia::kernels::pdl_load_gpu_relaxed_u64(rng_counter_dev)
+                         : 0ULL) +
+                    static_cast<uint64_t>(slot);
                 const float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
                 const int32_t s_cid =
                     (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;
-                float u = 0.0f;
-                if (lane == 0) {
-                    uint64_t x = seed ^ (static_cast<uint64_t>(slot) * 0xD1B54A32D192ED03ULL);
-                    x += 0x9E3779B97F4A7C15ULL;
-                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-                    x ^= (x >> 31);
-                    u = static_cast<float>(static_cast<uint32_t>(x >> 40)) * (1.0f / 16777216.0f);
-                }
-                u = __shfl_sync(0xFFFFFFFFu, u, 0);
 
                 const std::size_t slot_off =
                     static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k);
                 float top_p0 = 0.0f;
                 const int32_t chosen = seppia::kernels::head::detail::warp_sample_sparse_topk(
-                    s_val, s_cid, top_k, temperature, top_k_req, top_p, u, lane,
+                    s_val, s_cid, top_k, temperature, top_k_req, top_p, seed, counter, lane,
                     sparse_ids_out + slot_off, sparse_probs_out + slot_off, &top_p0);
                 if (lane == 0) {
                     if (draft_confidences_out != nullptr) {
@@ -315,9 +311,8 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
             int chosen_idx = best_idx;
             if (use_gumbel && !any_nan) {
                 const float g =
-                    active_c ? seppia::kernels::head::detail::gumbel(
-                                   seed, counter0 + static_cast<unsigned long long>(s), 0u,
-                                   static_cast<uint32_t>(my_tok))
+                    active_c ? seppia::kernels::gumbel(seed, counter0 + static_cast<uint64_t>(s),
+                                                       0u, static_cast<uint32_t>(my_tok))
                              : -INFINITY;
                 float g_val = active_c ? __fadd_rn(val * inv_t, g) : -INFINITY;
                 int g_idx = lane;
@@ -356,7 +351,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
                    int32_t* sparse_ids_out, float* sparse_probs_out, float step_cost_ratio,
-                   float c0_ratio, const spec::TreeCut* tree_cut_dev) {
+                   float c0_ratio, const spec::TreeCut* tree_cut_dev,
+                   const uint64_t* rng_counter_dev) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -374,8 +370,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                                   anchor_dev, anchor_token, temperature_dev, temperature, slots,
                                   top_k, rank, post_softcap, draft_tokens_out, draft_count_out,
                                   draft_confidences_out, conf_threshold, top_k_dev, top_p_dev,
-                                  seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio,
-                                  c0_ratio, tree_cut_dev, 0u));
+                                  seed_dev, rng_counter_dev, sparse_ids_out, sparse_probs_out,
+                                  step_cost_ratio, c0_ratio, tree_cut_dev, 0u));
         });
 }
 

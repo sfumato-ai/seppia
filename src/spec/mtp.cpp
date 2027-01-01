@@ -538,7 +538,8 @@ int MtpBatchStaging::stage_propose_inputs(std::span<const spec::ProposeSlot> slo
         hin.top_k[bi] = req.top_k;
         hin.temperature[bi] = req.temperature;
         hin.top_p[bi] = req.top_p;
-        hin.seed[bi] = req.rng_seed + req.rng_counter;
+        hin.seed[bi] = req.rng_seed;
+        hin.rng_counter[bi] = req.rng_counter;
         for (int j = 0; j < batch.max_effective_steps; ++j) {
             if (j < steps_i) {
                 const int cell = st.window.cell_of(abs_pos0 + j);
@@ -561,6 +562,7 @@ int MtpBatchStaging::stage_propose_inputs(std::span<const spec::ProposeSlot> slo
         hin.temperature[bi] = 0.0f;
         hin.top_p[bi] = 1.0f;
         hin.seed[bi] = 0;
+        hin.rng_counter[bi] = 0;
         for (int j = 0; j < batch.max_effective_steps; ++j) {
             hin.step_slots[j][bi] = kernels::SlotInput{
                 .slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = -1};
@@ -1451,8 +1453,8 @@ void MtpDrafter::stage_solo_inputs(int32_t anchor_token, std::span<const int32_t
                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
     tok_stage_done_.record(stream);
     tok_stage_in_flight_ = true;
-    backend_->stage_solo_sampling(args.temperature, args.seed, eff_steps, args.top_k, args.top_p,
-                                  stream);
+    backend_->stage_solo_sampling(args.temperature, args.seed, args.rng_counter, eff_steps,
+                                  args.top_k, args.top_p, stream);
 }
 
 void MtpDrafter::emit_chain(nn::Ctx& c, int start_step, int end_step,
@@ -2036,7 +2038,7 @@ void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args) {
                 kernels::control::mtp_sample_batch_step_tokens(
                     cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
                     bp->in.top_p, bp->in.seed, args.step_idx, MtpBatchStaging::k_max_steps,
-                    bp->out.draft_tokens, c.stream);
+                    bp->out.draft_tokens, c.stream, bp->in.rng_counter);
             } else {
                 kernels::control::mtp_scatter_draft_step_tokens(
                     cand_ids, rows, MtpBatchStaging::k_max_steps, args.step_idx,
@@ -2052,12 +2054,13 @@ void emit_mtp_head(nn::Ctx& c, const MtpHeadArgs& args) {
                     cand_ids, cand_vals, top_k, args.solo_temp_dev, args.solo_top_k_dev,
                     args.solo_top_p_dev, args.solo_seed_dev, args.step_idx, solo_out_tok,
                     args.solo_sparse_ids_dev + off, args.solo_sparse_probs_dev + off, c.stream,
-                    nullptr);
+                    nullptr, args.solo_rng_counter_dev);
             } else {
                 kernels::control::mtp_sample_batch_step_tokens(
                     cand_ids, cand_vals, 1, top_k, args.solo_temp_dev, args.solo_top_k_dev,
                     args.solo_top_p_dev, args.solo_seed_dev, args.step_idx,
-                    k_mtp_staging_max_steps, args.solo_tokens_dev, c.stream);
+                    k_mtp_staging_max_steps, args.solo_tokens_dev, c.stream,
+                    args.solo_rng_counter_dev);
             }
         }
     };

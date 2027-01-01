@@ -4,6 +4,8 @@
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/numerics.cuh"
+#include "kernels/common/topk.cuh"
+#include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 
 #include <cuda_runtime.h>
@@ -60,30 +62,9 @@ __host__ __device__ __forceinline__ int fast_parts_for(int rows) {
     return rows <= 1 ? 128 : (rows <= 2 ? 64 : 32);
 }
 
-__device__ __forceinline__ unsigned long long random64(unsigned long long seed,
-                                                       unsigned long long counter, uint32_t row,
-                                                       uint32_t index) {
-    const unsigned long long k = seppia::kernels::splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
-    return seppia::kernels::splitmix64(k ^ ((static_cast<unsigned long long>(row) << 32) | index));
-}
-
-__device__ __forceinline__ uint32_t random_bits(unsigned long long seed,
-                                                unsigned long long counter, uint32_t row,
-                                                uint32_t index) {
-    return static_cast<uint32_t>(random64(seed, counter, row, index) >> 40);
-}
-
-// 64-bit floating-point uniform preserves 24 significant bits down to 2^-64 for exact far-tail Gumbel draws.
-__device__ __forceinline__ float gumbel(unsigned long long seed, unsigned long long counter,
-                                        uint32_t row, uint32_t index) {
-    const unsigned long long k = random64(seed, counter, row, index);
-    const int z = min(__clzll(static_cast<long long>(k)), 40);
-    const float m = static_cast<float>(static_cast<uint32_t>(k >> (40 - z))) +
-                    (z == 40 ? 0.5f : 0.0f);
-    const float v = m * __int_as_float((127 - 24 - z) << 23);
-    const float e = v < 0.5f ? -log1pf(-v) : -logf(1.0f - v);
-    return -logf(e);
-}
+using seppia::kernels::gumbel;
+using seppia::kernels::random64;
+using seppia::kernels::random_bits;
 
 __device__ __forceinline__ float transform_logit(float x, float softcap, float inv_softcap,
                                                  float inv_t) {
@@ -280,17 +261,185 @@ __device__ __forceinline__ float warp_inclusive_sum(float v, int lane) {
     return v;
 }
 
+__device__ __forceinline__ int filter_sorted_topk(const int32_t* ids, const float* vals, int k,
+                                                  float temperature, float top_p, float min_p,
+                                                  float softcap, float* work_z, float* probs_out,
+                                                  int32_t& best_id_out) {
+    const bool greedy = !(temperature >= k_min_sampling_temperature);
+    const float inv_t = greedy ? 1.0f : (1.0f / temperature);
+    const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    int best_pos = -1;
+    float zmax = -CUDART_INF_F;
+    int32_t best_id = INT_MAX;
+    for (int i = 0; i < k; ++i) {
+        const int32_t id = ids[i];
+        const float raw = vals[i];
+        float z = -CUDART_INF_F;
+        if (id >= 0 && id != 0x7FFFFFFF && isfinite(raw) && raw > -CUDART_INF_F) {
+            z = transform_logit(raw, softcap, inv_sc, inv_t);
+            if (!isfinite(z)) z = -CUDART_INF_F;
+        }
+        work_z[i] = z;
+        if (z > -CUDART_INF_F && better(z, id, zmax, best_id)) {
+            zmax = z;
+            best_id = id;
+            best_pos = i;
+        }
+    }
+    if (best_pos < 0) {
+        if (probs_out != nullptr) {
+            for (int i = 0; i < k; ++i) probs_out[i] = 0.0f;
+        }
+        best_id_out = -1;
+        return -1;
+    }
+    best_id_out = best_id;
+
+    if (greedy) {
+        for (int i = 0; i < k; ++i) {
+            if (i != best_pos) work_z[i] = -CUDART_INF_F;
+            if (probs_out != nullptr) probs_out[i] = (i == best_pos) ? 1.0f : 0.0f;
+        }
+        return best_pos;
+    }
+
+    const float min_z =
+        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
+    const bool need_probs = (probs_out != nullptr) || (top_p > 0.0f && top_p < 1.0f);
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        const float z = work_z[i];
+        const bool keep = (z > -CUDART_INF_F) && (i == best_pos || z >= min_z);
+        if (!keep) work_z[i] = -CUDART_INF_F;
+        if (need_probs) {
+            const float w = keep ? expf(z - zmax) : 0.0f;
+            if (probs_out != nullptr) probs_out[i] = w;
+            sum += w;
+        }
+    }
+
+    if (need_probs) {
+        if (probs_out != nullptr) {
+            if (sum > 0.0f && isfinite(sum)) {
+                const float inv_sum = 1.0f / sum;
+                for (int i = 0; i < k; ++i) probs_out[i] *= inv_sum;
+            } else {
+                for (int i = 0; i < k; ++i) probs_out[i] = (i == best_pos) ? 1.0f : 0.0f;
+            }
+        }
+        if (top_p > 0.0f && top_p < 1.0f) {
+            if (sum > 0.0f && isfinite(sum)) {
+                const float inv_sum = 1.0f / sum;
+                float cdf = 0.0f;
+                float kept_sum = 0.0f;
+                for (int i = 0; i < k; ++i) {
+                    const float z = work_z[i];
+                    const float p = (probs_out != nullptr)
+                                        ? probs_out[i]
+                                        : ((z > -CUDART_INF_F) ? expf(z - zmax) * inv_sum : 0.0f);
+                    const bool keep = (i == best_pos) || (p > 0.0f && cdf < top_p);
+                    cdf += p;
+                    if (keep && z > -CUDART_INF_F) {
+                        kept_sum += p;
+                    } else {
+                        work_z[i] = -CUDART_INF_F;
+                        if (probs_out != nullptr) probs_out[i] = 0.0f;
+                    }
+                }
+                if (probs_out != nullptr) {
+                    if (kept_sum > 0.0f && isfinite(kept_sum)) {
+                        const float inv_k = 1.0f / kept_sum;
+                        for (int i = 0; i < k; ++i) probs_out[i] *= inv_k;
+                    } else {
+                        for (int i = 0; i < k; ++i) probs_out[i] = (i == best_pos) ? 1.0f : 0.0f;
+                    }
+                }
+            } else {
+                for (int i = 0; i < k; ++i) {
+                    if (i != best_pos) work_z[i] = -CUDART_INF_F;
+                    if (probs_out != nullptr) probs_out[i] = (i == best_pos) ? 1.0f : 0.0f;
+                }
+            }
+        }
+    }
+    return best_pos;
+}
+
+__device__ __forceinline__ int32_t sample_filtered_gumbel_topk(
+    const int32_t* ids, const float* vals, int k, float temperature, float top_p, float min_p,
+    float softcap, uint64_t seed, uint64_t counter, float* work_z) {
+    int32_t best_id = -1;
+    const int best_pos = filter_sorted_topk(ids, vals, k, temperature, top_p, min_p, softcap,
+                                            work_z, nullptr, best_id);
+    if (best_pos < 0) return -1;
+    if (!(temperature >= k_min_sampling_temperature)) return best_id;
+
+    float best_score = -CUDART_INF_F;
+    int chosen_id = INT_MAX;
+    for (int i = 0; i < k; ++i) {
+        const float z = work_z[i];
+        if (!(z > -CUDART_INF_F)) continue;
+        const int32_t id = ids[i];
+        const float sc = __fadd_rn(z, gumbel(seed, counter, 0u, static_cast<uint32_t>(id)));
+        if (isfinite(sc)) update_best(sc, id, best_score, chosen_id);
+    }
+    return (chosen_id != INT_MAX) ? chosen_id : best_id;
+}
+
+__device__ __forceinline__ void verify_accept_tree_topk_impl(
+    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals, int row_stride,
+    int eff_k, const TreeSpec* __restrict__ tree_spec, float temperature, float top_p, float min_p,
+    float softcap, uint64_t seed, uint64_t counter, Acceptance* __restrict__ accept_out,
+    TreeCommit* __restrict__ commit_out, int32_t* __restrict__ emitted_out, float* work_z) {
+    const int n_nodes = tree_spec->num_nodes;
+    int cur = 0;
+    int accepted = 0;
+    commit_out->path[0] = 0;
+    for (;;) {
+        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * row_stride;
+        const float* vals = topk_vals + static_cast<std::size_t>(cur) * row_stride;
+        const int32_t pred = sample_filtered_gumbel_topk(
+            ids, vals, eff_k, temperature, top_p, min_p, softcap, seed,
+            counter + static_cast<uint64_t>(accepted), work_z);
+        emitted_out[accepted] = pred;
+        int next_c = -1;
+        uint64_t cm =
+            (pred >= 0) ? (tree_spec->child_mask[cur] & prefix_bitmask_u64(n_nodes)) : 0ULL;
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
+            if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
+                next_c = c;
+                break;
+            }
+        }
+        if (next_c < 0 || accepted + 1 >= n_nodes) {
+            accept_out->accepted = accepted;
+            accept_out->next = pred;
+            commit_out->count = accepted + 1;
+            return;
+        }
+        ++accepted;
+        commit_out->path[accepted] = static_cast<int16_t>(next_c);
+        cur = next_c;
+    }
+}
+
 __device__ __forceinline__ int32_t warp_sample_sparse_topk(
-    float val, int32_t cid, int k_elems, float temperature, int top_k_req, float top_p, float u,
-    int lane, int32_t* __restrict__ sparse_ids_out, float* __restrict__ sparse_probs_out,
-    float* __restrict__ top_prob_out = nullptr) {
-    if (!(val == val)) val = -CUDART_INF_F;
+    float val, int32_t cid, int k_elems, float temperature, int top_k_req, float top_p,
+    uint64_t seed, uint64_t counter, int lane, int32_t* __restrict__ sparse_ids_out,
+    float* __restrict__ sparse_probs_out, float* __restrict__ top_prob_out = nullptr) {
+    if (!(val == val) || cid < 0 || cid == INT_MAX) {
+        val = -CUDART_INF_F;
+        cid = INT_MAX;
+    }
     warp_sort_desc_32(val, cid, lane);
 
     const int k_keep = (top_k_req > 0 && top_k_req < k_elems) ? top_k_req : k_elems;
     const float max_val = __shfl_sync(0xFFFFFFFFu, val, 0);
     if (!(max_val > -CUDART_INF_F) || !isfinite(max_val)) {
-        if (lane < k_elems) {
+        if (lane < k_elems && sparse_ids_out != nullptr && sparse_probs_out != nullptr) {
             sparse_ids_out[lane] = -1;
             sparse_probs_out[lane] = 0.0f;
         }
@@ -314,20 +463,27 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
         p = (z2 > 0.0f && z2 == z2) ? __fdiv_rn(p, z2) : (lane == 0 ? 1.0f : 0.0f);
     }
 
-    if (lane < k_elems) {
+    if (lane < k_elems && sparse_ids_out != nullptr && sparse_probs_out != nullptr) {
         sparse_ids_out[lane] = (p > 0.0f && cid != INT_MAX) ? cid : -1;
         sparse_probs_out[lane] = (cid != INT_MAX) ? p : 0.0f;
     }
     if (top_prob_out != nullptr && lane == 0) *top_prob_out = p;
 
-    const float scdf = warp_inclusive_sum(p, lane);
-    const uint32_t gt_mask =
-        __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f) && (scdf > u));
-    const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f));
-    const int chosen_lane = (gt_mask != 0u) ? (__ffs(gt_mask) - 1)
-                                            : ((nz_mask != 0u) ? (31 - __clz(nz_mask)) : 0);
-    const int32_t chosen_tok = __shfl_sync(0xFFFFFFFFu, cid, chosen_lane);
-    return (chosen_tok != INT_MAX) ? chosen_tok : -1;
+    float g_score = -CUDART_INF_F;
+    int g_id = INT_MAX;
+    if (lane < k_keep && p > 0.0f && cid >= 0 && cid != INT_MAX) {
+        const float z_logit = __fmul_rn(val, inv_t);
+        const float sc =
+            __fadd_rn(z_logit, gumbel(seed, counter, 0u, static_cast<uint32_t>(cid)));
+        if (isfinite(sc)) {
+            g_score = sc;
+            g_id = cid;
+        }
+    }
+    warp_argmax(g_score, g_id);
+    if (g_id != INT_MAX) return g_id;
+    const int32_t fallback_tok = __shfl_sync(0xFFFFFFFFu, cid, 0);
+    return (fallback_tok >= 0 && fallback_tok != INT_MAX) ? fallback_tok : -1;
 }
 
 void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_t stride,

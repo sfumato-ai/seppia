@@ -945,7 +945,7 @@ void run_draft_graph(const Config& cfg, const WeightSet& w, const nn::Embedding&
                                    v.params->draft_confidences, v.min_confidence, c.stream,
                                    &v.params->top_k, &v.params->top_p, &v.params->seed,
                                    v.params->sparse_ids, v.params->sparse_probs, 0.0f, 0.0f,
-                                   &v.params->tree_cut);
+                                   &v.params->tree_cut, &v.params->rng_counter);
         }
     }
 }
@@ -1147,6 +1147,10 @@ bool DFlash2::emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) 
             }
         }
         if (io.skip_draft) return true;
+        if (io.rng_seed_dev != nullptr && io.rng_counter_dev != nullptr) {
+            kernels::update_graph_step_rng(params_dev_, io.rng_seed_dev, io.rng_counter_dev,
+                                           io.accepted_count_dev, stream);
+        }
         const bool use_tree = io.tree_mode && supports_tree_mode();
         const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
         run_draft_pass(c, active_tier_, use_tree, 0, 0, target_nodes);
@@ -1365,7 +1369,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     suffix_hint_ = {};
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), raw_temp, stream, args.top_k, args.top_p,
-                        args.seed, cut, hint, 0, cfg_.vocab_size);
+                        args.seed, cut, hint, 0, cfg_.vocab_size, args.rng_counter);
     run_timed_draft(use_tree && target_nodes > 16, stream, [&] {
         if (use_tree) {
             const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
@@ -1620,7 +1624,7 @@ spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         args.top_k, args.top_p, args.seed, cut, hint, 0,
-                                        cfg_.vocab_size);
+                                        cfg_.vocab_size, args.rng_counter);
         } else {
             const int32_t safe_anchor =
                 spec::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
@@ -1631,7 +1635,7 @@ spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         args.top_k, args.top_p, args.seed, cut, hint, 0,
-                                        cfg_.vocab_size);
+                                        cfg_.vocab_size, args.rng_counter);
         }
         sync_active_shortlist(stream);
         launch_commit_graph(commit_rows, stream);
@@ -1684,7 +1688,8 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
     walk_cut.temperature = 0.0f;
     kernels::set_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(base_pos), raw_temp, stream, args.top_k, args.top_p,
-                        args.seed, walk_cut, {}, static_cast<int64_t>(rope_offset));
+                        args.seed, walk_cut, {}, static_cast<int64_t>(rope_offset), cfg_.vocab_size,
+                        args.rng_counter);
     if (use_cuda_graphs_ && solo_graphs_armed_) {
         launch_draft_graph(stream);
     } else {

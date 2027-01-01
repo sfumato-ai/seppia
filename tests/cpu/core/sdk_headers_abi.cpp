@@ -229,12 +229,25 @@ void test_spec_header_abi_and_minmax() {
         return ps.pass_idx < 2;
     };
     seppia::spec::DraftArgs args{};
+    SEPPIA_TEST_EQ(args.rng_counter, 0ULL);
+    args.rng_counter = 19ULL;
     args.commit_only = true;
     args.should_continue = cont;
     seppia::spec::PassStats ps{.pass_idx = 1, .nodes = 4, .tail_prob = 0.9f};
+    SEPPIA_TEST_EQ(args.rng_counter, 19ULL);
     SEPPIA_TEST_CHECK(args.commit_only);
     SEPPIA_TEST_CHECK(args.should_continue(ps));
     SEPPIA_TEST_CHECK(invoked);
+
+    const uint64_t seed_val = 7ULL;
+    const uint64_t ctr_val = 11ULL;
+    seppia::spec::GraphStepIo gio{};
+    SEPPIA_TEST_CHECK(gio.rng_seed_dev == nullptr);
+    SEPPIA_TEST_CHECK(gio.rng_counter_dev == nullptr);
+    gio.rng_seed_dev = &seed_val;
+    gio.rng_counter_dev = &ctr_val;
+    SEPPIA_TEST_CHECK(gio.rng_seed_dev == &seed_val);
+    SEPPIA_TEST_CHECK(gio.rng_counter_dev == &ctr_val);
 }
 
 }  // namespace

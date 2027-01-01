@@ -68,6 +68,7 @@ struct DraftArgs {
     int32_t top_k = 0;
     float top_p = 1.0f;
     uint64_t seed = 0;
+    uint64_t rng_counter = 0;
     TreeCut tree_cut{};
     int suffix_hint_len = 0;
     std::span<const int32_t> suffix_hint_tokens{};
@@ -246,6 +247,8 @@ struct GraphStepIo {
     const int64_t* commit_start_pos_dev = nullptr;
     const int64_t* next_pos_dev = nullptr;
     const void* tree_commit_dev = nullptr;
+    const uint64_t* rng_seed_dev = nullptr;
+    const uint64_t* rng_counter_dev = nullptr;
     int max_rows = 0;
     int active_slots = 1;
     bool tree_mode = false;

@@ -2491,6 +2491,358 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
     return ok;
 }
 
+bool test_c1_gumbel_tree_verify_invariance_and_bounds(const GpuContext& ctx, bool fast) {
+    using seppia::kernels::control::SoloStepArgs;
+    bool ok = true;
+
+    auto exact_filtered_probs = [](const std::vector<int32_t>& ids, const std::vector<float>& vals,
+                                   int k, float temp, float top_p, float min_p, float softcap) {
+        std::vector<double> probs(sz(k), 0.0);
+        const double inv_t = 1.0 / static_cast<double>(temp);
+        const double inv_sc = (softcap > 0.0f) ? (1.0 / static_cast<double>(softcap)) : 0.0;
+        std::vector<double> z(sz(k), -std::numeric_limits<double>::infinity());
+        int best_pos = -1;
+        double zmax = -std::numeric_limits<double>::infinity();
+        int32_t best_id = std::numeric_limits<int32_t>::max();
+        for (int i = 0; i < k; ++i) {
+            const int32_t id = ids[sz(i)];
+            const float raw = vals[sz(i)];
+            if (id < 0 || id == 0x7FFFFFFF || !std::isfinite(raw)) continue;
+            double x = static_cast<double>(raw);
+            if (softcap > 0.0f) x = std::tanh(x * inv_sc) * static_cast<double>(softcap);
+            const double zi = x * inv_t;
+            z[sz(i)] = zi;
+            if (zi > zmax || (zi == zmax && id < best_id)) {
+                zmax = zi;
+                best_id = id;
+                best_pos = i;
+            }
+        }
+        if (best_pos < 0) return probs;
+        const double min_z = (min_p > 0.0f)
+                                 ? (min_p >= 1.0f ? zmax
+                                                  : std::min(zmax + std::log(static_cast<double>(min_p)),
+                                                             zmax))
+                                 : -std::numeric_limits<double>::infinity();
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            if (std::isfinite(z[sz(i)]) && (i == best_pos || z[sz(i)] >= min_z)) {
+                probs[sz(i)] = std::exp(z[sz(i)] - zmax);
+                sum += probs[sz(i)];
+            }
+        }
+        for (int i = 0; i < k; ++i) probs[sz(i)] /= sum;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            double cdf = 0.0;
+            double kept = 0.0;
+            for (int i = 0; i < k; ++i) {
+                const double p = probs[sz(i)];
+                const bool keep = (i == best_pos) || (p > 0.0 && cdf < static_cast<double>(top_p));
+                cdf += p;
+                if (keep) kept += p;
+                else probs[sz(i)] = 0.0;
+            }
+            for (int i = 0; i < k; ++i) probs[sz(i)] /= kept;
+        }
+        return probs;
+    };
+
+    auto check_chi2_ks = [](const std::vector<long>& counts, int trials,
+                            const std::vector<double>& ref_p, double& chi2_out, double& ks_out,
+                            int& df_out) -> bool {
+        int m = 0;
+        double chi2 = 0.0;
+        double cdf_emp = 0.0;
+        double cdf_ref = 0.0;
+        double ks = 0.0;
+        for (std::size_t i = 0; i < ref_p.size(); ++i) {
+            if (ref_p[i] == 0.0) {
+                if (counts[i] != 0) return false;
+                continue;
+            }
+            ++m;
+            const double exp_c = static_cast<double>(trials) * ref_p[i];
+            const double diff = static_cast<double>(counts[i]) - exp_c;
+            chi2 += (diff * diff) / exp_c;
+            cdf_emp += static_cast<double>(counts[i]) / static_cast<double>(trials);
+            cdf_ref += ref_p[i];
+            ks = std::max(ks, std::fabs(cdf_emp - cdf_ref));
+        }
+        df_out = std::max(1, m - 1);
+        chi2_out = chi2;
+        ks_out = ks;
+        static constexpr double k_chi2_crit_01[16] = {
+            6.635, 9.210, 11.345, 13.277, 15.086, 16.812, 18.475, 20.090,
+            21.666, 23.209, 24.725, 26.217, 27.688, 29.141, 30.578, 32.000};
+        const double crit = (df_out <= 16) ? k_chi2_crit_01[df_out - 1]
+                                           : (static_cast<double>(df_out) +
+                                              3.5 * std::sqrt(2.0 * static_cast<double>(df_out)));
+        const double ks_crit = 1.63 / std::sqrt(static_cast<double>(trials));
+        return (chi2 < crit) && (ks < ks_crit);
+    };
+
+    {
+        constexpr int k_stride = 16;
+        constexpr int k_nodes = 4;
+        kernels::TreeSpec ts = kernels::make_linear_tree_spec(k_nodes);
+        ts.tokens[0] = 1;
+        ts.tokens[1] = 10;
+        ts.tokens[2] = 20;
+        ts.tokens[3] = 30;
+        DeviceArray<kernels::TreeSpec> d_ts(std::vector<kernels::TreeSpec>{ts});
+        DeviceArray<int32_t> d_ids(sz(k_nodes, k_stride)),
+            d_emit_a(DeviceArray<int32_t>::zeroed(k_nodes)),
+            d_emit_b(DeviceArray<int32_t>::zeroed(k_nodes));
+        DeviceArray<float> d_vals(sz(k_nodes, k_stride));
+        DeviceArray<head::Acceptance> d_acc_a(DeviceArray<head::Acceptance>::zeroed(1)),
+            d_acc_b(DeviceArray<head::Acceptance>::zeroed(1));
+        DeviceArray<kernels::TreeCommit> d_com_a(DeviceArray<kernels::TreeCommit>::zeroed(1)),
+            d_com_b(DeviceArray<kernels::TreeCommit>::zeroed(1));
+        DeviceArray<SoloStepArgs> d_args(1);
+
+        std::vector<int32_t> h_ids(sz(k_nodes, k_stride), -1);
+        std::vector<float> h_vals(sz(k_nodes, k_stride), -std::numeric_limits<float>::infinity());
+        const int32_t r0_ids[8] = {10, 11, -1, 12, 0x7FFFFFFF, 13, 14, 15};
+        const float r0_vals[8] = {3.2f, 2.9f, 99.0f, 2.4f, 88.0f, 1.9f, 1.1f, 0.2f};
+        for (int j = 0; j < 8; ++j) {
+            h_ids[sz(j)] = r0_ids[j];
+            h_vals[sz(j)] = r0_vals[j];
+        }
+        const int32_t r1_ids[4] = {20, 21, 22, 23};
+        const float r1_vals[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+        for (int j = 0; j < 4; ++j) {
+            h_ids[sz(1, k_stride) + sz(j)] = r1_ids[j];
+            h_vals[sz(1, k_stride) + sz(j)] = r1_vals[j];
+        }
+        for (int r = 2; r < k_nodes; ++r) {
+            for (int j = 0; j < 6; ++j) {
+                h_ids[sz(r, k_stride) + sz(j)] = r * 10 + 10 + j;
+                h_vals[sz(r, k_stride) + sz(j)] = 3.0f - 0.35f * static_cast<float>(j);
+            }
+        }
+        d_ids.upload(h_ids);
+        d_vals.upload(h_vals);
+
+        struct SweepCfg {
+            float temp;
+            int top_k;
+            float top_p;
+            float min_p;
+            float softcap;
+            uint64_t seed;
+            uint64_t counter;
+        };
+        const SweepCfg cfgs[] = {
+            {0.0f, 16, 1.0f, 0.0f, 0.0f, 0ULL, 0ULL},
+            {0.6f, 1, 1.0f, 0.0f, 0.0f, 0ULL, 0ULL},
+            {0.6f, 8, 0.01f, 0.0f, 0.0f, 0ULL, 5ULL},
+            {0.6f, 8, 0.90f, 0.05f, 30.0f, 0ULL, 7ULL},
+            {1.0f, 8, 0.95f, 0.02f, 30.0f, 123456789ULL, 42ULL},
+            {0.6f, 16, 1.0f, 0.50f, 0.0f, 999999ULL, ~uint64_t{7}},
+        };
+        bool parity_ok = true;
+        for (const SweepCfg& sc : cfgs) {
+            const head::SamplingParams sp{sc.temp, sc.top_k, sc.top_p, sc.softcap, sc.min_p};
+            SoloStepArgs sa{};
+            sa.rng_seed = sc.seed;
+            sa.rng_counter = sc.counter;
+            sa.temperature = sc.temp;
+            sa.top_p = sc.top_p;
+            sa.min_p = sc.min_p;
+            sa.softcap = sc.softcap;
+            sa.top_k = sc.top_k;
+            d_args.upload(std::vector<SoloStepArgs>{sa});
+            head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_stride, d_ts.get(), sp,
+                                          sc.seed, sc.counter, d_acc_a.get(), d_com_a.get(),
+                                          d_emit_a.get(), ctx.stream.get());
+            kernels::control::verify_accept_tree_topk_dev(
+                d_ids.get(), d_vals.get(), k_stride, d_ts.get(), d_args.get(), d_acc_b.get(),
+                d_com_b.get(), d_emit_b.get(), ctx.stream.get());
+            ctx.sync();
+            const auto aa = d_acc_a.download()[0];
+            const auto ab = d_acc_b.download()[0];
+            const auto ca = d_com_a.download()[0];
+            const auto cb = d_com_b.download()[0];
+            const auto ea = d_emit_a.download();
+            const auto eb = d_emit_b.download();
+            parity_ok &= (aa.accepted == ab.accepted && aa.next == ab.next && ca.count == cb.count);
+            for (int j = 0; j < ca.count; ++j) {
+                parity_ok &= (ca.path[j] == cb.path[j] && ea[sz(j)] == eb[sz(j)]);
+                parity_ok &= (ea[sz(j)] >= 0 && ea[sz(j)] != 0x7FFFFFFF);
+            }
+            if (sc.temp == 0.0f || sc.top_k == 1 || sc.top_p <= 0.01f) {
+                parity_ok &= (ea[0] == 10);
+            }
+        }
+
+        bool fail_closed_ok = true;
+        for (const float bad_v : {std::numeric_limits<float>::quiet_NaN(),
+                                  -std::numeric_limits<float>::infinity()}) {
+            std::vector<float> bad_vals(sz(k_nodes, k_stride), bad_v);
+            d_vals.upload(bad_vals);
+            const head::SamplingParams sp{0.6f, 8, 0.9f, 30.0f, 0.05f};
+            SoloStepArgs sa{};
+            sa.rng_seed = 0ULL;
+            sa.rng_counter = 3ULL;
+            sa.temperature = sp.temperature;
+            sa.top_p = sp.top_p;
+            sa.min_p = sp.min_p;
+            sa.softcap = sp.softcap;
+            sa.top_k = sp.top_k;
+            d_args.upload(std::vector<SoloStepArgs>{sa});
+            head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_stride, d_ts.get(), sp, 0ULL,
+                                          3ULL, d_acc_a.get(), d_com_a.get(), d_emit_a.get(),
+                                          ctx.stream.get());
+            kernels::control::verify_accept_tree_topk_dev(
+                d_ids.get(), d_vals.get(), k_stride, d_ts.get(), d_args.get(), d_acc_b.get(),
+                d_com_b.get(), d_emit_b.get(), ctx.stream.get());
+            ctx.sync();
+            const auto aa = d_acc_a.download()[0];
+            const auto ab = d_acc_b.download()[0];
+            fail_closed_ok &= (aa.accepted == 0 && aa.next == -1 && ab.accepted == 0 &&
+                               ab.next == -1);
+        }
+        std::printf("%s c1_tree_verify_parity_and_fail_closed: parity=%d fail_closed=%d\n",
+                    (parity_ok && fail_closed_ok) ? "PASS" : "FAIL", int(parity_ok),
+                    int(fail_closed_ok));
+        ok &= (parity_ok && fail_closed_ok);
+    }
+
+    {
+        constexpr int k_top_k = 8;
+        constexpr int k_max_nodes = 8;
+        const int trials = fast ? 16 : 20000;
+        const float temp = 0.6f;
+        const float top_p = 0.90f;
+        const float min_p = 0.05f;
+        const float softcap = 30.0f;
+        const head::SamplingParams sp{temp, k_top_k, top_p, softcap, min_p};
+
+        const std::vector<int32_t> d0_ids = {100, 101, 102, 103, 104, 105, 106, 107};
+        const std::vector<float> d0_vals = {3.00f, 2.75f, 2.45f, 2.15f, 1.80f, 1.40f, 0.30f, -2.0f};
+        const std::vector<int32_t> d1_ids = {200, 201, 202, 203, 204, 205, 206, 207};
+        const std::vector<float> d1_vals = {2.50f, 2.50f, 2.10f, 1.70f, 0.80f, -1.0f, -3.0f, -5.0f};
+        const std::vector<double> ref_p0 =
+            exact_filtered_probs(d0_ids, d0_vals, k_top_k, temp, top_p, min_p, softcap);
+        const std::vector<double> ref_p1 =
+            exact_filtered_probs(d1_ids, d1_vals, k_top_k, temp, top_p, min_p, softcap);
+
+        kernels::TreeSpec t_wrong = kernels::make_linear_tree_spec(4);
+        t_wrong.tokens[0] = 1;
+        t_wrong.tokens[1] = 900;
+        t_wrong.tokens[2] = 901;
+        t_wrong.tokens[3] = 902;
+
+        kernels::TreeSpec t_branch{};
+        t_branch.num_nodes = 7;
+        t_branch.max_depth = 2;
+        const int8_t par[7] = {-1, 0, 0, 1, 1, 2, 2};
+        const int8_t dep[7] = {0, 1, 1, 2, 2, 2, 2};
+        const int32_t tok[7] = {1, 100, 101, 200, 201, 200, 201};
+        for (int i = 0; i < 7; ++i) {
+            t_branch.parent[i] = par[i];
+            t_branch.depth[i] = dep[i];
+            t_branch.tokens[i] = tok[i];
+            t_branch.attn_mask[i] = (i == 0) ? 1ULL : (t_branch.attn_mask[par[i]] | (1ULL << i));
+            if (i > 0) t_branch.child_mask[par[i]] |= (1ULL << i);
+        }
+
+        kernels::TreeSpec t_stub = kernels::make_linear_tree_spec(2);
+        t_stub.tokens[0] = 1;
+        t_stub.tokens[1] = 100;
+
+        std::vector<int32_t> h_ids(sz(k_max_nodes, k_top_k), -1);
+        std::vector<float> h_vals(sz(k_max_nodes, k_top_k), -std::numeric_limits<float>::infinity());
+        for (int j = 0; j < k_top_k; ++j) {
+            h_ids[sz(j)] = d0_ids[sz(j)];
+            h_vals[sz(j)] = d0_vals[sz(j)];
+        }
+        for (int node = 1; node < k_max_nodes; ++node) {
+            for (int j = 0; j < k_top_k; ++j) {
+                h_ids[sz(node, k_top_k) + sz(j)] = d1_ids[sz(j)];
+                h_vals[sz(node, k_top_k) + sz(j)] = d1_vals[sz(j)];
+            }
+        }
+
+        DeviceArray<int32_t> d_ids(h_ids),
+            d_emit_w(DeviceArray<int32_t>::zeroed(k_max_nodes)),
+            d_emit_b(DeviceArray<int32_t>::zeroed(k_max_nodes)),
+            d_emit_s(DeviceArray<int32_t>::zeroed(k_max_nodes));
+        DeviceArray<float> d_vals(h_vals);
+        DeviceArray<kernels::TreeSpec> d_tw(std::vector<kernels::TreeSpec>{t_wrong}),
+            d_tb(std::vector<kernels::TreeSpec>{t_branch}),
+            d_ts(std::vector<kernels::TreeSpec>{t_stub});
+        DeviceArray<head::Acceptance> d_aw(DeviceArray<head::Acceptance>::zeroed(1)),
+            d_ab(DeviceArray<head::Acceptance>::zeroed(1)),
+            d_as(DeviceArray<head::Acceptance>::zeroed(1));
+        DeviceArray<kernels::TreeCommit> d_cw(DeviceArray<kernels::TreeCommit>::zeroed(1)),
+            d_cb(DeviceArray<kernels::TreeCommit>::zeroed(1)),
+            d_cs(DeviceArray<kernels::TreeCommit>::zeroed(1));
+
+        std::vector<long> counts_d0(k_top_k, 0);
+        std::vector<long> counts_d1(k_top_k, 0);
+        int d1_trials = 0;
+        bool coupling_exact = true;
+        uint64_t ctr = 0ULL;
+        for (int t = 0; t < trials; ++t) {
+            const uint64_t seed = (t < trials / 2) ? 0ULL : 0x5EED1234ULL;
+            head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top_k, d_tw.get(), sp, seed,
+                                          ctr, d_aw.get(), d_cw.get(), d_emit_w.get(),
+                                          ctx.stream.get());
+            head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top_k, d_tb.get(), sp, seed,
+                                          ctr, d_ab.get(), d_cb.get(), d_emit_b.get(),
+                                          ctx.stream.get());
+            head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top_k, d_ts.get(), sp, seed,
+                                          ctr, d_as.get(), d_cs.get(), d_emit_s.get(),
+                                          ctx.stream.get());
+            ctx.sync();
+            const auto ew = d_emit_w.download();
+            const auto eb = d_emit_b.download();
+            const auto es = d_emit_s.download();
+            const auto ab = d_ab.download()[0];
+            if (ew[0] != eb[0] || ew[0] != es[0]) coupling_exact = false;
+            int idx0 = -1;
+            for (int j = 0; j < k_top_k; ++j) {
+                if (d0_ids[sz(j)] == eb[0]) {
+                    idx0 = j;
+                    break;
+                }
+            }
+            if (idx0 < 0 || ref_p0[sz(idx0)] == 0.0) coupling_exact = false;
+            else ++counts_d0[sz(idx0)];
+
+            if (ab.accepted >= 1) {
+                ++d1_trials;
+                int idx1 = -1;
+                for (int j = 0; j < k_top_k; ++j) {
+                    if (d1_ids[sz(j)] == eb[1]) {
+                        idx1 = j;
+                        break;
+                    }
+                }
+                if (idx1 < 0 || ref_p1[sz(idx1)] == 0.0) coupling_exact = false;
+                else ++counts_d1[sz(idx1)];
+            }
+            ctr += static_cast<uint64_t>(ab.accepted + 1);
+        }
+
+        double chi2_0 = 0.0, ks_0 = 0.0, chi2_1 = 0.0, ks_1 = 0.0;
+        int df_0 = 0, df_1 = 0;
+        const bool stat0 = fast || check_chi2_ks(counts_d0, trials, ref_p0, chi2_0, ks_0, df_0);
+        const bool stat1 = fast || (d1_trials >= 5000 &&
+                                    check_chi2_ks(counts_d1, d1_trials, ref_p1, chi2_1, ks_1, df_1));
+        const bool pass = coupling_exact && stat0 && stat1;
+        std::printf(
+            "%s c1_gumbel_tree_invariance (N=%d d1=%d): exact=%d d0(chi2=%.2f df=%d ks=%.4f) "
+            "d1(chi2=%.2f df=%d ks=%.4f)\n",
+            pass ? "PASS" : "FAIL", trials, d1_trials, int(coupling_exact), chi2_0, df_0, ks_0,
+            chi2_1, df_1, ks_1);
+        ok &= pass;
+    }
+
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2525,6 +2877,7 @@ int main(int argc, char** argv) {
         ok &= test_verify_accept_64_rows_and_tree(ctx);
         ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx, fast);
         ok &= test_lm_head_vocab_strip_rows256(ctx, rng, fast);
+        ok &= test_c1_gumbel_tree_verify_invariance_and_bounds(ctx, fast);
         SEPPIA_TEST_CHECK(ok);
     });
 }

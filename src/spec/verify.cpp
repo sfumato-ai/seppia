@@ -253,9 +253,10 @@ int try_wide_suffix_draft(VerifyModel& vm, const VerifyConfig& cfg,
 }
 
 bool try_cascade_draft(VerifySession& s, DraftHostIo& io, TreeMetaEma& tree_meta,
-                       bool& tree_stats_queued, uint64_t draft_seed, int round_pos,
-                       int active_full_tree, int cascade_cap, int post_hook_rem_ctx, int rem_spec,
-                       std::span<int32_t> draft_host, int& out_cascade_k, int& out_pass1_depth) {
+                       bool& tree_stats_queued, uint64_t draft_seed, uint64_t draft_counter,
+                       int round_pos, int active_full_tree, int cascade_cap, int post_hook_rem_ctx,
+                       int rem_spec, std::span<int32_t> draft_host, int& out_cascade_k,
+                       int& out_pass1_depth) {
     constexpr int k_cascade_bucket = Timing::k_cascade_bucket_rows;
     const bool stochastic = (s.sp.temperature > 0.0f);
     spec::TreeNodeStats fresh{};
@@ -280,6 +281,7 @@ bool try_cascade_draft(VerifySession& s, DraftHostIo& io, TreeMetaEma& tree_meta
         .top_k = s.sp.top_k,
         .top_p = s.sp.top_p,
         .seed = draft_seed,
+        .rng_counter = draft_counter + static_cast<uint64_t>(pass1_depth),
     };
     const int k2 = s.neural->cascade_draft_tokens(
         ts.spine_tokens[pass1_depth], round_pos, pass1_depth, cascade_args,
@@ -609,8 +611,6 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     }
 
     int pos = start_pos;
-    uint64_t draft_seed = rng.seed;
-    auto next_draft_seed = [&]() noexcept { return draft_seed++; };
     auto clock_now = [&]() {
         return sink != nullptr ? sink->now() : std::chrono::steady_clock::now();
     };
@@ -675,7 +675,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         args.temperature = sp.temperature;
         args.top_k = sp.top_k;
         args.top_p = sp.top_p;
-        args.seed = next_draft_seed();
+        args.seed = rng.seed;
+        args.rng_counter = rng.counter;
         args.tree_cut = build_tree_cut(next_pos);
         if (ncaps.supports_calibrated_chain && budget->timing != nullptr && greedy_det) {
             args.should_continue = chain_continue;
@@ -984,7 +985,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             should_try_cascade(*budget, tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
                                active_full_tree, k_cascade_bucket, stochastic);
         if (want_cascade_probe &&
-            try_cascade_draft(session, io, tree_meta, tree_stats_queued, next_draft_seed(),
+            try_cascade_draft(session, io, tree_meta, tree_stats_queued, rng.seed, rng.counter,
                               round_pos, active_full_tree, cascade_cap, post_hook_rem_ctx,
                               pre_gate.rem_spec, draft_host, cascade_k, cascade_pass1_depth)) {
             is_tree = false;

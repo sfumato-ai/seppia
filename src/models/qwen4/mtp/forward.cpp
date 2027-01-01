@@ -44,13 +44,14 @@ void MtpBackend::stage_host_embed(nn::Ctx& c, std::span<const int32_t> toks,
     }
 }
 
-void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int32_t top_k,
-                                     float top_p, Stream stream) {
+void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, uint64_t rng_counter, int,
+                                     int32_t top_k, float top_p, Stream stream) {
     wait_sample_stage();
     host_solo_sampling_->top_k = top_k;
     host_solo_sampling_->temperature = temperature;
     host_solo_sampling_->top_p = top_p;
     host_solo_sampling_->seed = seed;
+    host_solo_sampling_->rng_counter = rng_counter;
     CUDA_CHECK(cudaMemcpyAsync(dev_solo_sampling_, host_solo_sampling_, sizeof(MtpSoloSampleParams),
                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
     sample_h2d_done_.record(stream);
@@ -166,6 +167,7 @@ void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
                .solo_top_k_dev = &dev_solo_sampling_->top_k,
                .solo_top_p_dev = &dev_solo_sampling_->top_p,
                .solo_seed_dev = &dev_solo_sampling_->seed,
+               .solo_rng_counter_dev = &dev_solo_sampling_->rng_counter,
                .drafter = drafter_,
            });
 }

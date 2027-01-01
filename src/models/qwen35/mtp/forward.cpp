@@ -49,8 +49,8 @@ int MtpBackend::active_draft_vocab() const noexcept {
     return std::min(k_default_mtp_vocab, vocab);
 }
 
-void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int32_t top_k,
-                                     float top_p, Stream stream) {
+void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, uint64_t rng_counter, int,
+                                     int32_t top_k, float top_p, Stream stream) {
     if (sampling_stage_in_flight_ && sampling_stage_done_) {
         cuda::sync_stage(sampling_stage_done_);
         sampling_stage_in_flight_ = false;
@@ -59,6 +59,7 @@ void MtpBackend::stage_solo_sampling(float temperature, uint64_t seed, int, int3
     host_sampling_stage_->temperature = temperature;
     host_sampling_stage_->top_p = top_p;
     host_sampling_stage_->seed = seed;
+    host_sampling_stage_->rng_counter = rng_counter;
     CUDA_CHECK(cudaMemcpyAsync(dev_sampling_stage_, host_sampling_stage_,
                                sizeof(MtpSoloSamplingStage), cudaMemcpyHostToDevice,
                                static_cast<cudaStream_t>(stream)));
@@ -336,6 +337,7 @@ void MtpBackend::emit_head(nn::Ctx& c, int rows, int step_idx,
                .solo_top_k_dev = &dev_sampling_stage_->top_k,
                .solo_top_p_dev = &dev_sampling_stage_->top_p,
                .solo_seed_dev = &dev_sampling_stage_->seed,
+               .solo_rng_counter_dev = &dev_sampling_stage_->rng_counter,
                .drafter = drafter_,
            });
 }
