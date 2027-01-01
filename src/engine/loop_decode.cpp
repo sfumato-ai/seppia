@@ -628,7 +628,6 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
     const int max_nodes = spec::batch_tree_nodes(n, eff_verify_cap, drafter_max_tokens,
                                                  live_has_offloaded_experts());
     if (max_nodes < 4 || n * max_nodes > eff_verify_cap) return 0;
-    bool any_stochastic = false;
     int min_slot_cap = max_nodes - 1;
     for (int i = 0; i < n; ++i) {
         const auto ui = static_cast<std::size_t>(i);
@@ -640,7 +639,6 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
         }
         if (!slot_can_speculate(ar, n)) return 0;
         const Sampling& samp = ar.req->sampling;
-        if (samp.temperature > 0.0f) any_stochastic = true;
         if (nn::wants_logprobs(samp) || !ar.req->forced_owned.empty() ||
             samp.has_penalties() || !samp.logit_bias.empty()) {
             return 0;
@@ -663,7 +661,7 @@ int Loop::Impl::batch_tree_nodes_for_slots(std::span<const std::size_t> active_i
         min_slot_cap = std::min(min_slot_cap, cap_tokens);
     }
     const int nodes = spec_timing_.pick_batch_tree_nodes(
-        n, std::min(max_nodes, min_slot_cap + 1), any_stochastic);
+        n, std::min(max_nodes, min_slot_cap + 1), any_stochastic_slot(active_indices));
     return (nodes >= 4 && n * nodes <= eff_verify_cap) ? nodes : 0;
 }
 
@@ -1938,14 +1936,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         }
     }
 
-    bool any_stochastic = false;
-    for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
-        const ActiveReq& ar = *active_[plan.decode_indices[static_cast<std::size_t>(decode_index)]];
-        if (ar.req->sampling.temperature > 0.0f) {
-            any_stochastic = true;
-            break;
-        }
-    }
+    const bool any_stochastic = any_stochastic_slot(plan.decode_indices);
     if (plan.batch_tree_nodes >= spec::Timing::k_min_batch_tree_nodes &&
         tree_accept_slots > 0) {
         spec_timing_.observe_batch_tree_accept(

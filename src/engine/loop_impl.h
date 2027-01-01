@@ -535,6 +535,13 @@ struct Loop::Impl {
         }
     }
 
+    bool any_stochastic_slot(std::span<const std::size_t> active_indices) const noexcept {
+        for (std::size_t active_idx : active_indices) {
+            if (active_[active_idx]->req->sampling.temperature > 0.0f) return true;
+        }
+        return false;
+    }
+
     bool slot_can_speculate(const ActiveReq& ar, int active_decode_count) const noexcept {
         return active_decode_count != 1 || slot_budget_view(ar.slot_id).cooldown_rounds <= 0;
     }

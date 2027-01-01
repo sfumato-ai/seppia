@@ -92,18 +92,34 @@ enum class PhaseStep : uint8_t {
     break_loop = 2,
 };
 
-PhaseStep run_pending_forced_step(
-    VerifyModel& vm, const VerifyConfig& cfg, Drafter* neural, SuffixPool* suffix,
-    int32_t suffix_placeholder, TokenConstraint* constraint,
-    const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng, bool has_modifiers,
-    std::span<const int32_t> stop_ids, int max_new_tokens, int round_pos, int rem_gen, int rem_ctx,
-    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel, RoundSink* sink,
-    FunctionRef<void(int32_t, int)> propose_round, int& pos, int32_t& anchor,
-    int& high_accept_streak, Stats& stats) {
-    if (constraint == nullptr || constraint->pending_forced_tokens().empty()) {
+struct VerifySession {
+    VerifyModel& vm;
+    const VerifyConfig& cfg;
+    Drafter* neural;
+    SuffixPool* suffix;
+    TokenConstraint* constraint;
+    const kernels::head::SamplingParams& sp;
+    kernels::head::SamplerRng& rng;
+    bool has_modifiers;
+    std::span<const int32_t> stop_ids;
+    int max_new_tokens;
+    FunctionRef<bool(std::span<const int32_t>)> on_tokens;
+    CancelToken cancel;
+    RoundSink* sink;
+    DraftBudget& budget;
+    int& pos;
+    int32_t& anchor;
+    int& high_accept_streak;
+    Stats& stats;
+};
+
+PhaseStep run_pending_forced_step(VerifySession& s, int32_t suffix_placeholder, int round_pos,
+                                  int rem_gen, int rem_ctx,
+                                  FunctionRef<void(int32_t, int)> propose_round) {
+    if (s.constraint == nullptr || s.constraint->pending_forced_tokens().empty()) {
         return PhaseStep::none;
     }
-    const std::span<const int32_t> forced_view = constraint->pending_forced_tokens();
+    const std::span<const int32_t> forced_view = s.constraint->pending_forced_tokens();
     const int raw_pending = static_cast<int>(forced_view.size());
     const int take = std::min({raw_pending, rem_gen, rem_ctx});
     if (take <= 0) return PhaseStep::none;
@@ -112,98 +128,98 @@ PhaseStep run_pending_forced_step(
     bool force_hit_stop = false;
     for (int i = 0; i < take; ++i) {
         ++emit_force;
-        if (is_stop_token(forced_view[static_cast<std::size_t>(i)], stop_ids)) {
+        if (is_stop_token(forced_view[static_cast<std::size_t>(i)], s.stop_ids)) {
             force_hit_stop = true;
             break;
         }
     }
     const bool sample_post = !force_hit_stop && emit_force == raw_pending && rem_gen > emit_force &&
-                             rem_ctx > emit_force && !cancel.is_requested() &&
-                             cfg.sampler != nullptr;
+                             rem_ctx > emit_force && !s.cancel.is_requested() &&
+                             s.cfg.sampler != nullptr;
     const int round_budget = sample_post ? (emit_force + 1) : emit_force;
-    if (sink != nullptr && !sink->before_round(round_pos, round_budget)) {
-        stats.drafter_synced = false;
-        stats.finish = FinishReason::cancelled;
+    if (s.sink != nullptr && !s.sink->before_round(round_pos, round_budget)) {
+        s.stats.drafter_synced = false;
+        s.stats.finish = FinishReason::cancelled;
         return PhaseStep::break_loop;
     }
-    const int c_mark = constraint->checkpoint();
+    const int c_mark = s.constraint->checkpoint();
     bool forced_prefill_ok = false;
     const core::ScopeExit rollback_forced{[&]() noexcept {
         if (!forced_prefill_ok) {
             try {
-                constraint->rollback_to(c_mark);
+                s.constraint->rollback_to(c_mark);
             } catch (...) {
             }
         }
     }};
     const PendingForcedStep pf =
-        take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+        take_pending_forced_tokens(s.constraint, s.anchor, rem_gen, rem_ctx, s.stop_ids);
     if (pf.emitted.empty()) return PhaseStep::none;
 
     const int n_f = static_cast<int>(pf.emitted.size());
     std::vector<int32_t> prefill_tokens;
     if (sample_post) {
         prefill_tokens.reserve(static_cast<std::size_t>(n_f + 1));
-        prefill_tokens.push_back(anchor);
+        prefill_tokens.push_back(s.anchor);
         prefill_tokens.insert(prefill_tokens.end(), pf.emitted.begin(), pf.emitted.end());
     }
     const std::span<const int32_t> feed_span =
         sample_post ? std::span<const int32_t>(prefill_tokens) : std::span<const int32_t>(pf.feed);
     const float* prefill_last_logits_dev = nullptr;
-    if (!vm.prefill_forced(feed_span, round_pos, cfg.has_taps, cancel, neural,
-                           sample_post ? &prefill_last_logits_dev : nullptr)) {
-        stats.drafter_synced = false;
-        stats.finish = FinishReason::cancelled;
+    if (!s.vm.prefill_forced(feed_span, round_pos, s.cfg.has_taps, s.cancel, s.neural,
+                             sample_post ? &prefill_last_logits_dev : nullptr)) {
+        s.stats.drafter_synced = false;
+        s.stats.finish = FinishReason::cancelled;
         return PhaseStep::break_loop;
     }
     forced_prefill_ok = true;
-    commit_slot0_modifiers(cfg, pf.emitted);
+    commit_slot0_modifiers(s.cfg, pf.emitted);
     std::vector<int32_t> emitted_forced = pf.emitted;
     bool hit_stop = pf.hit_stop;
     int n_emitted = n_f;
     if (sample_post) {
         SEPPIA_CHECK(prefill_last_logits_dev != nullptr,
                      "spec::run_verify: prefill returned null logits for sample_post");
-        const int32_t post_tok =
-            sample_single_slot0(cfg, prefill_last_logits_dev, sp, rng, constraint, has_modifiers);
-        validate_sampled_token(post_tok, cfg.vocab_size);
-        constraint->accept(post_tok);
-        constraint->commit();
+        const int32_t post_tok = sample_single_slot0(s.cfg, prefill_last_logits_dev, s.sp, s.rng,
+                                                     s.constraint, s.has_modifiers);
+        validate_sampled_token(post_tok, s.cfg.vocab_size);
+        s.constraint->accept(post_tok);
+        s.constraint->commit();
         emitted_forced.push_back(post_tok);
-        hit_stop = is_stop_token(post_tok, stop_ids);
+        hit_stop = is_stop_token(post_tok, s.stop_ids);
         n_emitted = n_f + 1;
     }
-    vm.sync_pending_draft_prompt();
-    if (suffix != nullptr && n_emitted > 1) {
-        suffix->slot(0).append(
+    s.vm.sync_pending_draft_prompt();
+    if (s.suffix != nullptr && n_emitted > 1) {
+        s.suffix->slot(0).append(
             round_pos + 1,
             std::span<const int32_t>(emitted_forced.data(),
                                      static_cast<std::size_t>(n_emitted - 1)));
     }
-    pos = round_pos + n_emitted;
-    update_slot0_positions(cfg, pos);
-    anchor = emitted_forced.back();
-    stats.generated_tokens += n_emitted;
-    ++stats.rounds;
-    const bool hit_len = stats.generated_tokens >= max_new_tokens;
-    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
-    const bool pre_cancel = cancel.is_requested();
+    s.pos = round_pos + n_emitted;
+    update_slot0_positions(s.cfg, s.pos);
+    s.anchor = emitted_forced.back();
+    s.stats.generated_tokens += n_emitted;
+    ++s.stats.rounds;
+    const bool hit_len = s.stats.generated_tokens >= s.max_new_tokens;
+    const bool hit_ctx = s.pos >= query_max_ctx(s.vm, s.cfg);
+    const bool pre_cancel = s.cancel.is_requested();
     if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-        if (suffix != nullptr) {
-            const int32_t safe_anchor = sanitize_token_id(anchor, suffix_placeholder);
-            suffix->slot(0).append(pos, std::span<const int32_t>(&safe_anchor, 1));
+        if (s.suffix != nullptr) {
+            const int32_t safe_anchor = sanitize_token_id(s.anchor, suffix_placeholder);
+            s.suffix->slot(0).append(s.pos, std::span<const int32_t>(&safe_anchor, 1));
         }
-        const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(emitted_forced));
-        stats.drafter_synced = !hit_cancel;
-        stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+        const bool hit_cancel = pre_cancel || (s.on_tokens && !s.on_tokens(emitted_forced));
+        s.stats.drafter_synced = !hit_cancel;
+        s.stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
         return PhaseStep::break_loop;
     }
-    propose_round(anchor, pos);
-    high_accept_streak = 0;
-    if ((on_tokens && !on_tokens(emitted_forced)) ||
-        (sink != nullptr && !sink->after_round(pos, emitted_forced))) {
-        stats.drafter_synced = false;
-        stats.finish = FinishReason::cancelled;
+    propose_round(s.anchor, s.pos);
+    s.high_accept_streak = 0;
+    if ((s.on_tokens && !s.on_tokens(emitted_forced)) ||
+        (s.sink != nullptr && !s.sink->after_round(s.pos, emitted_forced))) {
+        s.stats.drafter_synced = false;
+        s.stats.finish = FinishReason::cancelled;
         return PhaseStep::break_loop;
     }
     return PhaseStep::continue_loop;
@@ -236,46 +252,44 @@ int try_wide_suffix_draft(VerifyModel& vm, const VerifyConfig& cfg,
     return wide_k >= k_min_wide_draft_tokens ? wide_k : 0;
 }
 
-bool try_cascade_draft(const VerifyConfig& cfg, Drafter* neural, const DraftBudget& budget,
-                       DraftHostIo& io, TreeMetaEma& tree_meta, bool& tree_stats_queued,
-                       const kernels::head::SamplingParams& sp, uint64_t draft_seed,
-                       int round_pos, int active_full_tree, int evict_tree_nodes, int cascade_cap,
-                       int post_hook_rem_ctx, int rem_spec, std::span<int32_t> draft_host,
-                       int& out_cascade_k, int& out_pass1_depth) {
+bool try_cascade_draft(VerifySession& s, DraftHostIo& io, TreeMetaEma& tree_meta,
+                       bool& tree_stats_queued, uint64_t draft_seed, int round_pos,
+                       int active_full_tree, int cascade_cap, int post_hook_rem_ctx, int rem_spec,
+                       std::span<int32_t> draft_host, int& out_cascade_k, int& out_pass1_depth) {
     constexpr int k_cascade_bucket = Timing::k_cascade_bucket_rows;
-    const bool stochastic = (sp.temperature > 0.0f);
+    const bool stochastic = (s.sp.temperature > 0.0f);
     spec::TreeNodeStats fresh{};
-    if (io.sync_and_read_tree_stats(fresh, cfg.stream)) {
+    if (io.sync_and_read_tree_stats(fresh, s.cfg.stream)) {
         tree_stats_queued = false;
-        tree_meta.harvest(fresh, evict_tree_nodes);
+        tree_meta.harvest(fresh, s.cfg.evict_tree_nodes);
     }
     const spec::TreeNodeStats& ts = tree_meta.last;
     const float meta_full = TreeMetaEma::meta_full_exp(ts);
     const float deep_p = tree_deep_prob(ts);
     const int pass1_depth = ts.spine_len - 1;
-    if (ts.spine_len < 6 || ts.spine_len > cfg.max_decode_m ||
-        !should_try_cascade(budget, deep_p, meta_full, active_full_tree, k_cascade_bucket,
+    if (ts.spine_len < 6 || ts.spine_len > s.cfg.max_decode_m ||
+        !should_try_cascade(s.budget, deep_p, meta_full, active_full_tree, k_cascade_bucket,
                             stochastic)) {
         return false;
     }
     std::array<int32_t, 16> pass2_toks{};
     std::array<float, 16> pass2_confs{};
-    const int pass2_cap = std::min<int>(static_cast<int>(pass2_toks.size()), cfg.max_decode_m);
+    const int pass2_cap = std::min<int>(static_cast<int>(pass2_toks.size()), s.cfg.max_decode_m);
     const DraftArgs cascade_args{
-        .temperature = sp.temperature,
-        .top_k = sp.top_k,
-        .top_p = sp.top_p,
+        .temperature = s.sp.temperature,
+        .top_k = s.sp.top_k,
+        .top_p = s.sp.top_p,
         .seed = draft_seed,
     };
-    const int k2 = neural->cascade_draft_tokens(
+    const int k2 = s.neural->cascade_draft_tokens(
         ts.spine_tokens[pass1_depth], round_pos, pass1_depth, cascade_args,
         std::span<int32_t>(pass2_toks.data(), static_cast<std::size_t>(pass2_cap)),
-        std::span<float>(pass2_confs.data(), static_cast<std::size_t>(pass2_cap)), cfg.stream);
+        std::span<float>(pass2_confs.data(), static_cast<std::size_t>(pass2_cap)), s.cfg.stream);
     const int max_k2 =
         std::min({k2, cascade_cap - ts.spine_len, post_hook_rem_ctx - ts.spine_len,
                   rem_spec - ts.spine_len});
     const int total_draft_k = pass1_depth + max_k2;
-    if (max_k2 < 2 || total_draft_k < cfg.max_decode_m) return false;
+    if (max_k2 < 2 || total_draft_k < s.cfg.max_decode_m) return false;
     float cum_p2 = 1.0f;
     float sum_p2 = 0.0f;
     for (int i = 0; i < max_k2; ++i) {
@@ -286,7 +300,7 @@ bool try_cascade_draft(const VerifyConfig& cfg, Drafter* neural, const DraftBudg
     const float spine_e = tree_exp_spine(ts);
     const float base_spine_e = spine_e > 0.0f ? spine_e : meta_full;
     const float exp_cascade = base_spine_e + deep_p * sum_p2;
-    if (!should_commit_cascade(budget, meta_full, exp_cascade, active_full_tree,
+    if (!should_commit_cascade(s.budget, meta_full, exp_cascade, active_full_tree,
                                k_cascade_bucket)) {
         return false;
     }
@@ -304,26 +318,23 @@ bool try_cascade_draft(const VerifyConfig& cfg, Drafter* neural, const DraftBudg
 }
 
 PhaseStep run_m1_decode_step(
-    VerifyModel& vm, const VerifyConfig& cfg, Drafter* neural, const float* m1_logits,
-    bool forced_mode, const Sampling& sampling, const kernels::head::SamplingParams& sp,
-    kernels::head::SamplerRng& rng, TokenConstraint* constraint, bool has_modifiers,
-    std::span<const int32_t> stop_ids, int max_new_tokens, int round_pos,
+    VerifySession& s, const float* m1_logits, std::span<const int32_t> forced_tokens, int round_pos,
     std::chrono::steady_clock::time_point round_t0,
     std::chrono::steady_clock::time_point& prev_round_end, double& non_compute_ms,
-    DraftBudget& budget, FunctionRef<std::chrono::steady_clock::time_point()> clock_now,
-    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel, RoundSink* sink,
-    FunctionRef<void(std::span<const int32_t>, const uint16_t*, int, int)> advance_round,
-    int& pos, int32_t& anchor, int& high_accept_streak, Stats& stats) {
+    FunctionRef<std::chrono::steady_clock::time_point()> clock_now,
+    FunctionRef<void(std::span<const int32_t>, const uint16_t*, int, int)> advance_round) {
+    const bool forced_mode = !forced_tokens.empty();
     const int32_t single_tok =
-        forced_mode ? sampling.forced[static_cast<std::size_t>(stats.generated_tokens)]
-                    : sample_single_slot0(cfg, m1_logits, sp, rng, constraint, has_modifiers);
-    validate_sampled_token(single_tok, cfg.vocab_size);
-    if (constraint != nullptr) {
-        constraint->accept(single_tok);
-        constraint->commit();
+        forced_mode ? forced_tokens[static_cast<std::size_t>(s.stats.generated_tokens)]
+                    : sample_single_slot0(s.cfg, m1_logits, s.sp, s.rng, s.constraint,
+                                          s.has_modifiers);
+    validate_sampled_token(single_tok, s.cfg.vocab_size);
+    if (s.constraint != nullptr) {
+        s.constraint->accept(single_tok);
+        s.constraint->commit();
     }
     if (forced_mode) {
-        commit_slot0_modifiers(cfg, std::span<const int32_t>(&single_tok, 1));
+        commit_slot0_modifiers(s.cfg, std::span<const int32_t>(&single_tok, 1));
     }
     const auto round_t1 = clock_now();
     const double raw_ms =
@@ -331,51 +342,51 @@ PhaseStep run_m1_decode_step(
     prev_round_end = round_t1;
     non_compute_ms = 0.0;
     const float plain_ms = raw_ms >= k_min_gate_timing_ms ? static_cast<float>(raw_ms) : 0.0f;
-    observe_round(budget, RoundObs{
-                              .slots = 1,
-                              .verify_rows = 1,
-                              .draft_tokens = 0,
-                              .accepted_tokens = 0,
-                              .round_ms = plain_ms,
-                              .verify_ms = plain_ms,
-                              .kind = RoundKind::plain,
-                              .stochastic = sp.temperature > 0.0f,
-                          });
+    observe_round(s.budget, RoundObs{
+                                .slots = 1,
+                                .verify_rows = 1,
+                                .draft_tokens = 0,
+                                .accepted_tokens = 0,
+                                .round_ms = plain_ms,
+                                .verify_ms = plain_ms,
+                                .kind = RoundKind::plain,
+                                .stochastic = s.sp.temperature > 0.0f,
+                            });
 
-    pos = round_pos + 1;
-    update_slot0_positions(cfg, pos);
-    ++stats.generated_tokens;
-    ++stats.plain_rounds;
+    s.pos = round_pos + 1;
+    update_slot0_positions(s.cfg, s.pos);
+    ++s.stats.generated_tokens;
+    ++s.stats.plain_rounds;
 
     const std::array<int32_t, 1> verified{single_tok};
-    const bool hit_stop = is_stop_token(single_tok, stop_ids);
+    const bool hit_stop = is_stop_token(single_tok, s.stop_ids);
     const bool forced_done =
         forced_mode &&
-        static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
-    const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
-    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
-    const bool pre_cancel = cancel.is_requested();
-    const uint16_t* const taps = cfg.taps_dev;
+        static_cast<std::size_t>(s.stats.generated_tokens) >= forced_tokens.size();
+    const bool hit_len = s.stats.generated_tokens >= s.max_new_tokens || forced_done;
+    const bool hit_ctx = s.pos >= query_max_ctx(s.vm, s.cfg);
+    const bool pre_cancel = s.cancel.is_requested();
+    const uint16_t* const taps = s.cfg.taps_dev;
     if (pre_cancel || hit_stop || hit_len || hit_ctx) {
-        if (neural != nullptr) {
-            neural->finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
+        if (s.neural != nullptr) {
+            s.neural->finish_round({}, nullptr, taps, round_pos + 1, s.cfg.stream);
         }
-        const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
-        stats.drafter_synced = !hit_cancel;
-        stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+        const bool hit_cancel = pre_cancel || (s.on_tokens && !s.on_tokens(verified));
+        s.stats.drafter_synced = !hit_cancel;
+        s.stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
         return PhaseStep::break_loop;
     }
-    anchor = single_tok;
-    advance_round(verified, taps, round_pos + 1, pos);
-    high_accept_streak = 0;
+    s.anchor = single_tok;
+    advance_round(verified, taps, round_pos + 1, s.pos);
+    s.high_accept_streak = 0;
     const auto cb_t0 = clock_now();
-    const bool keep = (!on_tokens || on_tokens(verified)) &&
-                      (sink == nullptr || sink->after_round(pos, verified));
+    const bool keep = (!s.on_tokens || s.on_tokens(verified)) &&
+                      (s.sink == nullptr || s.sink->after_round(s.pos, verified));
     non_compute_ms +=
         std::max(0.0, std::chrono::duration<double, std::milli>(clock_now() - cb_t0).count());
     if (!keep) {
-        stats.drafter_synced = false;
-        stats.finish = FinishReason::cancelled;
+        s.stats.drafter_synced = false;
+        s.stats.finish = FinishReason::cancelled;
         return PhaseStep::break_loop;
     }
     return PhaseStep::continue_loop;
@@ -840,6 +851,13 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
     propose_round(anchor, pos);
 
     int high_accept_streak = 0;
+    VerifySession session{vm,          cfg,        neural,
+                          suffix,      constraint, sp,
+                          rng,         has_modifiers,
+                          stop_ids,    max_new_tokens,
+                          on_tokens,   cancel,     sink,
+                          *budget,     pos,        anchor,
+                          high_accept_streak,      stats};
     const int max_before_round_tokens = std::max(cfg.max_wide_rows, cfg.max_decode_m);
     std::array<int32_t, k_max_spec_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_spec_step_rows> draft_host{};
@@ -870,9 +888,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
 
         if (!forced_mode) {
             const PhaseStep pf_step = run_pending_forced_step(
-                vm, cfg, neural, suffix, suffix_placeholder, constraint, sp, rng, has_modifiers,
-                stop_ids, max_new_tokens, round_pos, rem_gen, rem_ctx, on_tokens, cancel, sink,
-                propose_round, pos, anchor, high_accept_streak, stats);
+                session, suffix_placeholder, round_pos, rem_gen, rem_ctx, propose_round);
             if (pf_step == PhaseStep::break_loop) break;
             if (pf_step == PhaseStep::continue_loop) continue;
         }
@@ -942,10 +958,9 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             should_try_cascade(*budget, tree_meta.ema_deep_prob, tree_meta.ema_exp_full,
                                active_full_tree, k_cascade_bucket, stochastic);
         if (want_cascade_probe &&
-            try_cascade_draft(cfg, neural, *budget, io, tree_meta, tree_stats_queued, sp,
-                              next_draft_seed(), round_pos, active_full_tree, evict_tree_nodes,
-                              cascade_cap, post_hook_rem_ctx, pre_gate.rem_spec, draft_host,
-                              cascade_k, cascade_pass1_depth)) {
+            try_cascade_draft(session, io, tree_meta, tree_stats_queued, next_draft_seed(),
+                              round_pos, active_full_tree, cascade_cap, post_hook_rem_ctx,
+                              pre_gate.rem_spec, draft_host, cascade_k, cascade_pass1_depth)) {
             is_tree = false;
             is_cascade = true;
         }
@@ -1022,10 +1037,8 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
                 : nullptr;
         if (m1_logits != nullptr) {
             const PhaseStep m1_step = run_m1_decode_step(
-                vm, cfg, neural, m1_logits, forced_mode, sampling, sp, rng, constraint,
-                has_modifiers, stop_ids, max_new_tokens, round_pos, round_t0, prev_round_end,
-                non_compute_ms, *budget, clock_now, on_tokens, cancel, sink, advance_round, pos,
-                anchor, high_accept_streak, stats);
+                session, m1_logits, sampling.forced, round_pos, round_t0, prev_round_end,
+                non_compute_ms, clock_now, advance_round);
             if (m1_step == PhaseStep::break_loop) break;
             continue;
         }
