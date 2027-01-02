@@ -90,9 +90,14 @@ __global__ void __launch_bounds__(k_nt, 1) lb_decode_kernel(const LbParams p) {
     Regs cur, nxt;
     auto* const kc = static_cast<char*>(p.k_cache);
     auto* const vc = static_cast<char*>(p.v_cache);
-    auto blk_k = [&](int bi) { return kc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_key_block_bytes; };
-    auto blk_v = [&](int bi) { return vc + (static_cast<std::size_t>(bi) * k_hkv + g) * Codec::k_val_block_bytes; };
-    if (b < nb) cur.template load<true, Evict>(blk_k(b), blk_v(b), lane, l2::policy<Evict>());
+    auto load_blk = [&](Regs& dst, int bi) {
+        const int pbi = map_kv_page(p.block_table, p.max_pages, bi);
+        dst.template load<true, Evict>(
+            kc + (static_cast<std::size_t>(pbi) * k_hkv + g) * Codec::k_key_block_bytes,
+            vc + (static_cast<std::size_t>(pbi) * k_hkv + g) * Codec::k_val_block_bytes, lane,
+            l2::policy<Evict>());
+    };
+    if (b < nb) load_blk(cur, b);
 
     const TreePack tree = TreePack::load<M, Tree>(p.tree_mask, p.pos_delta);
     auto tau_of = [&](int t) { return log_scale_tau(p0 + tree.delta<Tree>(t), true); };
@@ -211,10 +216,7 @@ __global__ void __launch_bounds__(k_nt, 1) lb_decode_kernel(const LbParams p) {
                            : 0;
 #pragma unroll 1
     for (; b < nb_far; b += stride) {
-        if (b + stride < nb) {
-            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane,
-                                           l2::policy<Evict>());
-        }
+        if (b + stride < nb) load_blk(nxt, b + stride);
         attend_lb_block<Codec, k_ntn>(
             cur, qfrag,
             [&](int, int row, float sc) {
@@ -226,10 +228,7 @@ __global__ void __launch_bounds__(k_nt, 1) lb_decode_kernel(const LbParams p) {
 
 #pragma unroll 1
     for (; b < nb; b += stride) {
-        if (b + stride < nb) {
-            nxt.template load<true, Evict>(blk_k(b + stride), blk_v(b + stride), lane,
-                                           l2::policy<Evict>());
-        }
+        if (b + stride < nb) load_blk(nxt, b + stride);
         consume(cur, b * k_lb_blk, false);
         cur = nxt;
     }
@@ -310,7 +309,9 @@ __global__ void __launch_bounds__(k_nt, 1) lb_decode_kernel(const LbParams p) {
         const int p0_w = s_meta[0];
         for (int m = warp; m < M; m += k_nw) {
             const int pos = p0_w + m;
-            const std::size_t bi = static_cast<std::size_t>(pos / k_lb_blk);
+            const int pbi = try_map_kv_page(p.block_table, p.max_pages, pos / k_lb_blk);
+            if (pbi < 0) continue;
+            const std::size_t bi = static_cast<std::size_t>(pbi);
             char* const dst_k = kc + (bi * k_hkv + g_ep) * Codec::k_key_block_bytes;
             char* const dst_v = vc + (bi * k_hkv + g_ep) * Codec::k_val_block_bytes;
             Codec::copy_k_slot(kimg, m, dst_k, pos % k_lb_blk, lane);
@@ -514,14 +515,26 @@ constexpr int k_vecs_per_tok = (k_hkv * k_d) / 8;
 template <class VecT>
 __global__ void __launch_bounds__(k_vecs_per_tok)
 compact_full_vec_kernel(VecT* __restrict__ kc, VecT* __restrict__ vc, int64_t pos0,
-                        const int64_t* __restrict__ pos_dev, int path_len, uint64_t path_pack) {
+                        const int64_t* __restrict__ pos_dev, int path_len, uint64_t path_pack,
+                        const int32_t* __restrict__ block_table, int max_pages) {
     const int c = threadIdx.x;
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0;
     for (int k = 0; k < path_len; ++k) {
         const int s = static_cast<int>((path_pack >> (k * 8)) & 0xFFu);
         if (s == k) continue;
-        const std::size_t src = static_cast<std::size_t>(p0 + s) * k_vecs_per_tok + c;
-        const std::size_t dst = static_cast<std::size_t>(p0 + k) * k_vecs_per_tok + c;
+        const int64_t sp = p0 + s;
+        const int64_t dp = p0 + k;
+        const int ps = try_map_kv_page(block_table, max_pages, static_cast<int>(sp >> 4));
+        const int pd = try_map_kv_page(block_table, max_pages, static_cast<int>(dp >> 4));
+        if (ps < 0 || pd < 0) continue;
+        const std::size_t src =
+            (static_cast<std::size_t>(ps) * 16u + static_cast<std::size_t>(sp & 15)) *
+                k_vecs_per_tok +
+            c;
+        const std::size_t dst =
+            (static_cast<std::size_t>(pd) * 16u + static_cast<std::size_t>(dp & 15)) *
+                k_vecs_per_tok +
+            c;
         kc[dst] = kc[src];
         vc[dst] = vc[src];
     }
@@ -530,7 +543,8 @@ compact_full_vec_kernel(VecT* __restrict__ kc, VecT* __restrict__ vc, int64_t po
 template <class Codec>
 __global__ void __launch_bounds__(k_hkv * 32)
 compact_lb_kernel(char* __restrict__ kc, char* __restrict__ vc, int64_t pos0,
-                  const int64_t* __restrict__ pos_dev, int path_len, uint64_t path_pack) {
+                  const int64_t* __restrict__ pos_dev, int path_len, uint64_t path_pack,
+                  const int32_t* __restrict__ block_table, int max_pages) {
     const int g = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0;
@@ -545,10 +559,13 @@ compact_lb_kernel(char* __restrict__ kc, char* __restrict__ vc, int64_t pos0,
         if (s == k) continue;
         const int64_t sp = p0 + s;
         const int64_t dp = p0 + k;
-        Codec::copy_k_slot(blk_k(sp / k_lb_blk), static_cast<int>(sp % k_lb_blk),
-                           blk_k(dp / k_lb_blk), static_cast<int>(dp % k_lb_blk), lane);
-        Codec::copy_v_slot(blk_v(sp / k_lb_blk), static_cast<int>(sp % k_lb_blk),
-                           blk_v(dp / k_lb_blk), static_cast<int>(dp % k_lb_blk), lane);
+        const int ps = try_map_kv_page(block_table, max_pages, static_cast<int>(sp / k_lb_blk));
+        const int pd = try_map_kv_page(block_table, max_pages, static_cast<int>(dp / k_lb_blk));
+        if (ps < 0 || pd < 0) continue;
+        Codec::copy_k_slot(blk_k(ps), static_cast<int>(sp % k_lb_blk),
+                           blk_k(pd), static_cast<int>(dp % k_lb_blk), lane);
+        Codec::copy_v_slot(blk_v(ps), static_cast<int>(sp % k_lb_blk),
+                           blk_v(pd), static_cast<int>(dp % k_lb_blk), lane);
         __syncwarp();
     }
 }
@@ -660,6 +677,10 @@ void compact_kv(const CompactKv& args, Stream stream) {
     SEPPIA_CHECK(args.path_len >= 1 && args.path_len <= args.m,
                  "attn::compact_kv: path_len out of range");
     SEPPIA_CHECK(args.k_cache && args.v_cache, "attn::compact_kv: null cache pointer");
+    SEPPIA_CHECK(args.block_table == nullptr || args.max_pages > 0,
+                 "attn::compact_kv: block_table requires max_pages > 0");
+    SEPPIA_CHECK(args.window == 0 || args.block_table == nullptr,
+                 "attn::compact_kv: sliding layers do not accept block_table");
     SEPPIA_CHECK((args.backup_k == nullptr) == (args.backup_v == nullptr),
                  "attn::compact_kv: backup_k and backup_v must both be null or both non-null");
     bool identity = true;
@@ -683,14 +704,14 @@ void compact_kv(const CompactKv& args, Stream stream) {
     if (args.format == kv::Format::bf16) {
         detail::compact_full_vec_kernel<uint4><<<1, detail::k_vecs_per_tok, 0, stream>>>(
             static_cast<uint4*>(args.k_cache), static_cast<uint4*>(args.v_cache), args.pos0,
-            args.pos, args.path_len, path_pack);
+            args.pos, args.path_len, path_pack, args.block_table, args.max_pages);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (args.format == kv::Format::fp8) {
         detail::compact_full_vec_kernel<uint2><<<1, detail::k_vecs_per_tok, 0, stream>>>(
             static_cast<uint2*>(args.k_cache), static_cast<uint2*>(args.v_cache), args.pos0,
-            args.pos, args.path_len, path_pack);
+            args.pos, args.path_len, path_pack, args.block_table, args.max_pages);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -704,7 +725,7 @@ void compact_kv(const CompactKv& args, Stream stream) {
     using Codec = detail::KvCodec<kv::Format::int8>;
     detail::compact_lb_kernel<Codec><<<1, k_hkv * 32, 0, stream>>>(
         static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), args.pos0,
-        args.pos, args.path_len, path_pack);
+        args.pos, args.path_len, path_pack, args.block_table, args.max_pages);
     CUDA_CHECK(cudaGetLastError());
 }
 

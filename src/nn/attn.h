@@ -32,6 +32,8 @@ struct KvView {
     kv::Format format = kv::Format::bf16;
     std::int64_t capacity_rows = 0;
     int window = 0;
+    const std::int32_t* block_table = nullptr;
+    int max_pages = 0;
 
     constexpr bool is_sliding() const noexcept { return window > 0; }
     constexpr bool is_sealed() const noexcept { return kv::is_sealed(format); }

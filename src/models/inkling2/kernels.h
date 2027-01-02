@@ -64,16 +64,27 @@ void attn_ring_update(const uint16_t* k_bf16, const uint16_t* v_bf16, int pos0,
                       const int64_t* pos_dev, int tokens, uint16_t* k_ring, uint16_t* v_ring,
                       int64_t* ring_pos, const ArchParams& arch, Stream stream);
 
-void attn_pack_kv(kv::Format format, const uint16_t* k_bf16, const uint16_t* v_bf16, int tokens,
-                  int64_t pos0, const int64_t* pos_dev, void* k_cache, void* v_cache,
-                  void* k_sink, void* v_sink, void* k_win, void* v_win, const ArchParams& arch,
-                  Stream stream);
+struct AttnPackKvArgs {
+    kv::Format format = kv::Format::bf16;
+    const uint16_t* k_bf16 = nullptr;
+    const uint16_t* v_bf16 = nullptr;
+    int tokens = 0;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
+    ArchParams arch{};
+};
 
-void attn_pack_kv_paged(kv::Format format, const uint16_t* k_bf16, const uint16_t* v_bf16,
-                        int tokens, int64_t pos0, const int32_t* block_table, int max_pages,
-                        void* k_cache, void* v_cache, int64_t k_page_stride_bytes,
-                        int64_t v_page_stride_bytes, void* k_sink, void* v_sink, void* k_win,
-                        void* v_win, const ArchParams& arch, Stream stream);
+void attn_pack_kv(const AttnPackKvArgs& args, Stream stream);
 
 struct AttnEvalArgs {
     const uint16_t* q_bf16 = nullptr;
@@ -185,7 +196,9 @@ void verify_rollback(const seppia::kernels::control::StatePtrs& state,
 
 void compact_kv_full(kv::Format format, int64_t pos0, int m, const uint8_t* path, int path_len,
                      void* k_cache, void* v_cache, void* k_sink, void* v_sink, void* k_win,
-                     void* v_win, const ArchParams& arch, Stream stream);
+                     void* v_win, const ArchParams& arch, Stream stream,
+                     const int32_t* block_table = nullptr, int max_pages = 0,
+                     int64_t k_page_stride_bytes = 0, int64_t v_page_stride_bytes = 0);
 
 void compact_kv_rings(int64_t pos0, int m, const uint8_t* path, int path_len, uint16_t* k_ring,
                       uint16_t* v_ring, int64_t* ring_pos, const uint16_t* backup_k,

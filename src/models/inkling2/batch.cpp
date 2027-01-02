@@ -238,6 +238,7 @@ void Model::allocate_batch_state() {
     }
 
     state_->slots.init(slots, state_->slots.checkpoint_slots, pages_per_slot, dev_block_tables);
+    state_->slots.set_identity_pages(0, stream_.get());
     const int sampler_rows = nn::resolve_sampler_max_rows(
         slots, state_->fitted_spec_verify_rows, k_inkling2_max_tree_nodes,
         drafter_ != nullptr || cfg_.enable_spec);
@@ -270,6 +271,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_kv_pages * k_page_tokens);
     allocate_batch_state();
     state_->batch_pool_initialized = true;
+    invalidate_kv_graphs();
     sync_model_info();
 }
 
@@ -307,7 +309,9 @@ void Model::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "inkling2::reset_slot: invalid slot");
     const Stream s = stream_.get();
+    if (dflash_tree_.ready) dflash_tree_.join_event.wait(s);
     state_->slots.clear_slot(slot_id);
+    if (slot_id == 0 && state_->batch_pool_initialized) state_->slots.set_identity_pages(0, s);
     state_->kv.reset_seal_slot(slot_id, s);
     state_->reset_slot_recurrent_state(slot_id, s);
     if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
@@ -315,6 +319,7 @@ void Model::reset_slot(int32_t slot_id) {
 
 void Model::update_kv_pages(const KvPageOp& op) {
     if (!state_) return;
+    if (dflash_tree_.ready) dflash_tree_.join_event.wait(stream_.get());
     models::apply_paged_kv_op(state_->kv, state_->slots, stream_.get(), op);
 }
 

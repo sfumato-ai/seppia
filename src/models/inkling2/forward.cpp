@@ -620,11 +620,26 @@ void Model::decode_visit_attn(
                 if (layer.full) {
                     const int fi = arch_.full_index[vu];
                     const auto fiu = static_cast<std::size_t>(fi);
-                    kernels::attn_pack_kv(state_->kv.format, tmp_k.data, tmp_v.data, m, 0, pos_dev,
-                                      state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
-                                      state_->k_sink_at(fi, slot_id), state_->v_sink_at(fi, slot_id),
-                                      state_->k_win_at(fi, slot_id), state_->v_win_at(fi, slot_id),
-                                      arch_, c.stream);
+                    const int32_t* const bt0 = state_->slot0_block_table();
+                    const int max_p0 = state_->slot0_max_pages();
+                    kernels::attn_pack_kv(
+                        {.format = state_->kv.format,
+                         .k_bf16 = tmp_k.data,
+                         .v_bf16 = tmp_v.data,
+                         .tokens = m,
+                         .pos_dev = pos_dev,
+                         .block_table = bt0,
+                         .max_pages = max_p0,
+                         .k_cache = state_->kv.k_ptrs[fiu],
+                         .v_cache = state_->kv.v_ptrs[fiu],
+                         .k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes),
+                         .v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes),
+                         .k_sink = state_->k_sink_at(fi, slot_id),
+                         .v_sink = state_->v_sink_at(fi, slot_id),
+                         .k_win = state_->k_win_at(fi, slot_id),
+                         .v_win = state_->v_win_at(fi, slot_id),
+                         .arch = arch_},
+                        c.stream);
                     ea.format = state_->kv.format;
                     ea.k_cache = state_->kv.k_ptrs[fiu];
                     ea.v_cache = state_->kv.v_ptrs[fiu];
@@ -632,6 +647,10 @@ void Model::decode_visit_attn(
                     ea.v_sink = state_->v_sink_at(fi, slot_id);
                     ea.k_win = state_->k_win_at(fi, slot_id);
                     ea.v_win = state_->v_win_at(fi, slot_id);
+                    ea.block_table = bt0;
+                    ea.max_pages = max_p0;
+                    ea.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                    ea.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
                     kernels::attn_eval(ea, c.stream);
                 } else {
                     const int ri = arch_.ring_index[vu];
@@ -772,6 +791,8 @@ void Model::decode_visit_attn(
             a.v_conv = layer.v_static;
             kv_view = nn::KvView::from_cache(state_->kv_cache_view(), fi);
             kv_view.capacity_rows = attn_mod.max_ctx_tokens;
+            kv_view.block_table = state_->slot0_block_table();
+            kv_view.max_pages = state_->slot0_max_pages();
         } else {
             const int ri = k_ring_index[vu];
             a.k_conv = layer.k_conv;
@@ -957,6 +978,8 @@ void Model::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTabl
             ss.format = state_->kv.format;
             ss.pos = pos_dev;
             ss.m = m;
+            ss.block_table = state_->slot0_block_table();
+            ss.max_pages = state_->slot0_max_pages();
             for (int fi = 0; fi < k_full_visits; ++fi) {
                 const auto fiu = static_cast<std::size_t>(fi);
                 ss.k_cache[fi] = state_->kv.k_ptrs[fiu];
@@ -1497,13 +1520,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const nn::BatchRequ
         if (!c.is_measuring()) {
             dense::widen_ids(tree_spec_dev->tokens, k_m, scratch_->token_dev,
                              arch_.image_placeholder_token_id, c.stream);
-            if (arch_.is_prod()) {
-                seppia::kernels::control::verify_save(state_->control_ptrs(), scratch_->backup,
-                                              scratch_->pos_dev, 0, k_m, c.stream);
-            } else {
-                kernels::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0,
-                                 k_m, arch_, c.stream);
-            }
+            save_verify_state(*state_, scratch_->backup, scratch_->pos_dev, k_m, arch_, c.stream);
         }
         decode_pass(c, k_m, &out8, &scratch_->tables(k_m), scratch_->pos_dev, true, record_taps,
                     tree_spec_dev->attn_mask, tree_spec_dev->depth, emit_logits);
@@ -2053,25 +2070,32 @@ void Model::prefill_visit_attn(
                     CUDA_CHECK(cudaMemcpyAsync(wide->full_v(fi), vrows.data, full_bytes,
                                                cudaMemcpyDeviceToDevice, c.stream));
                 }
+                const int max_p = block_table != nullptr ? state_->slots.max_pages_per_slot : 0;
+                kernels::attn_pack_kv(
+                    {.format = state_->kv.format,
+                     .k_bf16 = krows.data,
+                     .v_bf16 = vrows.data,
+                     .tokens = t_len,
+                     .pos0 = pos0,
+                     .block_table = block_table,
+                     .max_pages = max_p,
+                     .k_cache = state_->kv.k_ptrs[fiu],
+                     .v_cache = state_->kv.v_ptrs[fiu],
+                     .k_page_stride_bytes =
+                         block_table != nullptr ? static_cast<int64_t>(state_->kv.k_page_bytes) : 0,
+                     .v_page_stride_bytes =
+                         block_table != nullptr ? static_cast<int64_t>(state_->kv.v_page_bytes) : 0,
+                     .k_sink = state_->k_sink_at(fi, slot_id),
+                     .v_sink = state_->v_sink_at(fi, slot_id),
+                     .k_win = state_->k_win_at(fi, slot_id),
+                     .v_win = state_->v_win_at(fi, slot_id),
+                     .arch = arch_},
+                    c.stream);
                 if (block_table != nullptr) {
-                    kernels::attn_pack_kv_paged(state_->kv.format, krows.data, vrows.data, t_len, pos0,
-                                            block_table, state_->slots.max_pages_per_slot,
-                                            state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
-                                            static_cast<int64_t>(state_->kv.k_page_bytes),
-                                            static_cast<int64_t>(state_->kv.v_page_bytes),
-                                            state_->k_sink_at(fi, slot_id),
-                                            state_->v_sink_at(fi, slot_id),
-                                            state_->k_win_at(fi, slot_id),
-                                            state_->v_win_at(fi, slot_id), arch_, c.stream);
                     ea.block_table = block_table;
+                    ea.max_pages = max_p;
                     ea.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
                     ea.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
-                } else {
-                    kernels::attn_pack_kv(state_->kv.format, krows.data, vrows.data, t_len, pos0,
-                                      nullptr, state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
-                                      state_->k_sink_at(fi, slot_id), state_->v_sink_at(fi, slot_id),
-                                      state_->k_win_at(fi, slot_id), state_->v_win_at(fi, slot_id),
-                                      arch_, c.stream);
                 }
                 ea.format = state_->kv.format;
                 ea.k_cache = state_->kv.k_ptrs[fiu];
@@ -2220,6 +2244,15 @@ void Model::prefill_visit_attn(
                 ap.out_fp8 = false;
                 attn::prep(ap, c.stream);
 
+                if (wide != nullptr && kv::is_sealed(state_->kv.format)) {
+                    const std::size_t full_bytes =
+                        static_cast<std::size_t>(t_len) * k_kv_dim * sizeof(uint16_t);
+                    CUDA_CHECK(cudaMemcpyAsync(wide->full_k(fi), krows.data, full_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(wide->full_v(fi), vrows.data, full_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                }
+
                 attn::PackKvPaged pkp{};
                 pkp.format = state_->kv.format;
                 pkp.k = krows.data;
@@ -2255,6 +2288,9 @@ void Model::prefill_visit_attn(
                     } else {
                         const auto& hp =
                             state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
+                        SEPPIA_CHECK(static_cast<int>(hp.size()) >= gather_pages,
+                                     "inkling2::prefill_visit_attn: host_slot_pages shorter than "
+                                     "gather_pages");
                         for (int pi = 0; pi < gather_pages; ++pi) {
                             const int32_t phys = hp[static_cast<std::size_t>(pi)];
                             CUDA_CHECK(cudaMemcpyAsync(

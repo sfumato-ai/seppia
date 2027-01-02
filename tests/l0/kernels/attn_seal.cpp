@@ -1,4 +1,5 @@
 #include "core/os.h"
+#include "cuda/graph.h"
 #include "cuda/probe.h"
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
@@ -2450,6 +2451,7 @@ bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng
     }
 
     bool ok = true;
+    {
     DeviceArray<uint16_t> d_k(to_bf16(h_k)), d_v(to_bf16(h_v)), d_q(to_bf16(h_q));
     const int pages = k_kv_len / attn::k_kv_page_tokens;
     std::vector<int32_t> bt(static_cast<std::size_t>(pages));
@@ -2694,8 +2696,544 @@ bool test_seal_dc_channel_rank2_outlier_and_fp16_clamp(GpuContext& ctx, Rng& rng
         ok &= no_nan;
         std::printf("%s seal_fp16_pav_clamp_no_nan\n", no_nan ? "PASS" : "FAIL");
     }
+    }
 
     if (!fast) vram.check_clean("seal_dc_channel_rank2_outlier_and_fp16_clamp");
+    return ok;
+}
+
+std::vector<int32_t> make_scrambled_seal_pages(int logical_pages, int phys_pages, int salt) {
+    SEPPIA_TEST_CHECK(phys_pages >= logical_pages && logical_pages > 0);
+    std::vector<int32_t> pool(static_cast<std::size_t>(phys_pages));
+    for (int i = 0; i < phys_pages; ++i) pool[static_cast<std::size_t>(i)] = i;
+    uint64_t state = 0x517CC1B727220A95ULL ^ static_cast<uint64_t>(salt * 2654435761ULL + 31ULL);
+    for (int i = phys_pages - 1; i > 0; --i) {
+        state = math::splitmix64(state);
+        const int j = static_cast<int>(state % static_cast<uint64_t>(i + 1));
+        std::swap(pool[static_cast<std::size_t>(i)], pool[static_cast<std::size_t>(j)]);
+    }
+    bool all_id = true;
+    for (int i = 0; i < logical_pages; ++i) {
+        if (pool[static_cast<std::size_t>(i)] != i) {
+            all_id = false;
+            break;
+        }
+    }
+    if (all_id && logical_pages >= 2) std::swap(pool[0], pool[1]);
+    pool.resize(static_cast<std::size_t>(logical_pages));
+    return pool;
+}
+
+std::vector<uint8_t> scatter_seal_pages(const std::vector<uint8_t>& contig,
+                                        const std::vector<int32_t>& block_table, int phys_pages,
+                                        std::size_t page_bytes, uint8_t poison = 0x5Au) {
+    std::vector<uint8_t> out(static_cast<std::size_t>(phys_pages) * page_bytes, poison);
+    for (std::size_t lp = 0; lp < block_table.size(); ++lp) {
+        const std::size_t phys = static_cast<std::size_t>(block_table[lp]);
+        std::memcpy(out.data() + phys * page_bytes, contig.data() + lp * page_bytes, page_bytes);
+    }
+    return out;
+}
+
+std::vector<uint8_t> gather_seal_pages(const std::vector<uint8_t>& paged,
+                                       const std::vector<int32_t>& block_table,
+                                       std::size_t page_bytes) {
+    std::vector<uint8_t> out(block_table.size() * page_bytes, 0u);
+    for (std::size_t lp = 0; lp < block_table.size(); ++lp) {
+        const std::size_t phys = static_cast<std::size_t>(block_table[lp]);
+        std::memcpy(out.data() + lp * page_bytes, paged.data() + phys * page_bytes, page_bytes);
+    }
+    return out;
+}
+
+bool test_paged_seal_dual_regime_and_graph(const GpuContext& ctx, Rng& rng, bool fast) {
+    bool ok = true;
+    const std::array<kv::Format, 4> fmts = {kv::Format::seal4, kv::Format::seal42,
+                                            kv::Format::seal3, kv::Format::seal2};
+    const std::array<uint64_t, 8> tmask_pat = {0x01ULL, 0x03ULL, 0x05ULL, 0x0BULL,
+                                               0x13ULL, 0x25ULL, 0x4BULL, 0x85ULL};
+    const std::array<int8_t, 8> pdelta_pat = {0, 1, 1, 2, 2, 2, 3, 2};
+    DeviceArray<uint64_t> d_tmask(std::vector<uint64_t>(tmask_pat.begin(), tmask_pat.end()));
+    DeviceArray<int8_t> d_pdelta(std::vector<int8_t>(pdelta_pat.begin(), pdelta_pat.end()));
+
+    for (kv::Format fmt : fmts) {
+        const kv::Spec sp = kv::spec(fmt);
+        const std::size_t k_page_bytes = static_cast<std::size_t>(k_hkv) * sp.k_block_bytes;
+        const std::size_t v_page_bytes = static_cast<std::size_t>(k_hkv) * sp.v_block_bytes;
+        const std::size_t a_page_bytes = static_cast<std::size_t>(k_hkv) * sp.aux_block_bytes;
+
+        const std::vector<int> active_regimes =
+            fast ? ((fmt == kv::Format::seal4 || fmt == kv::Format::seal2)
+                        ? std::vector<int>{400}
+                        : std::vector<int>{13})
+                 : std::vector<int>{13, 400};
+        for (int p0 : active_regimes) {
+            const int logical_pages = (p0 >= 400) ? 32 : 8;
+            const int phys_pages = logical_pages + 6;
+            const int cap_rows = logical_pages * k_blk;
+            const std::vector<int32_t> bt =
+                make_scrambled_seal_pages(logical_pages, phys_pages, static_cast<int>(fmt) * 53 + p0);
+            DeviceArray<int32_t> d_bt(bt);
+
+            auto dk_c = DeviceArray<uint8_t>::zeroed(static_cast<std::size_t>(logical_pages) *
+                                                     k_page_bytes);
+            auto dv_c = DeviceArray<uint8_t>::zeroed(static_cast<std::size_t>(logical_pages) *
+                                                     v_page_bytes);
+            auto da_c = DeviceArray<uint8_t>::zeroed(static_cast<std::size_t>(logical_pages) *
+                                                     a_page_bytes);
+            auto dks_c = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_p * k_d);
+            auto dvs_c = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_p * k_d);
+            auto dkw_c =
+                DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+            auto dvw_c =
+                DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+
+            const std::vector<float> kh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
+            const std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
+            DeviceArray<uint16_t> dk_in(to_bf16(kh));
+            DeviceArray<uint16_t> dv_in(to_bf16(vh));
+            pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), p0, 0, dk_c.get(), dv_c.get(),
+                              da_c.get(), dks_c.get(), dvs_c.get(), dkw_c.get(), dvw_c.get());
+            ctx.sync();
+
+            const auto hk_contig = dk_c.download();
+            const auto hv_contig = dv_c.download();
+            const auto ha_contig = da_c.download();
+            const auto hks_init = dks_c.download();
+            const auto hvs_init = dvs_c.download();
+            const auto hkw_init = dkw_c.download();
+            const auto hvw_init = dvw_c.download();
+
+            const auto hk_paged_init = scatter_seal_pages(hk_contig, bt, phys_pages, k_page_bytes, 0x3Cu);
+            const auto hv_paged_init = scatter_seal_pages(hv_contig, bt, phys_pages, v_page_bytes, 0xC3u);
+            const auto ha_paged_init = scatter_seal_pages(ha_contig, bt, phys_pages, a_page_bytes, 0x69u);
+
+            const std::vector<float> q_scale = randn(rng, k_hq * k_d, 0.3, 1.0);
+            const std::vector<float> r_scale = randn(rng, k_hq * k_rd, 0.3, 1.0);
+            const std::vector<float> rel_proj = randn(rng, k_rd * k_re, 0.2);
+            const std::vector<float> k_conv = randn(rng, 4 * k_hkv * k_d, 0.2);
+            const std::vector<float> v_conv = randn(rng, 4 * k_hkv * k_d, 0.2);
+            const std::vector<float> conv_k = randn(rng, 3 * k_hkv * k_d, 0.3);
+            const std::vector<float> conv_v = randn(rng, 3 * k_hkv * k_d, 0.3);
+            DeviceArray<float> d_qs(q_scale), d_rs(r_scale), d_rp(rel_proj), d_kc(k_conv),
+                d_vc(v_conv);
+            DeviceArray<int64_t> d_pos(std::vector<int64_t>{p0});
+
+            const attn::WorkspaceBytes wb =
+                attn::workspace_bytes(ctx.facts, ctx.paths, 8, cap_rows, fmt);
+            DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
+            auto d_cnt = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
+
+            if (p0 >= 400) {
+                const int step_p0 = 408;
+                DeviceArray<int64_t> d_step_pos(std::vector<int64_t>{step_p0});
+                DeviceArray<uint8_t> rk(hk_contig), rv(hv_contig), ra(ha_contig);
+                DeviceArray<uint8_t> pk(hk_paged_init), pv(hv_paged_init), pa(ha_paged_init);
+                DeviceArray<uint16_t> kw_buf(hkw_init), vw_buf(hvw_init);
+
+                attn::SealStep s_ref{};
+                s_ref.format = fmt;
+                s_ref.pos = d_step_pos.get();
+                s_ref.m = 8;
+                s_ref.full_visits = 1;
+                s_ref.k_cache[0] = rk.get();
+                s_ref.v_cache[0] = rv.get();
+                s_ref.aux_cache[0] = ra.get();
+                s_ref.k_win[0] = kw_buf.get();
+                s_ref.v_win[0] = vw_buf.get();
+                attn::seal_step(s_ref, ctx.stream.get());
+
+                attn::SealStep s_pg = s_ref;
+                s_pg.k_cache[0] = pk.get();
+                s_pg.v_cache[0] = pv.get();
+                s_pg.aux_cache[0] = pa.get();
+                s_pg.block_table = d_bt.get();
+                s_pg.max_pages = logical_pages;
+                attn::seal_step(s_pg, ctx.stream.get());
+                ctx.sync();
+
+                const bool step_ok =
+                    (gather_seal_pages(pk.download(), bt, k_page_bytes) == rk.download()) &&
+                    (gather_seal_pages(pv.download(), bt, v_page_bytes) == rv.download()) &&
+                    (gather_seal_pages(pa.download(), bt, a_page_bytes) == ra.download());
+                if (!step_ok) {
+                    std::fprintf(stderr, "FAIL paged seal_step %s\n",
+                                 std::string(kv::name_of(fmt)).c_str());
+                    ok = false;
+                }
+            }
+
+            const std::vector<int> active_m =
+                fast ? ((fmt == kv::Format::seal4 || fmt == kv::Format::seal2)
+                            ? std::vector<int>{1, 8}
+                            : std::vector<int>{8})
+                     : std::vector<int>{1, 4, 8};
+            for (int m : active_m) {
+                const std::vector<bool> tree_modes =
+                    (m == 1) ? std::vector<bool>{false}
+                             : (fast ? std::vector<bool>{true} : std::vector<bool>{false, true});
+                for (bool use_tree : tree_modes) {
+                    const std::vector<float> proj = randn(rng, static_cast<std::size_t>(m) * k_cols, 0.4);
+                    DeviceArray<float> d_proj(proj);
+
+                    DeviceArray<uint8_t> rk(hk_contig), rv(hv_contig), ra(ha_contig);
+                    DeviceArray<uint16_t> rks(hks_init), rvs(hvs_init), rkw(hkw_init), rvw(hvw_init);
+                    DeviceArray<float> rck(conv_k), rcv(conv_v);
+                    DeviceArray<uint16_t> rout(static_cast<std::size_t>(m) * k_hq * k_d);
+
+                    DeviceArray<uint8_t> pk(hk_paged_init), pv(hv_paged_init), pa(ha_paged_init);
+                    DeviceArray<uint16_t> pks(hks_init), pvs(hvs_init), pkw(hkw_init), pvw(hvw_init);
+                    DeviceArray<float> pck(conv_k), pcv(conv_v);
+                    DeviceArray<uint16_t> pout(static_cast<std::size_t>(m) * k_hq * k_d);
+
+                    attn::Decode base{};
+                    base.proj = d_proj.get();
+                    base.m = m;
+                    base.q_scale = d_qs.get();
+                    base.r_scale = d_rs.get();
+                    base.rel_proj = d_rp.get();
+                    base.k_conv = d_kc.get();
+                    base.v_conv = d_vc.get();
+                    base.format = fmt;
+                    base.cache_rows = cap_rows;
+                    base.pos = d_pos.get();
+                    base.window = 0;
+                    base.log_scaling = true;
+                    base.tree_mask = use_tree ? d_tmask.get() : nullptr;
+                    base.pos_delta = use_tree ? d_pdelta.get() : nullptr;
+                    base.workspace = {d_ws.get(), wb.scratch_bytes, d_cnt.get(), wb.counter_bytes};
+
+                    attn::Decode ref_d = base;
+                    ref_d.conv_k_state = rck.get();
+                    ref_d.conv_v_state = rcv.get();
+                    ref_d.k_cache = rk.get();
+                    ref_d.v_cache = rv.get();
+                    ref_d.aux_cache = ra.get();
+                    ref_d.k_sink = rks.get();
+                    ref_d.v_sink = rvs.get();
+                    ref_d.k_win = rkw.get();
+                    ref_d.v_win = rvw.get();
+                    ref_d.out = rout.get();
+                    attn::decode(ref_d, ctx.facts, ctx.paths, ctx.stream.get());
+
+                    attn::Decode pg_d = base;
+                    pg_d.conv_k_state = pck.get();
+                    pg_d.conv_v_state = pcv.get();
+                    pg_d.k_cache = pk.get();
+                    pg_d.v_cache = pv.get();
+                    pg_d.aux_cache = pa.get();
+                    pg_d.k_sink = pks.get();
+                    pg_d.v_sink = pvs.get();
+                    pg_d.k_win = pkw.get();
+                    pg_d.v_win = pvw.get();
+                    pg_d.block_table = d_bt.get();
+                    pg_d.max_pages = logical_pages;
+                    pg_d.out = pout.get();
+                    attn::decode(pg_d, ctx.facts, ctx.paths, ctx.stream.get());
+                    ctx.sync();
+
+                    const auto rf = bf16_download(rout);
+                    const auto pf = bf16_download(pout);
+                    double max_diff = 0.0;
+                    for (std::size_t i = 0; i < rf.size(); ++i) {
+                        max_diff = std::max(max_diff, std::fabs(static_cast<double>(rf[i]) -
+                                                                static_cast<double>(pf[i])));
+                    }
+                    const bool match = (max_diff <= 1e-5) &&
+                                       (rks.download() == pks.download()) &&
+                                       (rvs.download() == pvs.download()) &&
+                                       (rkw.download() == pkw.download()) &&
+                                       (rvw.download() == pvw.download());
+                    if (!match) {
+                        std::fprintf(stderr, "FAIL paged seal %s p0=%d m=%d tree=%d max_diff=%.3e\n",
+                                     std::string(kv::name_of(fmt)).c_str(), p0, m,
+                                     use_tree ? 1 : 0, max_diff);
+                        ok = false;
+                    }
+
+                    if (m == 8 && use_tree && (!fast || fmt == kv::Format::seal4)) {
+                        const std::vector<float> fproj = randn(rng, k_cols, 0.4);
+                        DeviceArray<float> d_fproj(fproj);
+                        DeviceArray<int64_t> d_fpos(std::vector<int64_t>{p0 + 4});
+                        for (bool use_pos_dev : {false, true}) {
+                            DeviceArray<uint16_t> c_rks(rks.download()), c_rvs(rvs.download()),
+                                c_rkw(rkw.download()), c_rvw(rvw.download());
+                            DeviceArray<uint16_t> c_pks(pks.download()), c_pvs(pvs.download()),
+                                c_pkw(pkw.download()), c_pvw(pvw.download());
+
+                            attn::CompactKv ck{};
+                            ck.format = fmt;
+                            ck.window = 0;
+                            ck.pos0 = use_pos_dev ? 0 : p0;
+                            ck.pos = use_pos_dev ? d_pos.get() : nullptr;
+                            ck.m = 8;
+                            ck.path_len = 4;
+                            ck.path[0] = 0;
+                            ck.path[1] = 2;
+                            ck.path[2] = 5;
+                            ck.path[3] = 7;
+
+                            attn::CompactKv ck_ref = ck;
+                            ck_ref.k_cache = rk.get();
+                            ck_ref.v_cache = rv.get();
+                            ck_ref.k_sink = c_rks.get();
+                            ck_ref.v_sink = c_rvs.get();
+                            ck_ref.k_win = c_rkw.get();
+                            ck_ref.v_win = c_rvw.get();
+                            attn::compact_kv(ck_ref, ctx.stream.get());
+
+                            attn::CompactKv ck_pg = ck;
+                            ck_pg.k_cache = pk.get();
+                            ck_pg.v_cache = pv.get();
+                            ck_pg.k_sink = c_pks.get();
+                            ck_pg.v_sink = c_pvs.get();
+                            ck_pg.k_win = c_pkw.get();
+                            ck_pg.v_win = c_pvw.get();
+                            ck_pg.block_table = d_bt.get();
+                            ck_pg.max_pages = logical_pages;
+                            attn::compact_kv(ck_pg, ctx.stream.get());
+
+                            DeviceArray<float> fr_ck(conv_k), fr_cv(conv_v);
+                            DeviceArray<float> fp_ck(conv_k), fp_cv(conv_v);
+                            DeviceArray<uint16_t> fr_out(static_cast<std::size_t>(k_hq) * k_d);
+                            DeviceArray<uint16_t> fp_out(static_cast<std::size_t>(k_hq) * k_d);
+
+                            attn::Decode fd_ref = ref_d;
+                            fd_ref.proj = d_fproj.get();
+                            fd_ref.m = 1;
+                            fd_ref.pos = d_fpos.get();
+                            fd_ref.tree_mask = nullptr;
+                            fd_ref.pos_delta = nullptr;
+                            fd_ref.conv_k_state = fr_ck.get();
+                            fd_ref.conv_v_state = fr_cv.get();
+                            fd_ref.k_sink = c_rks.get();
+                            fd_ref.v_sink = c_rvs.get();
+                            fd_ref.k_win = c_rkw.get();
+                            fd_ref.v_win = c_rvw.get();
+                            fd_ref.out = fr_out.get();
+                            attn::decode(fd_ref, ctx.facts, ctx.paths, ctx.stream.get());
+
+                            attn::Decode fd_pg = pg_d;
+                            fd_pg.proj = d_fproj.get();
+                            fd_pg.m = 1;
+                            fd_pg.pos = d_fpos.get();
+                            fd_pg.tree_mask = nullptr;
+                            fd_pg.pos_delta = nullptr;
+                            fd_pg.conv_k_state = fp_ck.get();
+                            fd_pg.conv_v_state = fp_cv.get();
+                            fd_pg.k_sink = c_pks.get();
+                            fd_pg.v_sink = c_pvs.get();
+                            fd_pg.k_win = c_pkw.get();
+                            fd_pg.v_win = c_pvw.get();
+                            fd_pg.out = fp_out.get();
+                            attn::decode(fd_pg, ctx.facts, ctx.paths, ctx.stream.get());
+                            ctx.sync();
+
+                            if (fp_out.download() != fr_out.download()) {
+                                std::fprintf(stderr, "FAIL paged seal compact_kv %s p0=%d pos_dev=%d\n",
+                                             std::string(kv::name_of(fmt)).c_str(), p0,
+                                             use_pos_dev ? 1 : 0);
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        constexpr kv::Format k_fmt = kv::Format::seal4;
+        const kv::Spec sp = kv::spec(k_fmt);
+        const std::size_t k_page_bytes = static_cast<std::size_t>(k_hkv) * sp.k_block_bytes;
+        const std::size_t v_page_bytes = static_cast<std::size_t>(k_hkv) * sp.v_block_bytes;
+        const std::size_t a_page_bytes = static_cast<std::size_t>(k_hkv) * sp.aux_block_bytes;
+        constexpr int k_p0 = 408;
+        constexpr int k_logical_pages = 32;
+        constexpr int k_phys_pages = 64;
+        constexpr int k_cap_rows = k_logical_pages * k_blk;
+
+        const auto bt1 = make_scrambled_seal_pages(k_logical_pages, k_phys_pages, 303);
+        std::vector<int32_t> bt2(k_logical_pages);
+        std::vector<bool> used(k_phys_pages, false);
+        for (int32_t p : bt1) used[static_cast<std::size_t>(p)] = true;
+        int nf = 0;
+        for (int lp = 0; lp < k_logical_pages; ++lp) {
+            while (used[static_cast<std::size_t>(nf)]) ++nf;
+            bt2[static_cast<std::size_t>(lp)] = nf++;
+        }
+        std::reverse(bt2.begin(), bt2.end());
+
+        auto pack_set = [&]() {
+            auto dk = DeviceArray<uint8_t>::zeroed(k_logical_pages * k_page_bytes);
+            auto dv = DeviceArray<uint8_t>::zeroed(k_logical_pages * v_page_bytes);
+            auto da = DeviceArray<uint8_t>::zeroed(k_logical_pages * a_page_bytes);
+            auto dks = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_p * k_d);
+            auto dvs = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_p * k_d);
+            auto dkw = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+            auto dvw = DeviceArray<uint16_t>::zeroed(static_cast<std::size_t>(k_hkv) * k_w_ring * k_d);
+            DeviceArray<uint16_t> kin(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_p0) * k_hkv * k_d, 0.5)));
+            DeviceArray<uint16_t> vin(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_p0) * k_hkv * k_d, 0.5)));
+            pack_sealed_chunk(ctx, k_fmt, kin.get(), vin.get(), k_p0, 0, dk.get(), dv.get(),
+                              da.get(), dks.get(), dvs.get(), dkw.get(), dvw.get());
+            ctx.sync();
+            return std::tuple{dk.download(), dv.download(), da.download(), dks.download(),
+                              dvs.download(), dkw.download(), dvw.download()};
+        };
+        const auto [k1, v1, a1, ks1, vs1, kw1, vw1] = pack_set();
+        const auto [k2, v2, a2, ks2, vs2, kw2, vw2] = pack_set();
+
+        std::vector<uint8_t> k_pool(k_phys_pages * k_page_bytes, 0u);
+        std::vector<uint8_t> v_pool(k_phys_pages * v_page_bytes, 0u);
+        std::vector<uint8_t> a_pool(k_phys_pages * a_page_bytes, 0u);
+        for (int lp = 0; lp < k_logical_pages; ++lp) {
+            const std::size_t p1 = static_cast<std::size_t>(bt1[static_cast<std::size_t>(lp)]);
+            const std::size_t p2 = static_cast<std::size_t>(bt2[static_cast<std::size_t>(lp)]);
+            std::memcpy(k_pool.data() + p1 * k_page_bytes, k1.data() + lp * k_page_bytes, k_page_bytes);
+            std::memcpy(v_pool.data() + p1 * v_page_bytes, v1.data() + lp * v_page_bytes, v_page_bytes);
+            std::memcpy(a_pool.data() + p1 * a_page_bytes, a1.data() + lp * a_page_bytes, a_page_bytes);
+            std::memcpy(k_pool.data() + p2 * k_page_bytes, k2.data() + lp * k_page_bytes, k_page_bytes);
+            std::memcpy(v_pool.data() + p2 * v_page_bytes, v2.data() + lp * v_page_bytes, v_page_bytes);
+            std::memcpy(a_pool.data() + p2 * a_page_bytes, a2.data() + lp * a_page_bytes, a_page_bytes);
+        }
+
+        const std::vector<float> proj = randn(rng, 8 * k_cols, 0.4);
+        const std::vector<float> qs = randn(rng, k_hq * k_d, 0.3, 1.0);
+        const std::vector<float> rs = randn(rng, k_hq * k_rd, 0.3, 1.0);
+        const std::vector<float> rp = randn(rng, k_rd * k_re, 0.2);
+        const std::vector<float> kc = randn(rng, 4 * k_hkv * k_d, 0.2);
+        const std::vector<float> vc = randn(rng, 4 * k_hkv * k_d, 0.2);
+        const std::vector<float> ck0 = randn(rng, 3 * k_hkv * k_d, 0.3);
+        const std::vector<float> cv0 = randn(rng, 3 * k_hkv * k_d, 0.3);
+        DeviceArray<float> d_proj(proj), d_qs(qs), d_rs(rs), d_rp(rp), d_kc(kc), d_vc(vc);
+        DeviceArray<float> d_ck(ck0), d_cv(cv0);
+        DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_p0});
+        DeviceArray<int32_t> d_bt(bt1);
+        DeviceArray<uint8_t> d_kp(k_pool), d_vp(v_pool), d_ap(a_pool);
+        DeviceArray<uint16_t> d_ks(ks1), d_vs(vs1), d_kw(kw1), d_vw(vw1);
+        DeviceArray<uint16_t> d_out(8 * k_hq * k_d);
+
+        const attn::WorkspaceBytes wb =
+            attn::workspace_bytes(ctx.facts, ctx.paths, 8, k_cap_rows, k_fmt);
+        DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
+        auto d_cnt = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
+
+        attn::SealStep ss{};
+        ss.format = k_fmt;
+        ss.pos = d_pos.get();
+        ss.m = 8;
+        ss.full_visits = 1;
+        ss.k_cache[0] = d_kp.get();
+        ss.v_cache[0] = d_vp.get();
+        ss.aux_cache[0] = d_ap.get();
+        ss.k_win[0] = d_kw.get();
+        ss.v_win[0] = d_vw.get();
+        ss.block_table = d_bt.get();
+        ss.max_pages = k_logical_pages;
+
+        attn::Decode gd{};
+        gd.proj = d_proj.get();
+        gd.m = 8;
+        gd.q_scale = d_qs.get();
+        gd.r_scale = d_rs.get();
+        gd.rel_proj = d_rp.get();
+        gd.k_conv = d_kc.get();
+        gd.v_conv = d_vc.get();
+        gd.conv_k_state = d_ck.get();
+        gd.conv_v_state = d_cv.get();
+        gd.k_cache = d_kp.get();
+        gd.v_cache = d_vp.get();
+        gd.aux_cache = d_ap.get();
+        gd.k_sink = d_ks.get();
+        gd.v_sink = d_vs.get();
+        gd.k_win = d_kw.get();
+        gd.v_win = d_vw.get();
+        gd.format = k_fmt;
+        gd.cache_rows = k_cap_rows;
+        gd.pos = d_pos.get();
+        gd.window = 0;
+        gd.log_scaling = true;
+        gd.block_table = d_bt.get();
+        gd.max_pages = k_logical_pages;
+        gd.workspace = {d_ws.get(), wb.scratch_bytes, d_cnt.get(), wb.counter_bytes};
+        gd.out = d_out.get();
+
+        attn::seal_step(ss, ctx.stream.get());
+        attn::decode(gd, ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+
+        d_kp.upload(k_pool);
+        d_vp.upload(v_pool);
+        d_ap.upload(a_pool);
+        d_ks.upload(ks1);
+        d_vs.upload(vs1);
+        d_kw.upload(kw1);
+        d_vw.upload(vw1);
+        d_ck.upload(ck0);
+        d_cv.upload(cv0);
+
+        cuda::Graph graph;
+        graph.capture(ctx.stream.get(), [&] {
+            attn::seal_step(ss, ctx.stream.get());
+            attn::decode(gd, ctx.facts, ctx.paths, ctx.stream.get());
+        });
+        graph.instantiate(ctx.stream.get());
+
+        graph.launch(ctx.stream.get());
+        ctx.sync();
+        const auto out1 = d_out.download();
+
+        d_bt.upload(bt2);
+        d_ks.upload(ks2);
+        d_vs.upload(vs2);
+        d_kw.upload(kw2);
+        d_vw.upload(vw2);
+        d_ck.upload(ck0);
+        d_cv.upload(cv0);
+        graph.launch(ctx.stream.get());
+        ctx.sync();
+        const auto out2 = d_out.download();
+
+        DeviceArray<uint8_t> rk2(k2), rv2(v2), ra2(a2);
+        DeviceArray<uint16_t> rks2(ks2), rvs2(vs2), rkw2(kw2), rvw2(vw2);
+        DeviceArray<float> rck2(ck0), rcv2(cv0);
+        DeviceArray<uint16_t> rout2(8 * k_hq * k_d);
+        attn::SealStep rss = ss;
+        rss.k_cache[0] = rk2.get();
+        rss.v_cache[0] = rv2.get();
+        rss.aux_cache[0] = ra2.get();
+        rss.k_win[0] = rkw2.get();
+        rss.v_win[0] = rvw2.get();
+        rss.block_table = nullptr;
+        rss.max_pages = 0;
+        attn::Decode rgd = gd;
+        rgd.conv_k_state = rck2.get();
+        rgd.conv_v_state = rcv2.get();
+        rgd.k_cache = rk2.get();
+        rgd.v_cache = rv2.get();
+        rgd.aux_cache = ra2.get();
+        rgd.k_sink = rks2.get();
+        rgd.v_sink = rvs2.get();
+        rgd.k_win = rkw2.get();
+        rgd.v_win = rvw2.get();
+        rgd.block_table = nullptr;
+        rgd.max_pages = 0;
+        rgd.out = rout2.get();
+        attn::seal_step(rss, ctx.stream.get());
+        attn::decode(rgd, ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+
+        const bool graph_ok = (out2 == rout2.download()) && (out1 != out2);
+        if (!graph_ok) {
+            std::fprintf(stderr, "FAIL paged seal4 graph mutation\n");
+            ok = false;
+        }
+        graph.close();
+    }
+
+    std::printf("%s paged_seal_dual_regime_and_graph\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -2722,6 +3260,7 @@ int main(int argc, char** argv) {
         ok &= test_seal_heavy_tailed_outliers_and_multichunk(ctx, rng, fast);
         ok &= test_seal_solo_wide_stash_commit_parity(ctx, rng, fast);
         ok &= test_seal_dc_channel_rank2_outlier_and_fp16_clamp(ctx, rng, fast);
+        ok &= test_paged_seal_dual_regime_and_graph(ctx, rng, fast);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);

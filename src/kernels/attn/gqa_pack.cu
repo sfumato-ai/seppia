@@ -33,8 +33,8 @@ gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_d
     for (int i = 1; i < n; ++i) {
         const int src_tok = static_cast<int>(commit_dev->path[i]);
         if (src_tok == i) continue;
-        const int64_t p_src = gqa_map_tok64(args.block_table, args.max_pages, p0 + src_tok);
-        const int64_t p_dst = gqa_map_tok64(args.block_table, args.max_pages, p0 + i);
+        const int64_t p_src = map_kv_tok(args.block_table, args.max_pages, p0 + src_tok);
+        const int64_t p_dst = map_kv_tok(args.block_table, args.max_pages, p0 + i);
         const std::size_t src_tok_h = static_cast<std::size_t>(p_src) * kv_heads + g;
         const std::size_t dst_tok_h = static_cast<std::size_t>(p_dst) * kv_heads + g;
         const std::size_t src_off = src_tok_h * HeadDim + d;
@@ -179,7 +179,7 @@ pack_gqa_bf16_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restr
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int tok = item / kv_heads;
     const int g = item % kv_heads;
-    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
+    const int64_t ptok = map_kv_tok(block_table, max_pages, p0 + tok);
     const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * HeadDim;
     const std::size_t dst_off = (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim;
 
@@ -211,7 +211,7 @@ pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restri
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int tok = item / kv_heads;
     const int g = item % kv_heads;
-    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
+    const int64_t ptok = map_kv_tok(block_table, max_pages, p0 + tok);
     const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * HeadDim;
     const std::size_t dst_tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
     const std::size_t dst_off = dst_tok_h * HeadDim;
@@ -235,7 +235,7 @@ pack_gqa_i8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restric
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int tok = item / kv_heads;
     const int g = item % kv_heads;
-    const int64_t ptok = gqa_map_tok64(block_table, max_pages, p0 + tok);
+    const int64_t ptok = map_kv_tok(block_table, max_pages, p0 + tok);
     const std::size_t src_off = (static_cast<std::size_t>(tok) * kv_heads + g) * HeadDim;
     const std::size_t dst_tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
     const std::size_t dst_off = dst_tok_h * HeadDim;
@@ -366,7 +366,7 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
     }
     __syncthreads();
 
-    const int phys_bi = gqa_map_block(block_table, max_pages, static_cast<int>(bi));
+    const int phys_bi = map_kv_page(block_table, max_pages, static_cast<int>(bi));
     const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves + h;
     encode_gqa_seal_block_from_smem<B>(smc, s_rows, s_mu, r0, r1, r2, r3,
                                        aux_cache + hb * k_seal_aux_bytes, cache + hb * k_blk_bytes,
@@ -497,7 +497,7 @@ gqa_seal_step_kernel(const GqaSealStepParams p) {
         }
         __syncthreads();
 
-        const int phys_bi = gqa_map_block(p.block_table, p.max_pages, bi);
+        const int phys_bi = map_kv_page(p.block_table, p.max_pages, bi);
         const std::size_t hb = (static_cast<std::size_t>(phys_bi) * p.kv_heads + g) * k_halves + h;
         encode_gqa_seal_block_from_smem<B>(smc, s_rows, s_mu, r0, r1, r2, r3,
                                            aux + hb * k_seal_aux_bytes, cache + hb * k_blk_bytes,

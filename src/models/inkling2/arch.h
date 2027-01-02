@@ -467,6 +467,11 @@ inline constexpr std::uint8_t k_step_flag_record_taps = 1u << 1;
 inline constexpr std::uint8_t k_step_flag_is_spec = 1u << 2;
 inline constexpr std::uint8_t k_step_flag_copy_in_graph = 1u << 3;
 inline constexpr std::uint8_t k_step_flag_pruned_ready = 1u << 4;
+inline constexpr std::uint8_t k_step_flag_paged_slot0 = 1u << 5;
+
+constexpr bool supports_paged_solo_spec(bool kv_resident_active) noexcept {
+    return !kv_resident_active;
+}
 
 constexpr std::uint64_t pack_step_family_bits(int top_k, int solo_slot_id,
                                               int max_ctx_tokens) noexcept {
@@ -489,6 +494,7 @@ struct StepKeyContext {
     std::uint32_t kv_generation = 0;
     std::uint64_t edit_plan_hash = 0;
     int max_ctx_tokens = 0;
+    bool paged_slot0 = false;
 };
 
 constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, std::uint8_t step_kind,
@@ -496,6 +502,7 @@ constexpr nn::StepKey make_step_key(const StepKeyContext& ctx, std::uint8_t step
                                     std::uint8_t flags, int top_k = 0,
                                     int solo_slot_id = -1) noexcept {
     if (ctx.pruned_ready) flags |= k_step_flag_pruned_ready;
+    if (ctx.paged_slot0) flags |= k_step_flag_paged_slot0;
     return nn::StepKey{
         .bucket_rows = static_cast<std::uint16_t>(rows),
         .bucket_slots = static_cast<std::uint16_t>(bucket_slots),

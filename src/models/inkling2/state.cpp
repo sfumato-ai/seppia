@@ -349,8 +349,10 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
             for (int i = 0; i < arch.full_visits; ++i) {
                 const auto idx = static_cast<std::size_t>(i);
                 kernels::compact_kv_full(kv.format, pos0, m, path, path_len, kv.k_ptrs[idx],
-                                     kv.v_ptrs[idx], k_sink_at(i), v_sink_at(i), k_win_at(i),
-                                     v_win_at(i), arch, stream);
+                                         kv.v_ptrs[idx], k_sink_at(i), v_sink_at(i), k_win_at(i),
+                                         v_win_at(i), arch, stream, slot0_block_table(),
+                                         slot0_max_pages(), static_cast<int64_t>(kv.k_page_bytes),
+                                         static_cast<int64_t>(kv.v_page_bytes));
             }
             kernels::compact_kv_rings(pos0, m, path, path_len, k_ring, v_ring, ring_pos, backup.k,
                                   backup.v, backup.pos, arch, stream);
@@ -375,6 +377,8 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
             full_args.v_sink = v_sink_at(i);
             full_args.k_win = k_win_at(i);
             full_args.v_win = v_win_at(i);
+            full_args.block_table = slot0_block_table();
+            full_args.max_pages = slot0_max_pages();
             seppia::kernels::attn::compact_kv(full_args, stream);
         }
 
@@ -471,6 +475,7 @@ void State::reset(Stream stream) {
         for (int s = 0; s < total; ++s) kv.reset_seal_slot(s, stream);
     }
     for (int s = 0; s < slots.max_slots; ++s) slots.clear_slot(s);
+    if (batch_pool_initialized) slots.set_identity_pages(0, stream);
     length = 0;
 }
 

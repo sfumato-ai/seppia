@@ -98,6 +98,10 @@ void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths
                  "attn::decode: sliding caches must be bf16");
     SEPPIA_CHECK(args.cache_rows >= 1 && args.cache_rows <= (int64_t{1} << 30),
                  "attn::decode: cache_rows must be in 1..2^30");
+    SEPPIA_CHECK(args.block_table == nullptr || args.max_pages > 0,
+                 "attn::decode: block_table requires max_pages > 0");
+    SEPPIA_CHECK(full || args.block_table == nullptr,
+                 "attn::decode: sliding layers do not accept block_table");
     if (!full) {
         SEPPIA_CHECK(args.cache_rows == k_window, "attn::decode: sliding cache_rows must be 1024");
         SEPPIA_CHECK(args.kpos != nullptr, "attn::decode: sliding layer requires kpos");
@@ -141,6 +145,8 @@ void seal_step(const SealStep& args, Stream stream) {
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::seal_step: m must be in 1..8");
     SEPPIA_CHECK(args.full_visits >= 1 && args.full_visits <= kv::k_max_full_visits,
                  "attn::seal_step: full_visits out of range");
+    SEPPIA_CHECK(args.block_table == nullptr || args.max_pages > 0,
+                 "attn::seal_step: block_table requires max_pages > 0");
     SEPPIA_CHECK(args.shape.kv_heads == 8 && args.shape.head_dim == 128,
                  "attn::seal_step: unsupported attention shape");
     for (int i = 0; i < args.full_visits; ++i) {
