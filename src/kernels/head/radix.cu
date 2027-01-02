@@ -168,7 +168,8 @@ __global__ void __launch_bounds__(k_block)
 dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stride, float softcap,
                        float inv_softcap, float inv_t, int top_k, float top_p, float min_p,
                        unsigned long long seed, unsigned long long counter,
-                       int32_t* __restrict__ out, float* __restrict__ probs) {
+                       int32_t* __restrict__ out, float* __restrict__ probs,
+                       const int8_t* __restrict__ row_depths = nullptr) {
     __shared__ Reduce red;
     __shared__ SingleSelect sel;
     const int r = blockIdx.x;
@@ -212,13 +213,18 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
     }
 
     if constexpr (k_mode == 0) {
+        const unsigned long long row_counter =
+            (row_depths != nullptr)
+                ? (counter + static_cast<unsigned long long>(row_depths[r] > 0 ? row_depths[r] : 0))
+                : counter;
+        const uint32_t g_row = (row_depths != nullptr) ? 0u : static_cast<uint32_t>(r);
         float bv = -CUDART_INF_F;
         int bi = INT_MAX;
         for (int v = threadIdx.x; v < vocab; v += k_block) {
             const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
             if (z > -CUDART_INF_F && float_order_key(z) >= thr) {
                 const float score =
-                    __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+                    __fadd_rn(z, gumbel(seed, row_counter, g_row, static_cast<uint32_t>(v)));
                 update_best(score, v, bv, bi);
             }
         }
@@ -662,7 +668,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
 
 void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elems,
             const SamplingParams& params, SamplerRng& rng, int32_t* out, const Workspace& ws,
-            Stream stream) {
+            Stream stream, const int8_t* row_depths_dev) {
     SEPPIA_CHECK(rows >= 0 && vocab > 0 && logits_stride_elems >= vocab,
                  "head::sample: invalid dimensions");
     if (rows == 0) return;
@@ -685,12 +691,12 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
             thr = wv.trunc.thr;
         }
         launch_select_gumbel_logit(logits, rows, vocab, logits_stride_elems, softcap, inv_t,
-                                   rng.seed, rng.counter++, thr, wv, out, stream);
+                                   rng.seed, rng.counter++, thr, row_depths_dev, wv, out, stream);
         return;
     }
     dist_single_cta_kernel<0><<<static_cast<unsigned>(rows), k_block, 0, stream>>>(
         logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, params.top_k, params.top_p,
-        params.min_p, rng.seed, rng.counter++, out, nullptr);
+        params.min_p, rng.seed, rng.counter++, out, nullptr, row_depths_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

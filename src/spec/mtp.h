@@ -124,6 +124,7 @@ struct MtpBatchDeviceInputs {
     float temperature[k_mtp_max_batch_slots]{};
     float top_p[k_mtp_max_batch_slots]{};
     uint64_t seed[k_mtp_max_batch_slots]{};
+    uint64_t rng_counter[k_mtp_max_batch_slots]{};
     kernels::SlotInput step_slots[k_mtp_staging_max_steps][k_mtp_max_batch_slots]{};
 };
 
@@ -410,8 +411,9 @@ class MtpBackend {
     virtual void observe_tokens(std::span<const int32_t> /*tokens*/) noexcept {}
     virtual void stage_host_embed(nn::Ctx& /*c*/, std::span<const int32_t> /*toks*/,
                                   nn::TapScalar* /*dst_dev*/) {}
-    virtual void stage_solo_sampling(float /*temperature*/, uint64_t /*seed*/, int /*steps*/,
-                                     int32_t /*top_k*/, float /*top_p*/, Stream /*s*/) {}
+    virtual void stage_solo_sampling(float /*temperature*/, uint64_t /*seed*/,
+                                     uint64_t /*rng_counter*/, int /*steps*/, int32_t /*top_k*/,
+                                     float /*top_p*/, Stream /*s*/) {}
     virtual void on_reset(Stream /*s*/) noexcept {}
     virtual void on_clear_caches() noexcept {}
 
@@ -592,6 +594,7 @@ struct MtpHeadArgs {
     const int32_t* solo_top_k_dev = nullptr;
     const float* solo_top_p_dev = nullptr;
     const uint64_t* solo_seed_dev = nullptr;
+    const uint64_t* solo_rng_counter_dev = nullptr;
     const MtpDrafter* drafter = nullptr;
 };
 

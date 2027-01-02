@@ -27,7 +27,7 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
                 spec::TreeCut tree_cut = {}, SuffixHint suffix_hint = {},
-                int64_t rope_pos_offset = 0, int32_t vocab_size = 0);
+                int64_t rope_pos_offset = 0, int32_t vocab_size = 0, uint64_t rng_counter = 0ULL);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -37,7 +37,7 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
                         uint64_t seed = 0ULL, spec::TreeCut tree_cut = {},
                         SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0,
-                        int32_t vocab_size = 0);
+                        int32_t vocab_size = 0, uint64_t rng_counter = 0ULL);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -127,7 +127,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
                    float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
-                   float c0_ratio = 0.0f, const spec::TreeCut* tree_cut_dev = nullptr);
+                   float c0_ratio = 0.0f, const spec::TreeCut* tree_cut_dev = nullptr,
+                   const uint64_t* rng_counter_dev = nullptr);
 
 void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,

@@ -124,69 +124,6 @@ apply_solo_step_args_kernel(const SoloStepArgs* __restrict__ args, int64_t* __re
     kernels::pdl_launch_dependents();
 }
 
-__device__ __forceinline__ void solo_compute_sorted_topk_probs(const float* vals, int k,
-                                                               float temperature, float top_p,
-                                                               float min_p, float softcap,
-                                                               float* probs) {
-    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
-    const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
-    const float zmax = kernels::head::detail::transform_logit(vals[0], softcap, inv_sc, inv_t);
-    const float min_z =
-        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
-    float sum = 0.0f;
-    for (int i = 0; i < k; ++i) {
-        const float z = kernels::head::detail::transform_logit(vals[i], softcap, inv_sc, inv_t);
-        const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
-        probs[i] = w;
-        sum += w;
-    }
-    if (sum > 0.0f && sum == sum) {
-        const float inv_sum = 1.0f / sum;
-        for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
-    } else {
-        probs[0] = 1.0f;
-        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
-    }
-    if (top_p > 0.0f && top_p < 1.0f) {
-        float cdf = 0.0f;
-        float kept_sum = 0.0f;
-        for (int i = 0; i < k; ++i) {
-            const float p = probs[i];
-            const bool keep = (i == 0) || (p > 0.0f && cdf < top_p);
-            cdf += p;
-            if (keep) {
-                kept_sum += p;
-            } else {
-                probs[i] = 0.0f;
-            }
-        }
-        if (kept_sum > 0.0f && kept_sum == kept_sum) {
-            const float inv_k = 1.0f / kept_sum;
-            for (int i = 0; i < k; ++i) probs[i] *= inv_k;
-        } else {
-            probs[0] = 1.0f;
-            for (int i = 1; i < k; ++i) probs[i] = 0.0f;
-        }
-    }
-}
-
-__device__ __forceinline__ int32_t solo_sample_cdf_topk(const int32_t* ids, const float* probs,
-                                                        int k, float u) {
-    float cdf = 0.0f;
-    int32_t last_valid = -1;
-    for (int i = 0; i < k; ++i) {
-        const int32_t id = ids[i];
-        if (id < 0 || id == 0x7FFFFFFF) continue;
-        const float p = probs[i];
-        if (p > 0.0f) {
-            last_valid = id;
-            cdf += p;
-            if (cdf > u) return id;
-        }
-    }
-    return last_valid;
-}
-
 __global__ void __launch_bounds__(32)
 verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
                                    const float* __restrict__ topk_vals, int row_stride,
@@ -195,50 +132,14 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
                                    kernels::head::Acceptance* __restrict__ accept_out,
                                    kernels::TreeCommit* __restrict__ commit_out,
                                    int32_t* __restrict__ emitted_out) {
-    __shared__ float probs[kernels::head::k_max_pruned_topk];
+    __shared__ float work_z[kernels::head::k_max_pruned_topk];
+    __shared__ float work_w[kernels::head::k_max_pruned_topk];
     if (threadIdx.x != 0) return;
-    const int n_nodes = tree_spec->num_nodes;
     const int eff_k = kernels::common::effective_top_k(args->top_k, row_stride);
-    const float temperature = args->temperature;
-    const float top_p = args->top_p;
-    const float min_p = args->min_p;
-    const float softcap = args->softcap;
-    const unsigned long long seed = static_cast<unsigned long long>(args->rng_seed);
-    const unsigned long long counter = static_cast<unsigned long long>(args->rng_counter);
-    int cur = 0;
-    int accepted = 0;
-    commit_out->path[0] = 0;
-    for (;;) {
-        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * row_stride;
-        const float* vals = topk_vals + static_cast<std::size_t>(cur) * row_stride;
-        solo_compute_sorted_topk_probs(vals, eff_k, temperature, top_p, min_p, softcap, probs);
-        const float u =
-            static_cast<float>(kernels::head::detail::random_bits(
-                seed, counter + static_cast<unsigned long long>(accepted), 0x544F504Bu, 0u)) *
-            (1.0f / 16777216.0f);
-        const int32_t pred = solo_sample_cdf_topk(ids, probs, eff_k, u);
-        emitted_out[accepted] = pred;
-        int next_c = -1;
-        uint64_t cm =
-            (pred >= 0) ? (tree_spec->child_mask[cur] & kernels::prefix_bitmask_u64(n_nodes)) : 0ULL;
-        while (cm != 0ULL) {
-            const int c = __ffsll(static_cast<long long>(cm)) - 1;
-            cm &= (cm - 1ULL);
-            if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
-                next_c = c;
-                break;
-            }
-        }
-        if (next_c < 0 || accepted + 1 >= n_nodes) {
-            accept_out->accepted = accepted;
-            accept_out->next = pred;
-            commit_out->count = accepted + 1;
-            return;
-        }
-        ++accepted;
-        commit_out->path[accepted] = static_cast<int16_t>(next_c);
-        cur = next_c;
-    }
+    kernels::head::detail::verify_accept_tree_topk_impl(
+        topk_ids, topk_vals, row_stride, eff_k, tree_spec, args->temperature, args->top_p,
+        args->min_p, args->softcap, args->rng_seed, args->rng_counter, accept_out, commit_out,
+        emitted_out, work_z, work_w);
 }
 
 __global__ void __launch_bounds__(32)
@@ -377,8 +278,9 @@ mtp_sample_batch_step_tokens_kernel(const int32_t* __restrict__ cand_ids,
                                     const float* __restrict__ temp_dev,
                                     const int32_t* __restrict__ top_k_dev,
                                     const float* __restrict__ top_p_dev,
-                                    const uint64_t* __restrict__ seed_dev, int step_idx, int stride,
-                                    int32_t* __restrict__ draft_tokens_mat) {
+                                    const uint64_t* __restrict__ seed_dev,
+                                    const uint64_t* __restrict__ rng_counter_dev, int step_idx,
+                                    int stride, int32_t* __restrict__ draft_tokens_mat) {
     const int b = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     const float temp = temp_dev[b];
@@ -390,17 +292,14 @@ mtp_sample_batch_step_tokens_kernel(const int32_t* __restrict__ cand_ids,
     }
     const float val = (lane < k_elems) ? row_logits[lane] : -CUDART_INF_F;
     const int32_t cid = (lane < k_elems) ? row_ids[lane] : INT_MAX;
-    float u = 0.0f;
-    if (lane == 0) {
-        const unsigned long long seed = static_cast<unsigned long long>(seed_dev[b]);
-        u = static_cast<float>(kernels::head::detail::random_bits(
-                seed, static_cast<unsigned long long>(step_idx), 0x53504152u, 0u)) *
-            (1.0f / 16777216.0f);
-    }
-    u = __shfl_sync(0xFFFFFFFFu, u, 0);
+    const uint64_t seed = seed_dev[b];
+    const uint64_t counter =
+        (rng_counter_dev != nullptr ? rng_counter_dev[b] : uint64_t{0}) +
+        static_cast<uint64_t>(step_idx);
     float top_p0 = 0.0f;
     const int32_t chosen = kernels::head::detail::warp_sample_sparse_topk(
-        val, cid, k_elems, temp, top_k_dev[b], top_p_dev[b], u, lane, nullptr, nullptr, &top_p0);
+        val, cid, k_elems, temp, top_k_dev[b], top_p_dev[b], seed, counter, lane, nullptr, nullptr,
+        &top_p0);
     if (lane == 0) draft_tokens_mat[b * stride + step_idx] = chosen;
 }
 
@@ -566,7 +465,8 @@ void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int
 void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
                                   int k_elems, const float* temp_dev, const int32_t* top_k_dev,
                                   const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
-                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream) {
+                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream,
+                                  const uint64_t* rng_counter_dev) {
     if (exec_slots <= 0) return;
     SEPPIA_CHECK(cand_ids != nullptr && cand_logits != nullptr && temp_dev != nullptr &&
                      top_k_dev != nullptr && top_p_dev != nullptr && seed_dev != nullptr &&
@@ -574,8 +474,8 @@ void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_log
                      step_idx >= 0 && step_idx < stride,
                  "kernels::control::mtp_sample_batch_step_tokens: invalid arguments");
     mtp_sample_batch_step_tokens_kernel<<<static_cast<unsigned>(exec_slots), 32, 0, stream>>>(
-        cand_ids, cand_logits, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride,
-        draft_tokens_mat);
+        cand_ids, cand_logits, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, rng_counter_dev,
+        step_idx, stride, draft_tokens_mat);
     CUDA_CHECK(cudaGetLastError());
 }
 

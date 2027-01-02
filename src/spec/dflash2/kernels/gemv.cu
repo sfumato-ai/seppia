@@ -32,8 +32,8 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
                   int64_t rope_pos_offset, float temperature, int32_t top_k, float top_p,
-                  uint64_t seed, spec::TreeCut tree_cut, SuffixHint suffix_hint,
-                  int32_t vocab_size) {
+                  uint64_t seed, uint64_t rng_counter, spec::TreeCut tree_cut,
+                  SuffixHint suffix_hint, int32_t vocab_size) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -48,6 +48,7 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
         params->top_k = top_k;
         params->top_p = top_p;
         params->seed = seed;
+        params->rng_counter = rng_counter;
         params->draft_count = block_size - 1;
         params->tree_cut = tree_cut;
         params->tree_exhausted = 0;
@@ -675,13 +676,14 @@ void dispatch_int4_swiglu(const __nv_bfloat16* x, int m, const weights::Dense& w
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k, float top_p, uint64_t seed, spec::TreeCut tree_cut,
-                SuffixHint suffix_hint, int64_t rope_pos_offset, int32_t vocab_size) {
+                SuffixHint suffix_hint, int64_t rope_pos_offset, int32_t vocab_size,
+                uint64_t rng_counter) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, 0, false, prefix_len, rope_pos_offset,
-                                            temperature, top_k, top_p, seed, tree_cut, suffix_hint,
-                                            vocab_size);
+                                            temperature, top_k, top_p, seed, rng_counter, tree_cut,
+                                            suffix_hint, vocab_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -697,14 +699,14 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k, float top_p, uint64_t seed,
                         spec::TreeCut tree_cut, SuffixHint suffix_hint, int64_t rope_pos_offset,
-                        int32_t vocab_size) {
+                        int32_t vocab_size, uint64_t rng_counter) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, commit_start_pos, true, prefix_len,
                                             rope_pos_offset, temperature, top_k, top_p, seed,
-                                            tree_cut, suffix_hint, vocab_size);
+                                            rng_counter, tree_cut, suffix_hint, vocab_size);
     CUDA_CHECK(cudaGetLastError());
 }
 

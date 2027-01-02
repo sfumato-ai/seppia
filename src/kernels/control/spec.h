@@ -61,7 +61,8 @@ void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int
 void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
                                   int k_elems, const float* temp_dev, const int32_t* top_k_dev,
                                   const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
-                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream);
+                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream,
+                                  const uint64_t* rng_counter_dev = nullptr);
 
 void patch_batch_draft_tokens(int32_t* batch_tokens, int32_t* sampler_draft_tokens,
                               const kernels::SlotInput* slots_dev, int bucket_slots,

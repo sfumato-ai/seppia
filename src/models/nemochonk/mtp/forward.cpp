@@ -67,6 +67,7 @@ struct SoloSamplingDev {
     int32_t top_k = 0;
     float top_p = 1.0f;
     uint64_t seed = 0;
+    uint64_t rng_counter = 0;
 };
 static_assert(std::is_trivially_copyable_v<SoloSamplingDev>);
 
@@ -443,6 +444,7 @@ class MtpBackend final : public spec::MtpBackend {
                    .solo_top_k_dev = &dev_solo_sampling->top_k,
                    .solo_top_p_dev = &dev_solo_sampling->top_p,
                    .solo_seed_dev = &dev_solo_sampling->seed,
+                   .solo_rng_counter_dev = &dev_solo_sampling->rng_counter,
                    .drafter = drafter_,
                });
     }
@@ -969,8 +971,8 @@ class MtpBackend final : public spec::MtpBackend {
                                       static_cast<int>(toks.size()), m.hidden});
     }
 
-    void stage_solo_sampling(float temperature, uint64_t seed, int /*steps*/, int32_t top_k,
-                             float top_p, Stream s) override {
+    void stage_solo_sampling(float temperature, uint64_t seed, uint64_t rng_counter, int /*steps*/,
+                             int32_t top_k, float top_p, Stream s) override {
         if (sampling_in_flight && ev_sampling_done) {
             cuda::sync_stage(ev_sampling_done);
             sampling_in_flight = false;
@@ -980,6 +982,7 @@ class MtpBackend final : public spec::MtpBackend {
             .top_k = top_k,
             .top_p = top_p,
             .seed = seed,
+            .rng_counter = rng_counter,
         };
         CUDA_CHECK(cudaMemcpyAsync(dev_solo_sampling, host_solo_sampling, sizeof(SoloSamplingDev),
                                    cudaMemcpyHostToDevice, s));

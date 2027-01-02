@@ -68,6 +68,7 @@ struct DraftArgs {
     int32_t top_k = 0;
     float top_p = 1.0f;
     uint64_t seed = 0;
+    uint64_t rng_counter = 0;
     TreeCut tree_cut{};
     int suffix_hint_len = 0;
     std::span<const int32_t> suffix_hint_tokens{};

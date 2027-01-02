@@ -71,6 +71,7 @@ struct DeviceParams {
     int32_t top_k;
     float top_p;
     uint64_t seed;
+    uint64_t rng_counter;
     int32_t draft_tokens[k_max_block_size];
     float draft_confidences[k_max_block_size];
     int32_t sparse_ids[k_max_block_size * k_max_top_k];
