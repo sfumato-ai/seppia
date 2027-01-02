@@ -2882,7 +2882,7 @@ bool test_c1_gumbel_tree_verify_invariance_and_bounds(const GpuContext& ctx, boo
 }
 
 bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
-    constexpr int k_vocab = 32;
+    constexpr int k_test_vocab = 32;
     constexpr int k_max_rows = 16;
     HeadWs ws(k_max_rows);
     const head::Workspace hws = ws.view();
@@ -2895,22 +2895,23 @@ bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
         }
         DeviceArray<int8_t> d_depths(depths);
 
-        std::vector<float> h_logits(sz(rows, k_vocab));
-        std::vector<int32_t> h_sorted_ids(sz(rows, k_vocab));
-        std::vector<float> h_sorted_vals(sz(rows, k_vocab));
+        std::vector<float> h_logits(sz(rows, k_test_vocab));
+        std::vector<int32_t> h_sorted_ids(sz(rows, k_test_vocab));
+        std::vector<float> h_sorted_vals(sz(rows, k_test_vocab));
         for (int r = 0; r < rows; ++r) {
-            std::vector<std::pair<float, int32_t>> pairs(sz(k_vocab));
-            for (int v = 0; v < k_vocab; ++v) {
-                const float val = 2.8f - 0.14f * static_cast<float>((v * 7 + r * 3) % k_vocab);
-                h_logits[sz(r, k_vocab) + sz(v)] = val;
+            std::vector<std::pair<float, int32_t>> pairs(sz(k_test_vocab));
+            for (int v = 0; v < k_test_vocab; ++v) {
+                const float val =
+                    2.8f - 0.14f * static_cast<float>((v * 7 + r * 3) % k_test_vocab);
+                h_logits[sz(r, k_test_vocab) + sz(v)] = val;
                 pairs[sz(v)] = {val, v};
             }
             std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
             });
-            for (int j = 0; j < k_vocab; ++j) {
-                h_sorted_vals[sz(r, k_vocab) + sz(j)] = pairs[sz(j)].first;
-                h_sorted_ids[sz(r, k_vocab) + sz(j)] = pairs[sz(j)].second;
+            for (int j = 0; j < k_test_vocab; ++j) {
+                h_sorted_vals[sz(r, k_test_vocab) + sz(j)] = pairs[sz(j)].first;
+                h_sorted_ids[sz(r, k_test_vocab) + sz(j)] = pairs[sz(j)].second;
             }
         }
         DeviceArray<float> d_logits(h_logits);
@@ -2926,15 +2927,15 @@ bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
             const uint64_t seed = 0x51A7C1C2ULL + static_cast<uint64_t>(rows);
             const uint64_t base_ctr = 17ULL;
             head::SamplerRng rng_c{seed, base_ctr};
-            head::sample(d_logits.get(), rows, k_vocab, k_vocab, sp, rng_c, d_out_coupled.get(),
-                         hws, ctx.stream.get(), d_depths.get());
+            head::sample(d_logits.get(), rows, k_test_vocab, k_test_vocab, sp, rng_c,
+                         d_out_coupled.get(), hws, ctx.stream.get(), d_depths.get());
             ctx.sync();
             const auto got_coupled = d_out_coupled.download();
 
             for (int r = 0; r < rows; ++r) {
                 head::SamplerRng rng_1{seed, base_ctr + static_cast<uint64_t>(depths[sz(r)])};
-                head::sample(d_logits.get() + sz(r, k_vocab), 1, k_vocab, k_vocab, sp, rng_1,
-                             d_out_single.get(), hws, ctx.stream.get(), nullptr);
+                head::sample(d_logits.get() + sz(r, k_test_vocab), 1, k_test_vocab, k_test_vocab,
+                             sp, rng_1, d_out_single.get(), hws, ctx.stream.get(), nullptr);
                 ctx.sync();
                 const int32_t want = d_out_single.download()[0];
                 ok &= (got_coupled[sz(r)] == want);
@@ -2950,7 +2951,7 @@ bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
                     ts.depth[r] = depths[sz(r)];
                     ts.tokens[r] =
                         (r == 0) ? 0
-                                 : ((r == 1 || r == 2) ? ((got_coupled[0] + r) % k_vocab)
+                                 : ((r == 1 || r == 2) ? ((got_coupled[0] + r) % k_test_vocab)
                                                        : got_coupled[sz(p)]);
                     ts.attn_mask[r] = (r == 0) ? 1ULL : (ts.attn_mask[p] | (1ULL << r));
                     if (p >= 0) ts.child_mask[p] |= (1ULL << r);
@@ -2969,8 +2970,8 @@ bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
                                                 d_com_dense.get(), d_emit_dense.get(),
                                                 ctx.stream.get());
                 head::SamplingParams sp_full = sp;
-                sp_full.top_k = k_vocab;
-                head::verify_accept_tree_topk(d_sids.get(), d_svals.get(), k_vocab, d_ts.get(),
+                sp_full.top_k = k_test_vocab;
+                head::verify_accept_tree_topk(d_sids.get(), d_svals.get(), k_test_vocab, d_ts.get(),
                                               sp_full, seed, base_ctr, d_acc_topk.get(),
                                               d_com_topk.get(), d_emit_topk.get(),
                                               ctx.stream.get());
@@ -2989,17 +2990,17 @@ bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
             }
         }
 
-        std::vector<float> flat_logits(sz(rows, k_vocab), 1.0f);
+        std::vector<float> flat_logits(sz(rows, k_test_vocab), 1.0f);
         DeviceArray<float> d_flat(flat_logits);
         const head::SamplingParams sp_plain{0.8f, 0, 1.0f, 0.0f, 0.0f};
         const std::vector<int8_t> same_depth(sz(rows), 3);
         DeviceArray<int8_t> d_same_depth(same_depth);
         head::SamplerRng rng_same{0xCAFE1234ULL, 5ULL};
         head::SamplerRng rng_null{0xCAFE1234ULL, 5ULL};
-        head::sample(d_flat.get(), rows, k_vocab, k_vocab, sp_plain, rng_same, d_out_coupled.get(),
-                     hws, ctx.stream.get(), d_same_depth.get());
-        head::sample(d_flat.get(), rows, k_vocab, k_vocab, sp_plain, rng_null, d_out_plain.get(),
-                     hws, ctx.stream.get(), nullptr);
+        head::sample(d_flat.get(), rows, k_test_vocab, k_test_vocab, sp_plain, rng_same,
+                     d_out_coupled.get(), hws, ctx.stream.get(), d_same_depth.get());
+        head::sample(d_flat.get(), rows, k_test_vocab, k_test_vocab, sp_plain, rng_null,
+                     d_out_plain.get(), hws, ctx.stream.get(), nullptr);
         ctx.sync();
         const auto same_toks = d_out_coupled.download();
         const auto null_toks = d_out_plain.download();
