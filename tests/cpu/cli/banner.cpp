@@ -7,7 +7,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "gpu_profiles.h"
-#include "spec/gate.h"
+#include "spec/plan/timing.h"
 #include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"

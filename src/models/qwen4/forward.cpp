@@ -481,7 +481,7 @@ void emit_solo_deferred_commit(const State& st, const Weights& w, const ModelCon
 
     const int n_full = st.kv.num_layers;
     if (compact_kv && tc_dev != nullptr) {
-        spec::commit_gqa_solo(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
+        models::commit_gqa_solo(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
                               round_pos, pos_dev, 0, true, false, tc_dev, block_table,
                               st.slots.max_pages_per_slot, stream);
     }
@@ -528,7 +528,7 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     seppia::kernels::attn::qsa_index_append_slots(append_args, stream);
 
     static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_max_commit_rows);
-    spec::commit_gqa_batch(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
+    models::commit_gqa_batch(st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(model)),
                            slots_dev, accepted_dev, slot_commits_dev, capture_slots,
                            slot_commits_dev != nullptr, st.slots.dev_block_tables,
                            st.slots.max_pages_per_slot, stream);
@@ -3339,7 +3339,7 @@ const int32_t* Model::slot0_block_table() const noexcept {
 void Model::seal_step_all_layers(int m, const int32_t* block_table,
                                  cudaStream_t stream) const {
     if (!kv::is_sealed(state_->kv.format) || state_->kv.num_layers <= 0) return;
-    spec::commit_gqa_solo(state_->kv.gqa_commit_target(state_->seal_kv_stash, gqa_shape_of(model_)),
+    models::commit_gqa_solo(state_->kv.gqa_commit_target(state_->seal_kv_stash, gqa_shape_of(model_)),
                           0,
                           state_->step_in_dev ? state_->step_in_dev->pos : nullptr, m, false, true,
                           nullptr, block_table, state_->slots.max_pages_per_slot, stream);
@@ -3353,9 +3353,9 @@ bool Model::wants_sparse_qsa(int max_kv_tokens) const noexcept {
 
 bool Model::can_overlap_draft_ctx_proj(int rows) const noexcept {
     if (drafter_ == nullptr || num_taps_ <= 0 || !state_ || !state_->draft_bg_stream) return false;
-    const int last_tap = drafter_->last_tap_layer();
-    return last_tap >= 0 && last_tap + 1 < model_.num_layers &&
-           drafter_->supports_bg_context_proj(rows);
+    const spec::Caps dc = drafter_->caps();
+    return dc.last_tap_layer >= 0 && dc.last_tap_layer + 1 < model_.num_layers &&
+           dc.supports_bg_ctx_proj(rows);
 }
 
 uint8_t Model::current_step_flags(bool paged, bool sparse_qsa,
@@ -3413,13 +3413,13 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
         }
         if (is_batch && state_->step_in_dev != nullptr && state_->dev_batch_tokens != nullptr) {
             const bool batch_tree = step_key_batch_tree(key);
-            spec::BatchStepPlan patch_plan{};
+            models::BatchStepPlan patch_plan{};
             patch_plan.exec_rows = rows;
             patch_plan.capture_slots = capture_slots;
             patch_plan.use_batch_tree = batch_tree;
             patch_plan.use_device_trees = batch_tree;
             patch_plan.use_device_drafts = !batch_tree;
-            const spec::BatchStepStage patch_stage{
+            const models::BatchStepStage patch_stage{
                 .sampler = &sampler_,
                 .stream = c.stream,
                 .dev_tokens = state_->dev_batch_tokens,
@@ -3429,7 +3429,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
                 .dev_src_trees_ptr = &state_->step_in_dev->dev_draft_slot_trees,
                 .dev_src_slot_idx = state_->step_in_dev->draft_src_idx,
             };
-            spec::emit_batch_step_patch(patch_plan, patch_stage);
+            models::emit_batch_step_patch(patch_plan, patch_stage);
         }
     }
 
@@ -3500,7 +3500,7 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
     const int bg_proj_after_layer =
         (!c.is_measuring() && step_key_draft_ctx_proj(key) && taps_out != nullptr &&
          can_overlap_draft_ctx_proj(rows))
-            ? (drafter_->last_tap_layer() + 1)
+            ? (drafter_->caps().last_tap_layer + 1)
             : -1;
     std::optional<cuda::StreamFork> bg_proj_fork;
 
@@ -3923,7 +3923,7 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
     const int hc_dim = hc_count * hidden;
     const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
     const bool record_taps =
-        active_drafter != nullptr && active_drafter->has_taps() && num_taps_ > 0 &&
+        active_drafter != nullptr && active_drafter->caps().has_taps && num_taps_ > 0 &&
         std::any_of(slices.begin(), slices.end(),
                     [](const PrefillSlice& s) noexcept { return s.record_taps; });
 
@@ -4172,7 +4172,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
 
         const bool sparse_qsa = wants_sparse_qsa(req.start_pos + total);
         const bool overlap_ctx_proj =
-            req.record_taps && active_drafter != nullptr && active_drafter->has_taps() &&
+            req.record_taps && active_drafter != nullptr && active_drafter->caps().has_taps &&
             can_overlap_draft_ctx_proj(short_bucket_rows);
         const nn::StepKey key =
             make_step_key(short_bucket_rows, k_head_prefill_last, nn::StepKind::batch_verify,
@@ -4215,7 +4215,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
                                                           short_bucket_rows);
             }
             const uint16_t* const short_taps =
-                (req.record_taps && active_drafter->has_taps())
+                (req.record_taps && active_drafter->caps().has_taps)
                     ? ((wants_raw_hc_ && short_bucket_rows <= k_max_step_rows &&
                         state_->dev_hc_mid != nullptr)
                            ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)

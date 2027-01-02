@@ -914,6 +914,13 @@ void test_solo_wide_verify_rows_preserved_without_bloat() {
 
     SEPPIA_TEST_CHECK(mem::solo_wide_enabled(q4_prof, wide_unsealed));
     SEPPIA_TEST_CHECK(mem::solo_wide_enabled(q4_prof, wide_sealed));
+    SEPPIA_TEST_EQ(mem::plan_solo_wide_mode(spec::Kind::mtp, true, 1),
+                   mem::SoloWideMode::wide_suffix);
+    SEPPIA_TEST_EQ(mem::plan_solo_wide_mode(spec::Kind::mtp, false, 1), mem::SoloWideMode::none);
+    SEPPIA_TEST_EQ(mem::plan_solo_wide_mode(spec::Kind::dflash2, true, 2),
+                   mem::SoloWideMode::wide_suffix);
+    SEPPIA_TEST_EQ(mem::plan_solo_wide_mode(spec::Kind::dflash2, false, 2),
+                   mem::SoloWideMode::cascade_16);
     SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, wide_unsealed), 128);
     SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, wide_sealed), 128);
     SEPPIA_TEST_EQ(mem::max_solo_wide_verify_rows(q4_prof, cascade_flags), 16);

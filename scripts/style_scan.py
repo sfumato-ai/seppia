@@ -89,6 +89,7 @@ SKIP_GPU_RET_ZERO_RE = re.compile(
     r"\bskip_without_gpu\s*\(|\brequire_gpu\s*\(\s*\)\s*\)\s*return\s+0\b"
 )
 FAKE_MODEL_IN_SRC_RE = re.compile(r"\b(?:FakeEngine|FakeModel|MockModel)\b")
+DRAFTER_DYNAMIC_CAST_RE = re.compile(r"\bdynamic_cast\s*<\s*[^>]*Drafter[^>]*>")
 
 CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "weights.h": "load.h",
@@ -326,6 +327,12 @@ def check_wave4b_anti_slop(
                     "line": idx,
                     "rule": "banned_legacy_namespace",
                     "detail": f"retired namespace/compat symbol '{m.group(0)}' is permanently banned",
+                })
+            if m := DRAFTER_DYNAMIC_CAST_RE.search(code_part):
+                hits.append({
+                    "line": idx,
+                    "rule": "drafter_dynamic_cast",
+                    "detail": f"banned RTTI downcast '{m.group(0)}' (use Caps / DraftArgs / BatchDrafter)",
                 })
     if trimmed.startswith(CUDA_IFDEF_BANNED_HEADER_PREFIXES) and trimmed.endswith(".h"):
         for idx, line in enumerate(lines, 1):

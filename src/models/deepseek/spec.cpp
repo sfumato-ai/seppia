@@ -24,20 +24,21 @@ class DeepseekVerify final : public models::ModelVerify {
     DeepseekVerify(Model& model, const std::vector<int32_t>* slot0_pages) noexcept
         : models::ModelVerify(model, slot0_pages), m_(model) {}
 
-    spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
-        return spec::VerifyMode{
-            .caps = spec::VerifyCaps::none,
-            .allow_branching_tree = false,
-            .prepared_wide_rows = 5,
-        };
+    spec::VerifyCaps caps(const Sampling&, bool) const noexcept override {
+        return spec::VerifyCaps::none;
     }
 
+    bool allow_branching_tree(int) const noexcept override { return false; }
+
+    int prepare_wide(int) override { return 5; }
+
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                        spec::Drafter&) override {
+                                        spec::Drafter*) override {
         return m_.spec_verify_step(req);
     }
 
-    void commit_or_rollback(const spec::StateCommit& sc) override {
+    void commit_and_overlap(const spec::StateCommit& sc,
+                            FunctionRef<void()> overlap_fn) override {
         if (sc.keep_rows < sc.verified_rows) {
             m_.state_->rollback_draft_checkpoint(0, sc.round_pos, sc.verified_rows, sc.keep_rows,
                                                  m_.stream_.get());
@@ -45,6 +46,7 @@ class DeepseekVerify final : public models::ModelVerify {
         } else {
             m_.state_->draft_ckpts[0].active = false;
         }
+        if (overlap_fn) overlap_fn();
     }
 
   private:
@@ -53,20 +55,16 @@ class DeepseekVerify final : public models::ModelVerify {
 
 std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
                                                            const spec::Settings& settings,
-                                                           int max_ctx_tokens) {
+                                                           int /*max_ctx_tokens*/) {
     if (kind != spec::Kind::dspark && kind != spec::Kind::hybrid) return nullptr;
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
-    if (kind == spec::Kind::hybrid) {
-        return make_hybrid_dspark(std::move(dw), shared_weights(), settings, cfg_.facts,
-                                  cfg_.profile.precision.paths, max_ctx_tokens, stream_.get());
-    }
     return std::make_unique<Dspark>(std::move(dw), shared_weights(), settings, cfg_.facts,
                                     cfg_.profile.precision.paths, stream_.get());
 }
 
 void Model::ensure_spec_buffers() {
-    if (spec_out_tokens_host_ != nullptr) return;
+    if (bitmask_buf_.host_words != nullptr) return;
     const int vocab = weights_->cfg.vocab_size;
     constexpr int k_max_rows = 8;
     constexpr std::size_t k_align = 256;
@@ -74,39 +72,25 @@ void Model::ensure_spec_buffers() {
     const int bm_stride = seppia::kernels::head::bitmask_stride_words(vocab);
     const std::size_t bm_bytes = static_cast<std::size_t>(k_max_rows) *
                                  static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
+    const std::size_t aligned_bytes = math::align_up(bm_bytes, k_align);
 
-    spec_buf_dev_.resize(math::align_up(bm_bytes, k_align), stream_.get());
+    spec_buf_dev_.resize(aligned_bytes, stream_.get());
     bitmask_buf_.dev_words = static_cast<uint32_t*>(spec_buf_dev_.data());
     bitmask_buf_.words = bm_words;
     bitmask_buf_.stride_words = bm_stride;
 
-    std::size_t hb = 0;
-    auto add_h = [&](std::size_t n) {
-        hb = math::align_up(hb, k_align);
-        const std::size_t off = hb;
-        hb += n;
-        return off;
-    };
-    const std::size_t h_bm = add_h(bm_bytes);
-    const std::size_t h_out_toks = add_h(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
-    const std::size_t h_out_acc = add_h(sizeof(int32_t));
-    const std::size_t h_out_err = add_h(sizeof(nn::SlotError));
-
     std::byte* hbase = nullptr;
-    if (auto pinned = cuda::try_pin(hb, os::host_pin_headroom_bytes(), nullptr,
+    if (auto pinned = cuda::try_pin(aligned_bytes, os::host_pin_headroom_bytes(), nullptr,
                                     "deepseek_spec_pageable")) {
         spec_buf_host_ = std::move(*pinned);
         hbase = static_cast<std::byte*>(spec_buf_host_.data());
     } else {
         perf::state().note("deepseek_spec_pageable",
                            "deepseek: spec staging fell back to pageable RAM");
-        spec_buf_pageable_.resize(hb);
+        spec_buf_pageable_.resize(aligned_bytes);
         hbase = spec_buf_pageable_.data();
     }
-    bitmask_buf_.host_words = reinterpret_cast<uint32_t*>(hbase + h_bm);
-    spec_out_tokens_host_ = reinterpret_cast<int32_t*>(hbase + h_out_toks);
-    spec_out_accepted_host_ = reinterpret_cast<int32_t*>(hbase + h_out_acc);
-    spec_out_error_host_ = reinterpret_cast<nn::SlotError*>(hbase + h_out_err);
+    bitmask_buf_.host_words = reinterpret_cast<uint32_t*>(hbase);
 }
 
 spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req) {
@@ -119,79 +103,50 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     set_inputs(req.tokens, req.pos);
     auto* ver_logits = const_cast<float*>(run_step_impl(m, true, true));
 
-    if (req.constrain_round && req.constraint != nullptr) {
-        apply_batch_bitmask(bitmask_buf_, ver_logits, vocab, vocab, req.tokens.subspan(1),
-                            req.constraint, s);
-    }
-
     sampler_.ensure_spec_rows(vocab, std::max(1, state_->max_slots), m, s, 0.0f, 0,
                               [this] { step_graphs_.clear(stream_.get()); });
 
-    const nn::SlotInput si{
-        .slot_id = 0,
-        .token_id = req.tokens[0],
-        .seq_tokens = req.pos,
-        .draft_tokens = n_draft,
-        .offset_rows = 0,
-    };
-    const nn::SlotSampling ss{
-        .params = req.sampling,
-        .rng_seed = req.rng.seed,
-        .rng_counter = req.rng.counter,
-        .has_bitmask = false,
-        .has_modifiers = req.has_modifiers,
-    };
-    nn::BatchRequest breq{};
-    breq.bucket_slots = 1;
-    breq.active_slots = 1;
-    breq.total_rows = m;
-    breq.verify_bucket_rows = m;
-    breq.slots = std::span<const nn::SlotInput>(&si, 1);
-    breq.sampling = std::span<const nn::SlotSampling>(&ss, 1);
-    if (n_draft > 0) breq.draft_token_ids = req.tokens.subspan(1);
+    const nn::SlotSampler::SoloVerifyOut res =
+        sampler_.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = ver_logits,
+            .logits_stride_elems = vocab,
+            .pos = req.pos,
+            .rows = m,
+            .tokens = req.tokens,
+            .sampling = req.sampling,
+            .rng = req.rng,
+            .has_modifiers = req.has_modifiers,
+            .constraint = req.constrain_round() ? req.constraint : nullptr,
+            .bitmask = bitmask_buf_,
+            .stream = s,
+        });
 
-    sampler_.stage_request(breq, s);
-    sampler_.emit_apply_and_sample(ver_logits, vocab, breq, s, req.has_modifiers);
-
-    CUDA_CHECK(cudaMemcpyAsync(spec_out_tokens_host_, sampler_.sampled_tokens_dev(),
-                               static_cast<std::size_t>(m) * sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(spec_out_accepted_host_, sampler_.slot_accepted_tokens_dev(),
-                               sizeof(int32_t), cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(spec_out_error_host_, sampler_.slot_errors_dev(),
-                               sizeof(nn::SlotError), cudaMemcpyDeviceToHost, s));
-    cuda::sync_download(s);
-    if (*spec_out_error_host_ != nn::SlotError::none) throw std::runtime_error("invalid_logits");
-
-    const int emitted_cnt = std::clamp(*spec_out_accepted_host_, 1, m);
     spec::VerifyStepOutcome out{};
     out.verified_rows = m;
     out.taps_dev = reinterpret_cast<const uint16_t*>(state_->taps_dev.data());
     if (req.path == spec::VerifyPath::forced) {
         if (!spec::match_forced_draft(req.tokens, n_draft, req.forced_tokens, req.generated_tokens,
                                       out)) {
-            out.next_token = spec_out_tokens_host_[out.accepted];
+            out.next_token = res.emitted[static_cast<std::size_t>(out.accepted)];
             out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
             out.emitted_filled = true;
         }
         return out;
     }
-    out.accepted = emitted_cnt - 1;
+    out.accepted = res.accepted;
     out.emitted_filled = true;
-    for (int i = 0; i < emitted_cnt; ++i) {
-        out.emitted[static_cast<std::size_t>(i)] = spec_out_tokens_host_[i];
+    for (int i = 0; i < res.emitted_count; ++i) {
+        out.emitted[static_cast<std::size_t>(i)] = res.emitted[static_cast<std::size_t>(i)];
     }
-    out.next_token = spec_out_tokens_host_[out.accepted];
-    if (req.sampling.temperature > 0.0f) {
-        out.rng_counter_after = req.rng.counter + static_cast<uint64_t>(emitted_cnt);
-    }
+    out.next_token = res.next_token;
+    out.rng_counter_after = res.rng_counter_after;
     return out;
 }
 
 spec::Stats Model::run_spec_decode(const SpecRequest& req,
                                    FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
-    SEPPIA_CHECK(req.drafter != nullptr, "deepseek::run_spec_decode: null drafter");
-    spec::Drafter& drafter = *req.drafter;
+    SEPPIA_CHECK(req.drafter != nullptr || req.suffix != nullptr,
+                 "deepseek::run_spec_decode: null drafter and suffix");
     if (req.max_new_tokens <= 0 || req.first_logits_dev == nullptr) {
         return spec::Stats{.finish = FinishReason::length};
     }
@@ -206,21 +161,31 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
                                                            : nullptr;
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
-        .solo_draft_cost = &solo_draft_cost_,
+        .budget = req.budget,
         .taps_dev = state_ ? reinterpret_cast<const uint16_t*>(state_->taps_dev.data()) : nullptr,
         .stream = stream_.get(),
         .vocab_size = weights_->cfg.vocab_size,
         .max_ctx_tokens = max_ctx_,
         .logits_stride_elems = weights_->cfg.vocab_size,
         .max_decode_m = 5,
-        .has_taps = drafter.has_taps(),
+        .has_taps = req.drafter != nullptr && req.drafter->caps().has_taps,
         .has_offloaded_experts = weights_->has_offloaded_experts,
         .use_decode_logits_for_m1 = true,
     };
+    struct SessionScope {
+        Model& rt;
+        explicit SessionScope(Model& m) noexcept : rt(m) {}
+        ~SessionScope() noexcept {
+            if (rt.state_ && !rt.state_->draft_ckpts.empty()) {
+                rt.state_->draft_ckpts[0].active = false;
+            }
+        }
+    } session(*this);
+
     DeepseekVerify vm(*this, slot0_pages);
     return spec::run_verify(vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens,
-                            req.sampling, req.stop_ids, drafter, on_tokens, req.cancel,
-                            req.prompt_ids, req.sink, &draft_host_io_);
+                            req.sampling, req.stop_ids, spec::Sources{req.drafter, req.suffix},
+                            on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
 }
 
 }  // namespace seppia::models::deepseek

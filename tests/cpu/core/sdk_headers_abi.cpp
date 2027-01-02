@@ -200,6 +200,43 @@ void test_function_ref_contracts() {
     SEPPIA_TEST_CHECK(from_live_fn(6) == 18);
 }
 
+void test_spec_header_abi_and_minmax() {
+    static_assert(std::is_trivially_copyable_v<seppia::spec::TreeCut>);
+    static_assert(std::is_trivially_copyable_v<seppia::spec::TreeNodeStats>);
+    static_assert(std::is_trivially_copyable_v<seppia::spec::PassStats>);
+    static_assert(std::is_trivially_copyable_v<seppia::spec::SlotCaps>);
+
+    seppia::spec::TreeCut cut{};
+    cut.target_nodes = 16;
+    cut.alt_nodes = 8;
+    cut.max_width = 4;
+    cut.min_node_prob = 0.05f;
+    SEPPIA_TEST_CHECK(cut.target_nodes == 16 && cut.alt_nodes == 8);
+
+    seppia::spec::Caps caps{};
+    caps.kind = seppia::spec::Kind::dflash2;
+    caps.name = "abi-test";
+    caps.max_tokens = 15;
+    caps.max_verify_nodes = 16;
+    caps.bg_ctx_proj_max_rows = 16;
+    SEPPIA_TEST_CHECK(caps.supports_bg_ctx_proj(16));
+    SEPPIA_TEST_CHECK(!caps.supports_bg_ctx_proj(17));
+    SEPPIA_TEST_CHECK(caps.effective_verify_nodes() == 16);
+
+    bool invoked = false;
+    auto cont = [&](const seppia::spec::PassStats& ps) -> bool {
+        invoked = true;
+        return ps.pass_idx < 2;
+    };
+    seppia::spec::DraftArgs args{};
+    args.commit_only = true;
+    args.should_continue = cont;
+    seppia::spec::PassStats ps{.pass_idx = 1, .nodes = 4, .tail_prob = 0.9f};
+    SEPPIA_TEST_CHECK(args.commit_only);
+    SEPPIA_TEST_CHECK(args.should_continue(ps));
+    SEPPIA_TEST_CHECK(invoked);
+}
+
 }  // namespace
 
 int main() {
@@ -208,5 +245,6 @@ int main() {
         test_vram_and_host_mem_helpers();
         test_gpu_facts_and_weights_abi();
         test_function_ref_contracts();
+        test_spec_header_abi_and_minmax();
     });
 }

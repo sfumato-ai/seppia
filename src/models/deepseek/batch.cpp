@@ -139,7 +139,7 @@ nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     });
 }
 
-bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) {
+bool Model::prepare_batch_step_state(const models::BatchStepPlan& plan, Stream s) {
     const nn::BatchRequest& req = plan.effective_req;
     const int bucket = plan.capture_slots;
     const auto bu = static_cast<std::size_t>(bucket);
@@ -233,8 +233,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     SEPPIA_CHECK(!req.is_spec_verify(),
                  "deepseek::step_batch: multi-slot spec verify is not supported");
 
-    const spec::BatchStepPlan plan =
-        spec::plan_batch_step(req, state_->max_slots, state_->max_batch, false, false);
+    const models::BatchStepPlan plan =
+        models::plan_batch_step(req, state_->max_slots, state_->max_batch, false, false);
     const int bucket = plan.capture_slots;
     SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch &&
                      bucket <= k_max_step_rows,
@@ -258,14 +258,14 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         const int32_t tok = s0.token_id;
         set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
         const float* logits = plan.effective_req.allow_graph ? run_step(1) : run_step_eager(1);
-        return spec::finalize_batch_step(plan, sampler_, nn::HeadSamplePath::dense_logits, nullptr,
+        return models::finalize_batch_step(plan, sampler_, nn::HeadSamplePath::dense_logits, nullptr,
                                          nullptr, nullptr, 0, const_cast<float*>(logits),
                                          weights_->cfg.vocab_size, sk.has_modifiers, nullptr, s);
     }
 
     const bool use_preuploaded_engram = prepare_batch_step_state(plan, s);
-    const spec::BatchStepStage batch_stage{.sampler = &sampler_, .stream = s};
-    spec::stage_batch_step_inputs(plan, batch_stage);
+    const models::BatchStepStage batch_stage{.sampler = &sampler_, .stream = s};
+    models::stage_batch_step_inputs(plan, batch_stage);
 
     StepIn* const step_in_dev = state_->step_in_ptr();
     const bool can_graph = plan.effective_req.allow_graph && cfg_.use_cuda_graphs &&
@@ -288,7 +288,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     fargs.image_mask_dev = step_in_dev->image_mask.data();
     fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
     auto emit_batch = [&](nn::Ctx& c) {
-        spec::emit_batch_step_patch(plan, batch_stage);
+        models::emit_batch_step_patch(plan, batch_stage);
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                     fargs);
     };
@@ -307,7 +307,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         push_recent_tokens(state_->slot_recent_tokens[su], tok_one);
     }
 
-    return spec::finalize_batch_step(plan, sampler_, nn::HeadSamplePath::dense_logits, nullptr,
+    return models::finalize_batch_step(plan, sampler_, nn::HeadSamplePath::dense_logits, nullptr,
                                      nullptr, nullptr, 0,
                                      static_cast<float*>(state_->logits_dev.data()),
                                      weights_->cfg.vocab_size, sk.has_modifiers, nullptr, s);

@@ -5,7 +5,7 @@
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "nn/dispatch.h"
-#include "spec/round.h"
+#include "spec/plan/timing.h"
 
 #include <cuda_runtime.h>
 
@@ -88,7 +88,7 @@ bool try_pack_prefill_batch(std::span<const PrefillRequest> reqs, std::span<Pref
     return true;
 }
 
-StepInDev make_batch_step_in(const spec::BatchStepPlan& plan, const spec::PendingCommits& gdn,
+StepInDev make_batch_step_in(const models::BatchStepPlan& plan, const models::PendingCommits& gdn,
                               int next_gdn_bank, std::span<const int64_t> rope_pos_delta) {
     const nn::BatchRequest& req = plan.effective_req;
     StepInDev in{};
@@ -113,7 +113,7 @@ StepInDev make_batch_step_in(const spec::BatchStepPlan& plan, const spec::Pendin
             in.slot_rope_deltas[slot.slot_id] = rope_pos_delta[static_cast<std::size_t>(slot.slot_id)];
         }
     }
-    (void)spec::fill_batch_step_host_inputs(plan, in.tokens, nullptr, k_qwen35_max_tree_nodes);
+    (void)models::fill_batch_step_host_inputs(plan, in.tokens, nullptr, k_qwen35_max_tree_nodes);
     return in;
 }
 
@@ -125,7 +125,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
 
     const bool fast =
         pruned_head_.ready || kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const bool taps = drafter_ && drafter_->has_taps();
+    const bool taps = drafter_ && drafter_->caps().has_taps;
     bool any_overlap_ctx = false;
     if (taps && num_taps_ > 0) {
         for (std::uint8_t br : k_step_row_buckets) {
@@ -136,7 +136,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
         }
     }
     const bool trees =
-        fast && batch_spec().supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
+        fast && batch_spec().supports_batch_trees && drafter_ &&
+        drafter_->caps().supports_tree;
     const Stream stream = stream_.get();
     models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
@@ -144,19 +145,20 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (any_overlap_ctx) warm_flags |= models::k_warm_record_taps;
     if (trees) warm_flags |= models::k_warm_trees;
-    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
     if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
     const mem::SoloWideMode solo_wide =
-        drafter_ != nullptr
-            ? mem::plan_solo_wide_mode(drafter_->kind(), has_suffix,
-                                       family().caps.max_dflash2_cascade_passes)
+        (drafter_ != nullptr || has_suffix)
+            ? mem::plan_solo_wide_mode(
+                  drafter_ != nullptr ? drafter_->caps().kind : spec::Kind::suffix, has_suffix,
+                  family().caps.max_dflash2_cascade_passes)
             : mem::SoloWideMode::none;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
         .has_drafter = drafter_ != nullptr,
         .record_taps = any_overlap_ctx,
-        .use_trees = drafter_ != nullptr && drafter_->supports_tree_mode(),
+        .use_trees = drafter_ != nullptr && drafter_->caps().supports_tree,
     });
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
@@ -182,10 +184,10 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     };
     const auto extra_warm = [&] {
         if (!drafter_ || std::ranges::find(slot_buckets, 1) == slot_buckets.end()) return;
+        const spec::Caps dc = drafter_->caps();
         const int linear_limit =
-            (drafter_->kind() == spec::Kind::hybrid)
-                ? std::min(k_max_decode_m, batch_logits_rows_)
-                : std::min({drafter_->max_tokens() + 1, k_max_decode_m, batch_logits_rows_});
+            std::min({std::max(dc.max_tokens + 1, k_max_decode_m), k_max_decode_m,
+                      batch_logits_rows_});
         for (int rows = 2; rows <= linear_limit; ++rows) {
             if (std::ranges::find(verify_row_buckets, rows) == verify_row_buckets.end()) {
                 const models::WarmFlags verify_flags =
@@ -203,7 +205,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
             .has_drafter = drafter_ != nullptr,
-            .supports_tree = drafter_->supports_tree_mode(),
+            .supports_tree = drafter_->caps().supports_tree,
             .embed_on_host = weights_->embed_on_host,
             .kv_is_sealed = kv::is_sealed(kv_.format),
             .can_overlap_ctx = any_overlap_ctx,
@@ -294,8 +296,8 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req) {
     const std::array<int32_t, 1> tok_arr{slot0.token_id};
     stage_embed_if_host(tok_arr, stream);
 
-    spec::BatchStepPlan plan =
-        spec::plan_batch_step(req, 1, batch_logits_rows_, false, false, k_step_row_buckets);
+    models::BatchStepPlan plan =
+        models::plan_batch_step(req, 1, batch_logits_rows_, false, false, k_step_row_buckets);
     plan.effective_req.total_rows = 1;
 
     const bool supports_s8tc = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
@@ -327,7 +329,7 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req) {
         result.slot_accepted_tokens = std::span<const int32_t>(&solo_linear_accepted_, 1);
         result.slot_errors = std::span<const nn::SlotError>(&solo_linear_error_, 1);
     } else {
-        result = spec::finalize_batch_step(plan, sampler_, sk.head_path,
+        result = models::finalize_batch_step(plan, sampler_, sk.head_path,
                                            dev_step_out_->argmax_tokens, dev_topk_ids_,
                                            dev_topk_vals_, k_graph_top_k, dev_batch_logits_,
                                            model_.vocab_size, sk.has_modifiers, nullptr, stream);
@@ -354,7 +356,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     Stream stream = stream_.get();
     const nn::BatchSpec bspec = batch_spec();
-    const spec::BatchStepPlan plan = spec::plan_batch_step(
+    const models::BatchStepPlan plan = models::plan_batch_step(
         req, slots_.max_slots, batch_logits_rows_,
         bspec.supports_batch_trees && dev_batch_trees_ != nullptr, bspec.supports_device_drafts,
         k_step_row_buckets);
@@ -380,8 +382,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     *step_io_.in_host() = in;
 
     if (plan.use_batch_tree) {
-        spec::stage_batch_step_inputs(
-            plan, spec::BatchStepStage{
+        models::stage_batch_step_inputs(
+            plan, models::BatchStepStage{
                       .sampler = &sampler_,
                       .stream = stream,
                       .host_trees_pinned = host_batch_trees_,

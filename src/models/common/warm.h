@@ -5,6 +5,7 @@
 #include "mem/graph_cost.h"
 #include "nn/batch.h"
 #include "seppia/function_ref.h"
+#include "seppia/spec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,12 @@ using mem::WarmFlags;
 using mem::WarmGraphPlan;
 using mem::WarmHead;
 using mem::WarmVerifyConfig;
+
+inline bool has_suffix_drafter(spec::Kind profile_drafter,
+                               const spec::Drafter* drafter) noexcept {
+    return profile_drafter == spec::Kind::suffix || profile_drafter == spec::Kind::hybrid ||
+           (drafter != nullptr && drafter->caps().suffix_by_default);
+}
 
 void prepare_batch(Model& runtime, WarmBatch batch);
 void prepare_decode(Model& runtime, const WarmDecodeConfig& cfg);

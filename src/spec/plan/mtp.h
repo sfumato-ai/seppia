@@ -18,24 +18,12 @@ inline constexpr int k_mtp_max_neural_slots = 64;
 inline constexpr int k_mtp_max_batch_observe_rows = 128;
 inline constexpr std::size_t k_mtp_pool_align_bytes = 256;
 
-inline spec::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
-    spec::Proposal p{};
-    p.mode = spec::Mode::greedy_only;
-    p.tokens_dev = tokens_dev;
-    p.max_tokens = count;
-    p.host_count = count;
-    return p;
-}
-
 enum class MtpGraphMode : uint8_t {
     advance_full = 0,
     propose_full = 1,
-    advance_d1 = 2,
-    propose_d1 = 3,
-    tail_after_d1 = 4,
-    commit_kv = 5,
-    batch_propose = 6,
-    step_calibrated = 7,
+    commit_kv = 2,
+    batch_propose = 3,
+    step_calibrated = 4,
 };
 
 struct MtpGraphPlan {
@@ -72,6 +60,7 @@ constexpr MtpGraphKey make_mtp_batch_graph_key(int steps, int exec_slots, bool s
         stochastic,
         static_cast<uint16_t>(plan.flags & 0xFFFFu),
         plan.extra_bucket,
+        nullptr,
     };
 }
 
@@ -110,14 +99,6 @@ constexpr int bucket_mtp_batch_slots(int active) noexcept {
     if (active <= 32) return 32;
     if (active <= 48) return 48;
     return k_mtp_max_batch_slots;
-}
-
-constexpr std::size_t mtp_slot_caps_bytes(std::size_t per_k, std::size_t per_v,
-                                          std::size_t per_aux, std::size_t hidden_bytes,
-                                          std::size_t align) noexcept {
-    return math::align_up(per_k, align) + math::align_up(per_v, align) +
-           (per_aux > 0 ? math::align_up(per_aux, align) : std::size_t{0}) +
-           math::align_up(hidden_bytes, align);
 }
 
 struct MtpPlaneBytes {

@@ -7,7 +7,7 @@
 #include "core/perf.h"
 #include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "spec/suffix_hybrid.h"
+#include "spec/suffix.h"
 #include "weights/layout.h"
 
 #include <cuda_runtime.h>
@@ -44,12 +44,17 @@ int resolve_mtp_vocab_override(const spec::Settings& settings, int vocab) {
 
 }  // namespace
 
-MtpBackend::MtpBackend(Model& rt, const spec::Settings& settings, int max_ctx_tokens)
+MtpBackend::MtpBackend(Model& rt, spec::Kind kind, const spec::Settings& settings,
+                       int max_ctx_tokens)
     : rt_(rt),
       kv_fmt_(rt.cfg_.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       fitted_ctx_tokens_(std::max(16, max_ctx_tokens)),
       max_ctx_tokens_(std::max(16, max_ctx_tokens)),
       max_steps_(resolve_mtp_steps(settings)),
+      suffix_max_tokens_(settings.max_tokens_explicit
+                             ? std::min(resolve_mtp_steps(settings), spec::k_suffix_max_tokens)
+                             : spec::k_suffix_max_tokens),
+      suffix_by_default_(kind == spec::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0),
       vocab_override_(resolve_mtp_vocab_override(settings, rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
@@ -62,7 +67,10 @@ MtpBackend::MtpBackend(Model& rt, const spec::Settings& settings, int max_ctx_to
     refresh_buffers();
 }
 
-MtpBackend::~MtpBackend() noexcept { on_clear_caches(); }
+MtpBackend::~MtpBackend() noexcept {
+    rt_.unregister_native_mtp(this);
+    on_clear_caches();
+}
 
 int MtpBackend::hc_dim() const noexcept { return eff_hc_count(rt_.model_) * rt_.model_.hidden; }
 
@@ -99,6 +107,10 @@ void MtpBackend::refresh_buffers() noexcept {
         .embed_on_host = rt_.weights_->embed_on_host,
         .graphs_enabled = graphs_enabled_,
         .has_taps = true,
+        .suffix_by_default = suffix_by_default_,
+        .allow_stochastic_suffix = true,
+        .min_stochastic_suffix_len = k_mtp_suffix_t1_min_len,
+        .suffix_max_tokens = suffix_max_tokens_,
         .default_confidence = 0.75f,
         .display_name = "Qwen4 MTP drafter",
         .family_tag = "qwen4::mtp",
@@ -117,16 +129,15 @@ void MtpBackend::refresh_buffers() noexcept {
     buffers_.scratch_bytes = scratch_arena_.capacity_bytes();
 }
 
-spec::MtpSlotPoolSpec MtpBackend::configure_pool(int slot0_ctx, std::size_t usable_vram_bytes,
-                                                 int requested_slots,
-                                                 const spec::MtpSlotPool* rebuilt) {
-    if (rebuilt != nullptr) {
-        pool_ = rebuilt;
-        max_ctx_tokens_ = rebuilt->spec().slot0_ctx_tokens;
-        allocate_scratch(*rebuilt);
-        refresh_buffers();
-        return rebuilt->spec();
-    }
+void MtpBackend::bind_pool(const spec::MtpSlotPool& rebuilt) {
+    pool_ = &rebuilt;
+    max_ctx_tokens_ = rebuilt.spec().slot0_ctx_tokens;
+    allocate_scratch(rebuilt);
+    refresh_buffers();
+}
+
+spec::MtpSlotPoolSpec MtpBackend::plan_pool(int slot0_ctx, std::size_t usable_vram_bytes,
+                                            int requested_slots) const noexcept {
 
     const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
     const int kv_heads = rt_.model_.kv_heads;
@@ -309,39 +320,19 @@ void MtpBackend::wait_sample_stage() {
 std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
                                                  const spec::Settings& settings,
                                                  int max_ctx_tokens) {
-    auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);
-    const int max_steps = backend->max_steps();
-    const int32_t placeholder_id = backend->image_token_id();
+    auto backend = std::make_unique<MtpBackend>(rt, kind, settings, max_ctx_tokens);
+    MtpBackend* backend_raw = backend.get();
     auto mtp = std::make_unique<spec::MtpDrafter>(std::move(backend), max_ctx_tokens, rt.stream());
-    if (kind == spec::Kind::hybrid ||
-        (kind == spec::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
-        spec::HybridConfig hcfg{};
-        hcfg.override_mode = spec::HybridOverride::strong_or_cost;
-        hcfg.allow_stochastic_suffix = true;
-        hcfg.min_t1_suffix_len = k_mtp_suffix_t1_min_len;
-        hcfg.suffix_max_tokens = settings.max_tokens_explicit
-                                     ? std::min(max_steps, spec::k_suffix_max_tokens)
-                                     : spec::k_suffix_max_tokens;
-        hcfg.kind = kind;
-        const std::string_view name =
-            kind == spec::Kind::mtp ? "Qwen4 MTP drafter" : "Qwen4 MTP + Suffix drafter";
-        return std::make_unique<spec::SuffixHybridDrafter>(
-            std::move(mtp), name, "seppia.qwen4.hybrid_mtp.v1", hcfg, settings, max_ctx_tokens,
-            placeholder_id);
-    }
+    rt.register_native_mtp(mtp.get(), backend_raw);
     return mtp;
 }
 
-void resize_mtp_drafter_ctx(spec::Drafter* drafter, int fitted_ctx_tokens) {
-    if (drafter == nullptr) return;
-    if (auto* hyb = dynamic_cast<spec::SuffixHybridDrafter*>(drafter)) drafter = &hyb->inner();
-    auto* mtp = dynamic_cast<spec::MtpDrafter*>(drafter);
-    if (mtp == nullptr) return;
-    auto* backend = dynamic_cast<MtpBackend*>(&mtp->backend());
-    if (backend == nullptr) return;
-    backend->set_fitted_ctx(fitted_ctx_tokens);
-    if (mtp->slot_pool().initialized() && mtp->slot_pool().slot_count() > 1) {
-        mtp->init_slots(mtp->slot_pool().slot_count(), 0, backend->stream());
+void Model::resize_native_mtp_ctx(int fitted_ctx_tokens) {
+    if (drafter_ == nullptr || drafter_ != native_mtp_ || native_mtp_backend_ == nullptr) return;
+    native_mtp_backend_->set_fitted_ctx(fitted_ctx_tokens);
+    if (native_mtp_->slot_pool().initialized() && native_mtp_->slot_pool().slot_count() > 1) {
+        native_mtp_->init_slots(native_mtp_->slot_pool().slot_count(),
+                                native_mtp_backend_->stream());
     }
 }
 

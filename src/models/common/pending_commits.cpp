@@ -1,4 +1,4 @@
-#include "spec/pending_commits.h"
+#include "models/common/pending_commits.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -15,7 +15,7 @@
 #include <cstring>
 #include <utility>
 
-namespace seppia::spec {
+namespace seppia::models {
 
 void PendingCommits::init(int max_slots, Stream stream) {
     const int capped = std::clamp(max_slots, 1, nn::k_max_active_slots);
@@ -36,7 +36,7 @@ void PendingCommits::init(int max_slots, Stream stream) {
     auto pin = cuda::try_pin(total_bytes, os::host_pin_headroom_bytes(), nullptr, "unpinned_host");
     if (!pin.has_value()) {
         perf::state().note("unpinned_host",
-                           "spec::PendingCommits staging fell back to pageable memory");
+                           "models::PendingCommits staging fell back to pageable memory");
     }
     cuda::PinnedHost next_pinned =
         pin.has_value() ? std::move(*pin) : cuda::PinnedHost::unpinned(total_bytes);
@@ -77,7 +77,7 @@ std::optional<PendingSoloUpload> PendingCommits::take_solo(Stream stream) {
     reset();
     if (commit.count <= 0) return std::nullopt;
 
-    SEPPIA_CHECK(max_slots_ > 0, "spec::PendingCommits::take_solo: not initialized");
+    SEPPIA_CHECK(max_slots_ > 0, "models::PendingCommits::take_solo: not initialized");
     wait_h2d_done();
     *host_solo_ = commit;
     CUDA_CHECK(cudaMemcpyAsync(dev_solo_, host_solo_, sizeof(kernels::TreeCommit),
@@ -113,9 +113,9 @@ std::optional<PendingBatchUpload> PendingCommits::take_batch(Stream stream) {
     reset();
     if (bucket_slots <= 0) return std::nullopt;
 
-    SEPPIA_CHECK(max_slots_ > 0, "spec::PendingCommits::take_batch: not initialized");
+    SEPPIA_CHECK(max_slots_ > 0, "models::PendingCommits::take_batch: not initialized");
     SEPPIA_CHECK(bucket_slots <= max_slots_,
-                 "spec::PendingCommits::take_batch: bucket_slots out of range");
+                 "models::PendingCommits::take_batch: bucket_slots out of range");
     wait_h2d_done();
 
     const auto n = static_cast<std::size_t>(bucket_slots);
@@ -210,4 +210,4 @@ void PendingCommits::arm_or_copy_batch_gdn(
     reset();
 }
 
-}  // namespace seppia::spec
+}  // namespace seppia::models

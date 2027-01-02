@@ -7,7 +7,6 @@
 #include "models/qwen4/internal.h"
 #include "seppia/spec.h"
 #include "spec/mtp.h"
-#include "spec/mtp_pool.h"
 
 #include <cuda_bf16.h>
 
@@ -57,15 +56,15 @@ static_assert(std::is_trivially_copyable_v<MtpSoloSampleParams>);
 
 class MtpBackend final : public spec::MtpBackend {
   public:
-    MtpBackend(Model& rt, const spec::Settings& settings, int max_ctx_tokens);
+    MtpBackend(Model& rt, spec::Kind kind, const spec::Settings& settings, int max_ctx_tokens);
     ~MtpBackend() noexcept override;
 
     MtpBackend(const MtpBackend&) = delete;
     MtpBackend& operator=(const MtpBackend&) = delete;
 
-    spec::MtpSlotPoolSpec configure_pool(int ctx_tokens, std::size_t usable_vram_bytes,
-                                         int target_slots,
-                                         const spec::MtpSlotPool* rebuilt) override;
+    spec::MtpSlotPoolSpec plan_pool(int ctx_tokens, std::size_t usable_vram_bytes,
+                                    int target_slots) const noexcept override;
+    void bind_pool(const spec::MtpSlotPool& rebuilt) override;
     void emit_kv_only(nn::Ctx& c, const spec::MtpKvArgs& args) override;
     void emit_step(nn::Ctx& c, const spec::MtpStepArgs& args) override;
 
@@ -121,6 +120,8 @@ class MtpBackend final : public spec::MtpBackend {
     int fitted_ctx_tokens_ = 16;
     int max_ctx_tokens_ = 16;
     int max_steps_ = k_default_mtp_steps;
+    int suffix_max_tokens_ = 0;
+    bool suffix_by_default_ = false;
     int vocab_override_ = 0;
     bool graphs_enabled_ = true;
     uint64_t fingerprint_hash_ = 0;
@@ -148,7 +149,5 @@ class MtpBackend final : public spec::MtpBackend {
 std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
                                                  const spec::Settings& settings,
                                                  int max_ctx_tokens);
-
-void resize_mtp_drafter_ctx(spec::Drafter* drafter, int fitted_ctx_tokens);
 
 }  // namespace seppia::models::qwen4

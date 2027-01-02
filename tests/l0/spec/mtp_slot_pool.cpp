@@ -3,7 +3,7 @@
 #include "cuda/check.h"
 #include "cuda/stream.h"
 #include "kernels/control/spec.h"
-#include "spec/mtp_pool.h"
+#include "spec/mtp.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -49,10 +49,15 @@ void test_paged_pool_and_gather(cudaStream_t s) {
     SEPPIA_CHECK(pool.initialized() && pool.slot_count() == 6, "paged pool count");
     SEPPIA_CHECK(pool.slot_caps().max_neural_slots == 6, "paged pool caps");
     SEPPIA_CHECK(pool.block_tables_dev() != nullptr, "paged pool block tables");
-    SEPPIA_CHECK(pool.slot0_pages() == 16 && pool.extra_slot_pages() == 8, "paged pool pages");
+    SEPPIA_CHECK(pool.slot0_pages() == 16 && pool.slot(1).base_page == 16 &&
+                     pool.slot(2).base_page == 24,
+                 "paged pool pages");
     SEPPIA_CHECK(pool.max_pages_per_slot() == 16, "paged pool max pages");
     SEPPIA_CHECK(pool.k_page_stride_bytes() == 16 * 512, "k page stride");
-    SEPPIA_CHECK(pool.extra_plane_page_stride_bytes() == 16 * 128, "extra plane page stride");
+    SEPPIA_CHECK(static_cast<const std::byte*>(pool.slot(1).extra_plane) -
+                         static_cast<const std::byte*>(pool.slot(0).extra_plane) ==
+                     static_cast<std::ptrdiff_t>(16 * 16 * 128),
+                 "extra plane page stride");
     SEPPIA_CHECK(pool.slot(0).kv_k == pool.kv_k_slab(), "slot0 k base");
     SEPPIA_CHECK(pool.slot(0).extra_plane == pool.extra_plane_slab(), "slot0 extra base");
 
@@ -122,10 +127,8 @@ void test_paged_pool_and_gather(cudaStream_t s) {
 
     std::vector<ConstDeviceSpan> ckpt_rd;
     pool.append_slot0_checkpoint_spans(ckpt_rd);
-    SEPPIA_CHECK(ckpt_rd.size() == 4, "paged pool slot0 spans count");
-    const auto ckpt_wr = MtpSlotPool::to_write_spans(ckpt_rd);
-    SEPPIA_CHECK(ckpt_wr.size() == ckpt_rd.size() && ckpt_wr[0].ptr == pool.slot(0).kv_k,
-                 "to_write_spans parity");
+    SEPPIA_CHECK(ckpt_rd.size() == 4 && ckpt_rd[0].ptr == pool.slot(0).kv_k,
+                 "paged pool slot0 spans parity");
     cuda::sync_download(s);
 }
 
@@ -243,7 +246,7 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
         std::vector<int32_t> out_counts(static_cast<std::size_t>(b_req), -1);
 
         MtpBatchStaging::dispatch_propose_slots(
-            spec::Source::neural, reqs, out_toks, out_confs, out_counts, stride,
+            reqs, out_toks, out_confs, out_counts, stride,
             "test: chunking",
             [&](std::span<const spec::ProposeSlot> chunk) -> spec::BatchProposeHandle {
                 moved.drain_in_flight();

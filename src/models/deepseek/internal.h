@@ -459,7 +459,7 @@ class Model final : public models::Model {
     cuda::GraphOutcome run_step_graphed(const nn::StepKey& key, bool allow_graph,
                                         bool emit_step_io, const char* fallback_reason,
                                         FunctionRef<void(nn::Ctx&)> emit);
-    bool prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s);
+    bool prepare_batch_step_state(const models::BatchStepPlan& plan, Stream s);
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req);
     PrefillOut prefill_layer_major(const PrefillRequest& req,
                                    const std::vector<vision::EncodedImage>& img_embs);
@@ -494,15 +494,11 @@ class Model final : public models::Model {
     cuda::DeviceBuffer q8_workspace_;
     mutable nn::SlotSampler sampler_;
     cuda::GraphCache<nn::StepKey> step_graphs_{128};
-    spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     cuda::Arena spec_buf_dev_;
     cuda::PinnedHost spec_buf_host_;
     std::vector<std::byte> spec_buf_pageable_;
     nn::BitmaskBuf bitmask_buf_{};
-    int32_t* spec_out_tokens_host_ = nullptr;
-    int32_t* spec_out_accepted_host_ = nullptr;
-    nn::SlotError* spec_out_error_host_ = nullptr;
     int max_slots_ = 1;
     int checkpoint_slots_ = 1;
     int reserved_kv_pages_ = 0;

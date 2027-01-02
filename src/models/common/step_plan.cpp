@@ -1,8 +1,10 @@
-#include "spec/round.h"
+#include "models/common/step_plan.h"
+
+#include "mem/pool.h"
 
 #include <algorithm>
 
-namespace seppia::spec {
+namespace seppia::models {
 
 BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int max_logits_rows,
                               bool supports_batch_trees, bool supports_device_drafts,
@@ -15,9 +17,9 @@ BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int ma
     int exec_rows = 0;
     if (!row_buckets.empty()) {
         exec_rows = static_cast<int>(row_buckets.back());
-        for (uint8_t br : row_buckets) {
-            if (static_cast<int>(br) >= clamped) {
-                exec_rows = static_cast<int>(br);
+        for (uint8_t bucket_rows : row_buckets) {
+            if (static_cast<int>(bucket_rows) >= clamped) {
+                exec_rows = static_cast<int>(bucket_rows);
                 break;
             }
         }
@@ -54,22 +56,22 @@ bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens
     if (host_tokens != nullptr && plan.exec_rows > 0) {
         std::fill_n(host_tokens, plan.exec_rows, 0);
         for (int b = 0; b < req.active_slots; ++b) {
-            const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
-            const int off = sl.offset_rows;
-            if (sl.slot_id < 0 || off < 0 || off >= plan.exec_rows) continue;
-            host_tokens[off] = sl.token_id;
+            const nn::SlotInput& slot = req.slots[static_cast<std::size_t>(b)];
+            const int off = slot.offset_rows;
+            if (slot.slot_id < 0 || off < 0 || off >= plan.exec_rows) continue;
+            host_tokens[off] = slot.token_id;
             const int draft_base = off - b;
             if (plan.use_batch_tree && static_cast<std::size_t>(b) < req.slot_trees.size()) {
-                const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(b)];
-                const int n_nodes = std::min(ts.num_nodes, 1 + std::max(0, sl.draft_tokens));
-                for (int j = 1; j < n_nodes && off + j < plan.exec_rows; ++j) {
-                    host_tokens[off + j] = ts.tokens[j];
+                const kernels::TreeSpec& tree_spec = req.slot_trees[static_cast<std::size_t>(b)];
+                const int node_count = std::min(tree_spec.num_nodes, 1 + std::max(0, slot.draft_tokens));
+                for (int j = 1; j < node_count && off + j < plan.exec_rows; ++j) {
+                    host_tokens[off + j] = tree_spec.tokens[j];
                 }
             } else if (!(plan.use_device_drafts &&
                          static_cast<std::size_t>(b) < req.dev_drafts.slot_src_idx.size() &&
                          req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)] >= 0) &&
-                       !req.draft_token_ids.empty() && sl.draft_tokens > 0) {
-                for (int d = 0; d < sl.draft_tokens; ++d) {
+                       !req.draft_token_ids.empty() && slot.draft_tokens > 0) {
+                for (int d = 0; d < slot.draft_tokens; ++d) {
                     const int row = off + 1 + d;
                     const int src = draft_base + d;
                     if (row >= 0 && row < plan.exec_rows && src >= 0 &&
@@ -96,15 +98,15 @@ bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens
     const int tree_cap = std::clamp(max_tree_nodes, 1, kernels::k_max_tree_nodes);
     for (int b = 0; b < plan.capture_slots; ++b) {
         if (b < req.active_slots && static_cast<std::size_t>(b) < req.slot_trees.size()) {
-            kernels::TreeSpec ts = req.slot_trees[static_cast<std::size_t>(b)];
-            ts.tokens[0] = req.slots[static_cast<std::size_t>(b)].token_id;
-            host_trees[b] = ts;
+            kernels::TreeSpec tree_spec = req.slot_trees[static_cast<std::size_t>(b)];
+            tree_spec.tokens[0] = req.slots[static_cast<std::size_t>(b)].token_id;
+            host_trees[b] = tree_spec;
         } else if (b < req.active_slots) {
-            const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
-            const int nodes = std::clamp(1 + std::max(0, sl.draft_tokens), 1, tree_cap);
+            const nn::SlotInput& slot = req.slots[static_cast<std::size_t>(b)];
+            const int nodes = std::clamp(1 + std::max(0, slot.draft_tokens), 1, tree_cap);
             kernels::TreeSpec linear = kernels::make_linear_tree_spec(nodes);
-            linear.tokens[0] = sl.token_id;
-            const int draft_base = sl.offset_rows - b;
+            linear.tokens[0] = slot.token_id;
+            const int draft_base = slot.offset_rows - b;
             for (int j = 1; j < nodes; ++j) {
                 const int src = draft_base + j - 1;
                 linear.tokens[j] =
@@ -120,4 +122,4 @@ bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens
     return true;
 }
 
-}  // namespace seppia::spec
+}  // namespace seppia::models

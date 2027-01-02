@@ -24,7 +24,7 @@
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
 #include "spec/verify.h"
-#include "spec/round.h"
+#include "spec/plan/verify.h"
 #include "models/common/step.h"
 #include "models/common/warm.h"
 #include "models/inkling2/arch.h"
@@ -464,6 +464,7 @@ struct ScratchArena {
     int32_t* topk_ids_dev = nullptr;
     float* topk_vals_dev = nullptr;
     int32_t* verify_width_dev = nullptr;
+    int32_t* host_draft_tokens_dev = nullptr;
     seppia::kernels::head::Acceptance* accept_result_dev = nullptr;
     std::array<seppia::kernels::control::StepUndo, 2> undo{};
     seppia::kernels::control::VerifyBackup backup{};
@@ -674,6 +675,9 @@ inline uint32_t* measure_counter_sentinel() noexcept {
     return &dummy;
 }
 
+class Dspark;
+class Inkling2Verify;
+
 class Model final : public models::Model {
   public:
     Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);
@@ -834,8 +838,8 @@ class Model final : public models::Model {
                                    MappedControlBlock* dev_blk);
     void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool use_device_overlap,
                              bool forced, const seppia::kernels::control::Widths& widths,
-                             const spec::Proposal& fixed_prop, spec::Drafter& drafter,
-                             MappedControlBlock* dev_blk, Stream s);
+                             const spec::Proposal& fixed_prop, spec::Drafter* drafter,
+                             Dspark* dspark, MappedControlBlock* dev_blk, Stream s);
 
     void ensure_dflash_tree(Stream s);
     void verify_dflash_tree_round(const seppia::kernels::TreeSpec* tree_spec_dev, bool is_greedy,
@@ -867,10 +871,12 @@ class Model final : public models::Model {
                                   TokenConstraint* constraint, MappedControlBlock* host_blk,
                                   MappedControlBlock* dev_blk, Stream s, int& m_out, int& acc_out,
                                   std::span<int32_t> round_tokens);
-    void verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool forced,
-                             bool has_modifiers, bool use_pruned_topk, int generated_tokens,
+    void verify_linear_round(std::span<const int32_t> host_tokens, int pos, int rem_ctx,
+                             bool can_switch, bool greedy, bool forced, bool has_modifiers,
+                             bool use_pruned_topk, int generated_tokens,
                              std::span<const int32_t> forced_tokens,
-                             const seppia::kernels::control::Widths& widths, const spec::Proposal& prop,
+                             const seppia::kernels::control::Widths& widths,
+                             const spec::Proposal& prop,
                              const seppia::kernels::head::SamplingParams& sp,
                              const seppia::kernels::head::SamplingParams& sp_topk,
                              seppia::kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
@@ -893,8 +899,8 @@ class Model final : public models::Model {
     std::unique_ptr<VisionEncoder> vision_;
     cuda::DmaBatch park_dma_;
     spec::Drafter* drafter_ = nullptr;
+    Dspark* dspark_ = nullptr;
     mutable nn::SlotSampler sampler_;
-    spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     nn::PrunedHead pruned_head_{};
 

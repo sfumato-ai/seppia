@@ -35,7 +35,7 @@ bool record_batch_pages(models::KvSlots& slots, const nn::BatchRequest& req) {
     return any_draft;
 }
 
-void fill_device_draft_step_in(StepInDev& in, const spec::BatchStepPlan& plan,
+void fill_device_draft_step_in(StepInDev& in, const models::BatchStepPlan& plan,
                                const nn::BatchRequest& req) noexcept {
     in = {};
     in.active_rows = plan.exec_rows;
@@ -94,7 +94,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     flush_pending_swa_if_needed(stream);
     if (req.active_slots <= 0) return nn::BatchOut{};
 
-    const spec::BatchStepPlan plan = spec::plan_batch_step(
+    const models::BatchStepPlan plan = models::plan_batch_step(
         req, slots_.max_slots, batch_logits_rows_, batch_spec().supports_batch_trees,
         !embed_on_host_, k_step_row_buckets);
     SEPPIA_CHECK(req.active_slots <= plan.capture_slots && plan.capture_slots >= 1 &&
@@ -116,7 +116,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     seppia::kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
                                       sampler_.slot_inputs_dev(), plan.capture_slots, stream);
 
-    const spec::BatchStepStage stage{
+    const models::BatchStepStage stage{
         .sampler = &sampler_,
         .stream = stream,
         .host_tokens_pinned = host_batch_tokens_pinned_,
@@ -129,12 +129,12 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         .dev_src_slot_idx = step_in_dev_->draft_src_idx,
         .max_tree_nodes = seppia::kernels::k_max_tree_nodes,
     };
-    spec::stage_batch_step_inputs(plan, stage);
+    models::stage_batch_step_inputs(plan, stage);
     if (plan.use_device_trees || plan.use_device_drafts) {
         step_io_.wait_in_consumed();
         fill_device_draft_step_in(*step_io_.in_host(), plan, req);
         stage_step_in(stream);
-        spec::emit_batch_step_patch(plan, stage);
+        models::emit_batch_step_patch(plan, stage);
     }
     if (embed_on_host_) {
         nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), stream);
@@ -175,13 +175,13 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     const cuda::GraphOutcome replay =
         run_or_replay_step(key, req.allow_graph, false, emit_batch);
 
-    nn::BatchOut res = spec::finalize_batch_step(
+    nn::BatchOut res = models::finalize_batch_step(
         plan, sampler_, head_path, dev_argmax_, dev_topk_ids_, dev_topk_vals_, k_graph_top_k,
         dev_batch_logits_, model_.vocab_size, sk.has_modifiers, dev_batch_slot_trees_, stream);
     res.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
 
     if (kv_.num_layers > 0) {
-        spec::commit_gqa_batch(make_gqa_commit_target(), sampler_.slot_inputs_dev(),
+        models::commit_gqa_batch(make_gqa_commit_target(), sampler_.slot_inputs_dev(),
                                sampler_.slot_accepted_tokens_dev(),
                                sampler_.slot_tree_commits_dev(), plan.capture_slots,
                                plan.use_batch_tree, slots_.dev_block_tables,

@@ -1,4 +1,4 @@
-#include "spec/dflash2/internal.h"
+#include "spec/dflash2/dflash2.h"
 
 #include "core/bump.h"
 #include "cuda/probe.h"
@@ -36,6 +36,8 @@
 
 namespace seppia::spec::dflash2 {
 namespace {
+
+constexpr int k_min_selector_top_k = 16;
 
 std::optional<weights::Nvfp4DenseNames> detect_nvfp4_module(const weights::checkpoint::Bundle& bundle,
                                                           std::string_view weight_name) {
@@ -633,7 +635,8 @@ constexpr std::size_t k_cascade_io_bytes = 256;
 static_assert(k_stage_rows >= k_max_block_size);
 
 RuntimeBuffers allocate_runtime(Bump& heap, const Config& cfg, const ShortlistTierPlan& plan,
-                                std::size_t slot_bytes, Scratch scratch, bool embed_on_host) {
+                                std::size_t slot_bytes, Scratch scratch, bool embed_on_host,
+                                bool allocate_kv_proj) {
     RuntimeBuffers out{};
     out.ring = heap.alloc(slot_bytes);
     out.checkpoint = heap.alloc(slot_bytes);
@@ -643,8 +646,10 @@ RuntimeBuffers allocate_runtime(Bump& heap, const Config& cfg, const ShortlistTi
     const auto hidden = static_cast<std::size_t>(cfg.hidden_size);
     const auto kv_dim = static_cast<std::size_t>(cfg.kv_dim());
     out.taps = heap.alloc<__nv_bfloat16>(k_stage_rows * hidden * cfg.target_layer_ids.size());
-    out.kv_proj = heap.alloc<__nv_bfloat16>(
-        k_stage_rows * 2u * kv_dim * static_cast<std::size_t>(cfg.num_layers));
+    if (allocate_kv_proj) {
+        out.kv_proj = heap.alloc<__nv_bfloat16>(
+            k_stage_rows * 2u * kv_dim * static_cast<std::size_t>(cfg.num_layers));
+    }
     if (embed_on_host) out.embed = heap.alloc<__nv_bfloat16>(k_stage_rows * hidden);
     if (plan.map_elems) out.map = heap.alloc<int32_t>(plan.map_elems);
     return out;
@@ -752,6 +757,7 @@ Layout measure_layout(const Config& cfg, const weights::checkpoint::Bundle& bund
     const auto paths = draft_paths(in.facts);
     WeightPass pass{};
     const auto core = load_weights(cfg, bundle, in.format, in.facts, paths, pass);
+    const bool allocate_kv_proj = compute_bg_ctx_proj_max_rows(core, k_stage_rows, false) > 0;
     const bool native = core.layers.front().mlp.fc2.w.format == F::nvfp4;
     const auto slot = cfg.total_kv_ring_bytes(in.max_ctx_tokens, in.full_ring_cap);
     const auto source = source_id(in.drafter_path, cfg, in, valid_vocab);
@@ -775,7 +781,8 @@ Layout measure_layout(const Config& cfg, const weights::checkpoint::Bundle& bund
                 auto& scratch = peaks[static_cast<std::size_t>(tier + 1)];
                 if (!scratch) scratch = measure_scratch(cfg, core, in, plan, compact);
                 auto heap = state.heap;
-                allocate_runtime(heap, cfg, plan, slot, *scratch, in.embed_on_host);
+                allocate_runtime(heap, cfg, plan, slot, *scratch, in.embed_on_host,
+                                 allocate_kv_proj);
                 const auto bytes = heap.used_bytes();
                 SEPPIA_CHECK(bytes >= heap.offset &&
                                  std::max(compact.bytes, state.stage_bytes) <=
@@ -906,11 +913,7 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
       min_confidence_((settings.min_confidence_explicit ||
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
-                          : 0.0f),
-      step_cost_ratio_((settings.min_confidence_explicit && settings.min_confidence <= 0.0f)
-                           ? 0.0f
-                           : k_default_step_cost_ratio),
-      c0_ratio_(k_default_c0_ratio) {
+                          : 0.0f) {
     paths_ = draft_paths(facts_);
     const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
@@ -937,6 +940,7 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
         weight_format_ = weights::QuantFormat::int8;
         perf::state().note("dflash2_int4_align_fallback", "unaligned drafter dims; fell back to int8");
     }
+    suffix_by_default_ = settings.has_dflash2_suffix;
     base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != spec::Settings{}.max_tokens)
                            ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                            : cfg_.num_draft_tokens();
@@ -1000,6 +1004,8 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     SEPPIA_CHECK(kv_ring_bytes_ == choice.neural_slot_bytes, "dflash2: ring capacity changed");
     trim_stream_ = cuda::OwnedStream::create();
     activity_done_ = cuda::Event::create(cudaEventDisableTiming);
+    draft_start_ev_ = cuda::Event::create(cudaEventDefault);
+    draft_end_ev_ = cuda::Event::create(cudaEventDefault);
     arena_ = cuda::DeviceBuffer(selected->arena_bytes);
     cuda::Uploader uploader;
     cuda::DeviceBuffer stage(selected->stage_bytes);
@@ -1012,8 +1018,9 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     pred_codebook_ = cb.pred;
     succ_codebook_ = cb.succ;
     SEPPIA_CHECK(pass.stage_bytes == selected->stage_bytes, "dflash2: conversion layout mismatch");
+    bg_ctx_proj_max_rows_ = compute_bg_ctx_proj_max_rows(w_, k_stage_rows, true);
     const auto buffers = allocate_runtime(pass.heap, cfg_, plan, kv_ring_bytes_, selected->scratch,
-                                          embed_on_host_);
+                                          embed_on_host_, bg_ctx_proj_max_rows_ > 0);
     SEPPIA_CHECK(pass.heap.used_bytes() == arena_.bytes(), "dflash2: weight layout mismatch");
     kv_ring_base_ = buffers.ring;
     checkpoint_buf_ = buffers.checkpoint;
@@ -1021,8 +1028,8 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     params_dev_ = buffers.params;
     batch_params_dev_ = buffers.batch_params;
     commit_taps_stage_dev_ = buffers.taps;
-    ctx_kv_proj_max_rows_ = k_stage_rows;
-    ctx_kv_proj_layer_stride_elems_ = k_stage_rows * (2 * cfg_.kv_dim());
+    ctx_kv_proj_max_rows_ = bg_ctx_proj_max_rows_ > 0 ? k_stage_rows : 0;
+    ctx_kv_proj_layer_stride_elems_ = ctx_kv_proj_max_rows_ * (2 * cfg_.kv_dim());
     ctx_kv_proj_dev_ = buffers.kv_proj;
     embed_stage_dev_ = buffers.embed;
     shortlist_map_dev_ = buffers.map;
@@ -1071,7 +1078,8 @@ DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool u
     batch_draft_h2d_done_ = cuda::Event::create();
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);
-    SEPPIA_CHECK(workspace_bytes() == choice.device_bytes, "dflash2: retained placement mismatch");
+    SEPPIA_CHECK(caps().workspace_bytes == choice.device_bytes,
+                 "dflash2: retained placement mismatch");
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));

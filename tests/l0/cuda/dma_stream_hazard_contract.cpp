@@ -430,14 +430,15 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
     {
         spec::Settings ds{};
         ds.max_tokens = 8;
-        auto drafter = spec::make_suffix_drafter(ds, 1024, compute_stream.get(), 1024);
+        auto pool = spec::make_suffix_pool(ds, 1024, spec::k_suffix_placeholder_sentinel, 1024);
         const std::vector<int32_t> prompt{10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
         launch_clock_delay(k_delay_cycles / 2, sink.get(), compute_stream.get());
-        drafter->note_prompt(prompt, nullptr, 0, compute_stream.get());
-        const auto prop = drafter->propose(40, static_cast<int>(prompt.size()), 0.0f, 0,
-                                           compute_stream.get());
-        SEPPIA_TEST_CHECK(prop.tokens_dev != nullptr);
-        drafter.reset();
+        pool->slot(0).append(0, prompt);
+        const std::array<int32_t, 1> anchor{40};
+        pool->slot(0).append(static_cast<int>(prompt.size()), anchor);
+        const spec::SuffixMatch m = pool->slot(0).lookup();
+        SEPPIA_TEST_CHECK(m.count >= 3);
+        pool.reset();
     }
 
     ledger.record_positive("M5", "skewed_multistream",

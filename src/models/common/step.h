@@ -6,12 +6,14 @@
 #include "cuda/graph_cache.h"
 #include "cuda/l2_window.h"
 #include "cuda/stream.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/control/spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
-#include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
+#include "models/common/step_plan.h"
 #include "moe/spill.h"
 #include "nn/batch.h"
 #include "nn/ctx.h"
@@ -20,6 +22,7 @@
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
 #include "seppia/function_ref.h"
+#include "seppia/kv.h"
 #include "spec/verify.h"
 #include "weights/tile_layout.h"
 
@@ -388,6 +391,61 @@ void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> 
 void attach_batch_taps(nn::BatchOut& res, bool record_taps, const void* dev_taps, int num_taps,
                        const void* dev_final_h, int hidden) noexcept;
 
+struct GqaCommitTarget {
+    kv::Format format = kv::Format::int8;
+    int num_full_layers = 0;
+    kernels::attn::GqaShape shape{};
+    void* const* kv_k = nullptr;
+    void* const* kv_v = nullptr;
+    void* const* kv_aux = nullptr;
+    void* const* kv_k_sink = nullptr;
+    void* const* kv_v_sink = nullptr;
+    void* const* kv_k_win = nullptr;
+    void* const* kv_v_win = nullptr;
+    void* const* seal_kv_stash = nullptr;
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+    int64_t aux_page_stride_bytes = 0;
+    int64_t sink_slot_stride_bytes = 0;
+    int64_t win_slot_stride_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<GqaCommitTarget>);
+
+struct BatchStepStage {
+    nn::SlotSampler* sampler = nullptr;
+    Stream stream = nullptr;
+    int32_t* host_tokens_pinned = nullptr;
+    int32_t* dev_tokens = nullptr;
+    kernels::TreeSpec* host_trees_pinned = nullptr;
+    kernels::TreeSpec* dev_trees = nullptr;
+    const int32_t* const* dev_src_tokens_ptr = nullptr;
+    const int32_t* dev_src_stride = nullptr;
+    const kernels::TreeSpec* const* dev_src_trees_ptr = nullptr;
+    const int8_t* dev_src_slot_idx = nullptr;
+    int max_tree_nodes = kernels::k_max_tree_nodes;
+};
+static_assert(std::is_trivially_copyable_v<BatchStepStage>);
+
+void commit_gqa_solo(const GqaCommitTarget& tgt, int64_t pos0, const int64_t* pos_dev,
+                     int keep_rows, bool compact_tree, bool seal_step,
+                     const kernels::TreeCommit* tc_dev, const int32_t* bt_dev, int max_pages,
+                     Stream stream);
+
+void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slots_dev,
+                      const int32_t* accepted_dev, const kernels::SlotTreeCommit* commits_dev,
+                      int bucket_slots, bool use_batch_tree, const int32_t* bt_dev, int max_pages,
+                      Stream stream);
+
+void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage);
+
+void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stage);
+
+nn::BatchOut finalize_batch_step(const BatchStepPlan& plan, nn::SlotSampler& sampler,
+                                 nn::HeadSamplePath head_path, const int32_t* argmax_dev,
+                                 const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                                 float* logits_dev, int64_t logits_stride_elems, bool has_modifiers,
+                                 const kernels::TreeSpec* slot_trees_dev, Stream stream);
+
 class ModelVerify : public spec::VerifyModel {
   public:
     explicit ModelVerify(Model& model, const std::vector<int32_t>* slot0_pages = nullptr) noexcept
@@ -395,7 +453,7 @@ class ModelVerify : public spec::VerifyModel {
 
     int max_ctx_tokens() const noexcept override;
     bool prefill_forced(std::span<const int32_t> tokens, int start_pos, bool record_taps,
-                        CancelToken cancel, spec::Drafter& drafter,
+                        CancelToken cancel, spec::Drafter* drafter,
                         const float** last_logits_dev_out = nullptr) override;
     const float* decode_logits(int32_t token, int pos) override;
 

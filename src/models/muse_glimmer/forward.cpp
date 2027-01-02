@@ -159,7 +159,7 @@ void Model::forward_step(nn::Ctx& c, uint8_t step_flags, int rows, int pos0, con
     }
 
     auto step_chunk_rows = [&](const weights::Dense& w, int cur_rows) noexcept -> int {
-        return (!is_prefill && is_batched && cur_rows > seppia::kernels::dense::k_mx_mma_max_m &&
+        return (!is_prefill && cur_rows > seppia::kernels::dense::k_mx_mma_max_m &&
                 cur_rows <= 64 && w.format == weights::QuantFormat::nvfp4)
                    ? seppia::kernels::dense::k_mx_mma_max_m
                    : 4096;
@@ -866,8 +866,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
     const bool trees =
-        drafter_ && drafter_->supports_tree_mode() && batch_spec().supports_batch_trees;
-    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+        drafter_ && drafter_->caps().supports_tree && batch_spec().supports_batch_trees;
+    const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -904,10 +904,11 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
 
     const Stream stream = stream_.get();
     const auto extra_warm = [&] {
+        const int max_tree_cap = max_solo_tree_nodes(kv_.format);
         const int drafter_cap =
-            (drafter_ != nullptr && drafter_->max_verify_nodes() > 0)
-                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
-                : k_max_decode_m;
+            (drafter_ != nullptr && drafter_->caps().max_verify_nodes > 0)
+                ? std::min(max_tree_cap, drafter_->caps().max_verify_nodes)
+                : max_tree_cap;
         const int bucket_cap =
             verify_row_buckets.empty()
                 ? drafter_cap
@@ -919,7 +920,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             .fast_head = fast,
             .has_drafter = drafter_ != nullptr,
             .has_taps = taps,
-            .supports_tree = drafter_ != nullptr && drafter_->supports_tree_mode() &&
+            .supports_tree = drafter_ != nullptr && drafter_->caps().supports_tree &&
                              dev_tree_spec_ != nullptr,
             .embed_on_host = embed_on_host_,
             .kv_is_sealed = kv::is_sealed(kv_.format),

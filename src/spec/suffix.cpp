@@ -8,7 +8,6 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "seppia/mem.h"
-#include "nn/batch.h"
 
 #include <algorithm>
 #include <array>
@@ -740,24 +739,38 @@ void SuffixIndex::write_corpus_file(const std::filesystem::path& out_path,
     tmp.dismiss();
 }
 
-SuffixSlotPool::SuffixSlotPool(int32_t placeholder_id, int solo_cap_tokens,
-                               std::optional<std::size_t> avail_ram_bytes)
-    : placeholder_id_(placeholder_id) {
+SuffixPool::SuffixPool(int32_t placeholder_id, int solo_cap_tokens,
+                       std::optional<std::size_t> avail_ram_bytes, int max_tokens,
+                       bool max_tokens_explicit, int vocab_size)
+    : placeholder_id_(placeholder_id),
+      max_tokens_(std::clamp(max_tokens, 1, k_suffix_max_tokens)),
+      wide_max_tokens_(spec::wide_max_tokens(max_tokens_explicit, max_tokens)),
+      vocab_size_(vocab_size) {
     const std::size_t eff_ram = avail_ram_bytes.value_or(mem::available_ram_above_floor(
         nullptr, os::host_mem_info(), mem::k_min_host_headroom_bytes));
     const SuffixPoolSizing sz = plan_suffix_pool_sizing(solo_cap_tokens, 1, eff_ram);
     solo_cap_tokens_ = sz.solo_cap_tokens;
     slot_cap_tokens_ = sz.slot_cap_tokens;
     slots_.emplace_back(solo_cap_tokens_, placeholder_id_);
+    if (vocab_size_ > 0) slots_[0].set_vocab_size(vocab_size_);
 }
 
-int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner,
-                         std::optional<std::size_t> avail_ram_bytes) {
+void SuffixPool::load_corpus(const std::filesystem::path& path, int vocab_size) {
+    if (vocab_size > 0) vocab_size_ = vocab_size;
+    if (vocab_size_ > 0) slots_[0].set_vocab_size(vocab_size_);
+    slots_[0].load_corpus(path, vocab_size_);
+    for (std::size_t i = 1; i < slots_.size(); ++i) {
+        slots_[i].share_corpus_from(slots_[0]);
+    }
+}
+
+int SuffixPool::init(int requested_slots, const SuffixIndex* corpus_owner,
+                     std::optional<std::size_t> avail_ram_bytes) {
     initialized_ = true;
     if (slots_.empty()) {
         slots_.emplace_back(solo_cap_tokens_, placeholder_id_);
     }
-    const int clamped_req = std::clamp(requested_slots, 1, nn::k_max_active_slots);
+    const int clamped_req = std::clamp(requested_slots, 1, k_suffix_max_slots);
     if (clamped_req <= 1) {
         if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
         slot_cap_tokens_ = solo_cap_tokens_;
@@ -778,6 +791,7 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner,
     const SuffixIndex* const owner = corpus_owner != nullptr ? corpus_owner : &slots_[0];
     for (int i = 1; i < clamped_req; ++i) {
         slots_.emplace_back(slot_cap_tokens_, placeholder_id_);
+        if (vocab_size_ > 0) slots_.back().set_vocab_size(vocab_size_);
         if (owner != nullptr && owner->has_corpus()) {
             slots_.back().share_corpus_from(*owner);
         }
@@ -785,21 +799,21 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner,
     return clamped_req;
 }
 
-void SuffixSlotPool::reset_slot(int32_t slot_id) noexcept {
+void SuffixPool::reset_slot(int32_t slot_id) noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
     slots_[static_cast<std::size_t>(slot_id)].reset();
 }
 
-void SuffixSlotPool::retain_slot_prefix(int32_t slot_id, int prefix_tokens) noexcept {
+void SuffixPool::retain_slot_prefix(int32_t slot_id, int prefix_tokens) noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
     slots_[static_cast<std::size_t>(slot_id)].truncate(prefix_tokens);
 }
 
-void SuffixSlotPool::reset_all() noexcept {
+void SuffixPool::reset_all() noexcept {
     for (SuffixIndex& idx : slots_) idx.reset();
 }
 
-void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens) {
+void SuffixPool::observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || tokens.empty()) return;
     const int cap = (slot_id == 0) ? solo_cap_tokens_ : slot_cap_tokens_;
     if (tokens.size() > static_cast<std::size_t>(cap)) {
@@ -810,10 +824,21 @@ void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<cons
     slots_[static_cast<std::size_t>(slot_id)].append(start_pos, tokens);
 }
 
-void SuffixSlotPool::propose_slots(std::span<const spec::ProposeSlot> reqs,
-                                   std::span<int32_t> out_tokens,
-                                   std::span<float> out_confs, std::span<int32_t> out_counts,
-                                   int slot_stride_tokens) const noexcept {
+void SuffixPool::observe_slots(std::span<const ObserveSlot> slots,
+                               std::span<const int32_t> accepted_token_ids) {
+    for (const ObserveSlot& s : slots) {
+        if (s.slot_id < 0 || s.accepted_tokens <= 0) continue;
+        const auto off = static_cast<std::size_t>(s.offset_rows);
+        const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
+        if (off + cnt > accepted_token_ids.size()) continue;
+        observe_slot(s.slot_id, s.start_pos, accepted_token_ids.subspan(off, cnt));
+    }
+}
+
+void SuffixPool::propose_slots(std::span<const spec::ProposeSlot> reqs,
+                               std::span<int32_t> out_tokens,
+                               std::span<float> out_confs, std::span<int32_t> out_counts,
+                               int slot_stride_tokens) const noexcept {
     const std::size_t n_reqs = std::min(reqs.size(), out_counts.size());
     for (std::size_t i = 0; i < n_reqs; ++i) {
         out_counts[i] = 0;
@@ -849,9 +874,9 @@ void SuffixSlotPool::propose_slots(std::span<const spec::ProposeSlot> reqs,
     }
 }
 
-int SuffixSlotPool::extend_slot(int32_t slot_id, std::span<const int32_t> neural_draft,
-                                std::span<int32_t> out_extra,
-                                std::span<float> out_confs) const noexcept {
+int SuffixPool::extend_slot(int32_t slot_id, std::span<const int32_t> neural_draft,
+                            std::span<int32_t> out_extra,
+                            std::span<float> out_confs) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || neural_draft.empty() ||
         out_extra.empty()) {
         return 0;
@@ -871,9 +896,20 @@ int SuffixSlotPool::extend_slot(int32_t slot_id, std::span<const int32_t> neural
     return take;
 }
 
-std::size_t SuffixSlotPool::slot_capacity(int32_t slot_id) const noexcept {
+std::size_t SuffixPool::slot_capacity(int32_t slot_id) const noexcept {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return 0;
     return slots_[static_cast<std::size_t>(slot_id)].capacity();
+}
+
+std::unique_ptr<SuffixPool> make_suffix_pool(const Settings& settings, int max_ctx_tokens,
+                                             int32_t placeholder_id, int vocab_size) {
+    auto pool = std::make_unique<SuffixPool>(
+        placeholder_id, std::max(max_ctx_tokens, k_suffix_min_hist_tokens), std::nullopt,
+        settings.max_tokens, settings.max_tokens_explicit, vocab_size);
+    if (settings.suffix_corpus_path.has_value()) {
+        pool->load_corpus(*settings.suffix_corpus_path, vocab_size);
+    }
+    return pool;
 }
 
 }  // namespace seppia::spec

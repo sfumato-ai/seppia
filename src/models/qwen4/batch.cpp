@@ -17,7 +17,7 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
+void stage_batch_tokens_and_trees(const models::BatchStepPlan& plan, State& st,
                                   nn::SlotSampler& sampler, StepInDev& in, int next_gdn_bank,
                                   Stream stream) {
     const nn::BatchRequest& req = plan.effective_req;
@@ -44,8 +44,8 @@ void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
                 st.rope_pos_delta[static_cast<std::size_t>(sl.slot_id)];
         }
     }
-    spec::stage_batch_step_inputs(
-        plan, spec::BatchStepStage{
+    models::stage_batch_step_inputs(
+        plan, models::BatchStepStage{
                   .sampler = &sampler,
                   .stream = stream,
                   .host_tokens_pinned = st.host_batch_tokens_pinned,
@@ -63,7 +63,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
     const bool fast = state_->pruned_head.ready ||
                       seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const bool taps = drafter_ && drafter_->has_taps();
+    const bool taps = drafter_ && drafter_->caps().has_taps;
     bool any_overlap_ctx = false;
     if (taps && num_taps_ > 0) {
         for (int rows = 1; rows <= k_max_decode_m; ++rows) {
@@ -75,26 +75,27 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     }
     const auto spec = batch_spec();
     const bool trees =
-        fast && spec.supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
+        fast && spec.supports_batch_trees && drafter_ && drafter_->caps().supports_tree;
     const bool warm_sparse_qsa = wants_sparse_qsa(state_->kv.max_ctx);
     const Stream stream = stream_.get();
     models::WarmFlags warm_flags = k_base_warm_flags;
     if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
-    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
     if (trees) warm_flags |= models::k_warm_trees;
     if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
     const mem::SoloWideMode solo_wide =
-        drafter_ != nullptr
-            ? mem::plan_solo_wide_mode(drafter_->kind(), has_suffix,
-                                       family().caps.max_dflash2_cascade_passes)
+        (drafter_ != nullptr || has_suffix)
+            ? mem::plan_solo_wide_mode(
+                  drafter_ != nullptr ? drafter_->caps().kind : spec::Kind::suffix, has_suffix,
+                  family().caps.max_dflash2_cascade_passes)
             : mem::SoloWideMode::none;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
         .has_drafter = drafter_ != nullptr,
-        .use_trees = drafter_ != nullptr && drafter_->supports_tree_mode(),
+        .use_trees = drafter_ != nullptr && drafter_->caps().supports_tree,
         .has_sparse_attn = warm_sparse_qsa,
         .staged_ple = state_->has_ple && !weights_->ple_uva.active(),
     });
@@ -150,7 +151,13 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                                       drafter_);
                         sync_pending_draft_prompt();
                     }
-                    if (drafter_) drafter_->reset_slot(0, stream);
+                    if (drafter_ != nullptr) {
+                        if (auto* bd = drafter_->batch()) {
+                            bd->reset_slot(0, stream);
+                        } else {
+                            drafter_->reset(stream);
+                        }
+                    }
                 };
                 prepare_solo(*this, rows + 1, run_prefill);
             };
@@ -183,12 +190,12 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
             .has_drafter = drafter_ != nullptr && !verify_row_buckets.empty(),
-            .supports_tree = drafter_ != nullptr && drafter_->supports_tree_mode(),
+            .supports_tree = drafter_ != nullptr && drafter_->caps().supports_tree,
             .warm_sparse_qsa = warm_sparse_qsa,
             .warm_ple_slot1 = staged_ple && allow_staged_ple_graph(),
             .kv_resident = state_->kv.resident.is_active(),
             .linear_limit =
-                drafter_ != nullptr ? std::min(drafter_->max_tokens() + 1, k_max_decode_m) : 1,
+                drafter_ != nullptr ? std::min(drafter_->caps().max_tokens + 1, k_max_decode_m) : 1,
             .solo_cap = solo_cap,
             .can_overlap_ctx = any_overlap_ctx,
             .solo_wide = solo_wide,
@@ -281,7 +288,7 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uv
         state_->ple_ready_event[0].wait(stream);
     }
 
-    spec::BatchStepPlan solo_plan{};
+    models::BatchStepPlan solo_plan{};
     solo_plan.exec_rows = 1;
     solo_plan.capture_slots = 1;
     solo_plan.effective_req = req;
@@ -342,7 +349,7 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uv
             (head_kind == static_cast<uint8_t>(nn::StepHeadKind::pruned_topk))
                 ? nn::HeadSamplePath::pruned_topk
                 : nn::HeadSamplePath::dense_logits;
-        result = spec::finalize_batch_step(solo_plan, sampler_, fin_path, nullptr,
+        result = models::finalize_batch_step(solo_plan, sampler_, fin_path, nullptr,
                                            state_->dev_topk_ids, state_->dev_topk_vals,
                                            k_graph_top_k, state_->dev_logits, model_.vocab_size,
                                            sk.has_modifiers, nullptr, stream);
@@ -422,7 +429,7 @@ void Model::upload_slot_ple_prev_table(std::span<const int32_t> slot_ids, Stream
     }
 }
 
-void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
+void Model::stage_batch_ple(const models::BatchStepPlan& plan,
                             std::span<const nn::SlotInput> active_slot_span, bool use_uva_ple,
                             Stream stream) {
     if (use_uva_ple) {
@@ -499,7 +506,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         return step_solo_linear_t1(req, use_uva_ple);
     }
 
-    const spec::BatchStepPlan plan = spec::plan_batch_step(
+    const models::BatchStepPlan plan = models::plan_batch_step(
         req, state_->slots.max_slots, state_->batch_logits_rows,
         batch_spec().supports_batch_trees && state_->dev_batch_slot_trees != nullptr,
         supports_device_drafts(weights_->embed_on_host, state_->has_ple, use_uva_ple),

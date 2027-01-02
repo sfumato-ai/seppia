@@ -216,7 +216,7 @@ const float* Model::run_step(int m) {
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
                  "inkling2::Model::run_step: width not enabled");
     const auto su = static_cast<std::size_t>(slot);
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const bool record_taps = (drafter_ != nullptr && drafter_->caps().has_taps);
     const std::uint8_t flags = static_cast<std::uint8_t>(
         (step_has_history_[su] ? k_step_flag_history : 0u) |
         (record_taps ? k_step_flag_record_taps : 0u));
@@ -232,14 +232,14 @@ const float* Model::run_step_eager(int m) {
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
                  "inkling2::Model::run_step_eager: width not enabled");
     const auto su = static_cast<std::size_t>(slot);
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const bool record_taps = (drafter_ != nullptr && drafter_->caps().has_taps);
     run_decode(m, scratch_->pos_dev, step_has_history_[su], record_taps, stream_.get());
     return scratch_->out(m).logits;
 }
 
 void Model::run_greedy_step1() {
     if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const bool record_taps = (drafter_ != nullptr && drafter_->caps().has_taps);
     const std::uint8_t flags =
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
     const nn::StepKey key =
@@ -268,7 +268,7 @@ void Model::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParam
     SEPPIA_CHECK(top_k >= 1 && top_k <= k_graph_top_k,
                  "inkling2::Model::run_topk_step1: top_k out of range");
     const Stream s = stream_.get();
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const bool record_taps = (drafter_ != nullptr && drafter_->caps().has_taps);
     const std::uint8_t flags =
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
     const nn::StepKey key = make_step_key(
@@ -1695,7 +1695,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
     SEPPIA_CHECK(req.images.empty() || vision_ != nullptr,
                  "inkling2::prefill: images provided but vision encoder is not loaded");
     const bool record_taps = req.record_taps && active_drafter != nullptr &&
-                             active_drafter->has_taps() && scratch_->enable_spec;
+                             active_drafter->caps().has_taps && scratch_->enable_spec;
     std::vector<ChunkImageSpan> chunk_imgs;
     int processed = 0;
 

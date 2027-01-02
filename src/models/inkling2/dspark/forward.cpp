@@ -1,5 +1,4 @@
 #include "spec/suffix.h"
-#include "spec/suffix_hybrid.h"
 #include "models/inkling2/dspark.h"
 
 #include "mem/admission.h"
@@ -70,6 +69,7 @@ void Dspark::reset(Stream stream) {
     }
     length_ = 0;
     has_seed_ = false;
+    last_grafted_ = false;
     set_context_rows(0, stream);
 }
 
@@ -459,6 +459,7 @@ Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
 
 void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
+    last_grafted_ = false;
     length_ += committed_rows;
     if (!tokens.empty()) note_tokens(tokens, stream);
 }
@@ -569,24 +570,54 @@ void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_b
     commit_taps(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
 
-Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+spec::Caps Dspark::caps() const noexcept {
+    return spec::Caps{
+        .kind = spec::Kind::dspark,
+        .name = "inkling2-dspark",
+        .tap_layers = {},
+        .last_tap_layer = -1,
+        .max_tokens = max_tokens_,
+        .max_verify_nodes = max_tokens_ + 1,
+        .bg_ctx_proj_max_rows = 0,
+        .placeholder_token_id = image_placeholder_id_,
+        .vocab_size = vocab_,
+        .fingerprint_hash = fingerprint_hash_,
+        .workspace_bytes = heap_.used_bytes(),
+        .has_taps = true,
+        .supports_tree = false,
+        .supports_cascade = false,
+        .supports_device_overlap = true,
+        .supports_graft_suffix = true,
+        .suffix_by_default = false,
+        .allow_stochastic_suffix = false,
+        .supports_calibrated_chain = false,
+    };
+}
+
+Proposal Dspark::propose(int32_t anchor_token, int token_pos, const spec::DraftArgs& args,
                          Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
+    last_grafted_ = false;
+    if (args.commit_only) return make_proposal();
     const int32_t safe_anchor = spec::sanitize_token_id(anchor_token, image_placeholder_id_);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                  "spec::dspark::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "spec::dspark::propose: negative token_pos");
-    ensure_seed(seed, stream);
-    kd::set_inputs(params_, safe_anchor, token_pos, temperature, stream);
-    launch_draft(token_pos, temperature, stream);
+    ensure_seed(args.seed, stream);
+    kd::set_inputs(params_, safe_anchor, token_pos, args.temperature, stream);
+    launch_draft(token_pos, args.temperature, stream);
+    if (args.temperature <= 0.0f && args.suffix_hint_len > 0 && !args.suffix_hint_tokens.empty()) {
+        last_grafted_ = graft_suffix(args.suffix_hint_tokens, args.suffix_hint_len, stream);
+    }
     return make_proposal();
 }
 
 Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
                          const int32_t* verified_tokens_dev,
                          const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                         float temperature, uint64_t seed, Stream stream) {
+                         const spec::DraftArgs& args, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
+    last_grafted_ = false;
     SEPPIA_CHECK(!verified_tokens.empty(), "spec::dspark::advance: verified_tokens is empty");
     SEPPIA_CHECK(first_verified_pos >= 1, "spec::dspark::advance: first_verified_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "spec::dspark::advance: null verified taps");
@@ -596,21 +627,26 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
     const int next_pos = commit_start + commit_rows;
 
     note_tokens(verified_tokens, stream);
-    ensure_seed(seed, stream);
     commit_taps(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+    if (args.commit_only) return make_proposal();
 
+    ensure_seed(args.seed, stream);
     if (verified_tokens_dev != nullptr) {
-        kd::set_inputs(params_, 0, next_pos, temperature, stream);
+        kd::set_inputs(params_, 0, next_pos, args.temperature, stream);
         CUDA_CHECK(cudaMemcpyAsync(&params_->anchor, verified_tokens_dev + (commit_rows - 1),
                                    sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     } else {
-        const int32_t safe_anchor = spec::sanitize_token_id(verified_tokens.back(), image_placeholder_id_);
+        const int32_t safe_anchor =
+            spec::sanitize_token_id(verified_tokens.back(), image_placeholder_id_);
         SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                      "spec::dspark::advance: anchor out of range");
-        kd::set_inputs(params_, safe_anchor, next_pos, temperature, stream);
+        kd::set_inputs(params_, safe_anchor, next_pos, args.temperature, stream);
     }
 
-    launch_draft(next_pos, temperature, stream);
+    launch_draft(next_pos, args.temperature, stream);
+    if (args.temperature <= 0.0f && args.suffix_hint_len > 0 && !args.suffix_hint_tokens.empty()) {
+        last_grafted_ = graft_suffix(args.suffix_hint_tokens, args.suffix_hint_len, stream);
+    }
     return make_proposal();
 }
 
@@ -620,6 +656,7 @@ void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
                           Stream stream) {
     (void)accepted_tokens_dev;
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
+    last_grafted_ = false;
     SEPPIA_CHECK(first_accepted_pos >= 1,
                  "spec::dspark::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr,
@@ -680,6 +717,7 @@ void Dspark::restore_checkpoint(Stream stream) {
     length_ = checkpoint_length_;
     checkpoint_clobbered_ = false;
     has_seed_ = false;
+    last_grafted_ = false;
 
     const bool is_prefix =
         short_extra_.size() >= checkpoint_extra_.size() &&
@@ -690,19 +728,18 @@ void Dspark::restore_checkpoint(Stream stream) {
     }
 }
 
-std::vector<ConstDeviceSpan> Dspark::checkpoint_read_spans() const {
-    return {ConstDeviceSpan{checkpoint_buf_, checkpoint_total_bytes(), 0, 1}};
+spec::CheckpointSpans Dspark::checkpoint_spans() {
+    return spec::CheckpointSpans{
+        .read = {ConstDeviceSpan{checkpoint_buf_, checkpoint_total_bytes(), 0, 1}},
+        .write = {DeviceSpan{checkpoint_buf_, checkpoint_total_bytes(), 0, 1}},
+        .context_tokens = checkpoint_extra_,
+    };
 }
-
-std::vector<DeviceSpan> Dspark::checkpoint_write_spans() {
-    return {DeviceSpan{checkpoint_buf_, checkpoint_total_bytes(), 0, 1}};
-}
-
-std::span<const int32_t> Dspark::context_tokens() const noexcept { return checkpoint_extra_; }
 
 bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     has_checkpoint_ = true;
+    last_grafted_ = false;
     checkpoint_length_ = ctx_;
     checkpoint_clobbered_ = true;
     checkpoint_extra_.assign(ctx_tokens.begin(), ctx_tokens.end());
@@ -723,6 +760,7 @@ bool Dspark::graft_suffix(std::span<const int32_t> tokens, int match_len, Stream
     sg.strong_upgrade = 1;
     for (int i = 0; i < sg.count; ++i) sg.tokens[i] = tokens[static_cast<std::size_t>(i)];
     kd::tree_graft_suffix(tree_prop_, sg, stream, enable_pdl_);
+    last_grafted_ = true;
     return true;
 }
 
@@ -731,21 +769,10 @@ std::unique_ptr<spec::Drafter> make_inkling2_drafter(
     bool use_cuda_graphs, const std::filesystem::path& model_path,
     const spec::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
     std::size_t vram_floor_bytes, const ArchParams& arch) {
-    if (kind == spec::Kind::dspark) {
+    if (kind == spec::Kind::dspark || kind == spec::Kind::hybrid) {
         return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
                                         shared_weights, max_ctx_tokens, stream, false,
                                         vram_floor_bytes, arch);
-    }
-    if (kind == spec::Kind::hybrid) {
-        constexpr spec::HybridConfig k_cfg{
-            .override_mode = spec::HybridOverride::graft_after_neural,
-        };
-        auto inner = std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
-                                              shared_weights, max_ctx_tokens, stream, false,
-                                              vram_floor_bytes, arch);
-        return std::make_unique<spec::SuffixHybridDrafter>(
-            std::move(inner), "inkling2-dspark-hybrid", "seppia.draft.hybrid.v1", k_cfg, settings,
-            max_ctx_tokens, arch.image_placeholder_token_id);
     }
     return nullptr;
 }

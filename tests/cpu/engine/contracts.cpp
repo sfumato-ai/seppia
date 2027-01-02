@@ -3,7 +3,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
 #include "nn/dispatch.h"
-#include "spec/window.h"
+#include "spec/plan/mtp.h"
 #include "test_support.h"
 
 #include <array>

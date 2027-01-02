@@ -84,6 +84,14 @@ inline constexpr bool k_final_norm_is_centered = false;
 inline constexpr int k_default_checkpoint_slots = 16;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_max_step_rows = 128;
+inline constexpr int k_max_tree_nodes = seppia::kernels::k_max_tree_nodes;
+inline constexpr int k_max_seal_verify_nodes = kv::k_seal_max_exact_verify_rows;
+
+constexpr int max_solo_tree_nodes(kv::Format kv_fmt) noexcept {
+    return kv::is_sealed(kv_fmt)
+               ? std::min(k_max_decode_m, k_max_seal_verify_nodes)
+               : k_max_decode_m;
+}
 
 inline constexpr std::array<std::uint8_t, 12> k_step_row_buckets{
     1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
@@ -565,7 +573,7 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
         cfg.fast_head ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
     const auto emit_taps_pair = [&](int rows, bool is_tree, nn::HeadSamplePath hp, bool handoff) {
         if (rows < 1 || rows > cap) return;
-        if (cfg.kv_is_sealed && rows > k_max_decode_m) return;
+        if (cfg.kv_is_sealed && rows > (is_tree ? k_max_seal_verify_nodes : k_max_decode_m)) return;
         if (hp == nn::HeadSamplePath::dense_logits && rows > k_max_decode_m) return;
         emit({rows, is_tree, hp, false, handoff});
         if (cfg.has_taps) emit({rows, is_tree, hp, true, handoff});

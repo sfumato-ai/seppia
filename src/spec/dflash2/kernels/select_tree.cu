@@ -140,89 +140,36 @@ __device__ __forceinline__ void copy_tree_spec(seppia::kernels::TreeSpec& dst,
     }
 }
 
-__device__ __forceinline__ void zero_tree_meta(spec::TreeDraftMeta& meta) {
-    meta.probe_count = 0;
-    meta.spine_len = 0;
-    meta.deep_prob = 0.0f;
-    meta.exp_spine = 0.0f;
-    for (int i = 0; i < spec::k_max_tree_probes; ++i) {
-        meta.probe_nodes[i] = 0;
-        meta.probe_exp_tokens[i] = 0.0f;
+__device__ __forceinline__ void zero_tree_stats(spec::TreeNodeStats& stats) {
+    stats.actual_nodes = 0;
+    stats.spine_len = 0;
+    for (int i = 0; i < k_max_tree_nodes; ++i) {
+        stats.node_true_prob[i] = 0.0f;
+        stats.node_depth[i] = 0;
+        stats.spine_tokens[i] = 0;
     }
-    for (int i = 0; i < k_max_tree_nodes; ++i) meta.spine_tokens[i] = 0;
 }
 
 template <int MaxNodes>
-__device__ __forceinline__ void fill_tree_meta(int actual_nodes, int evict_nodes,
-                                               const int32_t (&sm_raw_tok)[MaxNodes],
-                                               const int8_t (&sm_raw_par)[MaxNodes],
-                                               const int8_t (&sm_raw_dep)[MaxNodes],
-                                               const float (&sm_true_prob)[MaxNodes],
-                                               int (&sm_probes)[spec::k_max_tree_probes],
-                                               spec::TreeDraftMeta& meta) {
-    zero_tree_meta(meta);
-    int pcnt = 0;
-    auto push_probe = [&](int k) {
-        if (k < 1 || k > actual_nodes) return;
-        for (int i = 0; i < pcnt; ++i) {
-            if (sm_probes[i] == k) return;
-        }
-        if (pcnt < spec::k_max_tree_probes) sm_probes[pcnt++] = k;
-    };
-
-    if (actual_nodes <= 4) {
-        push_probe(actual_nodes);
-    } else if (actual_nodes <= 8) {
-        const int p0 = (evict_nodes >= 4 && evict_nodes < actual_nodes)
-                           ? evict_nodes
-                           : max(4, (actual_nodes * 5) / 8);
-        push_probe(p0);
-        push_probe(actual_nodes);
-    } else {
-        int q0 = max(4, actual_nodes / 4);
-        int q1 = max(q0 + 1, actual_nodes / 2);
-        int q2 = max(q1 + 1, (actual_nodes * 3) / 4);
-        if (evict_nodes >= 4 && evict_nodes < actual_nodes) {
-            const int d0 = abs(evict_nodes - q0);
-            const int d1 = abs(evict_nodes - q1);
-            const int d2 = abs(evict_nodes - q2);
-            if (d0 <= d1 && d0 <= d2) q0 = evict_nodes;
-            else if (d1 <= d2) q1 = evict_nodes;
-            else q2 = evict_nodes;
-        }
-        push_probe(q0);
-        push_probe(q1);
-        push_probe(q2);
-        push_probe(actual_nodes);
-        for (int i = 1; i < pcnt; ++i) {
-            const int key = sm_probes[i];
-            int j = i - 1;
-            while (j >= 0 && sm_probes[j] > key) {
-                sm_probes[j + 1] = sm_probes[j];
-                --j;
-            }
-            sm_probes[j + 1] = key;
-        }
+__device__ __forceinline__ void fill_tree_stats(int actual_nodes,
+                                                const int32_t (&sm_raw_tok)[MaxNodes],
+                                                const int8_t (&sm_raw_par)[MaxNodes],
+                                                const int8_t (&sm_raw_dep)[MaxNodes],
+                                                const float (&sm_true_prob)[MaxNodes],
+                                                spec::TreeNodeStats& stats) {
+    zero_tree_stats(stats);
+    const int n = min(actual_nodes, k_max_tree_nodes);
+    stats.actual_nodes = n;
+    for (int i = 0; i < n; ++i) {
+        stats.node_true_prob[i] = sm_true_prob[i];
+        stats.node_depth[i] = sm_raw_dep[i];
     }
 
-    meta.probe_count = static_cast<int8_t>(pcnt);
-    float cum_e = 1.0f;
-    int r = 1;
-    for (int pi = 0; pi < pcnt; ++pi) {
-        const int k = sm_probes[pi];
-        while (r < k) {
-            cum_e += sm_true_prob[r];
-            ++r;
-        }
-        meta.probe_nodes[pi] = static_cast<int8_t>(k);
-        meta.probe_exp_tokens[pi] = cum_e;
-    }
-
-    const int min_cascade_depth = min(5, max(1, actual_nodes - 1));
+    const int min_cascade_depth = min(5, max(1, n - 1));
     int best_leaf = -1;
     int best_depth = 0;
     float best_leaf_prob = 0.0f;
-    for (int i = 1; i < actual_nodes; ++i) {
+    for (int i = 1; i < n; ++i) {
         const int dep = static_cast<int>(sm_raw_dep[i]);
         if (dep < min_cascade_depth) continue;
         const float p = sm_true_prob[i];
@@ -238,20 +185,15 @@ __device__ __forceinline__ void fill_tree_meta(int actual_nodes, int evict_nodes
             best_leaf_prob = p;
         }
     }
-    meta.deep_prob = best_leaf_prob;
     if (best_leaf >= 0) {
-        meta.spine_len = best_depth + 1;
-        float spine_e = 0.0f;
+        stats.spine_len = best_depth + 1;
         int cur = best_leaf;
         for (int d = best_depth; d >= 0; --d) {
-            meta.spine_tokens[d] = sm_raw_tok[cur];
-            spine_e += sm_true_prob[cur];
+            stats.spine_tokens[d] = sm_raw_tok[cur];
             cur = static_cast<int>(sm_raw_par[cur]);
         }
-        meta.exp_spine = spine_e;
     } else {
-        meta.spine_len = 0;
-        meta.exp_spine = 0.0f;
+        stats.spine_len = 0;
     }
 }
 
@@ -293,26 +235,28 @@ __device__ __forceinline__ void selector_tree_impl(
     __shared__ int8_t sm_stk[MaxNodes];
     __shared__ int8_t sm_raw_to_dfs[MaxNodes];
     __shared__ int8_t sm_dfs_to_raw[MaxNodes];
-    __shared__ int sm_probes[spec::k_max_tree_probes];
 
     pdl_wait_fenced(zero_opaque);
 
     const float raw_temp = IsSolo ? pdl_ldg_dep_f32(&solo_params->temperature)
                                   : pdl_ldg_dep_f32(&batch_params->in.temperatures[bi]);
-    const float tree_temp =
-        IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_temp) : ((raw_temp <= 0.0f) ? 1.25f : 1.60f);
+    const float tree_temp = IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_cut.temperature)
+                                   : ((raw_temp <= 0.0f) ? 1.25f : 1.60f);
     const float depth_decay =
-        IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_depth_decay) : 0.95f;
+        IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_cut.depth_decay) : 0.95f;
     const int max_width =
-        IsSolo ? min(top_k, max(1, static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_max_width))))
+        IsSolo ? min(top_k, max(1, static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_cut.max_width))))
                : min(top_k, 4);
-    const int req_target = IsSolo ? static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_target_nodes))
-                                  : static_cast<int>(pdl_ldg_dep_i32(&batch_params->in.tree_target_nodes));
+    const int req_target = IsSolo
+                               ? static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_cut.target_nodes))
+                               : static_cast<int>(pdl_ldg_dep_i32(&batch_params->in.tree_target_nodes));
     const int default_target = min(MaxNodes, pred_slots + 1);
     const int target_nodes =
         (req_target > 0) ? min(MaxNodes, max(1, req_target)) : default_target;
     const int req_evict =
-        IsSolo ? static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_evict_nodes)) : 0;
+        IsSolo ? static_cast<int>(pdl_ldg_dep_i32(&solo_params->tree_cut.alt_nodes)) : 0;
+    const float min_node_prob =
+        IsSolo ? pdl_ldg_dep_f32(&solo_params->tree_cut.min_node_prob) : 0.0f;
     const int suf_ml = IsSolo ? pdl_ldg_dep_i32(&solo_params->suffix_hint.match_len) : 0;
     const int suf_cnt = IsSolo ? pdl_ldg_dep_i32(&solo_params->suffix_hint.count) : 0;
 
@@ -337,17 +281,11 @@ __device__ __forceinline__ void selector_tree_impl(
                 } else {
                     write_linear_tree_spec(solo_params->tree_spec_evict, lin_nodes, anchor);
                 }
-                zero_tree_meta(solo_params->tree_meta);
-                if (evict_n >= 4 && evict_n < lin_nodes) {
-                    solo_params->tree_meta.probe_count = 2;
-                    solo_params->tree_meta.probe_nodes[0] = static_cast<int8_t>(evict_n);
-                    solo_params->tree_meta.probe_nodes[1] = static_cast<int8_t>(lin_nodes);
-                    solo_params->tree_meta.probe_exp_tokens[0] = static_cast<float>(evict_n);
-                    solo_params->tree_meta.probe_exp_tokens[1] = static_cast<float>(lin_nodes);
-                } else {
-                    solo_params->tree_meta.probe_count = 1;
-                    solo_params->tree_meta.probe_nodes[0] = static_cast<int8_t>(lin_nodes);
-                    solo_params->tree_meta.probe_exp_tokens[0] = static_cast<float>(lin_nodes);
+                zero_tree_stats(solo_params->tree_stats);
+                solo_params->tree_stats.actual_nodes = lin_nodes;
+                for (int i = 0; i < lin_nodes; ++i) {
+                    solo_params->tree_stats.node_true_prob[i] = 1.0f;
+                    solo_params->tree_stats.node_depth[i] = static_cast<int8_t>(i);
                 }
                 solo_params->draft_count = lin_slots;
                 solo_params->tree_exhausted = (lin_nodes < target_nodes) ? 1 : 0;
@@ -562,27 +500,35 @@ __device__ __forceinline__ void selector_tree_impl(
             } else {
                 const int best_u = best_idx >> 5;
                 const int best_c = best_idx & 31;
-                const int v = step + 1;
-                const int s_par = static_cast<int>(sm_raw_dep[best_u]);
-                sm_cand_used[best_u][best_c] = 1;
-                sm_raw_nch[best_u]++;
-                const bool picked_suf =
-                    IsSolo && (sm_raw_on_suf[best_u] != 0) &&
-                    (best_c == static_cast<int>(sm_suf_slot[best_u]));
-                sm_raw_tok[v] =
-                    (IsSolo && picked_suf && sm_suf_inj[best_u] != 0)
-                        ? solo_params->suffix_hint.tokens[s_par]
-                        : cand_ids[slot_c_base +
-                                   static_cast<std::size_t>(s_par) * static_cast<std::size_t>(top_k) +
-                                   static_cast<std::size_t>(best_c)];
-                sm_raw_par[v] = static_cast<int8_t>(best_u);
-                sm_raw_dep[v] = static_cast<int8_t>(s_par + 1);
-                sm_raw_nch[v] = 0;
-                sm_raw_prob[v] = best_p;
-                sm_true_prob[v] = sm_cand_true_prob[best_u][best_c];
-                sm_raw_on_suf[v] = picked_suf ? 1 : 0;
-                sm_expand_u =
-                    (static_cast<int>(sm_raw_dep[v]) < pred_slots && step + 1 < max_steps) ? v : -1;
+                const float best_true_p = sm_cand_true_prob[best_u][best_c];
+                if (IsSolo && min_node_prob > 0.0f && step >= 1 && best_true_p < min_node_prob) {
+                    sm_actual_nodes = step + 1;
+                    sm_exhausted = 1;
+                    sm_expand_u = -1;
+                } else {
+                    const int v = step + 1;
+                    const int s_par = static_cast<int>(sm_raw_dep[best_u]);
+                    sm_cand_used[best_u][best_c] = 1;
+                    sm_raw_nch[best_u]++;
+                    const bool picked_suf =
+                        IsSolo && (sm_raw_on_suf[best_u] != 0) &&
+                        (best_c == static_cast<int>(sm_suf_slot[best_u]));
+                    sm_raw_tok[v] =
+                        (IsSolo && picked_suf && sm_suf_inj[best_u] != 0)
+                            ? solo_params->suffix_hint.tokens[s_par]
+                            : cand_ids[slot_c_base +
+                                       static_cast<std::size_t>(s_par) * static_cast<std::size_t>(top_k) +
+                                       static_cast<std::size_t>(best_c)];
+                    sm_raw_par[v] = static_cast<int8_t>(best_u);
+                    sm_raw_dep[v] = static_cast<int8_t>(s_par + 1);
+                    sm_raw_nch[v] = 0;
+                    sm_raw_prob[v] = best_p;
+                    sm_true_prob[v] = best_true_p;
+                    sm_raw_on_suf[v] = picked_suf ? 1 : 0;
+                    sm_expand_u =
+                        (static_cast<int>(sm_raw_dep[v]) < pred_slots && step + 1 < max_steps) ? v
+                                                                                               : -1;
+                }
             }
         }
         __syncthreads();
@@ -605,8 +551,8 @@ __device__ __forceinline__ void selector_tree_impl(
             } else {
                 copy_tree_spec(solo_params->tree_spec_evict, solo_params->tree_spec);
             }
-            fill_tree_meta<MaxNodes>(actual_nodes, evict_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep,
-                                     sm_true_prob, sm_probes, solo_params->tree_meta);
+            fill_tree_stats<MaxNodes>(actual_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep,
+                                      sm_true_prob, solo_params->tree_stats);
             solo_params->draft_count = actual_nodes - 1;
             solo_params->tree_exhausted = (actual_nodes < target_nodes) ? 1 : 0;
         } else {

@@ -1745,6 +1745,36 @@ def main() -> int:
         if not ok_st_ok:
             failures += 1
 
+        # 7. drafter_dynamic_cast (positive + negative)
+        checks += 2
+        s3_dc_bad = base / "s3-dc-bad"
+        (s3_dc_bad / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (s3_dc_bad / "src" / "spec" / "cast_bad.cpp").write_text(
+            "namespace seppia::spec {\n"
+            "void f(Drafter* d) { auto* m = dynamic_cast<MtpDrafter*>(d); (void)m; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_dc_bad = ss.scan_repo(s3_dc_bad).get("rule_counts", {})
+        ok_dc_bad = r_dc_bad.get("drafter_dynamic_cast", 0) == 1
+        print(f"{'PASS' if ok_dc_bad else 'FAIL'} s3-drafter-dynamic-cast-pos: rules={r_dc_bad}")
+        if not ok_dc_bad:
+            failures += 1
+
+        s3_dc_ok = base / "s3-dc-ok"
+        (s3_dc_ok / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (s3_dc_ok / "src" / "spec" / "cast_ok.cpp").write_text(
+            "namespace seppia::spec {\n"
+            "void f(Drafter* d) { auto* b = d->batch(); (void)b; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_dc_ok = ss.scan_repo(s3_dc_ok).get("rule_counts", {})
+        ok_dc_ok = r_dc_ok.get("drafter_dynamic_cast", 0) == 0
+        print(f"{'PASS' if ok_dc_ok else 'FAIL'} s3-drafter-dynamic-cast-neg: rules={r_dc_ok}")
+        if not ok_dc_ok:
+            failures += 1
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

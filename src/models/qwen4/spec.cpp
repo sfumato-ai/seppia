@@ -8,7 +8,7 @@
 #include "kernels/common/tree_spec.h"
 #include "models/qwen4/kernels.h"
 #include "nn/dispatch.h"
-#include "spec/round.h"
+#include "spec/plan/verify.h"
 
 #include <cuda_runtime.h>
 
@@ -98,7 +98,7 @@ void upload_flush_staged(State& st, T* host_pinned, T* dev_dst, const T& val, St
 
 class Qwen4Verify final : public models::ModelVerify {
   public:
-    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, spec::Drafter& drafter,
+    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, spec::Drafter* drafter,
                 int max_wide_rows) noexcept
         : models::ModelVerify(rt, slot0_pages),
           rt_(rt),
@@ -106,8 +106,10 @@ class Qwen4Verify final : public models::ModelVerify {
           max_wide_rows_(max_wide_rows) {}
 
     const uint16_t* taps_ptr() const noexcept {
-        return rt_.wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(rt_.state_->dev_hc_mid)
-                                 : (drafter_.has_taps() ? rt_.state_->dev_taps : nullptr);
+        return rt_.wants_raw_hc_
+                   ? reinterpret_cast<const uint16_t*>(rt_.state_->dev_hc_mid)
+                   : ((drafter_ != nullptr && drafter_->caps().has_taps) ? rt_.state_->dev_taps
+                                                                         : nullptr);
     }
 
     int stage_ple_tree_async(const void* src_spec, const seppia::kernels::TreeSpec* dev_tree_spec,
@@ -181,44 +183,96 @@ class Qwen4Verify final : public models::ModelVerify {
         return in;
     }
 
-    spec::VerifyMode mode(const Sampling& sampling, bool has_modifiers, const spec::Drafter& d,
-                          int pos, int) override {
+    void prepare_session(const Sampling& sampling, spec::Drafter* drafter) override {
+        const spec::Drafter* d = drafter != nullptr ? drafter : drafter_;
+        if (d == nullptr || !d->caps().supports_tree || tree_disabled_noted_) return;
+        const bool has_modifiers = rt_.sampler_.slot_has_modifiers(0);
+        const spec::VerifyCaps c = caps(sampling, has_modifiers);
+        const bool has_tree = spec::has_cap(c, spec::VerifyCaps::tree_greedy) ||
+                              spec::has_cap(c, spec::VerifyCaps::tree_topk) ||
+                              spec::has_cap(c, spec::VerifyCaps::tree_dense);
+        if (has_tree) return;
+        tree_disabled_noted_ = true;
+        const State& st = *rt_.state_;
+        const Weights& w = *rt_.weights_;
+        const bool ple_uva = st.has_ple && w.ple_uva.active();
+        const bool tree_kv_ok = kv::is_supported_format(st.kv.format);
+        const bool tree_ple_ok =
+            !st.has_ple || ple_uva ||
+            (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
+        const char* reason = w.embed_on_host ? "embed_on_host (UVA unavailable)"
+                           : !tree_ple_ok    ? "PLE copy stream unavailable"
+                           : !tree_kv_ok     ? "unsupported KV format"
+                           : has_modifiers   ? "active logit modifiers"
+                                             : "dense logits workspace unavailable";
+        perf::state().note("tree_verify_disabled", reason);
+    }
+
+    spec::VerifyCaps caps(const Sampling& sampling, bool has_modifiers) const noexcept override {
         const State& st = *rt_.state_;
         const Weights& w = *rt_.weights_;
         const seppia::kernels::head::SamplingParams sp = spec::to_sampling_params(sampling);
         const nn::StepHeadKind head_kind = pick_solo_head_kind(w, st, sp, has_modifiers, false);
         const bool fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
         const bool fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
-        const SoloTreeVerifyInput tree_in =
-            rt_.solo_tree_verify_input(d, sampling, has_modifiers);
-        const bool supports_tree = can_solo_tree_verify(tree_in);
-        if (d.supports_tree_mode() && !supports_tree && !tree_disabled_noted_) {
-            tree_disabled_noted_ = true;
-            const char* reason = tree_in.embed_on_host ? "embed_on_host (UVA unavailable)"
-                               : !tree_in.tree_ple_ok    ? "PLE copy stream unavailable"
-                               : !tree_in.tree_kv_ok     ? "unsupported KV format"
-                               : tree_in.has_modifiers   ? "active logit modifiers"
-                                                         : "dense logits workspace unavailable";
-            perf::state().note("tree_verify_disabled", reason);
-        }
+        const bool greedy = (sp.temperature <= 0.0f);
+        const bool exl3_greedy =
+            greedy && seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1);
+        const bool ple_uva = st.has_ple && w.ple_uva.active();
+        const bool dense_tree =
+            !has_modifiers && st.dev_logits != nullptr && st.head_scratch != nullptr;
+        const int tree_top_k = greedy ? 1 : sp.top_k;
+        const nn::HeadSampleQuery hq{
+            .m = k_max_decode_m,
+            .top_k = tree_top_k,
+            .pruned_max_m = seppia::kernels::head::pruned::k_max_batch_rows,
+            .pruned_max_k = k_graph_top_k,
+            .has_pruned = st.pruned_head.ready,
+            .has_s8tc_q6k =
+                seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
+                                                               tree_top_k),
+            .has_exl3_topk = (tree_top_k == 1) && exl3_greedy,
+        };
+        const bool tree_kv_ok = kv::is_supported_format(st.kv.format);
+        const bool tree_ple_ok =
+            !st.has_ple || ple_uva ||
+            (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
+        const bool supports_tree = drafter_ != nullptr && drafter_->caps().supports_tree &&
+                                   !w.embed_on_host && tree_ple_ok && tree_kv_ok &&
+                                   !has_modifiers &&
+                                   nn::supports_graphed_tree_verify(hq, dense_tree);
 
-        const bool sealed_kv_wide_ready =
-            !kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
-            (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows));
-        return plan_solo_verify_mode(SoloVerifyModeInput{
-            .supports_tree = supports_tree,
-            .fast_greedy = fast_greedy,
-            .fast_topk = fast_topk,
-            .dense_tree = tree_in.dense_tree,
-            .sealed_kv_wide_ready = sealed_kv_wide_ready,
-            .pos = pos,
-            .indexer_compress_ratio = rt_.model_.indexer_compress_ratio,
-            .wants_sparse_qsa = rt_.wants_sparse_qsa(pos + k_max_decode_m),
-        });
+        spec::VerifyCaps out = spec::VerifyCaps::none;
+        if (supports_tree) {
+            if (fast_greedy) out = out | spec::VerifyCaps::tree_greedy;
+            if (fast_topk) out = out | spec::VerifyCaps::tree_topk;
+            if (dense_tree) out = out | spec::VerifyCaps::tree_dense;
+            if (fast_greedy || fast_topk) out = out | spec::VerifyCaps::solo_mega_graph;
+        }
+        if (fast_greedy || fast_topk) {
+            out = out | spec::VerifyCaps::wide_linear_verify | spec::VerifyCaps::cascade_two_pass;
+            if (fast_topk) out = out | spec::VerifyCaps::wide_sampled;
+            if (!kv::is_sealed(st.kv.format) || st.kv.num_layers == 0 ||
+                (rt_.slot0_block_table() != nullptr && st.has_solo_stash(st.gdn_stash_max_rows))) {
+                out = out | spec::VerifyCaps::sealed_kv_wide;
+            }
+        }
+        return out;
+    }
+
+    bool allow_branching_tree(int pos) const noexcept override {
+        const int ratio = rt_.model_.indexer_compress_ratio > 0
+                              ? rt_.model_.indexer_compress_ratio
+                              : k_idx_compress;
+        if (ratio > 1 && rt_.wants_sparse_qsa(pos + k_max_decode_m)) {
+            const int rem = ratio - (pos % ratio);
+            if (rem <= k_max_decode_m) return false;
+        }
+        return true;
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                        spec::Drafter& d) override {
+                                        spec::Drafter* d) override {
         Model& rt = rt_;
         State& st = *rt.state_;
         const Weights& w = *rt.weights_;
@@ -244,7 +298,7 @@ class Qwen4Verify final : public models::ModelVerify {
             const int32_t anchor = req.tokens.empty() ? 0 : req.tokens[0];
             const std::array<int32_t, 1> tok_arr{anchor};
             const nn::StepHeadKind head_kind =
-                pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+                pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round());
             const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
             const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
             rt.set_inputs(tok_arr, req.pos);
@@ -281,49 +335,23 @@ class Qwen4Verify final : public models::ModelVerify {
                 single_tok = *st.host_out_token_pinned;
                 outcome.rng_counter_after = rng.counter;
             } else {
-                if (req.constrain_round) {
-                    (void)nn::apply_single_bitmask(bitmask_buf(st), st.dev_logits, st.dev_logits,
-                                               rt.model_.vocab_size, rt.model_.vocab_size,
-                                               req.constraint, stream);
-                }
-                const nn::SlotInput sl_in{
-                    .slot_id = 0,
-                    .token_id = anchor,
-                    .seq_tokens = req.pos,
-                    .new_page_id = -1,
-                    .new_logical_page = -1,
-                    .draft_tokens = 0,
-                    .offset_rows = 0,
-                };
-                const nn::SlotSampling sl_samp{
-                    .params = req.sampling,
-                    .rng_seed = req.rng.seed,
-                    .rng_counter = req.rng.counter,
-                    .forced_token_id = -1,
-                    .has_modifiers = req.has_modifiers,
-                };
-                nn::BatchRequest breq{};
-                breq.slots = std::span<const nn::SlotInput>(&sl_in, 1);
-                breq.sampling = std::span<const nn::SlotSampling>(&sl_samp, 1);
-                breq.active_slots = 1;
-                breq.bucket_slots = 1;
-                breq.total_rows = 1;
-                rt.sampler_.stage_request(breq, stream);
-                rt.sampler_.emit_apply_and_sample(st.dev_logits, rt.model_.vocab_size, breq, stream,
-                                                  req.has_modifiers);
-                CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned,
-                                           rt.sampler_.sampled_tokens_dev(), sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, stream));
-                CUDA_CHECK(cudaMemcpyAsync(st.host_solo_error_pinned,
-                                           rt.sampler_.slot_errors_dev(), sizeof(nn::SlotError),
-                                           cudaMemcpyDeviceToHost, stream));
-                cuda::sync_download(stream);
+                const nn::SlotSampler::SoloVerifyOut res =
+                    rt.sampler_.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+                        .logits_dev = st.dev_logits,
+                        .logits_stride_elems = rt.model_.vocab_size,
+                        .pos = req.pos,
+                        .rows = 1,
+                        .tokens = tok_arr,
+                        .sampling = req.sampling,
+                        .rng = req.rng,
+                        .has_modifiers = req.has_modifiers,
+                        .constraint = req.constrain_round() ? req.constraint : nullptr,
+                        .bitmask = bitmask_buf(st),
+                        .stream = stream,
+                    });
                 st.step_io.in_flight = false;
-                if (*st.host_solo_error_pinned != nn::SlotError::none) {
-                    throw std::runtime_error("invalid_logits");
-                }
-                single_tok = *st.host_out_token_pinned;
-                if (req.sampling.temperature > 0.0f) outcome.rng_counter_after = req.rng.counter + 1;
+                single_tok = res.next_token;
+                outcome.rng_counter_after = res.rng_counter_after;
             }
             last_was_linear_decode_ = true;
             outcome.accepted = 0;
@@ -448,7 +476,7 @@ class Qwen4Verify final : public models::ModelVerify {
         const int rem_ctx = st.kv.max_ctx - req.pos;
         const int tree_linear_bucket = (m <= k_evict_tree_m) ? k_evict_tree_m : k_max_decode_m;
         const uint8_t bucket_rows =
-            (d.supports_tree_mode() && req.path != spec::VerifyPath::wide &&
+            (d != nullptr && d->caps().supports_tree && req.path != spec::VerifyPath::wide &&
              req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
              tree_linear_bucket <= rem_ctx)
                 ? static_cast<uint8_t>(tree_linear_bucket)
@@ -484,7 +512,7 @@ class Qwen4Verify final : public models::ModelVerify {
         }
 
         const nn::StepHeadKind head_kind =
-            pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+            pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round());
         const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
         const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
         const bool overlap_ctx_proj =
@@ -512,7 +540,7 @@ class Qwen4Verify final : public models::ModelVerify {
         }
 
         const bool tree_ctx_tail_eager =
-            d.supports_tree_mode() && req.path != spec::VerifyPath::wide &&
+            d != nullptr && d->caps().supports_tree && req.path != spec::VerifyPath::wide &&
             req.path != spec::VerifyPath::cascade && m <= k_max_decode_m &&
             tree_linear_bucket > rem_ctx;
         const cuda::GraphOutcome replay =
@@ -577,59 +605,25 @@ class Qwen4Verify final : public models::ModelVerify {
             next_tok = st.host_accept_pinned->next;
             outcome.rng_counter_after = rng.counter;
         } else {
-            if (req.constrain_round) {
-                nn::apply_batch_bitmask(bitmask_buf(st), st.dev_logits, rt.model_.vocab_size,
-                                    rt.model_.vocab_size,
-                                    std::span<const int32_t>(step_tokens.data() + 1,
-                                                             static_cast<std::size_t>(k_draft)),
-                                    req.constraint, stream);
-            }
-            const nn::SlotInput sl_in{
-                .slot_id = 0,
-                .token_id = step_tokens[0],
-                .seq_tokens = req.pos,
-                .new_page_id = -1,
-                .new_logical_page = -1,
-                .draft_tokens = k_draft,
-                .offset_rows = 0,
-            };
-            const nn::SlotSampling sl_samp{
-                .params = req.sampling,
-                .rng_seed = req.rng.seed,
-                .rng_counter = req.rng.counter,
-                .forced_token_id = -1,
-                .has_modifiers = req.has_modifiers,
-            };
-            nn::BatchRequest breq{};
-            breq.slots = std::span<const nn::SlotInput>(&sl_in, 1);
-            breq.sampling = std::span<const nn::SlotSampling>(&sl_samp, 1);
-            breq.draft_token_ids =
-                std::span<const int32_t>(step_tokens.data() + 1, static_cast<std::size_t>(k_draft));
-            breq.active_slots = 1;
-            breq.bucket_slots = 1;
-            breq.total_rows = m;
-            breq.verify_bucket_rows = m;
-            rt.sampler_.stage_request(breq, stream);
-            rt.sampler_.emit_apply_and_sample(st.dev_logits, rt.model_.vocab_size, breq, stream,
-                                              req.has_modifiers);
-            CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned,
-                                       rt.sampler_.slot_accepted_tokens_dev(), sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(st.host_draft_tokens_pinned,
-                                       rt.sampler_.sampled_tokens_dev(),
-                                       static_cast<std::size_t>(m) * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(st.host_solo_error_pinned, rt.sampler_.slot_errors_dev(),
-                                       sizeof(nn::SlotError), cudaMemcpyDeviceToHost, stream));
-            cuda::sync_download(stream);
+            const nn::SlotSampler::SoloVerifyOut res =
+                rt.sampler_.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+                    .logits_dev = st.dev_logits,
+                    .logits_stride_elems = rt.model_.vocab_size,
+                    .pos = req.pos,
+                    .rows = m,
+                    .tokens =
+                        std::span<const int32_t>(step_tokens.data(), static_cast<std::size_t>(m)),
+                    .sampling = req.sampling,
+                    .rng = req.rng,
+                    .has_modifiers = req.has_modifiers,
+                    .constraint = req.constrain_round() ? req.constraint : nullptr,
+                    .bitmask = bitmask_buf(st),
+                    .stream = stream,
+                });
             st.step_io.in_flight = false;
-            if (*st.host_solo_error_pinned != nn::SlotError::none) {
-                throw std::runtime_error("invalid_logits");
-            }
-            const int acc_total = std::clamp(*st.host_out_token_pinned, 1, m);
-            accepted = acc_total - 1;
-            next_tok = st.host_draft_tokens_pinned[accepted];
-            outcome.rng_counter_after = req.rng.counter + static_cast<uint64_t>(acc_total);
+            accepted = res.accepted;
+            next_tok = res.next_token;
+            outcome.rng_counter_after = res.rng_counter_after;
         }
 
         outcome.accepted = accepted;
@@ -639,7 +633,8 @@ class Qwen4Verify final : public models::ModelVerify {
         return outcome;
     }
 
-    void commit_or_rollback(const spec::StateCommit& sc) override {
+    void commit_and_overlap(const spec::StateCommit& sc,
+                            FunctionRef<void()> overlap_fn) override {
         Model& rt = rt_;
         State& st = *rt.state_;
         const Stream stream = rt.stream_.get();
@@ -648,6 +643,7 @@ class Qwen4Verify final : public models::ModelVerify {
                      "qwen4: verification commit exceeds live rows");
         if (last_was_linear_decode_) {
             rt.shift_slot_ple_prev(0, sc.batch_tokens);
+            if (overlap_fn) overlap_fn();
             return;
         }
         if (st.num_gdn > 0) {
@@ -669,7 +665,7 @@ class Qwen4Verify final : public models::ModelVerify {
                 static_assert(k_max_step_rows <= kv::k_seal_max_commit_rows);
                 upload_flush_staged(st, st.host_flush_gdn_accepted_pinned,
                                     st.dev_flush_gdn_accepted, sc.keep_rows, stream);
-                spec::commit_gqa_batch(
+                models::commit_gqa_batch(
                     st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(rt.model_)),
                     st.dev_flush_gdn_slots, st.dev_flush_gdn_accepted, nullptr, 1, false,
                     st.slots.dev_block_tables, st.slots.max_pages_per_slot, stream);
@@ -680,10 +676,10 @@ class Qwen4Verify final : public models::ModelVerify {
         }
 
         rt.shift_slot_ple_prev(0, sc.batch_tokens);
-        if (last_tree_ctx_preproj_) {
+        if (last_tree_ctx_preproj_ && drafter_ != nullptr) {
             const uint16_t* const taps = taps_ptr();
             if (taps != nullptr) {
-                drafter_.note_context_preprojected(
+                drafter_->note_context_preprojected(
                     taps, last_tree_m_,
                     std::span<const int16_t>(sc.tree_commit.path,
                                              static_cast<std::size_t>(sc.keep_rows)));
@@ -692,11 +688,12 @@ class Qwen4Verify final : public models::ModelVerify {
         if (sc.is_terminal) {
             rt.flush_pending_gdn_if_needed(stream);
         }
+        if (overlap_fn) overlap_fn();
     }
 
   private:
     Model& rt_;
-    spec::Drafter& drafter_;
+    spec::Drafter* drafter_ = nullptr;
     int max_wide_rows_ = k_max_decode_m;
     bool tree_disabled_noted_ = false;
     int last_next_gdn_bank_ = 0;
@@ -779,8 +776,8 @@ const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
 
 spec::Stats Model::run_spec_decode(const SpecRequest& req,
                                    FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
-    SEPPIA_CHECK(req.drafter != nullptr, "qwen4::run_spec_decode: null drafter");
-    spec::Drafter& drafter = *req.drafter;
+    SEPPIA_CHECK(req.drafter != nullptr || req.suffix != nullptr,
+                 "qwen4::run_spec_decode: null drafter and suffix");
     SEPPIA_CHECK(req.sampling.forced.empty() && state_->gdn_stash_max_rows >= k_max_decode_m,
                  "qwen4::run_spec_decode: requires unforced sampling and initialized stash");
 
@@ -788,8 +785,8 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         !kv::is_sealed(state_->kv.format) || state_->kv.num_layers == 0 ||
         (slot0_block_table() != nullptr && state_->has_solo_stash(state_->gdn_stash_max_rows));
     const mem::SoloWideMode solo_wide = mem::plan_solo_wide_mode(
-        drafter.kind(), drafter.slot_caps().max_suffix_slots > 0,
-        family().caps.max_dflash2_cascade_passes);
+        req.drafter != nullptr ? req.drafter->caps().kind : spec::Kind::suffix,
+        req.suffix != nullptr, family().caps.max_dflash2_cascade_passes);
     int max_wide_rows = k_max_decode_m;
     if (seal_wide_ready) {
         int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
@@ -806,11 +803,6 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
             rt.sync_pending_draft_prompt();
             rt.flush_pending_gdn_if_needed(rt.stream_.get());
             rt.set_l2_window_suspended(false);
-            const bool has_offloaded = has_live_offloaded_experts(*rt.weights_);
-            if (!rt.solo_draft_cost_.is_configured() ||
-                rt.solo_draft_cost_.has_offloaded_experts() != has_offloaded) {
-                rt.solo_draft_cost_.configure(has_offloaded);
-            }
             const int need_rows = std::max(k_max_decode_m, rt.state_->gdn_stash_max_rows);
             (void)rt.sampler_.ensure_spec_rows(
                 rt.model_.vocab_size, std::max(1, rt.state_->slots.max_slots), need_rows,
@@ -826,6 +818,12 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
             } catch (...) {
                 if (rt.state_) rt.state_->pending_gdn.reset();
             }
+            if (rt.state_ && rt.state_->pending_spill_settle_rows > 0) {
+                if (rt.weights_ && rt.weights_->spill_moe != nullptr) {
+                    rt.weights_->spill_moe->settle_accepted(rt.state_->pending_spill_settle_rows);
+                }
+                rt.state_->pending_spill_settle_rows = 0;
+            }
         }
     } scope(*this, req.start_pos);
 
@@ -833,10 +831,10 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         (slot0_block_table() != nullptr && !state_->slots.host_slot_pages.empty())
             ? &state_->slots.host_slot_pages[0]
             : nullptr;
-    Qwen4Verify vm(*this, slot0_pages, drafter, max_wide_rows);
+    Qwen4Verify vm(*this, slot0_pages, req.drafter, max_wide_rows);
     spec::VerifyConfig cfg{};
     cfg.sampler = &sampler_;
-    cfg.solo_draft_cost = &solo_draft_cost_;
+    cfg.budget = req.budget;
     cfg.spill_moe = weights_->spill_moe.get();
     cfg.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
     cfg.cur_pos = &state_->cur_pos;
@@ -851,13 +849,14 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
     cfg.max_wide_rows = max_wide_rows;
     cfg.max_tree_nodes = k_qwen4_max_tree_nodes;
     cfg.evict_tree_nodes = k_evict_tree_m;
-    cfg.has_taps = drafter.has_taps() && num_taps_ > 0;
+    cfg.has_taps = req.drafter != nullptr && req.drafter->caps().has_taps && num_taps_ > 0;
     cfg.seal_wide_ready = seal_wide_ready;
     cfg.has_offloaded_experts = has_live_offloaded_experts(*weights_);
 
     const spec::Stats stats = spec::run_verify(
         vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens, req.sampling,
-        req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
+        req.stop_ids, spec::Sources{req.drafter, req.suffix}, on_tokens, req.cancel,
+        req.prompt_ids, req.sink, &draft_host_io_);
     moe_tier_.refresh_stats();
     return stats;
 }
@@ -887,7 +886,7 @@ SoloTreeVerifyInput Model::solo_tree_verify_input(const spec::Drafter& drafter,
         (static_cast<bool>(st.ple_copy_stream) && st.has_ple_staging_ring());
     return SoloTreeVerifyInput{
         .kv_resident_active = info_.kv_resident_active,
-        .drafter_supports_tree = drafter.supports_tree_mode(),
+        .drafter_supports_tree = drafter.caps().supports_tree,
         .embed_on_host = w.embed_on_host,
         .tree_ple_ok = tree_ple_ok,
         .tree_kv_ok = kv::is_supported_format(st.kv.format),

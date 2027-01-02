@@ -94,8 +94,9 @@ int preferred_pages(const KvPoolStats& ks, int step) noexcept {
 }  // namespace
 
 Loop::Loop(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
-           const LoopConfig& config, std::unique_ptr<LoopDevice> device)
-    : impl_(std::make_unique<Impl>(runtime, drafter, store, config, std::move(device))) {}
+           const LoopConfig& config, std::unique_ptr<LoopDevice> device,
+           spec::SuffixPool* suffix)
+    : impl_(std::make_unique<Impl>(runtime, drafter, store, config, std::move(device), suffix)) {}
 
 Loop::~Loop() noexcept = default;
 void Loop::stop() noexcept { impl_->stop(); }
@@ -130,18 +131,24 @@ std::vector<LayerResidency> Loop::layer_residency() const { return impl_->layer_
 const KvPool& Loop::kv_pool() const noexcept { return impl_->kv_pool_; }
 
 Loop::Impl::Impl(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
-                 const LoopConfig& config, std::unique_ptr<LoopDevice> device)
+                 const LoopConfig& config, std::unique_ptr<LoopDevice> device,
+                 spec::SuffixPool* suffix)
     : runtime_(runtime),
       drafter_(drafter),
+      suffix_(suffix),
       store_(store),
       cfg_(config),
       device_(std::move(device)),
       batch_spec_(runtime.batch_spec()),
-      spec_gate_(config.spec_policy),
       kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)),
       kv_state_(kv_pool_, runtime_, device_.get()),
       init_mapped_pages_(kv_pool_.stats().mapped_pages),
       max_active_slots_(kv_pool_.config().max_slots) {
+    {
+        const bool offloaded = cfg_.has_offloaded_experts || batch_spec_.has_offloaded_experts;
+        spec_timing_.configure(cfg_.is_moe_model, offloaded);
+        reset_all_slot_budgets();
+    }
     reload_tier_index();
     publish_stats_snapshot();
     const auto start = [this](std::thread& worker, WorkerRole role) {
@@ -637,9 +644,15 @@ void Loop::Impl::reset_slot_and_drafter(int32_t slot_id) noexcept {
         runtime_.reset_slot(slot_id);
     } catch (...) {
     }
-    if (drafter_ != nullptr) {
+    if (spec::BatchDrafter* bd = batch_drafter(); bd != nullptr) {
         try {
-            drafter_->reset_slot(slot_id, runtime_.stream());
+            bd->reset_slot(slot_id, runtime_.stream());
+        } catch (...) {
+        }
+    }
+    if (suffix_ != nullptr) {
+        try {
+            suffix_->reset_slot(slot_id);
         } catch (...) {
         }
     }
@@ -824,7 +837,7 @@ void Loop::Impl::handle_worker_exception(std::exception_ptr ep, bool known_fatal
         } catch (...) {
         }
     }
-    has_batch_prev_step_end_ = false;
+    batch_step_anchor_ = StepAnchor::none;
     discard_pending_batch_draft();
     release_idle_warm();
     std::deque<std::shared_ptr<Request>> failed_waiting;
@@ -1028,7 +1041,7 @@ void Loop::Impl::handle_control_cmds() {
             run_guarded([&] {
                 discard_pending_batch_draft();
                 release_idle_warm();
-                spec_gate_.reset_all();
+                reset_all_slot_budgets();
                 (void)kv_state_.evict_cached_above(0);
                 (void)sync_shrink_kv_pages(
                     init_mapped_pages_, {.force_evict_unparked = true, .release_to_driver = true});
@@ -1036,6 +1049,7 @@ void Loop::Impl::handle_control_cmds() {
                 (void)kv_pool_.take_freed_pages();
                 runtime_.reset_state();
                 if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
+                if (suffix_ != nullptr) suffix_->reset_all();
                 refresh_elastic_cache_gauges();
                 has_idle_since_ = false;
                 idle_reclaim_blocked_ = false;
@@ -1104,7 +1118,7 @@ void Loop::Impl::force_release_orphan_slots_and_evict_l1() noexcept {
         const int max_slots = kv_pool_.config().max_slots;
         for (int32_t s = 0; s < max_slots; ++s) {
             if (kv_pool_.is_slot_active(s)) {
-                spec_gate_.release_slot(s);
+                release_slot_budget(s);
                 try {
                     kv_state_.release_slot(s);
                 } catch (...) {
@@ -1123,8 +1137,8 @@ Loop::Impl::AdmitHeadroom Loop::Impl::compute_admit_headroom(const Request& req)
     const int remaining_gen_tokens =
         std::max(0, req.max_new_tokens - static_cast<int>(req.committed_gen.size()));
     const int spec_tokens =
-        (remaining_gen_tokens > 1 && drafter_ != nullptr && cfg_.use_multi_slot_spec)
-            ? std::min(drafter_->max_tokens(), remaining_gen_tokens - 1)
+        (remaining_gen_tokens > 1 && has_spec_source() && cfg_.use_multi_slot_spec)
+            ? std::min(max_spec_draft_tokens(), remaining_gen_tokens - 1)
             : 0;
     const int seal_tail_tokens =
         (kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0 &&
@@ -1238,13 +1252,20 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
                                     int saved_split, bool drafter_synced) {
         bump_slot_generation(slot_id);
         sync_slot_pages(slot_id);
-        spec_gate_.bind_slot(slot_id, req->id);
+        bind_slot_budget(slot_id, req->id);
         slot_scope.spec_bound = true;
-        if (drafter_ != nullptr) {
+        if (spec::BatchDrafter* bd = batch_drafter(); bd != nullptr) {
             if (drafter_synced) {
-                drafter_->retain_slot_prefix(slot_id, start_pos, runtime_.stream());
+                bd->retain_slot_prefix(slot_id, start_pos, runtime_.stream());
             } else {
-                drafter_->reset_slot(slot_id, runtime_.stream());
+                bd->reset_slot(slot_id, runtime_.stream());
+            }
+        }
+        if (suffix_ != nullptr) {
+            if (drafter_synced) {
+                suffix_->retain_slot_prefix(slot_id, start_pos);
+            } else {
+                suffix_->reset_slot(slot_id);
             }
         }
         const std::vector<int32_t> pen_hist =
@@ -1264,11 +1285,10 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
         ar->suffix_synced_pos = drafter_synced ? start_pos : -1;
         ar->is_prefilling = true;
 
-        if (drafter_ != nullptr && !drafter_synced && start_pos > 0) {
-            drafter_->observe_slot(
+        if (suffix_ != nullptr && !drafter_synced && start_pos > 0) {
+            suffix_->observe_slot(
                 slot_id, 0,
-                std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
-                nullptr, runtime_.stream());
+                std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)));
             ar->suffix_synced_pos = start_pos;
         }
         active_.reserve(active_.size() + 1);
@@ -1549,8 +1569,8 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
                 }
             } else if (rem_gen > 0) {
                 const int entry_spec =
-                    (drafter_ != nullptr && cfg_.use_multi_slot_spec)
-                        ? std::min(drafter_->max_tokens(), std::max(0, rem_gen - 1))
+                    (has_spec_source() && cfg_.use_multi_slot_spec)
+                        ? std::min(max_spec_draft_tokens(), std::max(0, rem_gen - 1))
                         : 0;
                 const int step_growth =
                     std::min(rem_gen, std::max(page_tokens, 1 + entry_spec));
@@ -1984,10 +2004,18 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
         return;
     }
 
-    if (drafter_ != nullptr && split.chunk > 0) {
-        const spec::SlotCaps dcaps = drafter_->slot_caps();
-        if (active_req.slot_id < dcaps.max_suffix_slots) active_req.suffix_synced_pos = split.next_pos;
-        if (active_req.slot_id < dcaps.max_neural_slots) active_req.neural_synced_pos = split.next_pos;
+    if (split.chunk > 0) {
+        if (suffix_ != nullptr && active_req.slot_id < suffix_->max_suffix_slots()) {
+            suffix_->observe_slot(
+                active_req.slot_id, active_req.prefill_pos,
+                std::span<const int32_t>(active_req.all_tokens.data() + active_req.prefill_pos,
+                                         static_cast<std::size_t>(split.chunk)));
+            active_req.suffix_synced_pos = split.next_pos;
+        }
+        if (spec::BatchDrafter* bd = batch_drafter();
+            bd != nullptr && active_req.slot_id < bd->slot_caps().max_neural_slots) {
+            active_req.neural_synced_pos = split.next_pos;
+        }
     }
 
     active_req.prefill_pos = split.next_pos;
@@ -2093,8 +2121,10 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
         (runtime_.family_caps().batch.max_spec_verify_rows == 0 ||
          mem::floor_verify_bucket_rows(batch_spec_.max_spec_verify_rows) > 1);
     if (allow_solo_spec && solo_verify_ready && active_.size() == 1 && active_req.slot_id == 0 &&
-        drafter_ != nullptr && !active_req.req->sampling.logprobs &&
-        runtime_.supports_solo_fastpath(*drafter_, active_req.req->sampling) &&
+        has_spec_source() && !active_req.req->sampling.logprobs &&
+        !runtime_.kv_resident_active() &&
+        (drafter_ == nullptr ||
+         runtime_.supports_solo_fastpath(*drafter_, active_req.req->sampling)) &&
         (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
         {
@@ -2144,14 +2174,12 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
     }
     const int pre_sample_seq = active_req.seq_tokens;
     const bool keep_going = commit_tokens(active_req, tok_arr, lp_span, reason);
-    if (keep_going && drafter_ != nullptr && active_req.seq_tokens > pre_sample_seq) {
+    if (keep_going && has_spec_source() && active_req.seq_tokens > pre_sample_seq) {
         if (active_req.neural_synced_pos == pre_sample_seq) {
             active_req.neural_synced_pos = active_req.seq_tokens;
         }
-        const spec::SlotCaps dcaps = drafter_->slot_caps();
-        if (active_req.slot_id < dcaps.max_suffix_slots) {
-            drafter_->observe_slot(active_req.slot_id, pre_sample_seq, tok_arr, nullptr,
-                                   runtime_.stream());
+        if (suffix_ != nullptr && active_req.slot_id < suffix_->max_suffix_slots()) {
+            suffix_->observe_slot(active_req.slot_id, pre_sample_seq, tok_arr);
             active_req.suffix_synced_pos = active_req.seq_tokens;
         }
     }
@@ -2164,6 +2192,7 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
 
 void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
                                        bool allow_packed) {
+    batch_step_anchor_ = StepAnchor::none;
     ActiveReq* leader = active_[leader_idx].get();
     for (std::size_t i = active_.size(); i-- > 0;) {
         if (active_[i]->is_prefilling && is_request_cancelled(*active_[i]->req)) {
@@ -2324,7 +2353,7 @@ void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
     }
 
     const bool is_packed = items.size() >= 2;
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
+    const bool record_taps = (drafter_ != nullptr && drafter_->caps().has_taps);
     if (!is_packed) {
         PrefillItem& item = items.front();
         for (const PromptImage& img : item.ar->req->images) {
@@ -2438,7 +2467,7 @@ void Loop::Impl::preempt_one_victim() {
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(vidx));
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
 
-    spec_gate_.release_slot(vid);
+    release_slot_budget(vid);
     reset_slot_and_drafter(vid);
     defer_admit_after_preempt_ = true;
     victim_ar->req->is_resumed = true;
@@ -2519,9 +2548,9 @@ void Loop::Impl::finish_active(std::size_t idx, FinishReason reason, bool allow_
                 if (check_device_fatal_noexcept()) fatal_park_ep = std::current_exception();
             }
         }
-        spec_gate_.release_slot(ar->slot_id);
+        release_slot_budget(ar->slot_id);
+        batch_step_anchor_ = StepAnchor::none;
         if (active_.empty()) {
-            has_batch_prev_step_end_ = false;
             idle_reclaim_blocked_ = false;
         }
         const int kv_tokens =
@@ -2551,7 +2580,7 @@ void Loop::Impl::finish_active(std::size_t idx, FinishReason reason, bool allow_
     }
 
     if (!slot_released && ar->slot_id >= 0) {
-        spec_gate_.release_slot(ar->slot_id);
+        release_slot_budget(ar->slot_id);
         try {
             kv_state_.release_slot(ar->slot_id);
         } catch (...) {
@@ -2561,8 +2590,8 @@ void Loop::Impl::finish_active(std::size_t idx, FinishReason reason, bool allow_
         } catch (...) {
         }
     }
+    batch_step_anchor_ = StepAnchor::none;
     if (active_.empty()) {
-        has_batch_prev_step_end_ = false;
         idle_reclaim_blocked_ = false;
     }
     publish_stats_snapshot();
@@ -2587,15 +2616,15 @@ void Loop::Impl::fail_active(std::size_t idx, std::exception_ptr ep) {
 
     if (ar->slot_id >= 0) {
         invalidate_pending_batch_draft_slot(ar->slot_id);
-        spec_gate_.release_slot(ar->slot_id);
+        release_slot_budget(ar->slot_id);
         try {
             kv_state_.release_slot(ar->slot_id);
         } catch (...) {
         }
         reset_slot_and_drafter(ar->slot_id);
     }
+    batch_step_anchor_ = StepAnchor::none;
     if (active_.empty()) {
-        has_batch_prev_step_end_ = false;
         idle_reclaim_blocked_ = false;
     }
     publish_stats_snapshot();

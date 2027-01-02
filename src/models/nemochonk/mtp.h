@@ -35,7 +35,4 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const spec::Settin
 std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, const spec::Settings& settings,
                                                  int max_ctx_tokens);
 
-std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(Model& rt, const spec::Settings& settings,
-                                                        int max_ctx_tokens);
-
 }  // namespace seppia::models::nemochonk

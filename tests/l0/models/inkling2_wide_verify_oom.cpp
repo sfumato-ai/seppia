@@ -5,7 +5,8 @@
 #include "kernels/blas/blas.h"
 #include "l0_harness.h"
 #include "models/inkling2/internal.h"
-#include "spec/round.h"
+#include "spec/plan/verify.h"
+#include "spec/suffix.h"
 #include "synthetic/inkling2.h"
 #include "test_support.h"
 
@@ -231,23 +232,19 @@ void test_inkling2_scratch_arena_fixed_ssot(GpuContext& ctx) {
 
 class SyntheticBurstDrafter final : public spec::Drafter {
   public:
-    SyntheticBurstDrafter(std::vector<int32_t> ref_tokens, int vocab_size, bool trigger_wide_once,
-                          Stream stream)
+    SyntheticBurstDrafter(std::vector<int32_t> ref_tokens, int vocab_size)
         : ref_(std::move(ref_tokens)),
           vocab_(vocab_size),
-          trigger_wide_once_(trigger_wide_once),
-          dev_tokens_(static_cast<std::size_t>(k_max_draft) * sizeof(int32_t)) {
-        (void)stream;
+          dev_tokens_(static_cast<std::size_t>(k_max_draft) * sizeof(int32_t)) {}
+
+    spec::Caps caps() const noexcept override {
+        spec::Caps c{};
+        c.kind = spec::Kind::dflash2;
+        c.fingerprint_hash = 0x51A1C0DEull;
+        c.max_tokens = 4;
+        c.has_taps = false;
+        return c;
     }
-
-    int wide_rounds = 0;
-    int last_wide_proposed = 0;
-    int last_wide_accepted = -1;
-
-    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return 4; }
-    uint64_t fingerprint_hash() const noexcept override { return 0x51A1C0DEull; }
     spec::Proposal proposal_buffers() const noexcept override {
         spec::Proposal p{};
         p.mode = spec::Mode::greedy_only;
@@ -256,21 +253,16 @@ class SyntheticBurstDrafter final : public spec::Drafter {
         return p;
     }
 
-    void reset(Stream) override {
-        emitted_ = 0;
-        wide_rounds = 0;
-        last_wide_proposed = 0;
-        last_wide_accepted = -1;
-    }
+    void reset(Stream) override { emitted_ = 0; }
 
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
 
-    spec::Proposal propose(int32_t, int, float, uint64_t, Stream stream) override {
+    spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream stream) override {
         return make_linear_proposal(stream);
     }
 
     spec::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
-                           const uint16_t*, int, float, uint64_t, Stream stream) override {
+                           const uint16_t*, int, const spec::DraftArgs&, Stream stream) override {
         emitted_ += static_cast<int>(verified_tokens.size());
         return make_linear_proposal(stream);
     }
@@ -280,32 +272,9 @@ class SyntheticBurstDrafter final : public spec::Drafter {
         emitted_ += static_cast<int>(accepted_tokens.size());
     }
 
-    int wide_draft_tokens(std::span<int32_t> out_tokens, float) const noexcept override {
-        if (!trigger_wide_once_ || wide_rounds > 0) return 0;
-        const int want = std::min(15, static_cast<int>(out_tokens.size()));
-        if (want < spec::k_min_wide_draft_tokens) return 0;
-        const int base = emitted_ + 1;
-        for (int i = 0; i < want; ++i) {
-            const int idx = base + i;
-            int32_t tok = (idx < static_cast<int>(ref_.size())) ? ref_[static_cast<std::size_t>(idx)]
-                                                                : 1;
-            if (i == 3) tok = (tok + 1) % vocab_;
-            out_tokens[static_cast<std::size_t>(i)] = tok;
-        }
-        return want;
-    }
-
-    void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
-        ++wide_rounds;
-        last_wide_proposed = proposed_tokens;
-        last_wide_accepted = accepted_tokens;
-    }
-
     void save_checkpoint(Stream) override {}
     void restore_checkpoint(Stream) override {}
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    spec::CheckpointSpans checkpoint_spans() override { return {}; }
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 
   private:
@@ -330,9 +299,24 @@ class SyntheticBurstDrafter final : public spec::Drafter {
 
     std::vector<int32_t> ref_;
     int vocab_ = 1024;
-    bool trigger_wide_once_ = false;
     int emitted_ = 0;
     cuda::DeviceBuffer dev_tokens_;
+};
+
+struct WideSink final : spec::RoundSink {
+    int wide_rounds = 0;
+    int last_wide_proposed = 0;
+    int last_wide_accepted = -1;
+
+    bool after_round(int, std::span<const int32_t> committed_tokens,
+                     int round_draft_tokens = 0) override {
+        if (round_draft_tokens >= spec::k_min_wide_draft_tokens) {
+            ++wide_rounds;
+            last_wide_proposed = round_draft_tokens;
+            last_wide_accepted = std::max(0, static_cast<int>(committed_tokens.size()) - 1);
+        }
+        return true;
+    }
 };
 
 int32_t argmax_dev_logits(const float* logits_dev, int vocab_size, Stream stream) {
@@ -494,7 +478,25 @@ void test_inkling2_paged_solo_after_c4_and_wide_rollback(GpuContext& ctx) {
                     nullptr);
                 SEPPIA_TEST_CHECK(pf.last_logits_dev != nullptr);
 
-                SyntheticBurstDrafter drafter(ref_tokens, vocab, trigger_wide, model.stream());
+                SyntheticBurstDrafter drafter(ref_tokens, vocab);
+                std::optional<spec::SuffixPool> suffix;
+                if (trigger_wide) {
+                    suffix.emplace(spec::k_suffix_placeholder_sentinel, k_ctx_tokens, std::nullopt,
+                                   spec::k_suffix_max_tokens, false, vocab);
+                    std::vector<int32_t> corpus = prompt;
+                    corpus.push_back(ref_tokens[0]);
+                    for (int i = 0; i < 15; ++i) {
+                        int32_t tok = ref_tokens[static_cast<std::size_t>(1 + i)];
+                        if (i == 3) tok = (tok + 1) % vocab;
+                        corpus.push_back(tok);
+                    }
+                    const auto corpus_path = tmp.path() / "wide_rollback.corpus";
+                    spec::SuffixIndex::write_corpus_file(corpus_path, corpus);
+                    suffix->load_corpus(corpus_path, vocab);
+                    suffix->reset_slot(0);
+                    suffix->slot(0).append(0, prompt);
+                }
+                WideSink wide_sink;
                 std::vector<int32_t> got_tokens;
                 got_tokens.reserve(k_gen_tokens);
                 Sampling sp{};
@@ -505,7 +507,9 @@ void test_inkling2_paged_solo_after_c4_and_wide_rollback(GpuContext& ctx) {
                     .max_new_tokens = k_gen_tokens,
                     .sampling = sp,
                     .drafter = &drafter,
+                    .suffix = suffix ? &*suffix : nullptr,
                     .prompt_ids = prompt,
+                    .sink = trigger_wide ? &wide_sink : nullptr,
                 };
                 const auto on_tok = [&](std::span<const int32_t> emitted) {
                     got_tokens.insert(got_tokens.end(), emitted.begin(), emitted.end());
@@ -518,9 +522,9 @@ void test_inkling2_paged_solo_after_c4_and_wide_rollback(GpuContext& ctx) {
                     SEPPIA_TEST_EQ(got_tokens[i], ref_tokens[i]);
                 }
                 if (trigger_wide) {
-                    SEPPIA_TEST_CHECK(drafter.wide_rounds >= 1);
-                    SEPPIA_TEST_EQ(drafter.last_wide_proposed, 15);
-                    SEPPIA_TEST_EQ(drafter.last_wide_accepted, 3);
+                    SEPPIA_TEST_CHECK(wide_sink.wide_rounds >= 1);
+                    SEPPIA_TEST_EQ(wide_sink.last_wide_proposed, 15);
+                    SEPPIA_TEST_EQ(wide_sink.last_wide_accepted, 3);
                 }
             }
         }

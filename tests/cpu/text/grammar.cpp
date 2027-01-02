@@ -1,6 +1,6 @@
 #include "core/log.h"
 #include "core/perf.h"
-#include "spec/round.h"
+#include "spec/plan/verify.h"
 #include "models/deepseek/prompt.h"
 #include "models/muse_glimmer/prompt.h"
 #include "models/nemochonk/prompt.h"
@@ -928,37 +928,6 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     SEPPIA_TEST_CHECK(loop_c->may_activate_mid_round());
 }
 
-struct StubWideDrafter final : seppia::spec::Drafter {
-    int avail_tokens = 64;
-    seppia::spec::Kind kind() const noexcept override { return seppia::spec::Kind::suffix; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return 7; }
-    uint64_t fingerprint_hash() const noexcept override { return 1; }
-    seppia::spec::Proposal proposal_buffers() const noexcept override { return {}; }
-    void reset(seppia::Stream) override {}
-    void note_prompt(std::span<const int32_t>, const uint16_t*, int, seppia::Stream) override {}
-    seppia::spec::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
-        return {};
-    }
-    seppia::spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                                    float, uint64_t, seppia::Stream) override {
-        return {};
-    }
-    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                      seppia::Stream) override {}
-    int wide_draft_tokens(std::span<int32_t> out_tokens, float) const noexcept override {
-        const int n = std::min(avail_tokens, static_cast<int>(out_tokens.size()));
-        for (int i = 0; i < n; ++i) out_tokens[static_cast<std::size_t>(i)] = 1000 + i;
-        return n;
-    }
-    void save_checkpoint(seppia::Stream) override {}
-    void restore_checkpoint(seppia::Stream) override {}
-    std::vector<seppia::ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<seppia::DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
-    bool adopt_checkpoint(std::span<const int32_t>, seppia::Stream) override { return true; }
-};
-
 void test_thinking_guard_solo_gate_boundaries() {
     const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
     const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
@@ -970,14 +939,14 @@ void test_thinking_guard_solo_gate_boundaries() {
     constexpr int k_evict_m = 5;
     constexpr int k_min_wide = 15;
     constexpr int k_cascade = 16;
-    const seppia::spec::WideVerifyConfig wide_pol{
-        .max_decode_m = k_tree_m,
-        .min_wide_draft_tokens = k_min_wide,
-        .max_wide_draft_tokens = 63,
-        .allow_sampled = true,
+    const auto plan_wide = [](int cap, seppia::TokenConstraint* constraint) {
+        std::array<int32_t, 64> wide_buf{};
+        const int n = std::min(63, std::max(0, cap));
+        for (int i = 0; i < n; ++i) wide_buf[static_cast<std::size_t>(i)] = 1000 + i;
+        const int raw = seppia::spec::clip_constrained_draft(
+            constraint, std::span<const int32_t>(wide_buf.data(), static_cast<std::size_t>(n)));
+        return seppia::spec::bucket_wide_draft_tokens(raw, 64);
     };
-    StubWideDrafter drafter{};
-    std::array<int32_t, 64> wide_buf{};
 
     {
         auto c = engine.wrap_thinking_budget(
@@ -990,7 +959,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         SEPPIA_TEST_EQ(g0.rem_force, 40);
         SEPPIA_TEST_EQ(g0.rem_spec, 40);
         SEPPIA_TEST_CHECK(!g0.constrain_round && g0.allow_mega && g0.allow_wide && g0.allow_cascade);
-        const int wk40 = wide_pol.plan(drafter, wide_buf, 64, 4096, g0.rem_spec, 0.0f, c.get());
+        const int wk40 = plan_wide(g0.rem_spec - 1, c.get());
         SEPPIA_TEST_EQ(wk40, 31);
         SEPPIA_TEST_CHECK(wk40 + 1 <= g0.rem_force);
 
@@ -1001,7 +970,7 @@ void test_thinking_guard_solo_gate_boundaries() {
             seppia::spec::eval_solo_constraint_gate(c.get(), 232, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g16.rem_force, 16);
         SEPPIA_TEST_CHECK(g16.allow_wide && g16.allow_mega && g16.allow_cascade);
-        const int wk16 = wide_pol.plan(drafter, wide_buf, 64, 4096, g16.rem_spec, 0.0f, c.get());
+        const int wk16 = plan_wide(g16.rem_spec - 1, c.get());
         SEPPIA_TEST_EQ(wk16, 15);
         SEPPIA_TEST_CHECK(wk16 + 1 <= g16.rem_force);
 
@@ -1021,7 +990,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         const auto g7_m8 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g7_m8.rem_force, 7);
-        SEPPIA_TEST_CHECK(!g7_m8.allow_wide && !g7_m8.allow_mega && g7_m8.may_activate_mega);
+        SEPPIA_TEST_CHECK(!g7_m8.allow_wide && !g7_m8.allow_mega);
         const auto g7_m5 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 223, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_CHECK(!g7_m5.allow_wide && g7_m5.allow_mega);
@@ -1032,7 +1001,7 @@ void test_thinking_guard_solo_gate_boundaries() {
         const auto g4_m5 =
             seppia::spec::eval_solo_constraint_gate(c.get(), 220, k_evict_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g4_m5.rem_force, 4);
-        SEPPIA_TEST_CHECK(!g4_m5.allow_mega && g4_m5.may_activate_mega);
+        SEPPIA_TEST_CHECK(!g4_m5.allow_mega);
 
         for (int i = 0; i < 4; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(10 + i)]));
@@ -1109,39 +1078,6 @@ void test_thinking_guard_solo_gate_boundaries() {
     }
     seppia::perf::state().reset();
 }
-
-struct LoopWideDrafter final : seppia::spec::Drafter {
-    std::vector<int32_t> pattern;
-    seppia::spec::Kind kind() const noexcept override { return seppia::spec::Kind::suffix; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return 7; }
-    uint64_t fingerprint_hash() const noexcept override { return 2; }
-    seppia::spec::Proposal proposal_buffers() const noexcept override { return {}; }
-    void reset(seppia::Stream) override {}
-    void note_prompt(std::span<const int32_t>, const uint16_t*, int, seppia::Stream) override {}
-    seppia::spec::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
-        return {};
-    }
-    seppia::spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                                    float, uint64_t, seppia::Stream) override {
-        return {};
-    }
-    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
-                      seppia::Stream) override {}
-    int wide_draft_tokens(std::span<int32_t> out_tokens, float) const noexcept override {
-        const int n = std::min(static_cast<int>(pattern.size()), static_cast<int>(out_tokens.size()));
-        for (int i = 0; i < n; ++i) {
-            out_tokens[static_cast<std::size_t>(i)] = pattern[static_cast<std::size_t>(i)];
-        }
-        return n;
-    }
-    void save_checkpoint(seppia::Stream) override {}
-    void restore_checkpoint(seppia::Stream) override {}
-    std::vector<seppia::ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<seppia::DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
-    bool adopt_checkpoint(std::span<const int32_t>, seppia::Stream) override { return true; }
-};
 
 void test_thinking_guard_spec_round_forcing_close() {
     const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
@@ -1232,17 +1168,12 @@ void test_thinking_guard_spec_round_forcing_close() {
             ThinkingBudget{.budget_tokens = 256, .loop_ngram_tokens = 8, .max_new_tokens = 256},
             std::vector<int32_t>{q_open}, nullptr);
         for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
-        LoopWideDrafter loop_drafter{};
+        std::vector<int32_t> loop_pattern;
         for (int rep = 0; rep < 4; ++rep) {
-            for (int i = 0; i < 8; ++i) loop_drafter.pattern.push_back(pool[static_cast<std::size_t>(i)]);
+            for (int i = 0; i < 8; ++i) loop_pattern.push_back(pool[static_cast<std::size_t>(i)]);
         }
-        const seppia::spec::WideVerifyConfig wide_pol{
-            .max_decode_m = 8, .min_wide_draft_tokens = 15, .max_wide_draft_tokens = 63,
-            .allow_sampled = true};
-        std::array<int32_t, 64> wide_buf{};
-        int raw_clipped = 0;
-        const int bucket = wide_pol.plan(loop_drafter, wide_buf, 64, 4096, 200, 0.0f, c.get(),
-                                         &raw_clipped);
+        const int raw_clipped = seppia::spec::clip_constrained_draft(c.get(), loop_pattern);
+        const int bucket = seppia::spec::bucket_wide_draft_tokens(raw_clipped, 64);
         SEPPIA_TEST_EQ(raw_clipped, 7);
         SEPPIA_TEST_EQ(bucket, 0);
         SEPPIA_TEST_CHECK(!c->is_active());

@@ -21,6 +21,7 @@ enum class FastHeadMode : std::uint8_t {
     s8tc_q6k_topk = 2,
     exl3_gemv_topk = 3,
     gemv_topk = 4,
+    q6k_topk = 5,
 };
 
 struct HeadTopkArgs {
@@ -31,6 +32,11 @@ struct HeadTopkArgs {
     const kernels::head::pruned::Handle* pruned = nullptr;
     const std::int32_t* active_k_dev = nullptr;
     bool round_bf16_out = false;
+    const std::int32_t* row_map = nullptr;
+    const std::int32_t* strip_map = nullptr;
+    int map_strips = 0;
+    int mask_limit = 0;
+    float* prob_out = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<HeadTopkArgs>);
 

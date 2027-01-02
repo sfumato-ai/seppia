@@ -301,16 +301,24 @@ void LmHead::topk(Ctx& c, Tensor<const Bf16> x, const HeadTopkArgs& args) const 
 
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
+    weights::Dense hw = w;
+    if (args.row_map != nullptr) hw.row_map = args.row_map;
+    if (args.strip_map != nullptr) {
+        hw.strip_map = args.strip_map;
+        hw.map_strips = args.map_strips;
+    }
     const int eff_vocab = effective_vocab();
+    const int mask_limit = args.mask_limit > 0 ? args.mask_limit : eff_vocab;
+    const std::int32_t* const merge_row_map = hw.row_map;
     const int top_k = args.top_k;
     auto sc = c.scope();
 
     switch (args.mode) {
         case FastHeadMode::s8tc_q6k_topk: {
-            auto ws = c.alloc_ws(
-                kernels::dense::s8tc_q6k_topk_scratch_bytes(x.rows, in_features(), eff_vocab, top_k));
+            auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                x.rows, in_features(), mask_limit, top_k));
             if (c.is_measuring()) return;
-            kernels::dense::s8tc_q6k_topk(x.data, x.rows, w, eff_vocab, top_k, args.ids_out,
+            kernels::dense::s8tc_q6k_topk(x.data, x.rows, hw, mask_limit, top_k, args.ids_out,
                                           top_k == 1 ? nullptr : args.vals_out, ws.data, ws.bytes,
                                           f, p, c.stream);
             if (args.vals_out != nullptr && top_k > 1 &&
@@ -322,42 +330,72 @@ void LmHead::topk(Ctx& c, Tensor<const Bf16> x, const HeadTopkArgs& args) const 
             return;
         }
         case FastHeadMode::exl3_gemv_topk: {
-            const int n_blocks = kernels::dense::exl3_gemv_topk_blocks(w, eff_vocab);
+            const int n_blocks = kernels::dense::exl3_gemv_topk_blocks(hw, mask_limit);
             auto stage_vals = c.alloc<float>(x.rows, n_blocks * top_k);
             auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks * top_k);
             auto exl3_ws =
-                c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, f.sms, eff_vocab));
+                c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, hw, f.sms, mask_limit));
             auto dummy_vals =
                 (args.vals_out == nullptr) ? c.alloc<float>(x.rows, top_k) : Tensor<float>{};
             if (c.is_measuring()) return;
-            kernels::dense::exl3_gemv_topk(x.data, x.rows, w, eff_vocab, top_k, stage_vals.data,
+            kernels::dense::exl3_gemv_topk(x.data, x.rows, hw, mask_limit, top_k, stage_vals.data,
                                            stage_ids.data, exl3_ws.data, exl3_ws.bytes, f.sms,
                                            c.stream);
             kernels::head::topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, top_k,
                                       output_multiplier, softcap, args.ids_out,
                                       args.vals_out != nullptr ? args.vals_out : dummy_vals.data,
-                                      c.stream, nullptr);
+                                      c.stream, merge_row_map);
             return;
         }
         case FastHeadMode::gemv_topk: {
-            const int n_blocks = kernels::dense::gemv_topk_blocks(eff_vocab);
+            constexpr int k_gemv_topk_chunk_rows = 32;
+            const int n_blocks = kernels::dense::gemv_topk_blocks(mask_limit);
             auto stage_vals = c.alloc<float>(x.rows, n_blocks * top_k);
             auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks * top_k);
             auto dummy_vals =
                 (args.vals_out == nullptr) ? c.alloc<float>(x.rows, top_k) : Tensor<float>{};
             if (c.is_measuring()) return;
-            kernels::dense::gemv_topk(x.data, x.rows, in_features(), w, eff_vocab, top_k,
-                                      stage_vals.data, stage_ids.data, f, p, c.stream);
+            const auto cols_u = static_cast<std::size_t>(in_features());
+            const auto stage_row_u =
+                static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(top_k);
+            for (int off = 0; off < x.rows; off += k_gemv_topk_chunk_rows) {
+                const int chunk = std::min(k_gemv_topk_chunk_rows, x.rows - off);
+                kernels::dense::gemv_topk(
+                    x.data + static_cast<std::size_t>(off) * cols_u, chunk, in_features(), hw,
+                    mask_limit, top_k, stage_vals.data + static_cast<std::size_t>(off) * stage_row_u,
+                    stage_ids.data + static_cast<std::size_t>(off) * stage_row_u, f, p, c.stream);
+            }
             kernels::head::topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, top_k,
                                       output_multiplier, softcap, args.ids_out,
                                       args.vals_out != nullptr ? args.vals_out : dummy_vals.data,
-                                      c.stream, nullptr);
+                                      c.stream, merge_row_map);
+            return;
+        }
+        case FastHeadMode::q6k_topk: {
+            const int n_blocks = kernels::head::q6k_topk_blocks(mask_limit);
+            const int n_q8_blocks = in_features() >> 5;
+            auto q8_qs = c.alloc<std::int32_t>(x.rows, n_q8_blocks * 8);
+            auto q8_d = c.alloc<float>(x.rows, n_q8_blocks);
+            auto stage_vals = c.alloc<float>(x.rows, n_blocks * top_k);
+            auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks * top_k);
+            auto dummy_vals =
+                (args.vals_out == nullptr) ? c.alloc<float>(x.rows, top_k) : Tensor<float>{};
+            if (c.is_measuring()) return;
+            kernels::head::q6k_lm_head_topk(x.data, x.rows, in_features(), hw, mask_limit, top_k,
+                                            q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
+                                            c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, top_k,
+                                      output_multiplier, softcap, args.ids_out,
+                                      args.vals_out != nullptr ? args.vals_out : dummy_vals.data,
+                                      c.stream, merge_row_map);
             return;
         }
         case FastHeadMode::pruned_argmax:
         case FastHeadMode::pruned_topk: {
-            constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
-            const int max_chunk = std::min(k_strip_rows, x.rows);
+            const int strip_rows = (args.prob_out != nullptr)
+                                       ? kernels::head::pruned::k_max_rows
+                                       : kernels::head::pruned::k_max_batch_rows;
+            const int max_chunk = std::min(strip_rows, x.rows);
             const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
             auto wide_ws_buf = need_wide_ws
                                    ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
@@ -369,15 +407,19 @@ void LmHead::topk(Ctx& c, Tensor<const Bf16> x, const HeadTopkArgs& args) const 
             const kernels::head::pruned::Workspace pws =
                 need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
                              : args.pruned->ws;
+            const int pruned_limit =
+                (args.mask_limit > 0) ? std::min(args.mask_limit, args.pruned->weights.rows)
+                                      : std::min(eff_vocab, args.pruned->weights.rows);
             const auto cols_u = static_cast<std::size_t>(in_features());
             const auto tk_u = static_cast<std::size_t>(top_k);
-            for (int off = 0; off < x.rows; off += k_strip_rows) {
-                const int slice_m = std::min(k_strip_rows, x.rows - off);
+            for (int off = 0; off < x.rows; off += strip_rows) {
+                const int slice_m = std::min(strip_rows, x.rows - off);
                 const auto* h_ptr = x.data + static_cast<std::size_t>(off) * cols_u;
                 if (args.mode == FastHeadMode::pruned_argmax || top_k == 1) {
-                    kernels::head::pruned::argmax(h_ptr, slice_m, args.pruned->weights,
-                                                  args.pruned->index, args.ids_out + off, pws,
-                                                  c.stream, nullptr, softcap, nullptr, eff_vocab);
+                    kernels::head::pruned::argmax(
+                        h_ptr, slice_m, args.pruned->weights, args.pruned->index,
+                        args.ids_out + off, pws, c.stream, nullptr, softcap,
+                        args.prob_out != nullptr ? (args.prob_out + off) : nullptr, pruned_limit);
                 } else {
                     kernels::head::pruned::topk(
                         h_ptr, slice_m, top_k, args.pruned->weights, args.pruned->index,

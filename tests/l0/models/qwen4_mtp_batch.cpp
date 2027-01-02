@@ -4,7 +4,7 @@
 #include "cuda/check.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "spec/window.h"
+#include "spec/plan/mtp.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
@@ -216,11 +216,12 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     st.min_confidence_explicit = true;
 
     auto mtp = q4::make_mtp_drafter(rt, spec::Kind::mtp, st, 64);
-    SEPPIA_TEST_CHECK(mtp != nullptr);
+    SEPPIA_TEST_CHECK(mtp != nullptr && mtp->batch() != nullptr);
+    spec::BatchDrafter* const mtp_b = mtp->batch();
 
-    mtp->init_slots(8, 0, stream);
+    mtp_b->init_slots(8, stream);
     const std::array<int, 3> warm_buckets = {1, 4, 8};
-    mtp->warm_slots(warm_buckets, 4, stream);
+    mtp_b->warm_slots(warm_buckets, 4, stream);
 
     std::vector<std::vector<int32_t>> prompts(8);
     std::vector<DeviceArray<uint16_t>> taps;
@@ -238,12 +239,17 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     auto compute_solo_ref = [&](int slot_idx, int32_t anchor, int pos, float temp, uint64_t seed,
                                 int top_k, float top_p, int start_pos, int64_t rope_delta) {
         auto solo_u = q4::make_mtp_drafter(rt, spec::Kind::mtp, st, 64);
-        solo_u->set_sampling(top_k, top_p);
         solo_u->reset(stream);
         solo_u->note_prompt(prompts[static_cast<std::size_t>(slot_idx)],
                             taps[static_cast<std::size_t>(slot_idx)].get(), start_pos, stream);
         (void)rope_delta;
-        const spec::Proposal p = solo_u->propose(anchor, pos, temp, seed, stream);
+        const spec::DraftArgs dargs{
+            .temperature = temp,
+            .top_k = top_k,
+            .top_p = top_p,
+            .seed = seed,
+        };
+        const spec::Proposal p = solo_u->propose(anchor, pos, dargs, stream);
         int32_t cnt = p.host_count >= 0 ? p.host_count : p.max_tokens;
         if (p.host_count < 0 && p.count_dev != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(&cnt, p.count_dev, sizeof(int32_t), cudaMemcpyDeviceToHost,
@@ -262,9 +268,10 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
     auto compute_paged_solo_ref = [&](int slot_idx, int32_t anchor, int pos) {
         auto solo_p = q4::make_mtp_drafter(rt, spec::Kind::mtp, st, 64);
-        solo_p->init_slots(8, 0, stream);
-        solo_p->reset_slot(slot_idx, stream);
-        solo_p->observe_slot(slot_idx, 0, prompts[static_cast<std::size_t>(slot_idx)],
+        auto* solo_b = solo_p->batch();
+        solo_b->init_slots(8, stream);
+        solo_b->reset_slot(slot_idx, stream);
+        solo_b->observe_slot(slot_idx, 0, prompts[static_cast<std::size_t>(slot_idx)],
                              taps[static_cast<std::size_t>(slot_idx)].get(), stream);
         spec::ProposeSlot ps{};
         ps.slot_id = slot_idx;
@@ -273,8 +280,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         ps.max_draft_tokens = 4;
         std::vector<int32_t> ot(4, -1), oc(1, 0);
         std::vector<float> ocf(4, 0.0f);
-        solo_p->propose_slots(spec::Source::neural, std::span<const spec::ProposeSlot>(&ps, 1),
-                              ot, ocf, oc, 4, stream);
+        solo_b->propose_slots(std::span<const spec::ProposeSlot>(&ps, 1), ot, ocf, oc, 4, stream);
         ot.resize(static_cast<std::size_t>(std::max(0, oc[0])));
         return ot;
     };
@@ -284,9 +290,9 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         if (fast && active_ids.size() == 8) continue;
         for (bool stochastic : {false, true}) {
             for (int id : active_ids) {
-                mtp->reset_slot(id, stream);
-                mtp->observe_slot(id, 0, prompts[static_cast<std::size_t>(id)],
-                                  taps[static_cast<std::size_t>(id)].get(), stream);
+                mtp_b->reset_slot(id, stream);
+                mtp_b->observe_slot(id, 0, prompts[static_cast<std::size_t>(id)],
+                                    taps[static_cast<std::size_t>(id)].get(), stream);
             }
             std::vector<spec::ProposeSlot> reqs;
             reqs.reserve(active_ids.size());
@@ -305,8 +311,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
                 reqs.push_back(ps);
             }
 
-            const spec::BatchProposeHandle h =
-                mtp->propose_slots_begin(spec::Source::neural, reqs, 4, stream);
+            const spec::BatchProposeHandle h = mtp_b->propose_slots_begin(reqs, 4, stream);
             SEPPIA_TEST_CHECK(h.draft_tokens_dev != nullptr);
             std::vector<int32_t> dev_toks(
                 static_cast<std::size_t>(reqs.size()) *
@@ -318,7 +323,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
             std::vector<int32_t> out_toks(reqs.size() * 4u, -1);
             std::vector<float> out_confs(reqs.size() * 4u, 0.0f);
             std::vector<int32_t> out_cnts(reqs.size(), 0);
-            mtp->propose_slots_end(h, out_toks, out_confs, out_cnts, 4, stream);
+            mtp_b->propose_slots_end(h, out_toks, out_confs, out_cnts, 4, stream);
 
             for (std::size_t bi = 0; bi < reqs.size(); ++bi) {
                 const auto& r = reqs[bi];
@@ -363,8 +368,8 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     }
 
     {
-        mtp->reset_slot(1, stream);
-        mtp->observe_slot(1, 4096, prompts[1], taps[1].get(), stream);
+        mtp_b->reset_slot(1, stream);
+        mtp_b->observe_slot(1, 4096, prompts[1], taps[1].get(), stream);
         spec::ProposeSlot ps{};
         ps.slot_id = 1;
         ps.anchor_token_id = 77;
@@ -372,8 +377,8 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         ps.max_draft_tokens = 4;
         std::vector<int32_t> out_toks(4, -1), out_cnts(1, 0);
         std::vector<float> out_confs(4, 0.0f);
-        mtp->propose_slots(spec::Source::neural, std::span<const spec::ProposeSlot>(&ps, 1),
-                           out_toks, out_confs, out_cnts, 4, stream);
+        mtp_b->propose_slots(std::span<const spec::ProposeSlot>(&ps, 1), out_toks, out_confs,
+                             out_cnts, 4, stream);
         const auto ref =
             compute_solo_ref(1, 77, ps.token_pos, 0.0f, 0, 0, 1.0f, 4096, 0);
         SEPPIA_TEST_EQ(out_cnts[0], static_cast<int32_t>(ref.size()));
@@ -388,10 +393,10 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         const std::array<int, 4> ids = {0, 1, 2, 3};
         std::array<int, 4> pos{};
         for (int i = 0; i < 4; ++i) {
-            mtp->reset_slot(ids[static_cast<std::size_t>(i)], stream);
-            mtp->observe_slot(ids[static_cast<std::size_t>(i)], 0,
-                              prompts[static_cast<std::size_t>(i)],
-                              taps[static_cast<std::size_t>(i)].get(), stream);
+            mtp_b->reset_slot(ids[static_cast<std::size_t>(i)], stream);
+            mtp_b->observe_slot(ids[static_cast<std::size_t>(i)], 0,
+                                prompts[static_cast<std::size_t>(i)],
+                                taps[static_cast<std::size_t>(i)].get(), stream);
             pos[static_cast<std::size_t>(i)] =
                 static_cast<int>(prompts[static_cast<std::size_t>(i)].size());
         }
@@ -406,8 +411,8 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
                     .max_draft_tokens = 3,
                 };
             }
-            const auto h = mtp->propose_slots_begin(spec::Source::neural, reqs, 3, stream);
-            mtp->consume_pending_device_draft(h, stream);
+            const auto h = mtp_b->propose_slots_begin(reqs, 3, stream);
+            mtp_b->consume_pending_device_draft(h, stream);
 
             std::vector<spec::ObserveSlot> obs(4);
             std::vector<int32_t> acc_toks;
@@ -426,19 +431,17 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
                 row_off += committed;
                 pos[static_cast<std::size_t>(i)] += committed;
             }
-            mtp->observe_slots(obs, acc_toks, round_taps.get(), hd, stream);
+            mtp_b->observe_slots(obs, acc_toks, round_taps.get(), hd, stream);
         }
         SEPPIA_TEST_CHECK(!has_note("mtp_batch_graph_fallback"));
     }
 
     {
         spec::ProposeSlot ps{.slot_id = 0, .anchor_token_id = 5, .token_pos = 12, .max_draft_tokens = 2};
-        (void)mtp->propose_slots_begin(spec::Source::neural,
-                                       std::span<const spec::ProposeSlot>(&ps, 1), 2, stream);
-        const auto h2 = mtp->propose_slots_begin(spec::Source::neural,
-                                                 std::span<const spec::ProposeSlot>(&ps, 1), 2,
-                                                 stream);
-        mtp->reset_slot(0, stream);
+        (void)mtp_b->propose_slots_begin(std::span<const spec::ProposeSlot>(&ps, 1), 2, stream);
+        const auto h2 =
+            mtp_b->propose_slots_begin(std::span<const spec::ProposeSlot>(&ps, 1), 2, stream);
+        mtp_b->reset_slot(0, stream);
         (void)h2;
     }
 
@@ -447,17 +450,17 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         mtp_96->reset(stream);
         mtp_96->note_prompt(prompts[0], taps[0].get(), 0, stream);
         mtp_96->save_checkpoint(stream);
-        const auto spans = mtp_96->checkpoint_read_spans();
+        const auto spans = mtp_96->checkpoint_spans().read;
         SEPPIA_TEST_CHECK(!spans.empty());
         mtp_96->restore_checkpoint(stream);
     }
 
     {
         perf::state().reset_request();
-        mtp->init_slots(spec::k_mtp_max_batch_slots, 0, stream);
+        mtp_b->init_slots(spec::k_mtp_max_batch_slots, stream);
         for (int s = 0; s < spec::k_mtp_max_batch_slots; ++s) {
-            mtp->observe_slot(s, 0, prompts[static_cast<std::size_t>(s % 8)],
-                              taps[static_cast<std::size_t>(s % 8)].get(), stream);
+            mtp_b->observe_slot(s, 0, prompts[static_cast<std::size_t>(s % 8)],
+                                taps[static_cast<std::size_t>(s % 8)].get(), stream);
         }
         auto make_propose_reqs = [&](int count) {
             std::vector<spec::ProposeSlot> reqs(static_cast<std::size_t>(count));
@@ -481,7 +484,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
             const auto within_reqs = make_propose_reqs(20);
             std::vector<int32_t> ot(20u * 2u, -1), oc(20u, -1);
             std::vector<float> ocf(20u * 2u, 0.0f);
-            mtp->propose_slots(spec::Source::neural, within_reqs, ot, ocf, oc, 2, stream);
+            mtp_b->propose_slots(within_reqs, ot, ocf, oc, 2, stream);
             SEPPIA_TEST_CHECK(!has_note("mtp_batch_slot_chunk_fallback"));
             SEPPIA_TEST_EQ(oc[0], 0);
             SEPPIA_TEST_EQ(oc[1], 0);
@@ -495,7 +498,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
             std::vector<int32_t> ot(static_cast<std::size_t>(k_over_count) * 2u, -1);
             std::vector<int32_t> oc(static_cast<std::size_t>(k_over_count), -1);
             std::vector<float> ocf(static_cast<std::size_t>(k_over_count) * 2u, 0.0f);
-            mtp->propose_slots(spec::Source::neural, over_reqs, ot, ocf, oc, 2, stream);
+            mtp_b->propose_slots(over_reqs, ot, ocf, oc, 2, stream);
             SEPPIA_TEST_CHECK(has_note("mtp_batch_slot_chunk_fallback"));
             SEPPIA_TEST_EQ(oc[0], 0);
             SEPPIA_TEST_EQ(oc[1], 0);
@@ -505,8 +508,8 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     }
 
     {
-        mtp->reset_slot(2, stream);
-        mtp->observe_slot(2, 0, prompts[2], taps[2].get(), stream);
+        mtp_b->reset_slot(2, stream);
+        mtp_b->observe_slot(2, 0, prompts[2], taps[2].get(), stream);
         spec::ProposeSlot near_end{
             .slot_id = 2,
             .anchor_token_id = 33,
@@ -515,23 +518,24 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         };
         std::vector<int32_t> ot(4, -1), oc(1, -1);
         std::vector<float> ocf(4, 0.0f);
-        mtp->propose_slots(spec::Source::neural, std::span<const spec::ProposeSlot>(&near_end, 1),
-                           ot, ocf, oc, 4, stream);
+        mtp_b->propose_slots(std::span<const spec::ProposeSlot>(&near_end, 1), ot, ocf, oc, 4,
+                             stream);
         SEPPIA_TEST_CHECK(oc[0] <= 2);
     }
 
     {
         perf::state().reset_request();
-        SEPPIA_TEST_THROWS(mtp->warm_slots(warm_buckets, 4, stream, std::size_t{1} << 40),
+        SEPPIA_TEST_THROWS(mtp_b->warm_slots(warm_buckets, 4, stream, std::size_t{1} << 40),
                            mem::Exhausted);
-        mtp->warm_slots(warm_buckets, 4, stream);
+        mtp_b->warm_slots(warm_buckets, 4, stream);
     }
 
     {
         spec::Settings hyb_st = st;
         auto hyb = rt.make_native_drafter(spec::Kind::hybrid, hyb_st, 64);
-        hyb->init_slots(4, 4, stream);
-        hyb->observe_slot(0, 0, prompts[0], taps[0].get(), stream);
+        auto* hyb_b = hyb->batch();
+        hyb_b->init_slots(4, stream);
+        hyb_b->observe_slot(0, 0, prompts[0], taps[0].get(), stream);
         spec::ProposeSlot ps{
             .slot_id = 0,
             .anchor_token_id = 42,
@@ -539,12 +543,11 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
             .max_draft_tokens = 3,
         };
         const auto h =
-            hyb->propose_slots_begin(spec::Source::neural,
-                                     std::span<const spec::ProposeSlot>(&ps, 1), 3, stream);
+            hyb_b->propose_slots_begin(std::span<const spec::ProposeSlot>(&ps, 1), 3, stream);
         SEPPIA_TEST_CHECK(h.draft_tokens_dev != nullptr);
         std::vector<int32_t> ot(3, -1), oc(1, 0);
         std::vector<float> ocf(3, 0.0f);
-        hyb->propose_slots_end(h, ot, ocf, oc, 3, stream);
+        hyb_b->propose_slots_end(h, ot, ocf, oc, 3, stream);
         SEPPIA_TEST_EQ(oc[0], 3);
     }
 
@@ -564,8 +567,9 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 #endif
         rt_host.init_batch_pool(mem::PoolConfig{.max_slots = 2, .kv = {.reserved_pages = 4, .initial_mapped_pages = 4}});
         auto d_host = rt_host.make_native_drafter(spec::Kind::mtp, st, 64);
-        d_host->init_slots(2, 0, rt_host.stream());
-        d_host->observe_slot(0, 0, prompts[0], taps[0].get(), rt_host.stream());
+        auto* d_host_b = d_host->batch();
+        d_host_b->init_slots(2, rt_host.stream());
+        d_host_b->observe_slot(0, 0, prompts[0], taps[0].get(), rt_host.stream());
         spec::ProposeSlot ps{
             .slot_id = 0,
             .anchor_token_id = 12,
@@ -574,8 +578,8 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         };
         std::vector<int32_t> ot(2, -1), oc(1, 0);
         std::vector<float> ocf(2, 0.0f);
-        d_host->propose_slots(spec::Source::neural, std::span<const spec::ProposeSlot>(&ps, 1),
-                              ot, ocf, oc, 2, rt_host.stream());
+        d_host_b->propose_slots(std::span<const spec::ProposeSlot>(&ps, 1), ot, ocf, oc, 2,
+                                rt_host.stream());
         SEPPIA_TEST_CHECK(has_note("mtp_batch_embed_host"));
         SEPPIA_TEST_EQ(oc[0], 2);
     }
@@ -588,7 +592,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         setenv("SEPPIA_HOST_PIN_LIMIT_MB", "0", 1);
 #endif
         auto d_unpin = rt.make_native_drafter(spec::Kind::mtp, st, 64);
-        d_unpin->init_slots(2, 0, stream);
+        d_unpin->batch()->init_slots(2, stream);
 #ifdef _WIN32
         _putenv_s("SEPPIA_HOST_PIN_LIMIT_MB", "");
 #else
@@ -620,7 +624,8 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
     spec::Settings settings{};
     settings.max_tokens = 4;
     auto mtp = q4::make_mtp_drafter(rt, spec::Kind::mtp, settings, 64);
-    mtp->init_slots(k_slots, 0, stream);
+    auto* mtp_b = mtp->batch();
+    mtp_b->init_slots(k_slots, stream);
 
     constexpr std::size_t k_max_tokens = static_cast<std::size_t>(k_max_rows + k_slots);
     const int hc_dim = m.hc_count * m.hidden;
@@ -631,7 +636,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
         std::vector<spec::ObserveSlot> slots;
         int offset_rows = 0;
         for (int slot_id = 0; slot_id < k_slots; ++slot_id) {
-            mtp->reset_slot(slot_id, stream);
+            mtp_b->reset_slot(slot_id, stream);
             const int accepted = 1 + rows / k_slots + (slot_id < rows % k_slots ? 1 : 0);
             slots.push_back({.slot_id = slot_id,
                              .start_pos = 1,
@@ -639,7 +644,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
                              .accepted_tokens = accepted});
             offset_rows += accepted;
         }
-        mtp->observe_slots(slots, tokens, taps.get(), hc_dim, stream);
+        mtp_b->observe_slots(slots, tokens, taps.get(), hc_dim, stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     SEPPIA_TEST_CHECK(!has_note("mtp_batch_observe_fallback"));
@@ -854,7 +859,7 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
             mtp_short->reset(rt.stream());
             mtp_short->note_prompt(p, d_taps.get(), 0, rt.stream());
             const auto prop =
-                mtp_short->propose(p.back(), plen, 0.0f, 42u, rt.stream());
+                mtp_short->propose(p.back(), plen, spec::DraftArgs{.seed = 42u}, rt.stream());
             CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
             SEPPIA_TEST_CHECK(prop.tokens_dev != nullptr);
         }
@@ -922,7 +927,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         pr.record_taps = true;
         (void)rt.prefill(pr, mtp.get());
         rt.reset_slot(0);
-        mtp->reset_slot(0, rt.stream());
+        mtp->batch()->reset_slot(0, rt.stream());
         CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
     }
     {
@@ -965,7 +970,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         std::array<std::vector<float>, 4> solo_logits;
         for (int s = 0; s < 4; ++s) {
             rt.reset_slot(0);
-            mtp->reset_slot(0, rt.stream());
+            mtp->batch()->reset_slot(0, rt.stream());
             models::PrefillRequest pr{};
             pr.slot_id = 0;
             pr.tokens = prompts[static_cast<std::size_t>(s)];
@@ -979,7 +984,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
 
         for (int s = 0; s < 4; ++s) {
             rt.reset_slot(s);
-            mtp->reset_slot(s, rt.stream());
+            mtp->batch()->reset_slot(s, rt.stream());
         }
         std::array<models::PrefillRequest, 4> breqs{};
         for (int s = 0; s < 4; ++s) {

@@ -7,7 +7,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "mem/pool.h"
 #include "nn/dispatch.h"
-#include "spec/gate.h"
+#include "spec/plan/timing.h"
 
 #include <cuda_runtime.h>
 
@@ -133,7 +133,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     flush_pending_gdp_if_needed(stream);
     if (req.active_slots <= 0) return nn::BatchOut{};
 
-    spec::BatchStepPlan plan = spec::plan_batch_step(
+    models::BatchStepPlan plan = models::plan_batch_step(
         req, slots_.max_slots, state_->batch_logits_rows, false, false, k_step_row_buckets);
     plan.effective_req.total_rows = plan.exec_rows;
     const int exec_rows = plan.exec_rows;
@@ -155,15 +155,15 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     seppia::kernels::attn::patch_block_tables(slots_.dev_block_tables, slots_.max_pages_per_slot,
                                       sampler_.slot_inputs_dev(), capture_slots, stream);
 
-    const spec::BatchStepStage stage{
+    const models::BatchStepStage stage{
         .sampler = &sampler_,
         .stream = stream,
         .host_tokens_pinned = state_->host_batch_tokens_pinned,
         .dev_tokens = state_->dev_batch_tokens,
         .max_tree_nodes = k_nemochonk_max_tree_nodes,
     };
-    spec::stage_batch_step_inputs(plan, stage);
-    spec::emit_batch_step_patch(plan, stage);
+    models::stage_batch_step_inputs(plan, stage);
+    models::emit_batch_step_patch(plan, stage);
 
     if (weights_->embed_on_host) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
@@ -202,11 +202,11 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     const cuda::GraphOutcome replay =
         run_step_graphed(key, req.allow_graph, false, emit_batch);
 
-    nn::BatchOut res = spec::finalize_batch_step(
+    nn::BatchOut res = models::finalize_batch_step(
         plan, sampler_, head_path, state_->dev_argmax, state_->dev_topk_ids,
         state_->dev_topk_vals, k_graph_top_k, state_->dev_batch_logits, model_.vocab_size,
         sk.has_modifiers, nullptr, stream);
-    spec::commit_gqa_batch(make_gqa_commit_target(), sampler_.slot_inputs_dev(),
+    models::commit_gqa_batch(make_gqa_commit_target(), sampler_.slot_inputs_dev(),
                            sampler_.slot_accepted_tokens_dev(), nullptr, capture_slots, false,
                            slots_.dev_block_tables, slots_.max_pages_per_slot, stream);
 
@@ -228,7 +228,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
     const bool supports_tree =
-        fast && taps && drafter_ != nullptr && drafter_->supports_tree_mode() &&
+        fast && taps && drafter_ != nullptr && drafter_->caps().supports_tree &&
         weights_->moe_host_layers == 0 && !weights_->embed_on_host &&
         state_->dev_tree_spec != nullptr && state_->dev_tree_commit != nullptr &&
         state_->dev_tree_emitted != nullptr && state_->dev_taps_compact != nullptr;
@@ -240,11 +240,11 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
     if (fast) warm_flags |= models::k_warm_fast_head;
     if (taps) warm_flags |= models::k_warm_record_taps;
-    const bool has_suffix = drafter_ != nullptr && drafter_->slot_caps().max_suffix_slots > 0;
+    const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
     if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
 
     const int mtp_warm_plans =
-        (drafter_ != nullptr && drafter_->kind() == spec::Kind::mtp && warm_sparse_dsa)
+        (drafter_ != nullptr && drafter_->caps().kind == spec::Kind::mtp && warm_sparse_dsa)
             ? dsa_mtp_warm_plan_count(kv_.max_ctx, model_.indexer_budget)
             : 1;
     const mem::WarmGraphProfile profile = warm_graph_profile({
@@ -379,8 +379,8 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         }
 
         const int drafter_cap =
-            (drafter_ && drafter_->max_verify_nodes() > 0)
-                ? std::min(k_max_decode_m, drafter_->max_verify_nodes())
+            (drafter_ && drafter_->caps().max_verify_nodes > 0)
+                ? std::min(k_max_decode_m, drafter_->caps().max_verify_nodes)
                 : 0;
         const int bucket_cap =
             verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);

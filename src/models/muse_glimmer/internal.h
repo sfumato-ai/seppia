@@ -33,8 +33,8 @@
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
-#include "spec/gate.h"
-#include "spec/pending_commits.h"
+#include "spec/plan/timing.h"
+#include "models/common/pending_commits.h"
 #include "spec/verify.h"
 #include "vision/image.h"
 
@@ -140,7 +140,7 @@ class Model final : public models::Model {
     nn::BatchSpec build_batch_spec() const noexcept;
 
     void flush_pending_swa_if_needed(Stream s);
-    spec::GqaCommitTarget make_gqa_commit_target() const noexcept;
+    models::GqaCommitTarget make_gqa_commit_target() const noexcept;
     void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }
@@ -240,7 +240,7 @@ class Model final : public models::Model {
     std::vector<void*> swa_v_stash_{};
     kernels::SwaLayerRingArgs* dev_swa_descs_ = nullptr;
     int swa_stash_max_rows_ = 0;
-    spec::PendingCommits pending_swa_{};
+    models::PendingCommits pending_swa_{};
 
     cuda::Arena kv_fixed_arena_{};
     cuda::Arena seal_stash_arena_{};
@@ -290,11 +290,8 @@ class Model final : public models::Model {
     seppia::kernels::TreeCommit* host_tree_commit_pinned_ = nullptr;
     int32_t* host_tree_emitted_pinned_ = nullptr;
     seppia::kernels::TreeSpec* host_batch_slot_trees_pinned_ = nullptr;
-    int32_t* host_solo_accepted_pinned_ = nullptr;
-    nn::SlotError* host_solo_error_pinned_ = nullptr;
     models::PinnedTokenRing prefill_tok_ring_{};
     uint32_t* host_bitmask_pinned_ = nullptr;
-    spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_{};
 
     cuda::Arena taps_arena_{};

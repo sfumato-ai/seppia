@@ -10,8 +10,8 @@
 #include "models/qwen35/prompt.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
+#include "spec/plan/mtp.h"
 #include "spec/suffix.h"
-#include "spec/window.h"
 
 #include <algorithm>
 #include <cstdint>

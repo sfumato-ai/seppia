@@ -1,13 +1,10 @@
 #pragma once
 
 #include "core/scope.h"
-#include "kernels/common/slot_input.h"
-#include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
-#include "nn/batch.h"
 #include "nn/dispatch.h"
 #include "seppia/sampling.h"
-#include "seppia/spec.h"
+#include "spec/plan/timing.h"
 #include "spec/suffix.h"
 
 #include <algorithm>
@@ -22,26 +19,50 @@
 
 namespace seppia::spec {
 
-class SpecGate;
+struct StopConfig {
+    SpecMode mode = SpecMode::auto_pick;
+    int max_width = 0;
+    float min_prob = 0.05f;
+    float throughput_margin = 1.05f;
 
-struct RoundSink {
-    virtual ~RoundSink() = default;
-    virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
-    virtual bool after_round(int /*new_pos_tokens*/,
-                             std::span<const int32_t> /*committed_tokens*/,
-                             int /*round_draft_tokens*/ = 0) {
+    constexpr bool valid() const noexcept {
+        const bool mode_ok =
+            mode == SpecMode::auto_pick || mode == SpecMode::loopy || mode == SpecMode::fixed;
+        if (!mode_ok || max_width < 1 || max_width > k_max_spec_step_rows) return false;
+        if (use_min_prob() && !(min_prob >= 0.0f && min_prob <= 1.0f)) return false;
+        if (use_throughput_policy() &&
+            !(throughput_margin >= 1.0f && throughput_margin < 1e9f)) {
+            return false;
+        }
         return true;
     }
-    virtual std::chrono::steady_clock::time_point now() {
-        return std::chrono::steady_clock::now();
-    }
-    virtual SpecGate* gate() noexcept { return nullptr; }
-};
 
-inline constexpr float k_cascade_pass2_discount = 0.78f;
-inline constexpr double k_min_gate_timing_ms = 0.05;
-inline constexpr int k_min_wide_draft_tokens = 15;
-inline constexpr int k_max_spec_step_rows = 128;
+    constexpr bool use_min_prob() const noexcept { return mode != SpecMode::fixed; }
+    constexpr bool use_throughput_policy() const noexcept { return mode == SpecMode::auto_pick; }
+    constexpr bool use_breakeven_guard() const noexcept { return mode != SpecMode::fixed; }
+};
+static_assert(std::is_trivially_copyable_v<StopConfig>);
+
+StopConfig make_stop_config(SpecMode mode, int max_width = k_max_spec_step_rows,
+                            float min_prob = 0.05f, float margin = 1.05f) noexcept;
+
+struct DraftBudget {
+    StopConfig stops{};
+    Timing* timing = nullptr;
+    float spill_miss_rate = 0.0f;
+    float neural_accept_ema = 1.5f;
+    int wide_suffix_cap = k_suffix_wide_max_tokens;
+    int low_accept_streak = 0;
+    int breakeven_low_streak = 0;
+    int cooldown_rounds = 0;
+    int cooldown_escalations = 0;
+    int spec_rounds = 0;
+    bool reprobe_neural = false;
+    bool wide_suffix_warm = false;
+
+    void reset_slot(SpecMode mode = SpecMode::auto_pick, int max_width = k_max_spec_step_rows,
+                    float min_prob = 0.05f) noexcept;
+};
 
 enum class VerifyCaps : uint32_t {
     none = 0,
@@ -69,6 +90,110 @@ constexpr bool has_cap(VerifyCaps caps, VerifyCaps bit) noexcept {
     return (static_cast<uint32_t>(caps) & static_cast<uint32_t>(bit)) != 0u;
 }
 
+enum class RoundChoice : uint8_t {
+    plain = 0,
+    neural = 1,
+    suffix_short = 2,
+    suffix_wide = 3,
+};
+
+struct RoundInput {
+    bool has_neural = false;
+    bool neural_supports_tree = false;
+    bool neural_allows_stochastic_suffix = false;
+    bool can_wide_verify = false;
+    bool stochastic = false;
+    int max_decode_m = 8;
+    int max_suffix_k = 0;
+    int max_wide_rows = 0;
+    int rem_ctx_tokens = 0;
+    int rem_gen_tokens = 0;
+    int min_stochastic_suffix_len = 8;
+    float neural_exp_tokens = 2.5f;
+    SuffixWideMatch suffix_match{};
+};
+static_assert(std::is_trivially_copyable_v<RoundInput>);
+
+struct RoundPlan {
+    RoundChoice choice = RoundChoice::plain;
+    int draft_tokens = 0;
+    int verify_rows = 1;
+    bool commit_neural_only = false;
+    bool pass_suffix_hint = false;
+};
+static_assert(std::is_trivially_copyable_v<RoundPlan>);
+
+struct SlotDraftCandidate {
+    int32_t slot_id = -1;
+    int32_t max_allowed_drafts = 0;
+    int32_t proposed_count = 0;
+    bool has_neural = false;
+    bool has_suffix = false;
+    const float* step_probs = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<SlotDraftCandidate>);
+
+struct BatchWindowPlan {
+    std::array<int32_t, kernels::k_max_active_slots> chosen_drafts{};
+    int total_rows = 0;
+    int verify_bucket_rows = 0;
+    bool use_spec = false;
+};
+static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
+
+enum class RoundKind : uint8_t {
+    plain = 0,
+    neural_linear = 1,
+    neural_tree = 2,
+    suffix_short = 3,
+    suffix_wide = 4,
+};
+
+struct RoundObs {
+    int slots = 1;
+    int verify_rows = 1;
+    int draft_tokens = 0;
+    int accepted_tokens = 0;
+    float round_ms = 0.0f;
+    float verify_ms = 0.0f;
+    float draft_ms = 0.0f;
+    float draft_step_ms = 0.0f;
+    float spill_miss_rate = -1.0f;
+    RoundKind kind = RoundKind::plain;
+    bool stochastic = false;
+    bool was_graph_capture = false;
+    std::span<const float> chain_step_probs{};
+};
+
+bool should_continue(const DraftBudget& budget, const NextStep& next,
+                     const RoundState& cur) noexcept;
+bool should_try_cascade(const DraftBudget& budget, float depth_prob, float exp_tokens_base,
+                        int base_nodes, int cascade_nodes, bool stochastic = false) noexcept;
+bool should_commit_cascade(const DraftBudget& budget, float exp_tokens_base,
+                           float exp_tokens_cascade, int base_nodes, int cascade_nodes) noexcept;
+TreeCut pick_tree_cut(const DraftBudget& budget, const VerifyCaps& caps, bool greedy,
+                      int max_tree_nodes = 16, int alt_tree_nodes = 0, int max_width = 4,
+                      float tree_temp_greedy = 1.25f, float tree_temp_sampled = 1.60f,
+                      float depth_decay = 0.95f) noexcept;
+RoundPlan pick_round(const DraftBudget& budget, const RoundInput& in) noexcept;
+BatchWindowPlan pick_batch_window(const DraftBudget& budget,
+                                  std::span<const SlotDraftCandidate> slots, int row_cap,
+                                  int max_slots = kernels::k_max_active_slots) noexcept;
+void observe_round(DraftBudget& budget, const RoundObs& obs) noexcept;
+
+struct RoundSink {
+    virtual ~RoundSink() = default;
+    virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
+    virtual bool after_round(int /*new_pos_tokens*/,
+                             std::span<const int32_t> /*committed_tokens*/,
+                             int /*round_draft_tokens*/ = 0) {
+        return true;
+    }
+    virtual std::chrono::steady_clock::time_point now() {
+        return std::chrono::steady_clock::now();
+    }
+};
+
 enum class VerifyPath : uint8_t {
     linear = 0,
     tree,
@@ -82,41 +207,84 @@ constexpr bool is_tree_path(VerifyPath path) noexcept {
     return path == VerifyPath::tree || path == VerifyPath::mega;
 }
 
+constexpr float tree_exp_tokens(const spec::TreeNodeStats& stats, int max_nodes) noexcept {
+    if (stats.actual_nodes <= 0) return 0.0f;
+    const int n = std::min({stats.actual_nodes, max_nodes, spec::k_max_tree_nodes});
+    if (n <= 0) return 0.0f;
+    float sum = 1.0f;
+    for (int i = 1; i < n; ++i) sum += stats.node_true_prob[i];
+    return sum;
+}
+
+constexpr float tree_deep_prob(const spec::TreeNodeStats& stats) noexcept {
+    const int n = std::min(stats.actual_nodes, spec::k_max_tree_nodes);
+    if (n <= 1 || stats.spine_len <= 1) return 0.0f;
+    const int target_depth = stats.spine_len - 1;
+    float best = 0.0f;
+    for (int i = 1; i < n; ++i) {
+        if (static_cast<int>(stats.node_depth[i]) == target_depth &&
+            stats.node_true_prob[i] > best) {
+            best = stats.node_true_prob[i];
+        }
+    }
+    return best;
+}
+
+constexpr float tree_exp_spine(const spec::TreeNodeStats& stats) noexcept {
+    const int n = std::min(stats.actual_nodes, spec::k_max_tree_nodes);
+    if (n <= 0 || stats.spine_len <= 0) return 0.0f;
+    float sum = 1.0f;
+    for (int d = 1; d < stats.spine_len; ++d) {
+        float best = 0.0f;
+        for (int i = 1; i < n; ++i) {
+            if (static_cast<int>(stats.node_depth[i]) == d && stats.node_true_prob[i] > best) {
+                best = stats.node_true_prob[i];
+            }
+        }
+        sum += best;
+    }
+    return sum;
+}
+
 struct TreeMetaEma {
-    spec::TreeDraftMeta last{};
-    float ema_exp_5 = 0.0f;
-    float ema_exp_8 = 0.0f;
-    float ema_depth7 = 0.0f;
+    spec::TreeNodeStats last{};
+    float ema_exp_alt = 0.0f;
+    float ema_exp_full = 0.0f;
+    float ema_deep_prob = 0.0f;
     bool has_meta = false;
 
     static constexpr float k_alpha = 0.35f;
 
-    static constexpr float meta_evict_exp(const spec::TreeDraftMeta& meta) noexcept {
-        return meta.probe_count > 0 ? meta.probe_exp_tokens[0] : 0.0f;
+    static constexpr float meta_evict_exp(const spec::TreeNodeStats& stats,
+                                          int evict_nodes = 5) noexcept {
+        if (stats.actual_nodes <= 0) return 0.0f;
+        const int p0 = (evict_nodes >= 4 && evict_nodes < stats.actual_nodes)
+                           ? evict_nodes
+                           : std::max(4, (stats.actual_nodes * 5) / 8);
+        return tree_exp_tokens(stats, std::min(p0, stats.actual_nodes));
     }
 
-    static constexpr float meta_full_exp(const spec::TreeDraftMeta& meta) noexcept {
-        return (meta.probe_count > 0 && meta.probe_count <= spec::k_max_tree_probes)
-                   ? meta.probe_exp_tokens[meta.probe_count - 1]
-                   : 0.0f;
+    static constexpr float meta_full_exp(const spec::TreeNodeStats& stats) noexcept {
+        return tree_exp_tokens(stats, stats.actual_nodes);
     }
 
     void reset() noexcept { *this = {}; }
 
-    void harvest(const spec::TreeDraftMeta& meta) noexcept {
-        const float exp_evict = meta_evict_exp(meta);
-        const float exp_full = meta_full_exp(meta);
+    void harvest(const spec::TreeNodeStats& stats, int evict_nodes = 5) noexcept {
+        const float exp_evict = meta_evict_exp(stats, evict_nodes);
+        const float exp_full = meta_full_exp(stats);
         if (exp_evict <= 0.0f || exp_full <= 0.0f) return;
-        last = meta;
+        last = stats;
+        const float dp = tree_deep_prob(stats);
         if (!has_meta) {
-            ema_exp_5 = exp_evict;
-            ema_exp_8 = exp_full;
-            ema_depth7 = meta.deep_prob;
+            ema_exp_alt = exp_evict;
+            ema_exp_full = exp_full;
+            ema_deep_prob = dp;
             has_meta = true;
         } else {
-            ema_exp_5 += k_alpha * (exp_evict - ema_exp_5);
-            ema_exp_8 += k_alpha * (exp_full - ema_exp_8);
-            ema_depth7 += k_alpha * (meta.deep_prob - ema_depth7);
+            ema_exp_alt += k_alpha * (exp_evict - ema_exp_alt);
+            ema_exp_full += k_alpha * (exp_full - ema_exp_full);
+            ema_deep_prob += k_alpha * (dp - ema_deep_prob);
         }
     }
 };
@@ -138,6 +306,12 @@ struct StateCommit {
     std::span<const int32_t> committed_tokens{};
 };
 
+enum class DraftDelivery : uint8_t {
+    host = 0,
+    device_handoff = 1,
+    device_overlap = 2,
+};
+
 struct VerifyStepRequest {
     int pos = 0;
     int m = 1;
@@ -148,18 +322,20 @@ struct VerifyStepRequest {
     const void* tree_spec_dev = nullptr;
     const spec::Proposal* proposal = nullptr;
     VerifyPath path = VerifyPath::linear;
-    bool is_device_handoff = false;
-    bool is_device_overlap = false;
+    DraftDelivery delivery = DraftDelivery::host;
     bool record_taps = false;
     bool allow_bg_ctx_proj = false;
     bool snap_mega_rollback = false;
-    bool constrain_round = false;
     bool has_modifiers = false;
     nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
     kernels::head::SamplingParams sampling{};
     kernels::head::SamplerRng rng{};
     TokenConstraint* constraint = nullptr;
     std::span<const int32_t> forced_tokens{};
+
+    bool constrain_round() const noexcept {
+        return constraint != nullptr && constraint->is_active();
+    }
 };
 
 struct VerifyStepOutcome {
@@ -174,17 +350,10 @@ struct VerifyStepOutcome {
     bool was_graph_capture = false;
     bool used_device_overlap = false;
     bool is_tree_actual = false;
-    bool tree_meta_ready = false;
-    spec::TreeDraftMeta tree_meta{};
+    bool tree_stats_ready = false;
+    spec::TreeNodeStats tree_stats{};
     spec::Proposal overlapped_prop{};
 };
-
-struct VerifyMode {
-    VerifyCaps caps = VerifyCaps::none;
-    bool allow_branching_tree = true;
-    int prepared_wide_rows = -1;
-};
-static_assert(std::is_trivially_copyable_v<VerifyMode>);
 
 inline bool match_forced_draft(std::span<const int32_t> tokens, int k_draft,
                                std::span<const int32_t> forced_tokens, int generated_tokens,
@@ -217,22 +386,6 @@ struct WideVerifyPlan {
     const char* oom_note_detail = "insufficient free VRAM for wide suffix verify buffers";
 };
 static_assert(std::is_trivially_copyable_v<WideVerifyPlan>);
-
-struct BatchStepPlan {
-    int exec_rows = 1;
-    int capture_slots = 1;
-    bool use_batch_tree = false;
-    bool use_device_trees = false;
-    bool use_device_drafts = false;
-    nn::BatchRequest effective_req{};
-};
-
-BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int max_logits_rows,
-                              bool supports_batch_trees, bool supports_device_drafts,
-                              std::span<const uint8_t> row_buckets = {}) noexcept;
-
-bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens,
-                                 kernels::TreeSpec* host_trees, int max_tree_nodes) noexcept;
 
 inline bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexcept {
     for (int32_t s : stop_ids) {
@@ -276,59 +429,26 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     return valid_tokens;
 }
 
-struct WideVerifyConfig {
-    int max_decode_m = 8;
-    int min_wide_draft_tokens = 15;
-    int max_wide_draft_tokens = k_suffix_wide_max_tokens;
-    bool allow_sampled = true;
-
-    constexpr int bucket_draft_tokens(int draft_tokens) const noexcept {
-        if (draft_tokens < min_wide_draft_tokens) return 0;
-        const int clamped = std::min(draft_tokens, max_wide_draft_tokens);
-        if (clamped >= 127) return 127;
-        if (clamped >= 63) return 63;
-        if (clamped >= 31) return 31;
-        return 15;
-    }
-
-    int plan(const spec::Drafter& drafter, std::span<int32_t> draft_out,
-             int wide_chunk_cap_tokens, int rem_ctx_tokens, int rem_gen_tokens,
-             float temperature, TokenConstraint* constraint,
-             int* out_raw_tokens = nullptr) const {
-        if (out_raw_tokens != nullptr) *out_raw_tokens = 0;
-        if (!allow_sampled && temperature > 0.0f) return 0;
-        const int cap = std::min({max_wide_draft_tokens, static_cast<int>(draft_out.size()),
-                                  wide_chunk_cap_tokens - 1, rem_ctx_tokens - 1,
-                                  rem_gen_tokens - 1});
-        const int min_cap = out_raw_tokens != nullptr ? max_decode_m : min_wide_draft_tokens;
-        if (cap < min_cap) return 0;
-        int raw = drafter.wide_draft_tokens(draft_out.first(static_cast<std::size_t>(cap)),
-                                            allow_sampled ? 0.0f : temperature);
-        if (constraint != nullptr && raw > 0) {
-            raw = clip_constrained_draft(
-                constraint,
-                std::span<const int32_t>(draft_out.data(), static_cast<std::size_t>(raw)));
-        }
-        if (out_raw_tokens != nullptr) *out_raw_tokens = raw;
-        return bucket_draft_tokens(raw);
-    }
-};
-
-static_assert(std::is_trivially_copyable_v<WideVerifyConfig>);
+constexpr int bucket_wide_draft_tokens(int draft_tokens,
+                                       int max_wide_rows = k_max_spec_step_rows) noexcept {
+    const int max_draft = std::min(max_wide_rows - 1, k_suffix_wide_max_tokens);
+    if (draft_tokens < k_min_wide_draft_tokens || max_draft < k_min_wide_draft_tokens) return 0;
+    const int clamped = std::min(draft_tokens, max_draft);
+    if (clamped >= 127) return 127;
+    if (clamped >= 63) return 63;
+    if (clamped >= 31) return 31;
+    return 15;
+}
 
 struct SoloConstraintGate {
     bool constrain_round = false;
     bool has_pending_forced = false;
-    bool may_activate_wide = false;
-    bool may_activate_cascade = false;
-    bool may_activate_mega = false;
     bool allow_wide = false;
     bool allow_cascade = false;
     bool allow_mega = false;
     int rem_force = -1;
     int rem_spec = 0;
 };
-
 static_assert(std::is_trivially_copyable_v<SoloConstraintGate>);
 
 inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* constraint, int rem_gen,
@@ -340,33 +460,17 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     g.has_pending_forced = (constraint != nullptr && !constraint->pending_forced_tokens().empty());
     g.constrain_round = (constraint != nullptr && constraint->is_active());
     if (g.constrain_round || g.has_pending_forced) return g;
-    g.may_activate_wide =
+    const bool may_activate_wide =
         constraint != nullptr && constraint->may_activate_within(min_wide_draft_tokens);
-    g.may_activate_cascade =
+    const bool may_activate_cascade =
         constraint != nullptr &&
         constraint->may_activate_within(std::max(1, cascade_bucket_rows - 1));
-    g.may_activate_mega =
+    const bool may_activate_mega =
         constraint != nullptr && constraint->may_activate_within(std::max(1, tree_m - 1));
-    g.allow_wide = !g.may_activate_wide && g.rem_spec > min_wide_draft_tokens;
-    g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
-    g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
+    g.allow_wide = !may_activate_wide && g.rem_spec > min_wide_draft_tokens;
+    g.allow_cascade = !may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
+    g.allow_mega = !may_activate_mega && g.rem_spec >= tree_m;
     return g;
-}
-
-struct TreeHwConfig {
-    bool base_hw_ready = false;
-    bool has_modifiers = false;
-    bool has_forced = false;
-    int min_tree_nodes = 8;
-};
-
-static_assert(std::is_trivially_copyable_v<TreeHwConfig>);
-
-constexpr bool eval_tree_hw_ready(const TreeHwConfig& cfg, const SoloConstraintGate& gate,
-                                  int rem_ctx_tokens) noexcept {
-    return cfg.base_hw_ready && !cfg.has_modifiers && !cfg.has_forced && !gate.constrain_round &&
-           !gate.has_pending_forced && !gate.may_activate_mega &&
-           gate.rem_spec >= cfg.min_tree_nodes && rem_ctx_tokens >= cfg.min_tree_nodes;
 }
 
 struct SpecRoundCommit {
@@ -375,7 +479,6 @@ struct SpecRoundCommit {
     bool hit_stop = false;
     bool constraint_truncated = false;
 };
-
 static_assert(std::is_trivially_copyable_v<SpecRoundCommit>);
 
 inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committed,
@@ -476,33 +579,13 @@ inline bool match_wide_slice(std::span<const int32_t> target_tokens,
     return false;
 }
 
-struct MtpCalibratedChainInput {
-    bool stochastic = false;
-    bool embed_on_host = false;
-    bool enable_calibrated_chain = false;
-    bool has_pruned_head = false;
-    bool has_spill_moe = false;
-    bool min_confidence_explicit = false;
-    bool max_tokens_explicit = false;
-    bool has_cost_model = false;
-    float min_confidence = 0.0f;
-    int steps = 0;
-};
-static_assert(std::is_trivially_copyable_v<MtpCalibratedChainInput>);
-
-constexpr bool should_run_mtp_calibrated_chain(const MtpCalibratedChainInput& in) noexcept {
-    if (in.stochastic || in.embed_on_host || !in.enable_calibrated_chain || in.steps <= 1 ||
-        !in.has_pruned_head || in.has_spill_moe) {
-        return false;
-    }
-    const bool explicit_min_conf = in.min_confidence_explicit && in.min_confidence > 0.0f;
-    const bool calibrated = !explicit_min_conf && !in.max_tokens_explicit && in.has_cost_model;
-    return explicit_min_conf || calibrated;
+inline spec::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
+    spec::Proposal p{};
+    p.mode = spec::Mode::greedy_only;
+    p.tokens_dev = tokens_dev;
+    p.max_tokens = count;
+    p.host_count = count;
+    return p;
 }
-
-struct TreeModeScope {
-    spec::Drafter& drafter;
-    ~TreeModeScope() noexcept { drafter.set_tree_config(spec::TreeConfig{.enabled = false}); }
-};
 
 }  // namespace seppia::spec

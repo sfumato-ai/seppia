@@ -44,8 +44,8 @@
 #include "seppia/spec.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
-#include "spec/gate.h"
-#include "spec/pending_commits.h"
+#include "spec/plan/timing.h"
+#include "models/common/pending_commits.h"
 #include "spec/verify.h"
 #include "weights/io/checkpoint.h"
 
@@ -232,7 +232,7 @@ struct State {
     std::vector<__nv_bfloat16*> gdp_a_stash;
     std::vector<__nv_bfloat16*> gdp_b_stash;
     kernels::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
-    spec::PendingCommits pending_gdp;
+    models::PendingCommits pending_gdp;
 
     cuda::OwnedStream prefetch_stream_;
     cuda::Event ev_pre_moe_ready_;
@@ -430,7 +430,7 @@ class Model final : public models::Model {
         };
     }
 
-    spec::GqaCommitTarget make_gqa_commit_target() const noexcept {
+    models::GqaCommitTarget make_gqa_commit_target() const noexcept {
         return kv_.gqa_commit_target({}, {model_.q_heads, model_.kv_heads, model_.head_dim});
     }
 
@@ -532,7 +532,6 @@ class Model final : public models::Model {
     models::StepIo<StepInDev, int32_t> step_io_;
     std::unique_ptr<State> state_;
     spec::Drafter* drafter_ = nullptr;
-    spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;

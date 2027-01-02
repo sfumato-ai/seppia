@@ -5,8 +5,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/registry.h"
-#include "spec/gate.h"
-#include "spec/gate.h"
+#include "spec/plan/timing.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "mem/plan.h"
@@ -444,7 +443,6 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     using namespace seppia::spec;
     auto& b_q4_t8 = r.bucket("A1_471_resident_qwen4_dflash2_int8_T8");
     auto& b_mtp6 = r.bucket("A1_calibrated_mtp_allows_depth_6");
-    auto& b_mle_1m = r.bucket("A1_mle_depth_no_262k_hard_zero");
     auto& b_mono_res = r.bucket("A1_auto_budget_monotonic_residency");
     auto& b_mono_hd = r.bucket("A1_auto_budget_monotonic_headroom");
     auto& b_mono_vram = r.bucket("A1_auto_budget_monotonic_vram");
@@ -500,19 +498,6 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
                                                    .drafter_format = weights::QuantFormat::int4});
             b_mtp6.record(p.max_verify_nodes == std::min(cap, depth + 1),
                           "MTP depth limited below available verify width");
-        }
-    }
-
-    {
-        spec::MleDepthEstimator mle{};
-        mle.set_initial_depth(3);
-        for (int i = 0; i < 12; ++i) mle.observe(6, 6);
-        for (int64_t ctx : {int64_t{4096}, int64_t{131072}, int64_t{262144}, int64_t{700000},
-                            int64_t{1048576}}) {
-            const int d = mle.pick_depth(6, 1, ctx, false);
-            std::ostringstream os;
-            os << "spec::MleDepthEstimator ctx=" << ctx << " returned depth=" << d << " (want >=4)";
-            b_mle_1m.record(d >= 4, os.str());
         }
     }
 
@@ -583,8 +568,10 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
         in.model_max_verify_nodes = static_cast<int>(rng() % 33);
         in.model_max_mtp_depth = static_cast<int>(rng() % 12);
         const spec::AutoSpecPlan p = spec::plan_auto_spec_budget(in);
-        b_outliers.record(p.max_verify_nodes >= 1 && p.max_verify_nodes <= 16 &&
-                          p.initial_mtp_depth >= 0 && p.initial_mtp_depth <= 16,
+        b_outliers.record(p.max_verify_nodes >= 1 &&
+                              p.max_verify_nodes <= spec::k_max_tree_nodes &&
+                              p.initial_mtp_depth >= 0 &&
+                              p.initial_mtp_depth <= spec::k_max_tree_nodes,
                           "outlier solve_auto_spec_budget out of bounds");
     }
 }

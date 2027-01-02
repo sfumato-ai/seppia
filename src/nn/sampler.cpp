@@ -7,6 +7,7 @@
 #include "nn/logprob.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -33,17 +34,18 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
                                uint32_t* host_dst, int words, int stride_words) {
     if (constraint == nullptr) return false;
     const int rows = static_cast<int>(draft_tokens.size()) + 1;
-    SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
+    SEPPIA_CHECK(rows <= kernels::k_max_spec_verify_rows,
+                 "fill_constrained_bitmasks: rows exceed k_max_spec_verify_rows");
     const int mark = constraint->checkpoint();
     const core::ScopeExit rollback{[constraint, mark] { constraint->rollback_to(mark); }};
     bool any_masked = false;
-    uint32_t unmasked_bits = 0u;
+    std::bitset<kernels::k_max_spec_verify_rows> unmasked_bits{};
     for (int r = 0; r < rows; ++r) {
         uint32_t* row_dst = host_dst + static_cast<std::size_t>(r) * stride_words;
         if (constraint->is_active() && constraint->fill_bitmask(row_dst, words)) {
             any_masked = true;
         } else {
-            unmasked_bits |= (uint32_t{1} << r);
+            unmasked_bits.set(static_cast<std::size_t>(r));
         }
         if (r < static_cast<int>(draft_tokens.size())) {
             constraint->accept(draft_tokens[static_cast<std::size_t>(r)]);
@@ -51,7 +53,7 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
     }
     if (!any_masked) return false;
     for (int r = 0; r < rows; ++r) {
-        if ((unmasked_bits & (uint32_t{1} << r)) != 0u) {
+        if (unmasked_bits.test(static_cast<std::size_t>(r))) {
             std::memset(host_dst + static_cast<std::size_t>(r) * stride_words, 0xFF,
                         static_cast<std::size_t>(words) * sizeof(uint32_t));
         }
@@ -897,6 +899,135 @@ SlotSample SlotSampler::sample_single_logits(int slot_id, const float* logits_de
     if (out.error == SlotError::none && wants_logprobs(sampling) && !br.logprobs.empty()) {
         out.logprob = br.logprobs[0];
     }
+    return out;
+}
+
+int32_t SlotSampler::sample_solo_single(const float* logits_dev, int64_t logits_stride_elems,
+                                        const kernels::head::SamplingParams& sampling,
+                                        kernels::head::SamplerRng& rng, TokenConstraint* constraint,
+                                        bool has_modifiers, Stream stream) {
+    std::vector<uint32_t> mask_words;
+    const uint32_t* mask_ptr = nullptr;
+    int stride_words = 0;
+    if (constraint != nullptr && constraint->is_active()) {
+        stride_words = bitmask_stride_words_;
+        mask_words.assign(static_cast<std::size_t>(stride_words), 0u);
+        if (fill_constrained_bitmasks(constraint, {}, mask_words.data(), bitmask_words_,
+                                      stride_words)) {
+            mask_ptr = mask_words.data();
+        }
+    }
+    SlotSampling slot_sampling{};
+    slot_sampling.params = sampling;
+    slot_sampling.rng_seed = rng.seed;
+    slot_sampling.rng_counter = rng.counter;
+    slot_sampling.has_bitmask = (mask_ptr != nullptr);
+    slot_sampling.has_modifiers = has_modifiers;
+    slot_sampling.has_gumbel_coupling = (sampling.temperature > 0.0f);
+    const int64_t stride = logits_stride_elems > 0 ? logits_stride_elems
+                                                   : static_cast<int64_t>(vocab_size_);
+    const SlotSample sample =
+        sample_single_logits(0, logits_dev, stride, slot_sampling, mask_ptr, stride_words, stream);
+    if (sampling.temperature > 0.0f) rng.counter += 1ULL;
+    if (sample.error != SlotError::none) throw std::runtime_error("invalid_logits");
+    return sample.token_id;
+}
+
+SlotSampler::SoloVerifyOut SlotSampler::verify_solo(const SoloVerifyArgs& args) {
+    SEPPIA_CHECK(is_initialized(), "nn::SlotSampler::verify_solo: not initialized");
+    SEPPIA_CHECK(args.logits_dev != nullptr && args.stream != nullptr,
+                 "nn::SlotSampler::verify_solo: null logits or stream");
+    SEPPIA_CHECK(args.rows >= 1 && args.rows <= k_max_spec_verify_rows && args.rows <= max_rows_,
+                 "nn::SlotSampler::verify_solo: rows out of range");
+    const int64_t stride = args.logits_stride_elems > 0 ? args.logits_stride_elems
+                                                        : static_cast<int64_t>(vocab_size_);
+    SEPPIA_CHECK(stride >= vocab_size_,
+                 "nn::SlotSampler::verify_solo: logits_stride_elems smaller than vocab_size");
+
+    const int rows = args.rows;
+    const int k_draft = rows - 1;
+    SEPPIA_CHECK(rows == 1 || args.tokens.size() >= static_cast<std::size_t>(rows),
+                 "nn::SlotSampler::verify_solo: tokens span smaller than rows");
+    const int32_t anchor = args.tokens.empty() ? 0 : args.tokens[0];
+    const std::span<const int32_t> draft_span =
+        k_draft > 0 ? args.tokens.subspan(1, static_cast<std::size_t>(k_draft))
+                    : std::span<const int32_t>{};
+
+    std::vector<uint32_t> single_mask_words;
+    const uint32_t* single_mask_ptr = nullptr;
+    int single_mask_stride = 0;
+    if (args.constraint != nullptr && args.constraint->is_active()) {
+        if (args.bitmask.host_words != nullptr && args.bitmask.dev_words != nullptr &&
+            args.bitmask.words > 0) {
+            apply_batch_bitmask(args.bitmask, args.logits_dev, vocab_size_, stride, draft_span,
+                                args.constraint, args.stream);
+        } else {
+            SEPPIA_CHECK(rows == 1,
+                         "nn::SlotSampler::verify_solo: multi-row constraint requires BitmaskBuf");
+            single_mask_stride = bitmask_stride_words_;
+            single_mask_words.assign(static_cast<std::size_t>(single_mask_stride), 0u);
+            if (fill_constrained_bitmasks(args.constraint, {}, single_mask_words.data(),
+                                          bitmask_words_, single_mask_stride)) {
+                single_mask_ptr = single_mask_words.data();
+            }
+        }
+    }
+
+    SlotInput slot_in{};
+    slot_in.slot_id = 0;
+    slot_in.token_id = anchor;
+    slot_in.seq_tokens = args.pos;
+    slot_in.draft_tokens = static_cast<int>(draft_span.size());
+    slot_in.offset_rows = 0;
+
+    SlotSampling slot_sampling{};
+    slot_sampling.params = args.sampling;
+    slot_sampling.rng_seed = args.rng.seed;
+    slot_sampling.rng_counter = args.rng.counter;
+    slot_sampling.has_bitmask = (single_mask_ptr != nullptr);
+    slot_sampling.has_modifiers = args.has_modifiers;
+    slot_sampling.has_gumbel_coupling = (args.sampling.temperature > 0.0f);
+
+    BatchRequest breq{};
+    breq.bucket_slots = 1;
+    breq.active_slots = 1;
+    breq.total_rows = rows;
+    breq.verify_bucket_rows = !draft_span.empty() ? rows : 0;
+    breq.slots = std::span<const SlotInput>(&slot_in, 1);
+    breq.sampling = std::span<const SlotSampling>(&slot_sampling, 1);
+    breq.draft_token_ids = draft_span;
+    breq.bitmasks_host = single_mask_ptr;
+    breq.bitmask_stride_words = single_mask_stride;
+
+    stage_request(breq, args.stream);
+    emit_apply_and_sample(args.logits_dev, stride, breq, args.stream, args.has_modifiers);
+
+    CUDA_CHECK(cudaMemcpyAsync(host_sampled_tokens_, dev_sampled_tokens_,
+                               static_cast<std::size_t>(rows) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, args.stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_slot_accepted_tokens_, dev_slot_accepted_tokens_,
+                               sizeof(int32_t), cudaMemcpyDeviceToHost, args.stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_slot_errors_, dev_slot_errors_, sizeof(SlotError),
+                               cudaMemcpyDeviceToHost, args.stream));
+    cuda::sync_download(args.stream);
+    stage_h2d_inflight_ = false;
+    bias_h2d_inflight_ = false;
+
+    if (host_slot_errors_[0] != SlotError::none) {
+        throw std::runtime_error("invalid_logits");
+    }
+
+    const int emitted_count = std::clamp(host_slot_accepted_tokens_[0], 1, rows);
+    SoloVerifyOut out{};
+    out.emitted_count = emitted_count;
+    out.accepted = emitted_count - 1;
+    for (int i = 0; i < rows; ++i) {
+        out.emitted[static_cast<std::size_t>(i)] = host_sampled_tokens_[i];
+    }
+    out.next_token = out.emitted[static_cast<std::size_t>(out.accepted)];
+    out.rng_counter_after =
+        args.rng.counter +
+        (args.sampling.temperature > 0.0f ? static_cast<uint64_t>(emitted_count) : 0ULL);
     return out;
 }
 

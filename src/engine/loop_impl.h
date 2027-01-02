@@ -2,8 +2,12 @@
 
 #include "engine/grammar_async.h"
 #include "engine/kv_state.h"
+#include "spec/plan/verify.h"
+
+#include <cmath>
 #include "engine/loop.h"
 #include "engine/schedule.h"
+#include "spec/suffix.h"
 
 #include <algorithm>
 #include <array>
@@ -171,12 +175,12 @@ struct Loop::Impl {
             if (sid < 0 || owner == nullptr) return;
             if (admit.restore_order == 0) {
                 owner->invalidate_pending_batch_draft_slot(sid);
-                if (spec_bound) owner->spec_gate_.release_slot(sid);
+                if (spec_bound) owner->release_slot_budget(sid);
                 owner->reset_slot_and_drafter(sid);
                 (void)admit.discard();
             } else if (admit.discard()) {
                 owner->invalidate_pending_batch_draft_slot(sid);
-                if (spec_bound) owner->spec_gate_.release_slot(sid);
+                if (spec_bound) owner->release_slot_budget(sid);
                 owner->reset_slot_and_drafter(sid);
             }
         }
@@ -230,6 +234,7 @@ struct Loop::Impl {
         int stride_tokens = 1;
         int batch_tree_nodes = 0;
         bool use_spec = false;
+        spec::RoundKind slot0_round_kind = spec::RoundKind::plain;
         bool record_taps = false;
         bool any_bitmask = false;
         const uint32_t* bitmasks_host_ptr = nullptr;
@@ -289,7 +294,8 @@ struct Loop::Impl {
     };
 
     Impl(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
-         const LoopConfig& config, std::unique_ptr<LoopDevice> device);
+         const LoopConfig& config, std::unique_ptr<LoopDevice> device,
+         spec::SuffixPool* suffix);
     ~Impl() noexcept;
 
     void stop() noexcept;
@@ -384,7 +390,7 @@ struct Loop::Impl {
     DecodeStepPlan prepare_decode_step();
     void step_decode(const DecodeStepPlan& plan);
     void commit_decode_delta(const DecodeStepPlan& plan, const nn::BatchOut& batch_result,
-                             double step_round_ms);
+                             double step_round_ms, bool clean_plain_timing);
     void step_batched_decode();
     bool inject_forced_closes(std::vector<std::size_t>& decode_indices);
     static spec::ProposeSlot make_propose_slot(const ActiveReq& active_req,
@@ -459,17 +465,110 @@ struct Loop::Impl {
         return moe != nullptr && moe->has_remapped_experts();
     }
 
+    spec::BatchDrafter* batch_drafter() const noexcept {
+        return drafter_ != nullptr ? drafter_->batch() : nullptr;
+    }
+    bool has_spec_source() const noexcept { return drafter_ != nullptr || suffix_ != nullptr; }
+    int max_spec_draft_tokens() const noexcept {
+        const int n = drafter_ != nullptr ? drafter_->caps().max_tokens : 0;
+        const int s = suffix_ != nullptr ? suffix_->max_tokens() : 0;
+        return std::max(n, s);
+    }
+
+    static std::size_t budget_slot_index(int32_t slot_id) noexcept {
+        return static_cast<std::size_t>(std::clamp(slot_id, 0, nn::k_max_active_slots - 1));
+    }
+
+    float default_min_prob() const noexcept {
+        return (std::isfinite(cfg_.spec_min_confidence) && cfg_.spec_min_confidence > 0.0f)
+                   ? std::clamp(cfg_.spec_min_confidence, 0.0f, 1.0f)
+                   : 0.05f;
+    }
+
+    void reset_all_slot_budgets() noexcept {
+        slot_budget_req_ids_.fill(0);
+        spill_miss_rate_ = 0.0f;
+        for (spec::DraftBudget& b : slot_budgets_) {
+            b.timing = &spec_timing_;
+            b.reset_slot(cfg_.spec_mode, spec::k_max_spec_step_rows, default_min_prob());
+            b.spill_miss_rate = 0.0f;
+        }
+    }
+
+    void bind_slot_budget(int32_t slot_id, uint64_t request_id) noexcept {
+        if (slot_id < 0 || slot_id >= nn::k_max_active_slots) return;
+        const std::size_t idx = static_cast<std::size_t>(slot_id);
+        if (slot_budget_req_ids_[idx] == request_id && request_id != 0) return;
+        slot_budget_req_ids_[idx] = request_id;
+        slot_budgets_[idx].timing = &spec_timing_;
+        slot_budgets_[idx].reset_slot(cfg_.spec_mode, spec::k_max_spec_step_rows,
+                                      default_min_prob());
+        slot_budgets_[idx].spill_miss_rate = spill_miss_rate_;
+    }
+
+    void release_slot_budget(int32_t slot_id) noexcept {
+        if (slot_id < 0 || slot_id >= nn::k_max_active_slots) return;
+        const std::size_t idx = static_cast<std::size_t>(slot_id);
+        slot_budget_req_ids_[idx] = 0;
+        slot_budgets_[idx].timing = &spec_timing_;
+        slot_budgets_[idx].reset_slot(cfg_.spec_mode, spec::k_max_spec_step_rows,
+                                      default_min_prob());
+        slot_budgets_[idx].spill_miss_rate = spill_miss_rate_;
+    }
+
+    spec::DraftBudget& slot_budget(int32_t slot_id, uint64_t request_id) noexcept {
+        const std::size_t idx = budget_slot_index(slot_id);
+        bind_slot_budget(static_cast<int32_t>(idx), request_id);
+        return slot_budgets_[idx];
+    }
+
+    const spec::DraftBudget& slot_budget_view(int32_t slot_id) const noexcept {
+        return slot_budgets_[budget_slot_index(slot_id)];
+    }
+
+    void update_spill_miss_rate(float miss_frac_ema) noexcept {
+        spill_miss_rate_ = (std::isfinite(miss_frac_ema) && miss_frac_ema > 0.0f)
+                               ? std::min(miss_frac_ema, 1.0f)
+                               : 0.0f;
+        for (spec::DraftBudget& b : slot_budgets_) {
+            b.spill_miss_rate = spill_miss_rate_;
+        }
+    }
+
+    bool any_stochastic_slot(std::span<const std::size_t> active_indices) const noexcept {
+        for (std::size_t active_idx : active_indices) {
+            if (active_[active_idx]->req->sampling.temperature > 0.0f) return true;
+        }
+        return false;
+    }
+
+    bool slot_can_speculate(const ActiveReq& ar, int active_decode_count) const noexcept {
+        return active_decode_count != 1 || slot_budget_view(ar.slot_id).cooldown_rounds <= 0;
+    }
+
     models::Model& runtime_;
     spec::Drafter* drafter_ = nullptr;
+    spec::SuffixPool* suffix_ = nullptr;
     tier::Store* store_ = nullptr;
     LoopConfig cfg_{};
     std::unique_ptr<LoopDevice> device_;
 
     nn::BatchSpec batch_spec_{};
-    spec::DraftCostModel batch_draft_policy_{};
-    spec::BatchSpecGate spec_gate_{};
+    spec::Timing spec_timing_{};
+    std::array<spec::DraftBudget, nn::k_max_active_slots> slot_budgets_{};
+    std::array<uint64_t, nn::k_max_active_slots> slot_budget_req_ids_{};
+    float spill_miss_rate_ = 0.0f;
+    enum class StepAnchor : uint8_t { none, dirty, clean_plain };
+
+    bool needs_plain_baseline_probe(int decode_count, bool has_offloaded) const noexcept {
+        if (cfg_.spec_mode == spec::SpecMode::fixed || decode_count <= 0) return false;
+        const int plain_bucket = mem::pick_slot_bucket(decode_count, batch_spec_.max_slots);
+        return !spec_timing_.latency.is_measured(
+            {decode_count, plain_bucket, false, has_offloaded});
+    }
+
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
-    bool has_batch_prev_step_end_ = false;
+    StepAnchor batch_step_anchor_ = StepAnchor::none;
     KvPool kv_pool_;
     KvState kv_state_;
     int init_mapped_pages_ = 0;

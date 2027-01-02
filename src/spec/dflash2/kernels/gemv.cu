@@ -27,18 +27,13 @@ using seppia::kernels::pdl_launch_dependents;
 using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_max;
 
-struct DraftTokenPack {
-    int32_t tokens[k_max_block_size];
-};
-
 __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
                   int64_t rope_pos_offset, float temperature, int32_t top_k, float top_p,
-                  uint64_t seed, float tree_temp, float tree_depth_decay, int32_t tree_max_width,
-                  SuffixHint suffix_hint, int32_t vocab_size, int32_t tree_target_nodes,
-                  int32_t tree_evict_nodes) {
+                  uint64_t seed, spec::TreeCut tree_cut, SuffixHint suffix_hint,
+                  int32_t vocab_size) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -54,11 +49,7 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
         params->top_p = top_p;
         params->seed = seed;
         params->draft_count = block_size - 1;
-        params->tree_temp = tree_temp;
-        params->tree_depth_decay = tree_depth_decay;
-        params->tree_max_width = tree_max_width;
-        params->tree_target_nodes = tree_target_nodes;
-        params->tree_evict_nodes = tree_evict_nodes;
+        params->tree_cut = tree_cut;
         params->tree_exhausted = 0;
         params->suffix_hint = suffix_hint;
     }
@@ -67,16 +58,6 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
 __global__ void __launch_bounds__(32)
 set_commit_pos_kernel(DeviceParams* __restrict__ params, int64_t commit_start_pos) {
     if (threadIdx.x == 0) params->commit_start_pos = commit_start_pos;
-}
-
-__global__ void __launch_bounds__(32)
-override_draft_tokens_kernel(DeviceParams* __restrict__ params, DraftTokenPack pack, int count) {
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid < count) {
-        params->draft_tokens[tid] = pack.tokens[tid];
-        params->draft_confidences[tid] = 1.0f;
-    }
-    if (tid == 0) params->draft_count = count;
 }
 
 __global__ void __launch_bounds__(128)
@@ -693,17 +674,14 @@ void dispatch_int4_swiglu(const __nv_bfloat16* x, int m, const weights::Dense& w
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
-                int64_t rope_pos_offset, int32_t vocab_size, int32_t tree_target_nodes,
-                int32_t tree_evict_nodes) {
+                Stream stream, int32_t top_k, float top_p, uint64_t seed, spec::TreeCut tree_cut,
+                SuffixHint suffix_hint, int64_t rope_pos_offset, int32_t vocab_size) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, 0, false, prefix_len, rope_pos_offset,
-                                            temperature, top_k, top_p, seed, tree_temp,
-                                            tree_depth_decay, tree_max_width, suffix_hint,
-                                            vocab_size, tree_target_nodes, tree_evict_nodes);
+                                            temperature, top_k, top_p, seed, tree_cut, suffix_hint,
+                                            vocab_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -717,19 +695,16 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                        float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
-                        int64_t rope_pos_offset, int32_t vocab_size, int32_t tree_target_nodes,
-                        int32_t tree_evict_nodes) {
+                        Stream stream, int32_t top_k, float top_p, uint64_t seed,
+                        spec::TreeCut tree_cut, SuffixHint suffix_hint, int64_t rope_pos_offset,
+                        int32_t vocab_size) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, commit_start_pos, true, prefix_len,
                                             rope_pos_offset, temperature, top_k, top_p, seed,
-                                            tree_temp, tree_depth_decay, tree_max_width,
-                                            suffix_hint, vocab_size, tree_target_nodes,
-                                            tree_evict_nodes);
+                                            tree_cut, suffix_hint, vocab_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -794,16 +769,6 @@ void int4_gemv_swiglu_bf16(const __nv_bfloat16* x, int m, const weights::Dense& 
     const bool use_l2 = (paths.l2_evict_first) && facts.has_l2_evict_first;
     if (use_l2) dispatch_int4_swiglu<seppia::kernels::l2::Evict::first>(x, m, w, out, stream);
     else dispatch_int4_swiglu<seppia::kernels::l2::Evict::none>(x, m, w, out, stream);
-}
-
-void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
-                           Stream stream) {
-    SEPPIA_CHECK(params_dev != nullptr && count >= 0 && count <= k_max_block_size,
-                 "dflash2::override_draft_tokens: invalid arguments");
-    DraftTokenPack pack{};
-    for (int i = 0; i < count; ++i) pack.tokens[i] = host_tokens[i];
-    override_draft_tokens_kernel<<<1, 32, 0, stream>>>(params_dev, pack, count);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::spec::dflash2::kernels

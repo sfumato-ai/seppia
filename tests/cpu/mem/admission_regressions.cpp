@@ -9,7 +9,8 @@
 #include "models/nemochonk/arch.h"
 #include "plan_fixtures.h"
 #include "seppia/mem.h"
-#include "spec/window.h"
+#include "spec/plan/mtp.h"
+#include "spec/plan/timing.h"
 #include "test_support.h"
 #include "weights/io/safetensors.h"
 

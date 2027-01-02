@@ -614,7 +614,7 @@ nn::StepKey Model::make_step_key(const StepKeySpec& spec) const noexcept {
 const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
     SEPPIA_CHECK(m > 0 && m <= state_->max_batch, "deepseek::Model::run_step: m out of range");
-    const bool record_taps = drafter_ != nullptr && drafter_->has_taps();
+    const bool record_taps = drafter_ != nullptr && drafter_->caps().has_taps;
 
     struct LoadedEngram {
         int stage_idx = 0;

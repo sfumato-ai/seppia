@@ -324,10 +324,12 @@ constexpr std::array<VramTier, 9> k_vram_tiers{{
     {"96g_pro6000_sm120a", 96, 94, 12, 0, 188, true, true, false},
 }};
 
-constexpr std::array<HostTier, 5> k_host_tiers{{
+constexpr std::array<HostTier, 7> k_host_tiers{{
+    {"linux_16g", 16, 12, false, true, 8},
     {"linux_32g", 32, 26, false, true, 8},
     {"linux_64g", 64, 48, false, true, 16},
     {"linux_128g", 128, 96, false, true, 16},
+    {"win_16g", 16, 11, true, true, 8},
     {"win_32g", 32, 24, true, true, 8},
     {"win_64g", 64, 52, true, true, 16},
 }};
@@ -654,6 +656,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
 
     constexpr std::array<int, 4> k_ctxs{65536, 262144, 524288, 1048576};
     constexpr std::array<int, 4> k_batches{1, 3, 4, 8};
+    constexpr std::array<int, 4> k_decode_ms{8, 16, 32, 64};
     constexpr std::array<kv::Format, 7> k_sweep_kvs{
         kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
         kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
@@ -674,6 +677,10 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                     const int batch = k_batches[(static_cast<std::size_t>(ht.total_gib) +
                                                  static_cast<std::size_t>(fmt)) %
                                                 k_batches.size()];
+                    const int decode_m = k_decode_ms[(static_cast<std::size_t>(vt.total_gib) +
+                                                      static_cast<std::size_t>(ht.total_gib) +
+                                                      static_cast<std::size_t>(fmt)) %
+                                                     k_decode_ms.size()];
                     for (bool kv_grow : {true, false}) {
                         mem::PlanRequest req{};
                         req.ctx = mem::CtxLimit{kv_grow ? mem::CtxMode::fixed : mem::CtxMode::auto_fit,
@@ -682,7 +689,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                         req.is_kv_format_explicit = true;
                         req.kv_grow = kv_grow;
                         req.max_batch_slots = batch;
-                        req.max_decode_m = 8;
+                        req.max_decode_m = decode_m;
                         req.has_drafter = (vt.total_gib >= 12);
                         req.vision_preference =
                             (batch == 3) ? gpu::VisionPreference::dynamic
@@ -693,9 +700,20 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                         const std::string lbl = std::string(fx.spec.id) + "/" +
                                                 std::string(vt.name) + "/" + std::string(ht.name) +
                                                 "/kv=" + std::string(kv::name_of(fmt)) + "/ctx=" +
-                                                std::to_string(ctx) + "/grow=" +
+                                                std::to_string(ctx) + "/m=" +
+                                                std::to_string(decode_m) + "/grow=" +
                                                 (kv_grow ? "on" : "off");
-                        check_memory_conservation(log, lbl, plan, devs, fx.footprint, req);
+                        if (plan.is_feasible) {
+                            check_memory_conservation(log, lbl, plan, devs, fx.footprint, req);
+                            if (plan.expert_backing == mem::ExpertBacking::pinned_ram) {
+                                log.check(plan.expert_ram_bytes <= host.pin_limit_bytes,
+                                          "inv1_conservation",
+                                          lbl + ": expert_ram_bytes exceeded host pin_limit");
+                            }
+                        } else {
+                            log.check(!plan.reject_reason.empty(), "inv1_fail_closed",
+                                      lbl + ": infeasible plan missing reject_reason");
+                        }
                     }
                 }
             }
@@ -982,10 +1000,57 @@ void test_invariant2_feasibility_contract(CheckLog& log,
             run_plan(bf16, "32g_5090_sm120", "linux_128g", make_plan_req(65536, kv::Format::fp8));
         log.check(!p32.is_feasible, "inv2_mg15_bf16_32g", "mg15_bf16 unexpectedly fit on 32G");
         const auto p96 = run_plan(bf16, "96g_pro6000_sm120a", "linux_128g",
-                                  make_plan_req(131072, kv::Format::fp8, true, 4));
+                                  make_plan_req(131072, kv::Format::fp8, true, 4,
+                                                SpillMode::auto_pick, 64));
         log.check(p96.is_feasible, "inv2_mg15_bf16_96g",
-                  "mg15_bf16 on 96G infeasible: " + p96.reject_reason);
+                  "mg15_bf16 on 96G wide M=64 infeasible: " + p96.reject_reason);
     }
+
+    for (std::string_view fid : {"q4_q5km", "nc_mxfp4", "ink_q4km", "ds_fp8"}) {
+        const BuiltFixture& fx = find_fixture(fixtures, fid);
+        for (std::string_view tight_gpu : {"24g_3090_sm86", "24g_4090_sm89"}) {
+            for (std::string_view tight_host : {"linux_16g", "win_16g", "linux_32g"}) {
+                for (kv::Format fmt : {kv::Format::fp8, kv::Format::seal4}) {
+                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() == 0) {
+                        continue;
+                    }
+                    const auto req = make_plan_req(65536, fmt, true, 1, SpillMode::auto_pick, 64);
+                    const std::array<mem::DeviceSnapshot, 1> devs{make_device(find_vram(tight_gpu))};
+                    const mem::HostSnapshot host = make_host(find_host(tight_host));
+                    const auto p = mem::plan(devs, host, fx.footprint, req);
+                    const std::string lbl = std::string(fid) + "/" + std::string(tight_gpu) + "/" +
+                                            std::string(tight_host) + "/m64";
+                    if (p.is_feasible) {
+                        check_memory_conservation(log, lbl, p, devs, fx.footprint, req);
+                        if (p.expert_backing == mem::ExpertBacking::pinned_ram) {
+                            log.check(p.expert_ram_bytes <= host.pin_limit_bytes,
+                                      "inv2_tight_wide_ram",
+                                      lbl + ": expert_ram_bytes exceeded pin_limit");
+                        }
+                    } else {
+                        log.check(!p.reject_reason.empty(), "inv2_tight_wide_fail_closed",
+                                  lbl + ": infeasible wide M=64 missing reject_reason");
+                    }
+                }
+            }
+        }
+    }
+
+    for (std::string_view fid : {"q4_q5km", "ink_q4km"}) {
+        const BuiltFixture& fx = find_fixture(fixtures, fid);
+        for (std::string_view hi_gpu : {"32g_5090_sm120", "96g_pro6000_sm120a"}) {
+            const auto req = make_plan_req(131072, kv::Format::fp8, true, 4,
+                                           SpillMode::auto_pick, 64);
+            const auto p = run_plan(fx, hi_gpu, "linux_128g", req);
+            log.check(p.is_feasible && !p.has_spilled_experts, "inv2_high_vram_wide_parity",
+                      std::string(fid) + " on " + std::string(hi_gpu) +
+                          " wide M=64 lost resident parity: " + p.reject_reason);
+        }
+    }
+    log.check(spec::dflash2::effective_draft_row_cap(8, 64) == 32 &&
+                  spec::dflash2::effective_draft_row_cap(4, 64) == 64 &&
+                  spec::dflash2::effective_draft_row_cap(8, 24) == 24,
+              "inv2_dflash2_tight_row_cap", "dflash2 effective_draft_row_cap regression");
 }
 
 void test_invariant3_resident_moe_slot_floors(CheckLog& log,
@@ -1194,17 +1259,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
     log.check(i8.total_bytes <= 128 * k_mib, "inv4_dflash2_host",
               "int8 codebook_bytes=" + std::to_string(i8.total_bytes) + " > 128 MiB");
 
-    constexpr std::size_t k_base = 500 * k_mib;
-    constexpr std::size_t k_reserve = 256 * k_mib;
-    const std::size_t exact = k_reserve + k_base + i4.total_bytes;
-    log.check(!should_use_host_codebooks(std::nullopt, exact, k_reserve, k_base, i4.total_bytes),
-              "inv4_dflash2_host", "exact fit triggered host codebooks");
-    log.check(should_use_host_codebooks(std::nullopt, exact - 1, k_reserve, k_base, i4.total_bytes),
-              "inv4_dflash2_host", "exact-1 failed to trigger host codebooks");
-
 #ifdef SEPPIA_HAS_CUDA
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
-    static constexpr int32_t k_sentinel_row = 0;
 
     const std::array<std::pair<std::string_view, Config>, 4> cfgs{{
         {"qwen4_dflash2", parse_config_json(k_qwen4_dflash2_json)},
@@ -1232,16 +1288,61 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
         {"nvfp4", weights::QuantFormat::nvfp4},
         {"exl3", weights::QuantFormat::exl3},
     }};
-    const std::array<std::pair<int, int>, 5> shapes{{
-        {0, 0},
-        {1, 8},
-        {4, 8},
-        {8, 8},
-        {16, 4},
-    }};
 
     constexpr std::size_t k_draft_cap_bytes = 64 * k_mib;
     constexpr std::size_t k_commit_cap_bytes = 128 * k_mib;
+
+    auto make_ws = [](const Config& cfg, weights::QuantFormat dfmt,
+                      const WeightFormatSpec* fmt_spec) {
+        const int hidden = cfg.hidden_size;
+        const int q_dim = cfg.q_dim();
+        const int kv_dim = cfg.kv_dim();
+        const int conv_proj = cfg.conv_proj_out();
+        const bool use_int4_g32 =
+            dfmt != weights::QuantFormat::bf16 &&
+            seppia::kernels::dense::is_native_format(dfmt) && (hidden % 128) == 0 &&
+            (q_dim % 128) == 0 && (cfg.intermediate_size % 128) == 0;
+        const weights::QuantFormat fc_fmt = fmt_spec ? fmt_spec->fc : dfmt;
+        const weights::QuantFormat qkv_fmt = fmt_spec ? fmt_spec->qkv : dfmt;
+        const weights::QuantFormat heavy_fmt =
+            fmt_spec ? fmt_spec->heavy : (use_int4_g32 ? weights::QuantFormat::int4 : dfmt);
+        const int heavy_grp = fmt_spec ? fmt_spec->heavy_group_elems : (use_int4_g32 ? 32 : 128);
+        const weights::QuantFormat conv_fmt = fmt_spec ? fmt_spec->conv_proj : dfmt;
+        const weights::QuantFormat sel_fmt = fmt_spec ? fmt_spec->selector_proj : dfmt;
+        auto mk = [](int r, int k, weights::QuantFormat f, int g = 128) {
+            nn::Linear lin{};
+            lin.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, r, k,
+                                   f == weights::QuantFormat::int4 ? g : 0, f};
+            lin.chunk_rows = k_ctx_chunk_rows;
+            lin.blas_workspace_bytes = std::size_t{4} << 20;
+            return lin;
+        };
+        WeightSet ws{};
+        ws.fc = mk(hidden, cfg.num_taps() * hidden, fc_fmt);
+        ws.hidden_norm = {nullptr, cfg.rms_norm_eps};
+        ws.final_norm = {nullptr, cfg.rms_norm_eps};
+        ws.selector_proj = mk(cfg.selector_rank, hidden, sel_fmt);
+        ws.layers.resize(static_cast<std::size_t>(cfg.num_layers));
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            LayerWeights& ly = ws.layers[static_cast<std::size_t>(l)];
+            ly.input_norm = {nullptr, cfg.rms_norm_eps};
+            ly.post_attn_norm = {nullptr, cfg.rms_norm_eps};
+            ly.q_norm = {nullptr, cfg.rms_norm_eps};
+            ly.k_norm = {nullptr, cfg.rms_norm_eps};
+            ly.qkv_proj = mk(q_dim + 2 * kv_dim, hidden, qkv_fmt);
+            ly.kv_proj = mk(2 * kv_dim, hidden, qkv_fmt);
+            ly.o_proj = mk(hidden, q_dim, heavy_fmt, heavy_grp);
+            ly.mlp.fc1 = mk(2 * cfg.intermediate_size, hidden, heavy_fmt, heavy_grp);
+            ly.mlp.fc2 = mk(hidden, cfg.intermediate_size, heavy_fmt, heavy_grp);
+            ly.mlp.act = Activation::swiglu;
+            ly.mlp.chunk_rows = k_ctx_chunk_rows;
+            if (cfg.conv_kernel_size > 0) {
+                ly.attn_conv_proj = mk(conv_proj, hidden, conv_fmt);
+                ly.mlp_conv_proj = mk(conv_proj, hidden, conv_fmt);
+            }
+        }
+        return ws;
+    };
 
     for (const auto& [cfg_name, cfg] : cfgs) {
         for (weights::QuantFormat dfmt : draft_fmts) {
@@ -1259,16 +1360,8 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
             const WeightFormatSpec* spec_ptr = is_prequant ? &fmt_spec : nullptr;
             const weights::QuantFormat fallback_fmt =
                 is_prequant ? weights::QuantFormat::bf16 : dfmt;
+            const WeightSet ws = make_ws(cfg, fallback_fmt, spec_ptr);
 
-            for (int cw : {1, 8, 9, 64, 255, k_ctx_chunk_rows}) {
-                const std::size_t commit_ws =
-                    measure_commit_scratch_bytes(cfg, fallback_fmt, cw, spec_ptr);
-                log.check(commit_ws <= k_commit_cap_bytes, "inv4_dflash2_commit_ws",
-                          std::string(cfg_name) + " commit_ws(cw=" + std::to_string(cw) + ")=" +
-                              std::to_string(commit_ws / k_mib) + " MiB > 128 MiB");
-            }
-
-            const ShortlistTierPlan tiers = plan_shortlist_tiers(cfg.vocab_size, cfg.selector_top_k);
             for (const auto& [ufmt_name, ufmt] : unembed_fmts) {
                 if ((ufmt == weights::QuantFormat::iq1_s || ufmt == weights::QuantFormat::iq2_s ||
                      ufmt == weights::QuantFormat::q4_k || ufmt == weights::QuantFormat::q6_k) &&
@@ -1291,74 +1384,25 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
                     unembed.scales = aligned_ptr;
                 }
 
-                for (const auto& [slot_count, block_tokens] : shapes) {
-                    const std::size_t ws = measure_draft_scratch_bytes(
-                        cfg, fallback_fmt, unembed, cfg.vocab_size, false, 0, slot_count,
-                        block_tokens, false, spec_ptr);
-                    if (ws > k_draft_cap_bytes) {
-                        std::ostringstream oss;
-                        oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
-                            << " unembed=" << ufmt_name << " slots=" << slot_count
-                            << " blk=" << block_tokens << " draft_ws="
-                            << (static_cast<double>(ws) / static_cast<double>(k_mib))
-                            << " MiB > 64 MiB";
-                        log.check(false, "inv4_dflash2_draft_ws", oss.str());
-                    } else {
-                        log.check(true, "inv4_dflash2_draft_ws", {});
-                    }
-
-                    if (spec::dflash2::kernels::supports_compact_q4_head(unembed)) {
-                        const std::size_t ws_q4 = measure_draft_scratch_bytes(
-                            cfg, fallback_fmt, unembed, cfg.vocab_size, false, 0, slot_count,
-                            block_tokens, true, spec_ptr);
-                        log.check(ws_q4 <= k_draft_cap_bytes, "inv4_dflash2_compact_q4",
-                                  std::string(cfg_name) + " unembed=" + std::string(ufmt_name) +
-                                      " compact_q4 slots=" + std::to_string(slot_count) + " ws=" +
-                                      std::to_string(ws_q4 / k_mib) + " MiB > 64 MiB");
-                    }
+                PlacementInput pin{};
+                pin.unembed = unembed;
+                pin.format = fallback_fmt;
+                pin.target_vocab = cfg.vocab_size;
+                ShortlistTierPlan tiers = plan_shortlist_tiers(
+                    cfg.vocab_size, cfg.selector_top_k, cfg.hidden_size, 0,
+                    ufmt == weights::QuantFormat::exl3 ? ShortlistMode::strips
+                                                       : ShortlistMode::compact_q4);
+                CompactQ4 cq{};
+                if (spec::dflash2::kernels::supports_compact_q4_head(unembed)) {
+                    cq.tier = tiers.count - 1;
                 }
-
-                if (ufmt != weights::QuantFormat::exl3 && tiers.count > 1) {
-                    weights::Dense mapped = unembed;
-                    mapped.row_map = &k_sentinel_row;
-                    for (int t = 0; t < tiers.count - 1; ++t) {
-                        const int tv = tiers.vocabs[static_cast<std::size_t>(t)];
-                        for (const auto& [slot_count, block_tokens] : shapes) {
-                            const std::size_t ws = measure_draft_scratch_bytes(
-                                cfg, fallback_fmt, mapped, tv, false, 0, slot_count, block_tokens,
-                                false, spec_ptr);
-                            if (ws > k_draft_cap_bytes) {
-                                std::ostringstream oss;
-                                oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
-                                    << " mapped_unembed=" << ufmt_name << " tier_vocab=" << tv
-                                    << " slots=" << slot_count << " blk=" << block_tokens
-                                    << " draft_ws="
-                                    << (static_cast<double>(ws) / static_cast<double>(k_mib))
-                                    << " MiB > 64 MiB";
-                                log.check(false, "inv4_dflash2_shortlist_ws", oss.str());
-                            } else {
-                                log.check(true, "inv4_dflash2_shortlist_ws", {});
-                            }
-                        }
-                    }
-                }
-
-                if (ufmt == weights::QuantFormat::exl3) {
-                    for (int strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
-                                       k_exl3_shortlist_tier2_strips}) {
-                        if ((unembed.rows / 128) < strips) continue;
-                        for (const auto& [slot_count, block_tokens] : shapes) {
-                            const std::size_t ws = measure_draft_scratch_bytes(
-                                cfg, fallback_fmt, unembed, cfg.vocab_size, true, strips, slot_count,
-                                block_tokens, false, spec_ptr);
-                            log.check(ws <= k_draft_cap_bytes, "inv4_dflash2_exl3_strip_ws",
-                                      std::string(cfg_name) + " exl3 strips=" +
-                                          std::to_string(strips) +
-                                          " slots=" + std::to_string(slot_count) + " ws=" +
-                                          std::to_string(ws / k_mib) + " MiB > 64 MiB");
-                        }
-                    }
-                }
+                const Scratch sc = measure_scratch(cfg, ws, pin, tiers, cq);
+                log.check(sc.commit <= k_commit_cap_bytes, "inv4_dflash2_commit_ws",
+                          std::string(cfg_name) + " commit_ws=" +
+                              std::to_string(sc.commit / k_mib) + " MiB > 128 MiB");
+                log.check(sc.draft <= k_draft_cap_bytes, "inv4_dflash2_draft_ws",
+                          std::string(cfg_name) + " unembed=" + std::string(ufmt_name) +
+                              " draft_ws=" + std::to_string(sc.draft / k_mib) + " MiB > 64 MiB");
             }
         }
     }

@@ -153,7 +153,9 @@ void notify_drafter_prefill(const DrafterPrefillArgs& args) {
     auto feed = [&](int slot_id, bool use_slot, std::span<const std::int32_t> toks,
                     const std::uint16_t* taps_ptr, int p0) {
         if (use_slot) {
-            args.drafter->observe_slot(slot_id, p0, toks, taps_ptr, args.stream);
+            if (auto* b = args.drafter->batch()) {
+                b->observe_slot(slot_id, p0, toks, taps_ptr, args.stream);
+            }
         } else {
             args.drafter->note_prompt(toks, taps_ptr, p0, args.stream);
         }
@@ -165,6 +167,8 @@ void notify_drafter_prefill(const DrafterPrefillArgs& args) {
                                       args.stream);
             return;
         }
+        spec::BatchDrafter* const bd = args.drafter->batch();
+        if (bd == nullptr) return;
         for (const nn::PrefillSlotSlice& sl : args.slices) {
             if (sl.tokens <= 0) continue;
             const std::uint16_t* sl_taps =
@@ -173,11 +177,10 @@ void notify_drafter_prefill(const DrafterPrefillArgs& args) {
                        static_cast<std::size_t>(sl.offset) *
                            static_cast<std::size_t>(args.tap_row_elems))
                     : nullptr;
-            args.drafter->observe_slot(
-                sl.slot_id, sl.start_pos,
-                args.tokens.subspan(static_cast<std::size_t>(sl.offset),
-                                    static_cast<std::size_t>(sl.tokens)),
-                sl_taps, args.stream);
+            bd->observe_slot(sl.slot_id, sl.start_pos,
+                             args.tokens.subspan(static_cast<std::size_t>(sl.offset),
+                                                 static_cast<std::size_t>(sl.tokens)),
+                             sl_taps, args.stream);
         }
         return;
     }

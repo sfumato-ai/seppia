@@ -11,7 +11,6 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
-#include "spec/suffix_hybrid.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -82,6 +81,19 @@ void Dspark::upload_step_meta(const DSparkStepMeta& meta, Stream stream) {
             throw;
         }
     }
+}
+
+spec::Caps Dspark::caps() const noexcept {
+    spec::Caps c{};
+    c.kind = spec::Kind::dspark;
+    c.name = "deepseek-dspark";
+    c.fingerprint_hash = fingerprint_;
+    c.workspace_bytes = scratch_.capacity_bytes();
+    c.max_tokens = max_draft_tokens_;
+    c.max_verify_nodes = max_draft_tokens_;
+    c.has_taps = true;
+    c.tap_layers = tap_layers_;
+    return c;
 }
 
 spec::Proposal Dspark::proposal_buffers() const noexcept {
@@ -454,20 +466,21 @@ void Dspark::run_block_head(int pos_base, int n_out, float temperature, uint64_t
         stream));
 }
 
-spec::Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
-                                        uint64_t seed, Stream stream) {
+spec::Proposal Dspark::propose(int32_t anchor_token, int token_pos, const spec::DraftArgs& args,
+                               Stream stream) {
+    if (args.commit_only) return proposal_buffers();
     const DSparkStepMeta meta{
         .anchor_token = anchor_token,
         .pos = token_pos,
         .n_out = max_draft_tokens_,
         .ring_slots = ring_slots_,
-        .temperature = temperature,
-        .seed = seed,
+        .temperature = args.temperature,
+        .seed = args.seed,
     };
     upload_step_meta(meta, stream);
     run_block_body(token_pos, max_draft_tokens_,
                    static_cast<const __nv_bfloat16*>(tap_committed_dev_.data()), stream);
-    run_block_head(token_pos, max_draft_tokens_, temperature, seed, stream);
+    run_block_head(token_pos, max_draft_tokens_, args.temperature, args.seed, stream);
     return proposal_buffers();
 }
 
@@ -485,17 +498,18 @@ void Dspark::commit_verified_kv(std::span<const int32_t> verified_tokens,
 }
 
 spec::Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
-                                        const int32_t* /*verified_tokens_dev*/,
-                                        const uint16_t* verified_taps_bf16_dev,
-                                        int first_verified_pos, float temperature, uint64_t seed,
-                                        Stream stream) {
+                               const int32_t* /*verified_tokens_dev*/,
+                               const uint16_t* verified_taps_bf16_dev,
+                               int first_verified_pos, const spec::DraftArgs& args,
+                               Stream stream) {
     SEPPIA_CHECK(!verified_tokens.empty(), "deepseek::Dspark::advance: empty verified");
     SEPPIA_CHECK(first_verified_pos >= 1,
                  "deepseek::Dspark::advance: first_verified_pos must be >= 1");
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + static_cast<int>(verified_tokens.size());
     commit_verified_kv(verified_tokens, verified_taps_bf16_dev, commit_start, stream);
-    return propose(verified_tokens.back(), next_pos, temperature, seed, stream);
+    if (args.commit_only) return proposal_buffers();
+    return propose(verified_tokens.back(), next_pos, args, stream);
 }
 
 void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
@@ -546,19 +560,16 @@ void Dspark::restore_checkpoint(Stream stream) {
     }
 }
 
-std::vector<ConstDeviceSpan> Dspark::checkpoint_read_spans() const {
-    std::vector<ConstDeviceSpan> spans;
-    spans.reserve(window_rings_.size() + 1);
-    for (const auto& r : window_rings_) spans.push_back({r.data(), r.bytes()});
-    spans.push_back({tap_committed_dev_.data(), tap_committed_dev_.bytes()});
-    return spans;
-}
-
-std::vector<DeviceSpan> Dspark::checkpoint_write_spans() {
-    std::vector<DeviceSpan> spans;
-    spans.reserve(window_rings_.size() + 1);
-    for (auto& r : window_rings_) spans.push_back({r.data(), r.bytes()});
-    spans.push_back({tap_committed_dev_.data(), tap_committed_dev_.bytes()});
+spec::CheckpointSpans Dspark::checkpoint_spans() {
+    spec::CheckpointSpans spans;
+    spans.read.reserve(window_rings_.size() + 1);
+    spans.write.reserve(window_rings_.size() + 1);
+    for (auto& r : window_rings_) {
+        spans.read.push_back({r.data(), r.bytes()});
+        spans.write.push_back({r.data(), r.bytes()});
+    }
+    spans.read.push_back({tap_committed_dev_.data(), tap_committed_dev_.bytes()});
+    spans.write.push_back({tap_committed_dev_.data(), tap_committed_dev_.bytes()});
     return spans;
 }
 
@@ -566,50 +577,6 @@ bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream /*stre
     ctx_tokens_.assign(ctx_tokens.begin(), ctx_tokens.end());
     committed_pos_ = static_cast<int>(ctx_tokens.size());
     return true;
-}
-
-spec::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
-    const int count = std::clamp(static_cast<int>(tokens.size()), 0, max_draft_tokens_);
-    DSparkStepMeta meta{};
-    meta.n_out = count;
-    meta.ring_slots = ring_slots_;
-    for (int i = 0; i < count; ++i) {
-        meta.override_tokens[static_cast<std::size_t>(i)] = tokens[static_cast<std::size_t>(i)];
-    }
-    upload_step_meta(meta, stream);
-    const auto* meta_dev_ptr = static_cast<const DSparkStepMeta*>(
-        mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
-    if (count > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(prop_tokens_dev_.data(), meta_dev_ptr->override_tokens.data(),
-                                   static_cast<std::size_t>(count) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
-    CUDA_CHECK(cudaMemcpyAsync(prop_count_dev_.data(), &meta_dev_ptr->n_out, sizeof(int32_t),
-                               cudaMemcpyDeviceToDevice, stream));
-    return spec::Proposal{
-        .mode = spec::Mode::greedy_only,
-        .tokens_dev = static_cast<const int32_t*>(prop_tokens_dev_.data()),
-        .logits_dev = nullptr,
-        .confidences_dev = nullptr,
-        .count_dev = static_cast<const int32_t*>(prop_count_dev_.data()),
-        .logits_stride_elems = 0,
-        .max_tokens = max_draft_tokens_,
-        .host_count = count,
-    };
-}
-
-std::unique_ptr<spec::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
-                                                   const spec::SharedWeights& shared,
-                                                   const spec::Settings& settings,
-                                                   const gpu::Facts& facts,
-                                                   const gpu::Paths& paths, int max_ctx_tokens,
-                                                   Stream stream) {
-    constexpr spec::HybridConfig k_cfg{};
-    auto inner =
-        std::make_unique<Dspark>(std::move(weights), shared, settings, facts, paths, stream);
-    return std::make_unique<spec::SuffixHybridDrafter>(
-        std::move(inner), "deepseek-dspark-hybrid", "seppia.deepseek.hybrid_dspark.v1", k_cfg,
-        settings, max_ctx_tokens, k_image_token_id);
 }
 
 }  // namespace seppia::models::deepseek

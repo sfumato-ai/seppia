@@ -7,7 +7,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/control/spec.h"
 #include "nn/sampler.h"
-#include "spec/round.h"
+#include "spec/plan/verify.h"
 #include "spec/verify.h"
 #include "models/inkling2/arch.h"
 #include "nn/head.h"
@@ -1157,57 +1157,16 @@ bool test_topk_softcap(GpuContext& ctx) {
     return ok;
 }
 
-struct StubWideDrafter final : seppia::spec::Drafter {
-    int avail_tokens = 0;
-    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
-    bool has_taps() const noexcept override { return false; }
-    int max_tokens() const noexcept override { return 7; }
-    uint64_t fingerprint_hash() const noexcept override { return 1; }
-    spec::Proposal proposal_buffers() const noexcept override { return {}; }
-    void reset(Stream) override {}
-    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
-                            uint64_t, Stream) override {
-        return {};
-    }
-    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int, Stream) override {}
-    int wide_draft_tokens(std::span<int32_t> out_tokens, float temp) const noexcept override {
-        if (temp > 0.0f) return 0;
-        const int n = std::min(avail_tokens, static_cast<int>(out_tokens.size()));
-        for (int i = 0; i < n; ++i) out_tokens[sz(i)] = 1000 + i;
-        return n;
-    }
-    void save_checkpoint(Stream) override {}
-    void restore_checkpoint(Stream) override {}
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
-    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
-    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
-};
-
 bool test_wide_verify_policy() {
     bool ok = true;
-    const spec::WideVerifyConfig pol{};
     for (const auto& [in, want] : std::array<std::pair<int, int>, 10>{
              {{0, 0}, {14, 0}, {15, 15}, {30, 15}, {31, 31}, {62, 31}, {63, 63}, {126, 63}, {127, 127}, {200, 127}}}) {
-        ok &= (pol.bucket_draft_tokens(in) == want);
+        ok &= (spec::bucket_wide_draft_tokens(in, 128) == want);
     }
-    StubWideDrafter d{};
-    std::array<int32_t, 127> buf{};
-    int raw = -1;
-    d.avail_tokens = 12;
-    ok &= (pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, &raw) == 0 && raw == 12);
-    d.avail_tokens = 70;
-    ok &= (pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, &raw) == 63 && raw == 70 &&
-           buf[0] == 1000 && buf[62] == 1062 && pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr) == 63);
-    ok &= (pol.plan(d, buf, 32, 256, 256, 0.7f, nullptr, &raw) == 31 && raw == 31);
-    ok &= (pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, &raw) == 15 && raw == 19);
-    ok &= (pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, &raw) == 0 && raw == 9 &&
-           pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr) == 0);
-    spec::WideVerifyConfig greedy_only = pol;
-    greedy_only.allow_sampled = false;
-    ok &= (greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, &raw) == 0 && raw == 0);
+    ok &= (spec::bucket_wide_draft_tokens(127, 64) == 63);
+    ok &= (spec::bucket_wide_draft_tokens(63, 32) == 31);
+    ok &= (spec::bucket_wide_draft_tokens(31, 16) == 15);
+    ok &= (spec::bucket_wide_draft_tokens(15, 8) == 0);
 
     const std::array<int32_t, 5> batch = {99, 10, 20, 30, 40};
     const std::array<int32_t, 5> hit_mm = {10, 20, 77, 40, 50}, hit_all = {10, 20, 30, 40, 88};
@@ -1217,8 +1176,187 @@ bool test_wide_verify_policy() {
     acc = 0;
     next_tok = -1;
     ok &= (!spec::match_wide_slice(hit_all, batch, 0, acc, next_tok) && acc == 4 && next_tok == 88);
-    std::printf("%s WideVerifyConfig bucketing & bounds\n", ok ? "PASS" : "FAIL");
+    std::printf("%s bucket_wide_draft_tokens & match_wide_slice\n", ok ? "PASS" : "FAIL");
     return ok;
+}
+
+bool test_slot_sampler_verify_solo_full_matrix(const GpuContext& ctx, Rng& rng) {
+    struct RowMaskConstraint final : public TokenConstraint {
+        std::vector<int32_t> allowed_per_step;
+        int step = 0;
+        bool is_active() const noexcept override { return true; }
+        bool fill_bitmask(uint32_t* dst, int words) override {
+            std::fill_n(dst, words, 0u);
+            const int32_t tok =
+                allowed_per_step[static_cast<std::size_t>(step % static_cast<int>(allowed_per_step.size()))];
+            const int w = tok / 32;
+            const int b = tok % 32;
+            if (w >= 0 && w < words) dst[w] = (uint32_t{1} << b);
+            return true;
+        }
+        bool try_accept(int32_t) override {
+            ++step;
+            return true;
+        }
+        void accept(int32_t) override { ++step; }
+        int checkpoint() const override { return step; }
+        void rollback_to(int mark) override { step = mark; }
+    };
+
+    constexpr int k_case_vocab = 256;
+    constexpr int k_max_rows = 64;
+    nn::SlotSampler sampler;
+    sampler.init(k_case_vocab, 1, k_max_rows, ctx.stream.get(), 0.0f, 0, 0);
+
+    DeviceArray<float> d_logits(sz(k_max_rows, k_case_vocab));
+    std::vector<float> h_logits(sz(k_max_rows, k_case_vocab), -3.0f);
+    std::vector<int32_t> peaks(k_max_rows, 0);
+    for (int r = 0; r < k_max_rows; ++r) {
+        peaks[static_cast<std::size_t>(r)] = (r * 7 + 5) % k_case_vocab;
+        float* row = h_logits.data() + sz(r, k_case_vocab);
+        for (int v = 0; v < k_case_vocab; ++v) {
+            row[v] = -2.0f + 0.02f * static_cast<float>((v * 11 + r * 3) % 37);
+        }
+        row[peaks[static_cast<std::size_t>(r)]] = 8.0f;
+    }
+    d_logits.upload(h_logits);
+
+    const head::SamplingParams greedy_sp{.temperature = 0.0f};
+    const head::SamplingParams stoch_sp{.temperature = 0.75f, .top_k = 16, .top_p = 0.95f};
+    for (int rows : {1, 2, 8, 16, 32, 64}) {
+        std::vector<int32_t> toks(static_cast<std::size_t>(rows), 1);
+        for (int r = 1; r < rows; ++r) {
+            toks[static_cast<std::size_t>(r)] = peaks[static_cast<std::size_t>(r - 1)];
+        }
+        const auto g_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 10,
+            .rows = rows,
+            .tokens = toks,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{42ULL, 0ULL},
+            .stream = ctx.stream.get(),
+        });
+        SEPPIA_TEST_EQ(g_out.accepted, rows - 1);
+        SEPPIA_TEST_EQ(g_out.next_token, peaks[static_cast<std::size_t>(rows - 1)]);
+
+        const auto s_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 10,
+            .rows = rows,
+            .tokens = toks,
+            .sampling = stoch_sp,
+            .rng = head::SamplerRng{99ULL + static_cast<uint64_t>(rows), 7ULL},
+            .stream = ctx.stream.get(),
+        });
+        SEPPIA_TEST_CHECK(s_out.accepted >= 0 && s_out.accepted <= rows - 1);
+        SEPPIA_TEST_EQ(s_out.rng_counter_after, 7ULL + static_cast<uint64_t>(s_out.accepted + 1));
+    }
+
+    Sampling mod_s{};
+    mod_s.temperature = 0.0f;
+    mod_s.logit_bias = {{peaks[0], -20.0f}};
+    sampler.set_slot_modifiers(0, mod_s, {}, ctx.stream.get());
+    {
+        const std::array<int32_t, 4> mod_toks{1, peaks[0], peaks[1], peaks[2]};
+        const auto m_out = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 10,
+            .rows = 4,
+            .tokens = mod_toks,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{1ULL, 0ULL},
+            .has_modifiers = true,
+            .stream = ctx.stream.get(),
+        });
+        SEPPIA_TEST_EQ(m_out.accepted, 0);
+        SEPPIA_TEST_CHECK(m_out.next_token != peaks[0]);
+    }
+    sampler.set_slot_modifiers(0, Sampling{.temperature = 0.0f}, {}, ctx.stream.get());
+
+    {
+        RowMaskConstraint c1;
+        c1.allowed_per_step = {123};
+        const std::array<int32_t, 1> t1{1};
+        const auto r1 = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 4,
+            .rows = 1,
+            .tokens = t1,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{1ULL, 0ULL},
+            .constraint = &c1,
+            .stream = ctx.stream.get(),
+        });
+        SEPPIA_TEST_EQ(r1.next_token, 123);
+    }
+
+    {
+        RowMaskConstraint c64;
+        c64.allowed_per_step.resize(k_max_rows);
+        std::vector<int32_t> t64(k_max_rows, 1);
+        for (int r = 0; r < k_max_rows; ++r) {
+            c64.allowed_per_step[static_cast<std::size_t>(r)] = 200 + (r % 40);
+            if (r > 0) t64[static_cast<std::size_t>(r)] = c64.allowed_per_step[static_cast<std::size_t>(r - 1)];
+        }
+        const int bm_words = sampler.bitmask_words();
+        const int bm_stride = sampler.bitmask_stride_words();
+        std::vector<uint32_t> h_bm(sz(k_max_rows, bm_stride), 0u);
+        DeviceArray<uint32_t> d_bm(sz(k_max_rows, bm_stride));
+        const auto r64 = sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 4,
+            .rows = k_max_rows,
+            .tokens = t64,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{1ULL, 0ULL},
+            .constraint = &c64,
+            .bitmask = nn::BitmaskBuf{h_bm.data(), d_bm.get(), bm_words, bm_stride},
+            .stream = ctx.stream.get(),
+        });
+        SEPPIA_TEST_EQ(r64.accepted, k_max_rows - 1);
+        SEPPIA_TEST_EQ(r64.next_token, c64.allowed_per_step[k_max_rows - 1]);
+    }
+
+    const std::array<int32_t, 2> short_toks{1, 2};
+    SEPPIA_TEST_THROWS(
+        (void)sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 4,
+            .rows = 8,
+            .tokens = short_toks,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{1ULL, 0ULL},
+            .stream = ctx.stream.get(),
+        }),
+        std::runtime_error);
+
+    std::vector<float> nan_logits = h_logits;
+    nan_logits[sz(3, k_case_vocab) + 17] = std::numeric_limits<float>::quiet_NaN();
+    d_logits.upload(nan_logits);
+    const std::array<int32_t, 4> t4{1, peaks[0], peaks[1], peaks[2]};
+    SEPPIA_TEST_THROWS(
+        (void)sampler.verify_solo(nn::SlotSampler::SoloVerifyArgs{
+            .logits_dev = d_logits.get(),
+            .logits_stride_elems = k_case_vocab,
+            .pos = 4,
+            .rows = 4,
+            .tokens = t4,
+            .sampling = greedy_sp,
+            .rng = head::SamplerRng{1ULL, 0ULL},
+            .stream = ctx.stream.get(),
+        }),
+        std::runtime_error);
+    (void)rng;
+    ctx.sync();
+    std::printf("PASS slot_sampler_verify_solo_full_matrix\n");
+    return true;
 }
 
 bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng, bool fast) {
@@ -2376,6 +2514,7 @@ int main(int argc, char** argv) {
         ok &= test_min_p_sampling(ctx, rng);
         ok &= test_topk_softcap(ctx);
         ok &= test_wide_verify_policy();
+        ok &= test_slot_sampler_verify_solo_full_matrix(ctx, rng);
         ok &= test_rejection_sampling_invariance(ctx, rng, fast);
         ok &= test_verify_accept_oob_draft_rejected(ctx);
         ok &= test_sample_slots_and_verify_coupled(ctx);

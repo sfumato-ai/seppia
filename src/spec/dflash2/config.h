@@ -38,7 +38,6 @@ inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 64;
 inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
-inline constexpr int k_max_batch_draft_graphs = 96;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr float k_slot_tau_slope = 0.02f;
@@ -48,6 +47,14 @@ inline constexpr float k_default_c0_ratio = 0.80f;
 constexpr float solo_linear_step_cost_ratio(bool supports_tree_mode,
                                             float configured_ratio) noexcept {
     return supports_tree_mode ? 0.0f : configured_ratio;
+}
+
+constexpr int pick_commit_proj_bucket(int rows, int max_rows) noexcept {
+    constexpr std::array<int, 11> k_buckets = {4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128};
+    for (int b : k_buckets) {
+        if (rows <= b && b <= max_rows) return b;
+    }
+    return max_rows;
 }
 inline constexpr int k_max_top_k = seppia::kernels::head::k_topk_max_k;
 inline constexpr int k_max_selector_rank = 1024;
@@ -245,6 +252,58 @@ constexpr bool ring_prefix_overwritten(int slot_length, int prefix_tokens,
     return slot_length > safe_end;
 }
 
+struct BgCtxLayerSpec {
+    weights::Dense kv_proj{};
+    weights::Dense k_proj{};
+    weights::Dense v_proj{};
+    bool split_qkv = false;
+    bool kv_has_bias = false;
+    bool k_has_bias = false;
+    bool v_has_bias = false;
+};
+
+constexpr bool can_bg_ctx_proj_weight(const weights::Dense& w, bool has_bias, int rows,
+                                      bool require_pointers = true) noexcept {
+    if (rows <= 0 || has_bias || w.rows <= 0 || w.cols <= 0) return false;
+    if (require_pointers && w.data == nullptr) return false;
+    if (w.format == weights::QuantFormat::int4) {
+        return rows <= k_max_batch_draft_rows && (w.group_elems == 128 || w.group_elems == 32) &&
+               w.zeros == nullptr && w.row_map == nullptr && (w.cols % 128) == 0;
+    }
+    if (w.format == weights::QuantFormat::fp8) {
+        return w.layout == weights::DenseLayout::row_major &&
+               (!require_pointers || w.scales != nullptr) && (w.cols % 16) == 0;
+    }
+    return false;
+}
+
+constexpr int compute_bg_ctx_proj_max_rows(const weights::Dense& fc, bool fc_has_bias,
+                                           std::span<const BgCtxLayerSpec> layers, int max_rows,
+                                           bool require_pointers = true) noexcept {
+    if (layers.empty() || max_rows <= 0) return 0;
+    int contiguous = 0;
+    for (int r = 1; r <= max_rows; ++r) {
+        if (!can_bg_ctx_proj_weight(fc, fc_has_bias, r, require_pointers)) break;
+        bool all_ok = true;
+        for (const BgCtxLayerSpec& ly : layers) {
+            const bool ok = ly.split_qkv
+                                ? (can_bg_ctx_proj_weight(ly.k_proj, ly.k_has_bias, r,
+                                                          require_pointers) &&
+                                   can_bg_ctx_proj_weight(ly.v_proj, ly.v_has_bias, r,
+                                                          require_pointers))
+                                : can_bg_ctx_proj_weight(ly.kv_proj, ly.kv_has_bias, r,
+                                                         require_pointers);
+            if (!ok) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) break;
+        contiguous = r;
+    }
+    return contiguous;
+}
+
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;
@@ -379,21 +438,6 @@ struct CodebookLayout {
 
 CodebookLayout plan_codebook_layout(int rows, int cols, weights::QuantFormat fmt);
 
-constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
-                                         std::size_t avail_vram_bytes,
-                                         std::size_t vram_reserve_bytes,
-                                         std::size_t dflash_base_vram_bytes,
-                                         std::size_t codebook_bytes) noexcept {
-    if (explicit_pref.has_value()) return *explicit_pref;
-    std::size_t rem = avail_vram_bytes;
-    for (const std::size_t need :
-         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes}) {
-        if (rem < need) return true;
-        rem -= need;
-    }
-    return false;
-}
-
 struct WeightFormatSpec {
     weights::QuantFormat fc = weights::QuantFormat::bf16;
     weights::QuantFormat qkv = weights::QuantFormat::bf16;
@@ -498,8 +542,6 @@ std::optional<std::filesystem::path> discover_checkpoint(
 bool wants_hybrid_dflash2(spec::Kind kind, const spec::Settings& settings,
                           const std::filesystem::path& model_path);
 
-inline constexpr int k_suffix_hint_min_match_len = 6;
-inline constexpr int k_suffix_wide_min_match_len = 12;
 inline constexpr int k_max_suffix_hint_tokens = k_max_block_size - 1;
 
 struct SuffixHint {
@@ -509,17 +551,6 @@ struct SuffixHint {
 };
 
 static_assert(std::is_trivially_copyable_v<SuffixHint>);
-
-struct TreeSuffixPlan {
-    int wide_tokens = 0;
-    SuffixHint hint{};
-};
-
-static_assert(std::is_trivially_copyable_v<TreeSuffixPlan>);
-
-TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win, int wide_max_tokens,
-                                std::span<int32_t> out_tokens, int32_t placeholder_id = 0,
-                                int vocab_size = 0) noexcept;
 
 std::optional<spec::Footprint> probe_draft_footprint(
     const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,

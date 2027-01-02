@@ -5,7 +5,7 @@
 #include "seppia/engine.h"
 #include "seppia/spec.h"
 #include "seppia/tier.h"
-#include "spec/gate.h"
+#include "spec/plan/timing.h"
 
 #include <chrono>
 #include <cstddef>
@@ -14,6 +14,10 @@
 #include <optional>
 #include <span>
 #include <vector>
+
+namespace seppia::spec {
+class SuffixPool;
+}
 
 namespace seppia::engine {
 
@@ -68,7 +72,10 @@ struct LoopConfig {
     bool sync_bg_park = false;
     bool is_wddm = false;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
-    spec::SpecGateConfig spec_policy{};
+    spec::SpecMode spec_mode = spec::SpecMode::auto_pick;
+    bool is_moe_model = false;
+    bool has_offloaded_experts = false;
+    float spec_min_confidence = 0.0f;
     mem::KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;
 };
@@ -96,7 +103,8 @@ struct LoopStats {
 class Loop {
   public:
     Loop(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
-         const LoopConfig& config, std::unique_ptr<LoopDevice> device = {});
+         const LoopConfig& config, std::unique_ptr<LoopDevice> device = {},
+         spec::SuffixPool* suffix = nullptr);
     ~Loop() noexcept;
 
     Loop(const Loop&) = delete;

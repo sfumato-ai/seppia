@@ -87,7 +87,6 @@ struct DSparkStepMeta {
     int32_t ring_slots = k_window_ring_slots;
     float temperature = 0.0f;
     uint64_t seed = 0;
-    std::array<int32_t, k_dspark_max_draft> override_tokens{};
 };
 static_assert(std::is_trivially_copyable_v<DSparkStepMeta>);
 
@@ -140,23 +139,20 @@ class Dspark final : public spec::Drafter {
     Dspark(const Dspark&) = delete;
     Dspark& operator=(const Dspark&) = delete;
 
-    spec::Kind kind() const noexcept override { return spec::Kind::dspark; }
-    std::string_view display_name() const noexcept override { return "deepseek-dspark"; }
-    bool has_taps() const noexcept override { return true; }
-    std::span<const int> requested_tap_layers() const noexcept override { return tap_layers_; }
-    int max_tokens() const noexcept override { return max_draft_tokens_; }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_; }
+    spec::Caps caps() const noexcept override;
     spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
+    void clear_caches() override;
+
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
-                            Stream stream) override;
+    spec::Proposal propose(int32_t anchor_token, int token_pos, const spec::DraftArgs& args,
+                           Stream stream) override;
     spec::Proposal advance(std::span<const int32_t> verified_tokens,
-                            const int32_t* verified_tokens_dev,
-                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                            float temperature, uint64_t seed, Stream stream) override;
+                           const int32_t* verified_tokens_dev,
+                           const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                           const spec::DraftArgs& args, Stream stream) override;
     void finish_round(std::span<const int32_t> accepted_tokens, const int32_t* accepted_tokens_dev,
                       const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                       Stream stream) override;
@@ -164,21 +160,14 @@ class Dspark final : public spec::Drafter {
     void stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos, Stream stream);
     void commit_taps(int pos0, int n_acc, Stream stream);
     void forget_from(int pos) noexcept;
-    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
 
     bool uses_mapped_meta() const noexcept { return static_cast<bool>(mapped_meta_); }
     const DSparkWeights& weights() const noexcept { return *weights_; }
 
     void save_checkpoint(Stream stream) override;
     void restore_checkpoint(Stream stream) override;
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
-    std::vector<DeviceSpan> checkpoint_write_spans() override;
-    std::span<const int32_t> context_tokens() const noexcept override { return ctx_tokens_; }
+    spec::CheckpointSpans checkpoint_spans() override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
-    spec::SlotCaps slot_caps() const noexcept override {
-        return spec::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
-    }
-    void clear_caches() override;
     void commit_verified_kv(std::span<const int32_t> verified_tokens,
                             const uint16_t* verified_taps_bf16_dev, int commit_start,
                             Stream stream);
@@ -240,12 +229,5 @@ class Dspark final : public spec::Drafter {
     std::vector<int32_t> ckpt_ctx_tokens_;
     int ckpt_committed_pos_ = 0;
 };
-
-std::unique_ptr<spec::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
-                                                   const spec::SharedWeights& shared,
-                                                   const spec::Settings& settings,
-                                                   const gpu::Facts& facts,
-                                                   const gpu::Paths& paths, int max_ctx_tokens,
-                                                   Stream stream);
 
 }  // namespace seppia::models::deepseek

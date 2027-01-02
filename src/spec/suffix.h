@@ -18,14 +18,13 @@ namespace seppia::spec {
 
 inline constexpr int k_suffix_max_tokens = 7;
 inline constexpr int k_suffix_wide_max_tokens = 127;
-inline constexpr int k_suffix_aimd_min_tokens = 8;
-inline constexpr int k_suffix_aimd_init_tokens = 16;
 inline constexpr int k_suffix_max_match = 64;
 inline constexpr int k_suffix_buckets = 65536;
 inline constexpr int k_suffix_max_probe = 64;
 inline constexpr int k_suffix_min_hist_tokens = 4096;
 inline constexpr int k_suffix_hist_cap = 524288;
 inline constexpr int k_slot_suffix_hist_tokens = 32768;
+inline constexpr int k_suffix_max_slots = 64;
 
 struct SuffixPoolSizing {
     int solo_cap_tokens = k_suffix_min_hist_tokens;
@@ -122,13 +121,6 @@ struct SuffixWideMatch {
         return count > 0 && (from_corpus ? (match_len >= 8) : (match_len >= 7));
     }
 
-    constexpr bool is_strong_wide(int aimd_window = k_suffix_aimd_min_tokens) const noexcept {
-        if (count < k_suffix_aimd_min_tokens) return false;
-        if (from_corpus) return match_len >= 10;
-        return match_len >= 10 || (match_len >= 8 && count >= 16) ||
-               (aimd_window >= 16 && match_len >= 6);
-    }
-
     constexpr bool is_d1_candidate(int min_tokens = 2) const noexcept {
         if (count < min_tokens) return false;
         const int min_len = from_corpus ? 5 : 3;
@@ -153,28 +145,6 @@ struct SuffixMatch : SuffixWideMatch {
 
 static_assert(std::is_trivially_copyable_v<SuffixWideMatch>);
 static_assert(std::is_trivially_copyable_v<SuffixMatch>);
-
-class SuffixAimd {
-  public:
-    constexpr void reset() noexcept { window_tokens_ = k_suffix_aimd_init_tokens; }
-    constexpr int window_tokens() const noexcept { return window_tokens_; }
-
-    constexpr void on_round(int proposed_tokens, int accepted_tokens) noexcept {
-        if (proposed_tokens < k_suffix_aimd_min_tokens) return;
-        const int64_t prop = proposed_tokens;
-        const int64_t acc = std::clamp(accepted_tokens, 0, proposed_tokens);
-        if (acc * 4 >= prop * 3) {
-            window_tokens_ = std::min(k_suffix_wide_max_tokens, window_tokens_ * 2);
-        } else if (acc * 2 < prop) {
-            window_tokens_ = std::max(k_suffix_aimd_min_tokens, window_tokens_ / 2);
-        }
-    }
-
-  private:
-    int window_tokens_ = k_suffix_aimd_init_tokens;
-};
-
-static_assert(std::is_trivially_copyable_v<SuffixAimd>);
 
 struct SuffixCorpusHeader {
     char magic[8] = {'S', 'E', 'P', 'S', 'U', 'F', '0', '1'};
@@ -294,17 +264,28 @@ class SuffixIndex {
     int vocab_size_ = 0;
 };
 
-class SuffixSlotPool {
+class SuffixPool {
   public:
-    explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel,
-                            int solo_cap_tokens = k_suffix_hist_cap,
-                            std::optional<std::size_t> avail_ram_bytes = std::nullopt);
+    explicit SuffixPool(int32_t placeholder_id = k_suffix_placeholder_sentinel,
+                        int solo_cap_tokens = k_suffix_hist_cap,
+                        std::optional<std::size_t> avail_ram_bytes = std::nullopt,
+                        int max_tokens = k_suffix_max_tokens,
+                        bool max_tokens_explicit = false, int vocab_size = 0);
 
     int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr,
              std::optional<std::size_t> avail_ram_bytes = std::nullopt);
+    void load_corpus(const std::filesystem::path& path, int vocab_size = 0);
+    uint64_t corpus_fingerprint() const noexcept { return slots_[0].corpus_fingerprint(); }
     int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
+    int max_suffix_slots() const noexcept {
+        return initialized_ ? slot_count() : k_suffix_max_slots;
+    }
     int solo_cap_tokens() const noexcept { return solo_cap_tokens_; }
     int slot_cap_tokens() const noexcept { return slot_cap_tokens_; }
+    int max_tokens() const noexcept { return max_tokens_; }
+    int wide_max_tokens() const noexcept { return wide_max_tokens_; }
+    int32_t placeholder_id() const noexcept { return placeholder_id_; }
+    int vocab_size() const noexcept { return vocab_size_; }
     bool multi_slot_initialized() const noexcept { return initialized_; }
     SuffixIndex& slot(int32_t slot_id) noexcept { return slots_[static_cast<std::size_t>(slot_id)]; }
     const SuffixIndex& slot(int32_t slot_id) const noexcept {
@@ -314,6 +295,8 @@ class SuffixSlotPool {
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens) noexcept;
     void reset_all() noexcept;
     void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens);
+    void observe_slots(std::span<const ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids);
     void propose_slots(std::span<const spec::ProposeSlot> reqs, std::span<int32_t> out_tokens,
                        std::span<float> out_confs, std::span<int32_t> out_counts,
                        int slot_stride_tokens) const noexcept;
@@ -325,9 +308,16 @@ class SuffixSlotPool {
     int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
     int solo_cap_tokens_ = k_suffix_hist_cap;
     int slot_cap_tokens_ = k_slot_suffix_hist_tokens;
+    int max_tokens_ = k_suffix_max_tokens;
+    int wide_max_tokens_ = k_suffix_wide_max_tokens;
+    int vocab_size_ = 0;
     bool initialized_ = false;
     std::vector<SuffixIndex> slots_;
 };
+
+std::unique_ptr<SuffixPool> make_suffix_pool(const Settings& settings, int max_ctx_tokens,
+                                             int32_t placeholder_id = k_suffix_placeholder_sentinel,
+                                             int vocab_size = 0);
 
 constexpr int32_t sanitize_token_id(int32_t token_id, int32_t placeholder_id) noexcept {
     return token_id < 0 ? placeholder_id : token_id;
@@ -351,26 +341,6 @@ inline void sanitize_tokens(std::span<const int32_t> src, std::vector<int32_t>& 
 constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept {
     if (!max_tokens_explicit) return k_suffix_wide_max_tokens;
     return std::min(max_tokens, k_suffix_wide_max_tokens);
-}
-
-inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd, int max_tokens,
-                              std::span<int32_t> out_tokens, float temperature) noexcept {
-    if (temperature > 0.0f || max_tokens < k_suffix_aimd_min_tokens) return 0;
-    const int base_win = aimd.window_tokens();
-    const int fast_win = std::min(max_tokens, std::max(base_win, k_suffix_wide_max_tokens));
-    const int probe_cap = static_cast<int>(
-        std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(fast_win)));
-    if (probe_cap < k_suffix_aimd_min_tokens) return 0;
-    const SuffixWideMatch m =
-        suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
-    if (!m.is_strong_wide(base_win) || m.count < k_suffix_aimd_min_tokens) return 0;
-    const int eff_win = (!m.from_corpus && m.match_len >= 12 && m.count >= 64)
-                            ? fast_win
-                            : ((!m.from_corpus && m.match_len >= 8 && m.count >= 32)
-                                   ? std::min(fast_win, std::max(base_win, 32))
-                                   : base_win);
-    const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));
-    return std::min(m.count, cap);
 }
 
 constexpr spec::Proposal bind_verify_proposal(const spec::Proposal& prop,

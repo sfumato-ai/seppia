@@ -84,7 +84,9 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
                              ? (s.slot_state_bytes - sampler_slot_b - bt_b)
                              : 0;
     s.max_neural_spec_slots =
-        (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
+        (drafter_ != nullptr && drafter_->batch() != nullptr)
+            ? std::min(s.max_slots, drafter_->batch()->slot_caps().max_neural_slots)
+            : 0;
     s.max_suffix_spec_slots = nn::k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : nn::k_max_spec_verify_rows;
@@ -549,7 +551,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     allocate_batch_state(cfg);
     ensure_mega_rollback_arena();
     allocate_scratch();
-    resize_mtp_drafter_ctx(drafter_, total_ctx);
+    resize_native_mtp_ctx(total_ctx);
     state_->batch_pool_initialized = true;
     sync_model_info();
 }
