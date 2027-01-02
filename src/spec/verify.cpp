@@ -973,7 +973,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         }
 
         if ((on_tokens && !on_tokens(emit_span)) ||
-            (sink != nullptr && !sink->after_round(pos, emit_span))) {
+            (sink != nullptr && !sink->after_round(pos, emit_span, round_draft_tokens))) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;

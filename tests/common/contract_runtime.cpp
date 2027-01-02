@@ -279,6 +279,8 @@ LiveStats ContractEngine::live_stats() const {
     out.used_ctx_tokens = ls.used_ctx_tokens;
     out.live_prefill_tok_s = ls.live_prefill_tok_s > 0.0 ? ls.live_prefill_tok_s : (runtime_->in_prefill() ? 100.0 : 0.0);
     out.live_decode_tok_s = ls.live_decode_tok_s > 0.0 ? ls.live_decode_tok_s : (runtime_->in_decode() ? 100.0 : 0.0);
+    out.live_spec_draft_k = ls.live_spec_draft_k;
+    out.live_spec_tokens_per_round = ls.live_spec_tokens_per_round;
     return out;
 }
 

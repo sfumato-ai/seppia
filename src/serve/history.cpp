@@ -305,6 +305,10 @@ Json stats_json(const LiveStats& s, const engine::SchedulerStats& q,
             ? static_cast<double>(lr.spec_accepted_tokens + lr.spec_rounds) /
                   static_cast<double>(lr.spec_rounds)
             : 0.0;
+    const double spec_dpr =
+        lr.spec_rounds > 0
+            ? static_cast<double>(lr.spec_draft_tokens) / static_cast<double>(lr.spec_rounds)
+            : 0.0;
 
     Json loras = Json::array();
     for (const LoraAdapterInfo& lora : s.active_loras) {
@@ -363,7 +367,9 @@ Json stats_json(const LiveStats& s, const engine::SchedulerStats& q,
           {"resident_hit_pct", s.kv_resident_hit_pct}}},
         {"live",
          {{"prefill_tok_s", s.live_prefill_tok_s},
-          {"decode_tok_s", s.live_decode_tok_s}}},
+          {"decode_tok_s", s.live_decode_tok_s},
+          {"spec_draft_k", s.live_spec_draft_k},
+          {"spec_tokens_per_round", s.live_spec_tokens_per_round}}},
         {"moe_cache",
          {{"live_slots", s.moe_cache_live_slots},
           {"max_slots", s.moe_cache_max_slots},
@@ -419,8 +425,10 @@ Json stats_json(const LiveStats& s, const engine::SchedulerStats& q,
           {"decode_tok_s", decode_tok_s},
           {"spec_rounds", lr.spec_rounds},
           {"spec_plain_rounds", lr.spec_plain_rounds},
+          {"spec_draft_tokens", lr.spec_draft_tokens},
           {"spec_accepted_tokens", lr.spec_accepted_tokens},
           {"spec_tokens_per_round", spec_tpr},
+          {"spec_draft_tokens_per_round", spec_dpr},
           {"reuse", std::string(name_of(lr.reuse))},
           {"finish", std::string(name_of(lr.finish))}}},
     };

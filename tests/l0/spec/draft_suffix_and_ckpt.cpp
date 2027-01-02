@@ -407,7 +407,7 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
             for (int i = 0; i < 64; ++i) pages.push_back(100 + i);
             return true;
         }
-        bool after_round(int, std::span<const int32_t>) override { return true; }
+        bool after_round(int, std::span<const int32_t>, int) override { return true; }
     };
 
     struct StubVerifyModel final : public models::ModelVerify {

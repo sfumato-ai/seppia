@@ -1216,6 +1216,131 @@ class WebUiReasoningTests(unittest.TestCase):
         self.assertEqual(synth_l2["slots_used"], 7)
         self.assertEqual(synth_l3["slots_used"], 5)
 
+    def test_17_hud_and_admin_spec_draft_k_display(self) -> None:
+        _, index_src = _parse_web_index()
+        idx_start = index_src.index("function applyStats(s)")
+        idx_end = index_src.index("async function pollStats()")
+        idx_snippet = index_src[idx_start:idx_end]
+
+        admin_html = (ROOT / "web" / "admin.html").read_text(encoding="utf-8")
+        parser = _HtmlSnapshotParser()
+        parser.feed(admin_html)
+        admin_scripts = [s for s in parser.scripts if "function applyStats(s)" in s]
+        self.assertEqual(len(admin_scripts), 1)
+        adm_src = admin_scripts[0]
+        adm_start = adm_src.index("function applyStats(s)")
+        adm_end = adm_src.index("function applySample(s)")
+        adm_snippet = adm_src[adm_start:adm_end]
+
+        cases = [
+            (
+                "active_spec",
+                {
+                    "model": "m",
+                    "queue": {"running": 1, "waiting": 0},
+                    "drafter": {"kind": "dflash2"},
+                    "live": {"decode_tok_s": 180.0, "spec_draft_k": 15, "spec_tokens_per_round": 3.4},
+                    "last_request": {"spec_rounds": 2, "spec_tokens_per_round": 2.0, "spec_draft_tokens_per_round": 7.0},
+                },
+                {"accept": "accept 3.4× · draft 15", "hidden": False, "hwSpec": "dflash2 · 3.40/rnd · draft 15", "adminSpec": "3.40 tok/rnd · draft 15"},
+            ),
+            (
+                "active_draft_only",
+                {
+                    "model": "m",
+                    "queue": {"running": 1, "waiting": 0},
+                    "drafter": {"kind": "dflash2"},
+                    "live": {"decode_tok_s": 150.0, "spec_draft_k": 8, "spec_tokens_per_round": 0.0},
+                    "last_request": {},
+                },
+                {"accept": "draft 8", "hidden": False, "hwSpec": "dflash2 · draft 8", "adminSpec": "draft 8"},
+            ),
+            (
+                "active_plain_pause",
+                {
+                    "model": "m",
+                    "queue": {"running": 1, "waiting": 0},
+                    "drafter": {"kind": "dflash2"},
+                    "live": {"decode_tok_s": 110.0, "spec_draft_k": 0, "spec_tokens_per_round": 2.5},
+                    "last_request": {"spec_rounds": 4, "spec_tokens_per_round": 2.5, "spec_draft_tokens_per_round": 7.0},
+                },
+                {"accept": "draft 0 · plain", "hidden": False, "hwSpec": "dflash2 · draft 0 · plain", "adminSpec": "draft 0 · plain"},
+            ),
+            (
+                "idle_last_request",
+                {
+                    "model": "m",
+                    "queue": {"running": 0, "waiting": 0},
+                    "drafter": {"kind": "dflash2"},
+                    "live": {"decode_tok_s": 0.0, "spec_draft_k": 0, "spec_tokens_per_round": 0.0},
+                    "last_request": {"spec_rounds": 4, "spec_tokens_per_round": 2.75, "spec_draft_tokens_per_round": 7.5},
+                },
+                {"accept": "accept 2.8× · draft 7.5", "hidden": False, "hwSpec": "dflash2 · 2.75/rnd · draft 7.5", "adminSpec": "2.75 tok/rnd · draft 7.5"},
+            ),
+            (
+                "idle_legacy_no_dpr",
+                {
+                    "model": "m",
+                    "queue": {"running": 0, "waiting": 0},
+                    "drafter": {"kind": "mtp"},
+                    "live": {},
+                    "last_request": {"spec_rounds": 4, "spec_tokens_per_round": 2.75, "spec_draft_tokens_per_round": 0.0},
+                },
+                {"accept": "accept 2.8×", "hidden": False, "hwSpec": "mtp · 2.75/rnd", "adminSpec": "2.75 tok/rnd"},
+            ),
+            (
+                "no_drafter",
+                {
+                    "model": "m",
+                    "queue": {"running": 1, "waiting": 0},
+                    "drafter": {"kind": "none"},
+                    "live": {"decode_tok_s": 90.0, "spec_draft_k": 0, "spec_tokens_per_round": 0.0},
+                    "last_request": {},
+                },
+                {"accept": "", "hidden": True, "hwSpec": "off", "adminSpec": "spec off"},
+            ),
+        ]
+
+        js = (
+            "const cases = " + json.dumps(cases) + ";\n"
+            "function makeNode() { const cl = new Set(); return { textContent: '', innerHTML: '', title: '', style: {}, dataset: {}, className: '', classList: { toggle(c, f) { if (f === undefined) { cl.has(c) ? cl.delete(c) : cl.add(c); } else if (f) cl.add(c); else cl.delete(c); }, contains(c) { return cl.has(c); } } }; }\n"
+            "function runIndex(payload) {\n"
+            "  const nodes = {}; const $ = (id) => (nodes[id] ||= makeNode());\n"
+            "  const txt = (id, v) => { $(id).textContent = v; };\n"
+            "  let lastStats = null, model = '', hasVision = false, controller = null, hudLive = false, hudLastTurn = null, serverDefaults = {};\n"
+            "  const emptyMetaEl = makeNode();\n"
+            "  const setStatus = () => {}; const shortGpu = (v) => v || '—'; const shortCpu = (v) => v || '—';\n"
+            "  const setBar = () => {}; const fmtGbPair = () => ''; const fmtTok = (v) => String(v); const fmtBytes = (v) => String(v);\n"
+            "  const updateHudDecode = () => {}; const syncSettings = () => {}; const renderConnect = () => {};\n"
+            "  $('connect-modal').classList.toggle('hidden', true);\n"
+            + idx_snippet + "\n"
+            "  applyStats(payload);\n"
+            "  return { accept: $('hud-accept').textContent, hidden: $('hud-accept').classList.contains('hidden'), hwSpec: $('hw-spec').textContent };\n"
+            "}\n"
+            "function runAdmin(payload) {\n"
+            "  const nodes = {}; const $ = (id) => (nodes[id] ||= makeNode());\n"
+            "  const tx = (id, v) => { $(id).textContent = v; };\n"
+            "  const ih = (id, v) => { $(id).innerHTML = v; };\n"
+            "  const gb = (b) => `${(b / (1024 ** 3)).toFixed(1)}G`;\n"
+            "  const led = () => {}; const renderMem = () => {}; const updCore = () => {};\n"
+            "  const document = { querySelectorAll: () => [] };\n"
+            "  const frozen = false, draining = false;\n"
+            + adm_snippet + "\n"
+            "  applyStats(payload);\n"
+            "  return { adminSpec: $('m-spec').textContent };\n"
+            "}\n"
+            "const results = {};\n"
+            "for (const [name, payload] of cases) {\n"
+            "  results[name] = Object.assign(runIndex(payload), runAdmin(payload));\n"
+            "}\n"
+            "console.log(JSON.stringify(results));\n"
+        )
+        runtime = _find_js_runtime()
+        proc = subprocess.run([*runtime, "-e", js], capture_output=True, text=True, check=True)
+        got = json.loads(proc.stdout)
+        for name, _, expected in cases:
+            self.assertEqual(got[name], expected, msg=f"case={name}")
+
 
 if __name__ == "__main__":
     unittest.main()

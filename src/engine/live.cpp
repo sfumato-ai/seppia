@@ -1333,6 +1333,8 @@ class LiveEngine final : public Engine {
         dst.parked_requests = ls.parked_requests;
         dst.live_prefill_tok_s = ls.live_prefill_tok_s;
         dst.live_decode_tok_s = ls.live_decode_tok_s;
+        dst.live_spec_draft_k = ls.live_spec_draft_k;
+        dst.live_spec_tokens_per_round = ls.live_spec_tokens_per_round;
         dst.moe_cache_live_slots = ls.moe_cache_live_slots;
         dst.moe_cache_max_slots = ls.moe_cache_max_slots;
         dst.moe_cache_direct_experts = ls.moe_cache_direct_experts;

@@ -1232,21 +1232,49 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('hw-kv-fill').dataset.empty = pct <= 0.1 ? '1' : '0';
     txt('top-ctx', kvMax > 0 ? `· ${fmtTok(kvUsed)} / ${fmtTok(kvMax)} ctx` : '');
 
-    const lr = s.last_request || {}, dk = s.drafter?.kind || 'none';
+    const lr = s.last_request || {}, lv = s.live || {}, dk = s.drafter?.kind || 'none';
     if (!hudLive && !hudLastTurn && lr.generated_tokens > 0) {
       const elS = (lr.ttft_s || 0) + (lr.decode_s || 0);
       updateHudDecode(lr.decode_tok_s || 0, lr.generated_tokens, lr.ttft_s > 0 ? lr.ttft_s : null, elS > 0 ? elS : null);
     }
-    const showSpec = dk !== 'none' && lr.spec_tokens_per_round > 0;
-    $('hud-accept').classList.toggle('hidden', !showSpec);
-    if (showSpec) txt('hud-accept', 'accept ' + lr.spec_tokens_per_round.toFixed(1) + '×');
+    const decoding = run > 0 && Number(lv.decode_tok_s || 0) > 0;
+    const liveK = Number(lv.spec_draft_k || 0), liveTpr = Number(lv.spec_tokens_per_round || 0);
+    const lastTpr = Number(lr.spec_tokens_per_round || 0), lastDpr = Number(lr.spec_draft_tokens_per_round || 0);
+    let acceptText = '';
+    if (dk !== 'none') {
+      if (decoding) {
+        acceptText = liveK > 0
+          ? (liveTpr > 0 ? `accept ${liveTpr.toFixed(1)}× · draft ${liveK}` : `draft ${liveK}`)
+          : 'draft 0 · plain';
+      } else if (lastTpr > 0) {
+        acceptText = lastDpr > 0
+          ? `accept ${lastTpr.toFixed(1)}× · draft ${lastDpr.toFixed(1)}`
+          : `accept ${lastTpr.toFixed(1)}×`;
+      }
+    }
+    $('hud-accept').classList.toggle('hidden', !acceptText);
+    if (acceptText) txt('hud-accept', acceptText);
 
     const park = [s.parking?.host && `${s.parking.host.slots_used} (${fmtBytes(s.parking.host.used_bytes)})`, s.parking?.disk && `disk ${s.parking.disk.slots_used}`].filter(Boolean);
     txt('hw-park', park.length ? park.join(' · ') : 'off');
     txt('hw-prec', s.precision || s.dense || '—');
     txt('hw-kv-fmt', s.kv?.format || '—');
     txt('hw-prefill', lr.prefill_tok_s > 0 ? lr.prefill_tok_s.toFixed(0) + ' tok/s' : '—');
-    txt('hw-spec', dk !== 'none' ? (lr.spec_rounds > 0 ? `${dk} · ${(lr.spec_tokens_per_round || 0).toFixed(2)}/rnd` : dk) : 'off');
+    let specText = 'off';
+    if (dk !== 'none') {
+      if (decoding) {
+        specText = liveK > 0
+          ? (liveTpr > 0 ? `${dk} · ${liveTpr.toFixed(2)}/rnd · draft ${liveK}` : `${dk} · draft ${liveK}`)
+          : `${dk} · draft 0 · plain`;
+      } else if (lr.spec_rounds > 0) {
+        specText = lastDpr > 0
+          ? `${dk} · ${lastTpr.toFixed(2)}/rnd · draft ${lastDpr.toFixed(1)}`
+          : `${dk} · ${lastTpr.toFixed(2)}/rnd`;
+      } else {
+        specText = dk;
+      }
+    }
+    txt('hw-spec', specText);
     txt('hw-reuse', lr.reuse && lr.reuse !== 'none' ? `${lr.reuse} (${fmtTok(lr.reused_tokens || 0)})` : 'none');
     txt('hw-vision', hasVision ? 'enabled' : 'off');
     if (s.sampling_defaults && typeof s.sampling_defaults === 'object') {

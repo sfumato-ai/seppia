@@ -258,8 +258,28 @@ footer{margin-top:auto;padding-top:7px;border-top:1px solid var(--ln);display:fl
     for (const e of document.querySelectorAll('#state-list .st')) { const on = e.dataset.st === st, nm = e.dataset.st[0].toUpperCase() + e.dataset.st.slice(1); e.classList.toggle('active', on); e.textContent = on ? `[${nm}]` : nm; }
     tx('m-gpu-name', g.name || '—'); tx('k-cc', g.cc ? `sm_${g.cc}${g.mem_util_pct != null ? ' · mem ' + Math.round(g.mem_util_pct) + '%' : ''}` : '—');
     tx('k-vs', s.moe_cache?.max_slots ? `${s.moe_cache.live_slots}/${s.moe_cache.max_slots} MoE` : (s.dense || 'dense'));
-    const sr = +(lr.spec_tokens_per_round || 0);
-    tx('m-spec', sr > 0 ? `${sr.toFixed(2)} tok/rnd` : 'spec off'); tx('k-sk', s.drafter?.kind || 'none');
+    const dk = s.drafter?.kind || 'none';
+    const decoding = (q.running || 0) > 0 && Number(lv.decode_tok_s || 0) > 0;
+    const liveK = Number(lv.spec_draft_k || 0), liveTpr = Number(lv.spec_tokens_per_round || 0);
+    const lastTpr = Number(lr.spec_tokens_per_round || 0), lastDpr = Number(lr.spec_draft_tokens_per_round || 0);
+    const sr = decoding && liveTpr > 0 ? liveTpr : lastTpr;
+    let specLabel = 'spec off';
+    if (dk !== 'none') {
+      if (decoding) {
+        specLabel = liveK > 0
+          ? (liveTpr > 0 ? `${liveTpr.toFixed(2)} tok/rnd · draft ${liveK}` : `draft ${liveK}`)
+          : 'draft 0 · plain';
+      } else if (lastTpr > 0) {
+        specLabel = lastDpr > 0
+          ? `${lastTpr.toFixed(2)} tok/rnd · draft ${lastDpr.toFixed(1)}`
+          : `${lastTpr.toFixed(2)} tok/rnd`;
+      } else {
+        specLabel = dk;
+      }
+    } else if (lastTpr > 0) {
+      specLabel = `${lastTpr.toFixed(2)} tok/rnd`;
+    }
+    tx('m-spec', specLabel); tx('k-sk', dk);
     tx('k-ss', s.drafter?.label || (s.drafter?.kind !== 'none' ? `ws ${gb(s.drafter?.workspace_bytes || 0)}` : 'no drafter')); led($('bar-sp'), 24, [{ r: Math.min(1, sr / 6), c: 'c-ok' }]);
     tx('k-pwr', (g.power_w != null || g.temp_c != null) ? `${g.power_w != null ? Math.round(g.power_w) + 'W' : '—'} · ${g.temp_c != null ? Math.round(g.temp_c) + '°C' : '—'}` : '—');
     tx('m-ecc', `ECC ${g.ecc_corrected ?? 0}/${g.ecc_uncorrected ?? 0}`); $('throttle-badge').classList.toggle('hidden', !(g.throttle?.thermal || g.throttle?.power || g.throttle?.sw_thermal));

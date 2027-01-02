@@ -1116,7 +1116,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
             ++before_calls;
             return true;
         }
-        bool after_round(int, std::span<const int32_t>) override {
+        bool after_round(int, std::span<const int32_t>, int) override {
             ++calls;
             return keep_going;
         }
