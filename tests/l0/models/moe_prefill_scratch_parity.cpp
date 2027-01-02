@@ -3,6 +3,8 @@
 #include "kernels/blas/blas.h"
 #include "l0_harness.h"
 #include "models/common/registry.h"
+#include "models/nemochonk/arch.h"
+#include "models/nemochonk/internal.h"
 #include "nn/moe.h"
 #include "synthetic/synthetic_api.h"
 #include "test_support.h"
@@ -203,11 +205,92 @@ void test_inkling2_zero_phantom_blas_ws() {
                 measure_precomputed.total_bytes(), measure_internal_router.total_bytes());
 }
 
+void test_nemochonk_unstaged_prefill_dominates_measured() {
+    engine::register_builtin_models();
+    const gpu::Facts facts = gpu::read(0);
+    const test::synthetic::SyntheticFamily* synthetic =
+        test::synthetic::find_family(models::ArchFamily::nemochonk);
+    SEPPIA_TEST_CHECK(synthetic != nullptr && synthetic->ready &&
+                      synthetic->write_checkpoint != nullptr);
+    const models::Family* family = models::find_family(models::ArchFamily::nemochonk);
+    SEPPIA_TEST_CHECK(family != nullptr && family->caps.has_runtime);
+
+    test::TempDir temp_dir("seppia_nc_unstaged_pf_parity");
+    test::synthetic::BuildOptions build_options{};
+    build_options.with_native_drafter = true;
+    build_options.with_lora = false;
+    build_options.with_vision = false;
+    const test::synthetic::CheckpointPaths cp =
+        synthetic->write_checkpoint(temp_dir.path(), build_options);
+    const models::DetectedModel detected = models::detect_model(cp.model_path);
+    const kv::Format kv_fmt = pick_kv_format(family->caps, facts);
+    const gpu::Paths paths =
+        mem::pick(facts, mem::Preset::auto_pick, {}, detected.config).precision.paths;
+
+    for (int test_ctx : {512, 32768}) {
+        models::RuntimeConfig rcfg{};
+        rcfg.model_path = cp.model_path;
+        rcfg.model = detected.config;
+        rcfg.facts = facts;
+        rcfg.profile.precision.kv = kv_fmt;
+        rcfg.profile.precision.paths = paths;
+        rcfg.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, test_ctx};
+        rcfg.max_ctx_tokens = test_ctx;
+        rcfg.cap_ctx_tokens = test_ctx;
+        rcfg.use_cuda_graphs = false;
+        rcfg.memory_plan.resolved_spill_mode = SpillMode::hybrid;
+        rcfg.memory_plan.expert_backing = mem::ExpertBacking::pinned_ram;
+        models::FootprintProbeInput pin{};
+        pin.model_path = cp.model_path;
+        pin.config = detected.config;
+        pin.facts = facts;
+        pin.profile = rcfg.profile;
+        pin.has_drafter = true;
+        const mem::ModelFootprint fp = models::probe_footprint(detected, pin);
+        const int spill_slots = std::max(1, std::min(detected.config.top_k,
+                                                     detected.config.experts - 1));
+        for (const auto& ml : fp.moe_layers) {
+            rcfg.memory_plan.expert_layers.push_back(mem::LayerExpertPlan{
+                .layer = ml.layer,
+                .primary_vram_slots = spill_slots,
+                .ram_slots = std::max(0, ml.experts - spill_slots),
+            });
+        }
+
+        models::nemochonk::Model model(rcfg, {});
+        const int kv_pages = math::ceil_div(test_ctx, kernels::attn::k_kv_page_tokens);
+        const mem::PoolConfig pool{
+            .max_slots = 1,
+            .kv = mem::PoolGeometry{
+                .page_tokens = kernels::attn::k_kv_page_tokens,
+                .reserved_pages = kv_pages,
+                .initial_mapped_pages = kv_pages,
+                .floor_pages = kv_pages,
+            },
+        };
+        model.init_batch_pool(pool);
+        auto drafter = model.make_native_drafter(spec::Kind::mtp, spec::Settings{}, test_ctx);
+        SEPPIA_TEST_CHECK(drafter != nullptr);
+        model.bind_drafter(drafter.get());
+
+        const std::size_t live_deferred = model.deferred_working_bytes();
+        const int tap_count = static_cast<int>(drafter->requested_tap_layers().size());
+        const std::size_t est = models::nemochonk::estimate_unstaged_prefill_bytes(
+            model.arch(), tap_count, moe::k_spill_max_decode_rows, test_ctx);
+        SEPPIA_TEST_CHECK(live_deferred > 0);
+        SEPPIA_TEST_CHECK(est >= live_deferred);
+        std::printf("  [nc-pf-parity] ctx=%d est=%zu B >= live_deferred=%zu B PASS\n",
+                    test_ctx, est, live_deferred);
+        model.bind_drafter(nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::l0::run_gpu("models_moe_prefill_scratch_parity", [] {
         test_three_family_prefill_matrix();
         test_inkling2_zero_phantom_blas_ws();
+        test_nemochonk_unstaged_prefill_dominates_measured();
     });
 }

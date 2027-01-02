@@ -42,6 +42,9 @@ static_assert(k_topk_par_hist_bins % k_fused_topk_nt == 0);
 static_assert(k_qsa_max_top_blocks <= 2048);
 static_assert(k_fused_topk_nw >= 10);
 static_assert(k_topk_hist_bins % k_fused_topk_nt == 0);
+static_assert(k_topk_multi_max_m == k_qsa_topk_multi_max_m);
+static_assert(k_fused_part_min_blocks == k_qsa_fused_part_min_blocks);
+static_assert(k_fused_aux_bytes_per_row == k_qsa_fused_aux_bytes_per_row);
 
 __device__ __forceinline__ void zero_par_row_aux(char* aux_base, int mi, int tid, int nt) {
     if (aux_base == nullptr) return;

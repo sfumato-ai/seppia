@@ -796,16 +796,6 @@ int pick_par_select_parts(int sms, int blocks, int rows) noexcept {
 
 }  // namespace
 
-std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
-    if (max_m <= 0 || max_blocks <= 0) return 0;
-    const std::size_t score_b =
-        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
-    if (max_blocks <= k_fused_part_min_blocks) return score_b;
-    const std::size_t aligned_score_b = (score_b + 127u) & ~std::size_t{127};
-    const int aux_rows = std::min(max_m, k_topk_multi_max_m);
-    return aligned_score_b + static_cast<std::size_t>(aux_rows) * k_fused_aux_bytes_per_row;
-}
-
 void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     SEPPIA_CHECK(args.m >= 1, "qsa_index_select: invalid m");
     SEPPIA_CHECK(args.q_heads >= 1 && args.q_heads <= k_max_qsa_heads,

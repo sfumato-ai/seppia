@@ -374,6 +374,9 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             dsa_shape.kv_heads, max_rows, in.facts.sms);
         return seppia::kernels::attn::gqa_decode_partials_bytes(max_rows, dsa_shape, splits);
     };
+    const int planned_ctx = (in.profile.ctx.tokens > 0)
+                                ? std::max(64, in.profile.ctx.tokens)
+                                : std::max(64, cfg.max_position_embeddings);
     std::size_t mtp_runtime_bytes = 0;
     if (has_mtp) {
         const int page_toks = seppia::kernels::attn::k_kv_page_tokens;
@@ -382,9 +385,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         const std::size_t mtp_page_bytes = mtp_page.k + mtp_page.v + mtp_page.aux + mtp_page.pool;
         const std::size_t hidden_u = static_cast<std::size_t>(std::max(1, cfg.hidden));
         const std::size_t pending_h_bytes = hidden_u * sizeof(uint16_t);
-        const int mtp_fitted_ctx =
-            (in.profile.ctx.tokens > 0) ? std::max(64, in.profile.ctx.tokens)
-                                        : std::max(64, cfg.max_position_embeddings);
+        const int mtp_fitted_ctx = planned_ctx;
         const std::size_t eff_vram_bytes =
             in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
                                  : in.facts.vram_bytes;
@@ -437,8 +438,8 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             : std::size_t{0};
     const std::size_t full_prefill_bytes =
         mem::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
-    const std::size_t unstaged_prefill_bytes =
-        estimate_unstaged_prefill_bytes(arch, tap_count, moe::k_spill_max_decode_rows);
+    const std::size_t unstaged_prefill_bytes = estimate_unstaged_prefill_bytes(
+        arch, tap_count, moe::k_spill_max_decode_rows, planned_ctx);
     const std::size_t min_prefill_bytes = std::min(unstaged_prefill_bytes, full_prefill_bytes);
     fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
 
@@ -564,10 +565,15 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const bool has_sparse_dsa =
         cfg.indexer_budget > 0 &&
         (in.profile.ctx.tokens <= 0 || in.profile.ctx.tokens > cfg.indexer_budget);
+    const int mtp_warm_plans =
+        (has_mtp && has_sparse_dsa)
+            ? dsa_mtp_warm_plan_count(planned_ctx, cfg.indexer_budget)
+            : 1;
     fp.warm_graphs = warm_graph_profile({
         .has_drafter = in.has_drafter,
         .record_taps = has_taps,
         .has_sparse_attn = has_sparse_dsa,
+        .drafter_warm_plans = mtp_warm_plans,
     });
     return fp;
 }
