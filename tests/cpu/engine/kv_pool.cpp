@@ -2067,6 +2067,204 @@ void test_kv_pool_reclaim_unlock_toctou_admit_cow_and_reserve() {
     }
 }
 
+void test_w2d_soft_root_recent_protection_and_incremental_seal_parity() {
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 1024;
+        cfg.mapped_pages = 1024;
+        cfg.grow_step_pages = 64;
+        cfg.checkpoint_slots = 6;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        std::vector<int32_t> chat;
+        std::vector<int32_t> turn_lens;
+        for (int turn = 0; turn < 20; ++turn) {
+            const int delta = (turn < 10) ? 256 : 64;
+            const auto add = make_tokens(delta, 1000 + turn * 300);
+            chat.insert(chat.end(), add.begin(), add.end());
+            turn_lens.push_back(static_cast<int32_t>(chat.size()));
+            const int32_t pages_need = static_cast<int32_t>(chat.size()) / cfg.page_tokens;
+            const PrefixMatch m = pool.match_prefix(chat);
+            const int32_t extra = pages_need - static_cast<int32_t>(m.page_ids.size());
+            const int32_t s = pool.admit_slot(static_cast<uint64_t>(turn + 1), m,
+                                              std::max(0, extra), 0);
+            SEPPIA_TEST_CHECK(s >= 0);
+            (void)pool.seal_pages(s, chat);
+            const auto ck = pool.attach_checkpoint(s, chat, {}, false);
+            SEPPIA_TEST_CHECK(ck.checkpoint_slot >= 0);
+            pool.release_slot(s);
+        }
+
+        const std::span<const int32_t> root_span(
+            chat.data(), static_cast<std::size_t>(turn_lens.front()));
+        SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(root_span, {}, 0) >= 0);
+        for (int recent = 17; recent < 20; ++recent) {
+            const std::span<const int32_t> recent_span(
+                chat.data(), static_cast<std::size_t>(turn_lens[static_cast<std::size_t>(recent)]));
+            SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(recent_span, {}, 0) >= 0);
+        }
+        pool.verify_invariants();
+    }
+
+    for (int ckpt_slots : {2, 3, 4}) {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 512;
+        cfg.mapped_pages = 512;
+        cfg.grow_step_pages = 64;
+        cfg.checkpoint_slots = ckpt_slots;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        std::vector<int32_t> chat;
+        int32_t prev_len = 0;
+        for (int turn = 0; turn < 10; ++turn) {
+            const auto add = make_tokens(turn < 5 ? 128 : 32, 5000 + turn * 200);
+            prev_len = static_cast<int32_t>(chat.size());
+            chat.insert(chat.end(), add.begin(), add.end());
+            const int32_t pages_need = static_cast<int32_t>(chat.size()) / cfg.page_tokens;
+            const PrefixMatch m = pool.match_prefix(chat);
+            const int32_t extra = pages_need - static_cast<int32_t>(m.page_ids.size());
+            const int32_t s = pool.admit_slot(static_cast<uint64_t>(turn + 1), m,
+                                              std::max(0, extra), 0);
+            SEPPIA_TEST_CHECK(s >= 0);
+            (void)pool.seal_pages(s, chat);
+            const auto ck = pool.attach_checkpoint(s, chat, {}, false);
+            SEPPIA_TEST_CHECK(ck.checkpoint_slot >= 0);
+            pool.release_slot(s);
+        }
+        SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(chat, {}, 0) >= 0);
+        if (ckpt_slots >= 2) {
+            const std::span<const int32_t> prev_span(chat.data(), static_cast<std::size_t>(prev_len));
+            SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(prev_span, {}, 0) >= 0);
+        }
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 512;
+        cfg.mapped_pages = 512;
+        cfg.grow_step_pages = 64;
+        cfg.checkpoint_slots = 6;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
+        cfg.isolation = tier::CacheIsolation::tenant;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        const auto b1 = make_tokens(128, 90000);
+        auto b2 = b1;
+        const auto b2_ext = make_tokens(128, 91000);
+        b2.insert(b2.end(), b2_ext.begin(), b2_ext.end());
+        insert_prompt(pool, 1, b1, {}, 200, true, false);
+        insert_prompt(pool, 2, b2, {}, 200, true, false);
+
+        std::vector<int32_t> a_chat;
+        for (int turn = 0; turn < 12; ++turn) {
+            const auto add = make_tokens(64, 10000 + turn * 200);
+            a_chat.insert(a_chat.end(), add.begin(), add.end());
+            const int32_t pages_need = static_cast<int32_t>(a_chat.size()) / cfg.page_tokens;
+            const PrefixMatch m = pool.match_prefix(a_chat, {}, 100);
+            const int32_t extra = pages_need - static_cast<int32_t>(m.page_ids.size());
+            const int32_t s = pool.admit_slot(static_cast<uint64_t>(10 + turn), m,
+                                              std::max(0, extra), 100);
+            SEPPIA_TEST_CHECK(s >= 0);
+            (void)pool.seal_pages(s, a_chat);
+            const auto ck = pool.attach_checkpoint(s, a_chat, {}, false);
+            SEPPIA_TEST_CHECK(ck.checkpoint_slot >= 0);
+            pool.release_slot(s);
+        }
+
+        SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(b1, {}, 200) >= 0);
+        SEPPIA_TEST_CHECK(pool.find_checkpoint_slot(b2, {}, 200) >= 0);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 256;
+        cfg.mapped_pages = 256;
+        cfg.grow_step_pages = 32;
+        cfg.checkpoint_slots = 4;
+        cfg.isolation = tier::CacheIsolation::tenant;
+        cfg.kv_format = kv::Format::fp8;
+
+        KvPool inc_pool(cfg);
+        KvPool ref_pool(cfg);
+
+        const auto full = make_tokens(256, 3000);
+        const std::vector<tier::ImageDigest> imgs = {
+            tier::ImageDigest{32, 16, {11, 22, 33, 44}},
+            tier::ImageDigest{160, 16, {55, 66, 77, 88}},
+        };
+
+        const int32_t ref_s = ref_pool.admit_slot(1, PrefixMatch{}, 16, 42);
+        SEPPIA_TEST_CHECK(ref_s >= 0);
+        const SealStats ref_st = ref_pool.seal_pages(ref_s, full, imgs);
+        SEPPIA_TEST_EQ(ref_st.newly_sealed_pages, 16);
+        ref_pool.release_slot(ref_s);
+
+        const int32_t inc_s = inc_pool.admit_slot(1, PrefixMatch{}, 16, 42);
+        SEPPIA_TEST_CHECK(inc_s >= 0);
+        int total_sealed = 0;
+        for (int len : {32, 48, 96, 176, 256}) {
+            const SealStats st = inc_pool.seal_pages(
+                inc_s, std::span<const int32_t>(full.data(), static_cast<std::size_t>(len)), imgs);
+            total_sealed += st.newly_sealed_pages;
+        }
+        SEPPIA_TEST_EQ(total_sealed, 16);
+
+        const CowPlan cow = inc_pool.cow_page(inc_s, 10);
+        SEPPIA_TEST_CHECK(cow.is_ok);
+        auto diverged = full;
+        diverged[160] += 777;
+        const std::vector<tier::ImageDigest> imgs_first_only = {imgs[0]};
+        const SealStats after_cow = inc_pool.seal_pages(inc_s, diverged, imgs_first_only);
+        SEPPIA_TEST_EQ(after_cow.newly_sealed_pages, 6);
+        inc_pool.release_slot(inc_s);
+
+        auto mid_split = full;
+        mid_split[64] += 555;
+        const int32_t split_s = inc_pool.admit_slot(2, inc_pool.match_prefix(mid_split, imgs, 42),
+                                                    12, 42);
+        SEPPIA_TEST_CHECK(split_s >= 0);
+        const SealStats mid_st = inc_pool.seal_pages(split_s, mid_split, imgs);
+        SEPPIA_TEST_CHECK(mid_st.newly_sealed_pages > 0);
+        inc_pool.release_slot(split_s);
+
+        auto q_full = full;
+        q_full.push_back(9999);
+        SEPPIA_TEST_EQ(inc_pool.match_prefix(q_full, imgs, 42).reused_tokens,
+                       ref_pool.match_prefix(q_full, imgs, 42).reused_tokens);
+        SEPPIA_TEST_EQ(inc_pool.match_prefix(q_full, imgs, 99).reused_tokens, 0);
+
+        auto q_div = diverged;
+        q_div.push_back(8888);
+        SEPPIA_TEST_EQ(inc_pool.match_prefix(q_div, imgs_first_only, 42).reused_tokens, 256);
+
+        auto q_mid = mid_split;
+        q_mid.push_back(7777);
+        SEPPIA_TEST_EQ(inc_pool.match_prefix(q_mid, imgs, 42).reused_tokens, 256);
+
+        inc_pool.verify_invariants();
+        ref_pool.verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2093,5 +2291,6 @@ int main() {
         test_issue647_alternating_ab_ckpt2_and_c3_state_invariants();
         test_non_sealed_checkpoint_eviction_protection_and_out_evicted();
         test_kv_pool_reclaim_unlock_toctou_admit_cow_and_reserve();
+        test_w2d_soft_root_recent_protection_and_incremental_seal_parity();
     });
 }

@@ -1820,6 +1820,100 @@ void test_park_chunked_bounded_streaming_and_rollback() {
     }
 }
 
+void test_w2d_header_only_over_budget_prune_and_foreign_safety() {
+    test::TempDir tmp("disk_w2d_header_prune");
+    const Fingerprint fp_own = make_fp(0xabcd1111ULL);
+    const Fingerprint fp_peer = make_fp(0xabcd2222ULL);
+    const auto blob = make_blob(512, 11);
+
+    std::filesystem::path warm_path;
+    std::filesystem::path old_conv_path;
+    std::filesystem::path new_conv_path;
+    std::filesystem::path peer_path;
+
+    {
+        auto own = disk::open(tmp.path(), 4096, fp_own);
+        Entry warm = make_entry({10, 20, 30, 40});
+        warm.warmed_prefix = true;
+        SEPPIA_TEST_CHECK(own->park_bytes(warm, blob).has_value());
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && os::path_utf8(de.path().filename()).ends_with(".warm.kv")) {
+                warm_path = de.path();
+            }
+        }
+        SEPPIA_TEST_CHECK(!warm_path.empty());
+
+        SEPPIA_TEST_CHECK(own->park_bytes(make_entry({1, 2, 3, 4}), blob).has_value());
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && de.path() != warm_path && de.path().extension() == ".kv") {
+                old_conv_path = de.path();
+            }
+        }
+        SEPPIA_TEST_CHECK(!old_conv_path.empty());
+
+        SEPPIA_TEST_CHECK(own->park_bytes(make_entry({5, 6, 7, 8}), blob).has_value());
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && de.path() != warm_path && de.path() != old_conv_path &&
+                de.path().extension() == ".kv") {
+                new_conv_path = de.path();
+            }
+        }
+        SEPPIA_TEST_CHECK(!new_conv_path.empty());
+    }
+
+    {
+        auto peer = disk::open(tmp.path(), 4096, fp_peer);
+        Entry peer_warm = make_entry({90, 91, 92});
+        peer_warm.warmed_prefix = true;
+        SEPPIA_TEST_CHECK(peer->park_bytes(peer_warm, blob).has_value());
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && de.path() != warm_path && de.path() != old_conv_path &&
+                de.path() != new_conv_path && de.path().extension() == ".kv") {
+                peer_path = de.path();
+            }
+        }
+        SEPPIA_TEST_CHECK(!peer_path.empty());
+    }
+
+    {
+        std::fstream f(old_conv_path, std::ios::in | std::ios::out | std::ios::binary);
+        SEPPIA_TEST_CHECK(f.good());
+        f.seekp(128, std::ios::beg);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x55;
+        f.seekp(128, std::ios::beg);
+        f.write(&b, 1);
+    }
+
+    const auto now_ft = std::filesystem::file_time_type::clock::now();
+    std::filesystem::last_write_time(warm_path, now_ft - std::chrono::seconds(300));
+    std::filesystem::last_write_time(old_conv_path, now_ft - std::chrono::seconds(200));
+    std::filesystem::last_write_time(new_conv_path, now_ft - std::chrono::seconds(100));
+    std::filesystem::last_write_time(peer_path, now_ft - std::chrono::seconds(50));
+
+    const auto unrelated_file = tmp.child("readme.txt");
+    const auto tiny_file = tmp.child("tiny.kv");
+    const auto sub_dir = tmp.child("nested_dir");
+    test::write_text_file(unrelated_file, "user content");
+    test::write_text_file(tiny_file, "short");
+    std::filesystem::create_directory(sub_dir);
+
+    auto reopened = disk::open(tmp.path(), 3 * blob.size(), fp_own);
+    SEPPIA_TEST_CHECK(!std::filesystem::exists(old_conv_path));
+    SEPPIA_TEST_CHECK(std::filesystem::exists(warm_path));
+    SEPPIA_TEST_CHECK(std::filesystem::exists(new_conv_path));
+    SEPPIA_TEST_CHECK(std::filesystem::exists(peer_path));
+    SEPPIA_TEST_CHECK(std::filesystem::exists(unrelated_file));
+    SEPPIA_TEST_CHECK(std::filesystem::exists(tiny_file));
+    SEPPIA_TEST_CHECK(std::filesystem::is_directory(sub_dir));
+
+    SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 2);
+    SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, 2 * blob.size());
+    SEPPIA_TEST_CHECK(reopened->find_prefix(std::vector<int32_t>{10, 20, 30, 40}, 2).has_value());
+    SEPPIA_TEST_CHECK(reopened->find_prefix(std::vector<int32_t>{5, 6, 7, 8}, 2).has_value());
+}
+
 }
 
 int main() {
@@ -1854,5 +1948,6 @@ int main() {
         test_v5_disk_artifact_rejected_and_swept();
         test_inflight_tombstone_budget_and_dirlock_deferred_unlink();
         test_park_chunked_bounded_streaming_and_rollback();
+        test_w2d_header_only_over_budget_prune_and_foreign_safety();
     });
 }
