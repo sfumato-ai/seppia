@@ -941,6 +941,26 @@ int main() {
                 SEPPIA_TEST_EQ(ids[2], 261);
                 SEPPIA_TEST_EQ(vm_tok.decode(ids), "<|im_start|>hello<|im_end|>");
 
+                Json hash_vocab = base_byte_vocab();
+                const std::string hash_sym = syms[static_cast<std::size_t>('#')];
+                hash_vocab[hash_sym + hash_sym] = 256;
+                const std::string hash_merges = hash_sym + " " + hash_sym + "\n";
+                const Tokenizer hash_tok =
+                    Tokenizer::from_vocab_merges(hash_vocab.dump(), hash_merges, "");
+                const auto hash_ids = hash_tok.encode("##", true);
+                SEPPIA_TEST_EQ(hash_ids.size(), std::size_t{1});
+                SEPPIA_TEST_EQ(hash_ids[0], 256);
+                SEPPIA_TEST_EQ(hash_tok.decode(hash_ids), "##");
+                const Tokenizer hash_head_tok = Tokenizer::from_vocab_merges(
+                    hash_vocab.dump(), "\xEF\xBB\xBF#version: 0.2\n" + hash_merges, "");
+                const auto hash_head_ids = hash_head_tok.encode("##", true);
+                SEPPIA_TEST_EQ(hash_head_ids.size(), std::size_t{1});
+                SEPPIA_TEST_EQ(hash_head_ids[0], 256);
+                SEPPIA_TEST_EQ(hash_head_tok.decode(hash_head_ids), "##");
+                SEPPIA_TEST_THROWS(
+                    (void)Tokenizer::from_vocab_merges(hash_vocab.dump(), "#version\n"),
+                    std::invalid_argument);
+
                 const Tokenizer json_extra = Tokenizer::from_json(
                     make_tok_json(base_byte_vocab(), Json::array()), extra);
                 SEPPIA_TEST_CHECK(json_extra.token_id("<|im_end|>").has_value() &&

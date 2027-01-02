@@ -2233,13 +2233,19 @@ Tokenizer Tokenizer::from_vocab_merges(
     std::vector<RawMerge> raw_merges;
     std::string merged;
     std::size_t pos = 0;
+    bool first_line = true;
     while (pos < merges_txt.size()) {
         std::size_t nl = merges_txt.find('\n', pos);
         if (nl == std::string_view::npos) nl = merges_txt.size();
         std::string_view line = merges_txt.substr(pos, nl - pos);
         pos = nl + (nl < merges_txt.size() ? 1u : 0u);
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
-        if (line.empty() || line.starts_with('#')) continue;
+        if (line.empty()) continue;
+        if (first_line) {
+            first_line = false;
+            if (line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);
+            if (line.starts_with("#version:")) continue;
+        }
         const std::size_t space = line.find(' ');
         if (space == std::string_view::npos) {
             throw std::invalid_argument("merges.txt: malformed merge line");
