@@ -356,6 +356,8 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         .vmm_grow_chunk_bytes = std::size_t{2} << 20,
         .min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256),
     };
+    fp.prefill = mem::WorkingSet{min_prefill_bytes, prefill_bytes};
+    fp.max_prefill_chunk_tokens = eff_chunk_tokens;
     finalize_family_footprint(fp, spec, eff);
 
     const bool uses_dspark =
@@ -387,8 +389,6 @@ mem::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         };
     }
 
-    fp.prefill = mem::WorkingSet{min_prefill_bytes, prefill_bytes};
-    fp.max_prefill_chunk_tokens = eff_chunk_tokens;
     fp.aliases_prefill_decode_scratch = true;
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,

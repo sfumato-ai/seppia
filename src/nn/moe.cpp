@@ -415,14 +415,11 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
         auto exl3_sc = c.scope();
         const bool shared_suh =
             (self.experts.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u;
-        const bool nongated = (self.experts.gate_up == weights::GateUpLayout::nongated);
-        const bool split_gu_suh =
-            !shared_suh && !nongated &&
-            ((self.experts.exl3_flags & weights::k_exl3_flag_shared_gu_suh) == 0u);
+        const bool split_gu_suh = kernels::moe::exl3_prefill_split_gu_suh(self.experts);
         {
             auto xh_sc = c.scope();
             Tensor<std::uint16_t> xh_buf{};
-            std::uint16_t* xh_pairs = down_u16;
+            std::uint16_t* xh_u_pairs = nullptr;
             if (shared_suh) {
                 xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
                 if (!c.is_measuring()) {
@@ -430,19 +427,20 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const Bf16> x,
                                                      xh_buf.data, self.shape.hidden, c.stream);
                 }
             } else if (split_gu_suh) {
-                auto ws_pairs = c.alloc_ws(
-                    kernels::moe::exl3_prefill_rot_pairs_bytes(tokens, self.shape, true));
-                xh_pairs = static_cast<std::uint16_t*>(ws_pairs.data);
+                auto ws_u = c.alloc_ws(
+                    kernels::moe::exl3_prefill_rot_pair_plane_bytes(tokens, self.shape));
+                xh_u_pairs = static_cast<std::uint16_t*>(ws_u.data);
             }
             auto launch_gu = [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
                 if (shared_suh) {
                     kernels::moe::exl3_wgemm_gate_up_v2(ex, xh_buf.data, tokens, rw, act_u16,
                                                         c.stream, exl3_act_bf16_u16);
                 } else {
-                    kernels::moe::exl3_prefill_rot_pairs(x_u16, tokens, ex.w13_scale, rw, xh_pairs,
-                                                         split_gu_suh, c.stream);
-                    kernels::moe::exl3_wgemm_gate_up_v2_pairs(ex, xh_pairs, tokens, rw, act_u16,
-                                                              c.stream, exl3_act_bf16_u16);
+                    kernels::moe::exl3_prefill_rot_pairs(ex, x_u16, tokens, rw, down_u16,
+                                                         xh_u_pairs, c.stream);
+                    kernels::moe::exl3_wgemm_gate_up_v2_pairs(ex, down_u16, xh_u_pairs, tokens, rw,
+                                                              act_u16, c.stream,
+                                                              exl3_act_bf16_u16);
                 }
             };
             if (miss_ptr != nullptr) {
@@ -871,8 +869,14 @@ void MoE::prefill_routed(Ctx& c, const MoePrefillArgs& args) const {
     if (!c.is_measuring() && args.router_logits.empty() && router_w == nullptr) {
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
     }
-    if (!c.is_measuring() && args.down_out.data == args.x.data) {
-        throw std::invalid_argument("MoE::prefill_routed: down_out must not alias x");
+    if (!c.is_measuring()) {
+        const auto x_addr = reinterpret_cast<std::uintptr_t>(args.x.data);
+        const auto down_addr = reinterpret_cast<std::uintptr_t>(args.down_out.data);
+        const std::size_t x_bytes = args.x.bytes();
+        const std::size_t down_bytes = args.down_out.bytes();
+        if (x_addr < down_addr + down_bytes && down_addr < x_addr + x_bytes) {
+            throw std::invalid_argument("MoE::prefill_routed: down_out must not alias x");
+        }
     }
     run_prefill_routed_impl(*this, c, x, args.router_logits, args.down_out, args.wts_out, {},
                             args.ws, args.cache, args.score, args.alt_bias_mask,

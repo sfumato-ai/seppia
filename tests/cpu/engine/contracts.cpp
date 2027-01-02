@@ -90,6 +90,58 @@ void test_moe_decode_chunk_limit_ssot() {
     SEPPIA_TEST_EQ(decode_chunk_limit(s8tc_e, make_shape(10)), 51);
     SEPPIA_TEST_EQ(decode_chunk_limit(s8tc_e, make_shape(16)), 32);
 
+    weights::Expert exl3_e = make_expert(F::exl3, L::row_major);
+    exl3_e.exl3_w13_bits = 4;
+    exl3_e.exl3_w2_bits = 4;
+    exl3_e.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+    exl3_e.exl3_flags = weights::k_exl3_flag_moe_strips;
+    const auto exl3_s = make_shape(8);
+    SEPPIA_TEST_CHECK(supports_exl3_v2_decode_shape(exl3_e, exl3_s));
+    SEPPIA_TEST_CHECK(exl3_prefill_split_gu_suh(exl3_e));
+    SEPPIA_TEST_EQ(decode_chunk_limit(exl3_e, exl3_s), k_exl3_moe_max_m);
+
+    exl3_e.exl3_flags = weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh;
+    SEPPIA_TEST_CHECK(supports_exl3_v2_decode_shape(exl3_e, exl3_s));
+    SEPPIA_TEST_CHECK(!exl3_prefill_split_gu_suh(exl3_e));
+
+    exl3_e.exl3_flags = weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_gu_suh;
+    SEPPIA_TEST_CHECK(!supports_exl3_v2_decode_shape(exl3_e, exl3_s));
+    SEPPIA_TEST_CHECK(!exl3_prefill_split_gu_suh(exl3_e));
+    SEPPIA_TEST_EQ(decode_chunk_limit(exl3_e, exl3_s), k_max_decode_m);
+
+    exl3_e.exl3_flags = weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh |
+                        weights::k_exl3_flag_shared_gu_suh;
+    SEPPIA_TEST_CHECK(!supports_exl3_v2_decode_shape(exl3_e, exl3_s));
+    SEPPIA_TEST_EQ(decode_chunk_limit(exl3_e, exl3_s), k_max_decode_m);
+
+    exl3_e.exl3_flags = weights::k_exl3_flag_moe_strips;
+    exl3_e.gate_up = weights::GateUpLayout::nongated;
+    SEPPIA_TEST_CHECK(!exl3_prefill_split_gu_suh(exl3_e));
+
+    auto make_exl3_shape = [](int experts, int top_k) {
+        Shape sh{};
+        sh.hidden = 2048;
+        sh.inter = 512;
+        sh.experts = experts;
+        sh.top_k = top_k;
+        return sh;
+    };
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(512, 10)), Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(127, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(128, 128, make_exl3_shape(1, 1)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(4096, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(2048, 128, make_exl3_shape(128, 8)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(8192, 128, make_exl3_shape(512, 10)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(32768, 128, make_exl3_shape(256, 8)), Exl3DownTile::bm128);
+    SEPPIA_TEST_EQ(pick_exl3_down_tile(32768, 64, make_exl3_shape(256, 8)), Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(
+        pick_exl3_down_tile(32768, 128, make_exl3_shape(256, 8), Exl3DownTile::bm64),
+        Exl3DownTile::bm64);
+    SEPPIA_TEST_EQ(
+        pick_exl3_down_tile(2048, 64, make_exl3_shape(512, 10), Exl3DownTile::bm128),
+        Exl3DownTile::bm128);
+
     constexpr std::array<std::pair<int, int>, 7> k_hidden_tiles = {{
         {768, 48},
         {2048, 128},

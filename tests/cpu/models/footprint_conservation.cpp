@@ -2214,11 +2214,95 @@ void test_safetensors_cpu_miss_footprint_matrix() {
         {"model.layers.0.mlp.experts.0.gate_proj.mcg", Storage::i32, {1}, mcg_b},
     });
     SEPPIA_TEST_CHECK(fp_exl3_ok.supports_cpu_miss_compute);
+    SEPPIA_TEST_CHECK(fp_exl3_ok.has_exl3_split_gu_moe);
+    SEPPIA_TEST_CHECK(!fp_bf16.has_exl3_split_gu_moe);
 
     const mem::ModelFootprint fp_exl3_bad = probe_st("exl3_nomcg.safetensors", {
         {"model.layers.0.mlp.experts.0.gate_proj.trellis", Storage::i16, {128, 64}, tr_w},
     });
     SEPPIA_TEST_CHECK(!fp_exl3_bad.supports_cpu_miss_compute);
+    SEPPIA_TEST_CHECK(!fp_exl3_bad.has_exl3_split_gu_moe);
+
+    {
+        FootprintProbeInput fin{};
+        fin.config.hidden = 2048;
+        fin.config.num_layers = 4;
+        fin.config.experts = 256;
+        fin.config.top_k = 8;
+        fin.config.q_heads = 16;
+        fin.config.kv_heads = 2;
+        fin.config.head_dim = 128;
+        fin.facts.vram_bytes = std::size_t{24} << 30;
+        fin.facts.has_fp8 = true;
+
+        mem::ModelFootprint fp_base{};
+        fp_base.min_prefill_chunk_tokens = 2048;
+        fp_base.max_prefill_chunk_tokens = 4096;
+        fp_base.prefill = {std::size_t{192} << 20, std::size_t{320} << 20};
+        mem::ModelFootprint fp_exl3 = fp_base;
+        fp_exl3.has_exl3_split_gu_moe = true;
+
+        const FamilyFootprintSpec fspec{.full_layers = 4};
+        finalize_family_footprint(fp_base, fspec, fin);
+        finalize_family_footprint(fp_exl3, fspec, fin);
+        SEPPIA_TEST_EQ(fp_exl3.prefill.minimum_bytes - fp_base.prefill.minimum_bytes,
+                       std::size_t{2048} * 8u * 2048u * sizeof(uint16_t));
+        SEPPIA_TEST_EQ(fp_exl3.prefill.preferred_bytes - fp_base.prefill.preferred_bytes,
+                       std::size_t{4096} * 8u * 2048u * sizeof(uint16_t));
+    }
+
+    {
+        const FamilyFixtureSpec ink = fixture_for(ArchFamily::inkling2);
+        const std::vector<std::byte> ink_embed = make_bf16_bytes(32u * 256u);
+        const std::vector<std::byte> ink_head = make_bf16_bytes(24u * 256u);
+        const std::vector<std::byte> ink_dense = make_bf16_bytes(64u * 256u);
+        auto probe_ink = [&](const char* dir_name, bool exl3) {
+            const fs::path d = tmp.child(dir_name);
+            fs::create_directories(d);
+            test::write_text_file(d / "config.json", ink.json_config);
+            std::vector<weights::safetensors::WriteTensor> ts = {
+                {ink.st_embed, Storage::bf16, {32, 256}, ink_embed},
+                {ink.st_head, Storage::bf16, {24, 256}, ink_head},
+                {ink.st_dense, Storage::bf16, {64, 256}, ink_dense},
+            };
+            if (exl3) {
+                ts.push_back({"model.llm.layers.0.mlp.experts.0.gate_proj.trellis", Storage::i16,
+                              {128, 64}, tr_w});
+                ts.push_back({"model.llm.layers.0.mlp.experts.0.gate_proj.mcg", Storage::i32, {1},
+                              mcg_b});
+            } else {
+                ts.push_back({"model.llm.layers.0.mlp.experts.0.gate_proj.weight", Storage::bf16,
+                              {128, 256}, bf16_w});
+            }
+            weights::safetensors::write_file(d / "model.safetensors", ts);
+            const DetectedModel det = detect_model(d);
+            FootprintProbeInput fin{};
+            fin.model_path = d;
+            fin.config = det.config;
+            fin.config.experts = inkling2::k_experts;
+            fin.config.top_k = inkling2::k_top_k;
+            fin.config.inter_size = inkling2::k_inter;
+            fin.facts.vram_bytes = std::size_t{24} << 30;
+            fin.facts.sms = 128;
+            fin.facts.has_fp8 = true;
+            fin.profile = mem::pick(fin.facts, mem::Preset::auto_pick, {}, fin.config);
+            return probe_footprint(det, fin);
+        };
+        const mem::ModelFootprint ink_bf16 = probe_ink("ink_bf16", false);
+        const mem::ModelFootprint ink_exl3 = probe_ink("ink_exl3", true);
+        SEPPIA_TEST_CHECK(!ink_bf16.has_exl3_split_gu_moe);
+        SEPPIA_TEST_CHECK(ink_exl3.has_exl3_split_gu_moe);
+        const auto plane = [&](int chunk) {
+            return math::align_up(static_cast<std::size_t>(chunk) *
+                                      static_cast<std::size_t>(inkling2::k_top_k) *
+                                      static_cast<std::size_t>(256) * sizeof(uint16_t),
+                                  std::size_t{256});
+        };
+        SEPPIA_TEST_EQ(ink_exl3.prefill.minimum_bytes - ink_bf16.prefill.minimum_bytes,
+                       plane(ink_exl3.min_prefill_chunk_tokens));
+        SEPPIA_TEST_EQ(ink_exl3.prefill.preferred_bytes - ink_bf16.prefill.preferred_bytes,
+                       plane(ink_exl3.max_prefill_chunk_tokens));
+    }
 }
 
 void test_inkling2_scratch_ctrl_layout_exact_ssot() {
