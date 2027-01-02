@@ -358,7 +358,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
             std::chrono::steady_clock::time_point cur{std::chrono::milliseconds(1000)};
             std::chrono::steady_clock::time_point now() override { return cur; }
             void advance_ms(int ms) noexcept { cur += std::chrono::milliseconds(ms); }
-        } sink;
+        };
 
         class OffloadedMtpMock final : public spec::Drafter {
           public:
@@ -423,11 +423,13 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
             void restore_checkpoint(Stream) override {}
             spec::CheckpointSpans checkpoint_spans() override { return {}; }
             bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
-        } dr;
+        };
 
         class OffloadedVerifyModel final : public VerifyModel {
           public:
             FakeClockSink* clock = nullptr;
+            int slow_verify_ms = 35;
+            int flip_step = 67;
             int step_idx = 0;
             std::vector<int> seen_m;
             bool fast_phase = false;
@@ -438,7 +440,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
             VerifyStepOutcome verify_step(const VerifyStepRequest& req, Drafter*) override {
                 ++step_idx;
                 seen_m.push_back(req.m);
-                if (step_idx >= 19) fast_phase = true;
+                if (step_idx >= flip_step) fast_phase = true;
                 VerifyStepOutcome out{};
                 out.verified_rows = req.m;
                 out.emitted_filled = true;
@@ -448,7 +450,7 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
                     out.next_token = 30;
                     out.emitted[0] = 30;
                 } else if (!fast_phase) {
-                    clock->advance_ms(35);
+                    clock->advance_ms(slow_verify_ms);
                     out.accepted = 1;
                     out.next_token = 31;
                     out.emitted[0] = 21;
@@ -466,48 +468,63 @@ void test_run_verify_raii_unwind_and_commit_only_cpu() {
             void commit_and_overlap(const StateCommit&, FunctionRef<void()> overlap_fn) override {
                 if (overlap_fn) overlap_fn();
             }
-        } vm;
-        vm.clock = &sink;
+        };
 
-        Timing off_timing{};
-        off_timing.configure(true, true);
-        DraftBudget b{};
-        b.timing = &off_timing;
-        b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
-
-        const std::array<int32_t, 64> forced_seq = [] {
-            std::array<int32_t, 64> a{};
+        const std::array<int32_t, 128> forced_seq = [] {
+            std::array<int32_t, 128> a{};
             a.fill(30);
             return a;
         }();
-        Sampling sp_off{};
-        sp_off.temperature = 0.0f;
-        sp_off.forced = forced_seq;
-        const VerifyConfig cfg{
-            .budget = &b,
-            .vocab_size = 100,
-            .max_ctx_tokens = 256,
-            .max_decode_m = 3,
-            .max_wide_rows = 3,
-            .has_offloaded_experts = true,
+        auto run_offloaded_case = [&](int slow_verify_ms, int flip_step, int max_new_tokens,
+                                      int min_commit_only, int max_commit_only) {
+            FakeClockSink case_sink;
+            OffloadedMtpMock case_dr;
+            case_dr.clock = &case_sink;
+            case_dr.commit_only_ms = 3;
+            OffloadedVerifyModel vm;
+            vm.clock = &case_sink;
+            vm.slow_verify_ms = slow_verify_ms;
+            vm.flip_step = flip_step;
+
+            Timing off_timing{};
+            off_timing.configure(true, true);
+            DraftBudget b{};
+            b.timing = &off_timing;
+            b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+
+            Sampling sp_off{};
+            sp_off.temperature = 0.0f;
+            sp_off.forced = forced_seq;
+            const VerifyConfig cfg{
+                .budget = &b,
+                .vocab_size = 100,
+                .max_ctx_tokens = 256,
+                .max_decode_m = 3,
+                .max_wide_rows = 3,
+                .has_offloaded_experts = true,
+            };
+            const Stats st = run_verify(vm, cfg, nullptr, 4, max_new_tokens, sp_off, {},
+                                        Sources{&case_dr, nullptr}, {}, {}, {}, &case_sink);
+            SEPPIA_TEST_EQ(st.generated_tokens, max_new_tokens);
+            SEPPIA_TEST_CHECK(!case_dr.kv_hole_detected);
+            SEPPIA_TEST_EQ(case_dr.propose_commit_only, 1);
+            SEPPIA_TEST_CHECK(off_timing.latency.is_measured({1, 1, false, true}));
+            SEPPIA_TEST_CHECK(off_timing.latency.lookup({1, 1, false, true}) >= 12.5f);
+            SEPPIA_TEST_CHECK(vm.seen_m.size() > static_cast<std::size_t>(flip_step) &&
+                              vm.seen_m[0] == 1 && vm.seen_m[1] == 1 && vm.seen_m[2] == 3);
+            SEPPIA_TEST_CHECK(case_dr.advance_commit_only >= min_commit_only);
+            if (max_commit_only > 0) {
+                SEPPIA_TEST_CHECK(case_dr.advance_commit_only <= max_commit_only);
+            }
+            int late_neural_steps = 0;
+            for (std::size_t i = static_cast<std::size_t>(flip_step); i < vm.seen_m.size(); ++i) {
+                if (vm.seen_m[i] == 3) ++late_neural_steps;
+            }
+            SEPPIA_TEST_CHECK(late_neural_steps >= 3);
         };
-        dr.clock = &sink;
-        dr.commit_only_ms = 3;
-        const Stats st = run_verify(vm, cfg, nullptr, 4, 40, sp_off, {}, Sources{&dr, nullptr}, {},
-                                    {}, {}, &sink);
-        SEPPIA_TEST_EQ(st.generated_tokens, 40);
-        SEPPIA_TEST_CHECK(!dr.kv_hole_detected);
-        SEPPIA_TEST_EQ(dr.propose_commit_only, 1);
-        SEPPIA_TEST_CHECK(off_timing.latency.is_measured({1, 1, false, true}));
-        SEPPIA_TEST_CHECK(off_timing.latency.lookup({1, 1, false, true}) >= 12.5f);
-        SEPPIA_TEST_CHECK(vm.seen_m.size() >= 20 && vm.seen_m[0] == 1 && vm.seen_m[1] == 1 &&
-                          vm.seen_m[2] == 3);
-        SEPPIA_TEST_CHECK(dr.advance_commit_only >= 16);
-        int late_neural_steps = 0;
-        for (std::size_t i = 19; i < vm.seen_m.size(); ++i) {
-            if (vm.seen_m[i] == 3) ++late_neural_steps;
-        }
-        SEPPIA_TEST_CHECK(late_neural_steps >= 3);
+
+        run_offloaded_case(35, 67, 96, 64, 0);
+        run_offloaded_case(28, 19, 40, 16, 32);
     }
 }
 #endif

@@ -78,11 +78,10 @@ constexpr int floor_solo_wide_bucket_rows(SoloWideMode mode, int raw_cap,
 
 constexpr SoloWideMode plan_solo_wide_mode(spec::Kind kind, bool has_suffix,
                                            int max_dflash2_cascade_passes) noexcept {
-    if (kind == spec::Kind::suffix || kind == spec::Kind::hybrid) {
+    if (has_suffix || kind == spec::Kind::suffix || kind == spec::Kind::hybrid) {
         return SoloWideMode::wide_suffix;
     }
     if (kind == spec::Kind::dflash2) {
-        if (has_suffix) return SoloWideMode::wide_suffix;
         return max_dflash2_cascade_passes >= 2 ? SoloWideMode::cascade_16 : SoloWideMode::none;
     }
     return SoloWideMode::none;
