@@ -162,6 +162,24 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         fp8_a16_forward(lin, c, x, y);
         return;
     }
+    if (seppia::kernels::dense::supports_gemv(lin.w, x.rows) && !lin.has_bias()) {
+        if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
+            seppia::kernels::dense::gemv_bf16(x.data, x.rows, lin.in_features(), lin.w, y.data,
+                                              *lin.facts, *lin.paths, c.stream, {}, c.q8_ws);
+        }
+        return;
+    }
+    if (seppia::kernels::dense::supports_native_wide_gemv(lin.w, x.rows) && !lin.has_bias()) {
+        if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
+            seppia::kernels::dense::gemv_bf16_wide(x.data, x.rows, lin.in_features(), lin.w, y.data,
+                                                   *lin.facts, *lin.paths, c.stream, c.q8_ws);
+        }
+        return;
+    }
     const int nvfp4_native_max_m =
         (lin.w.act.prefill == weights::ActMode::a16) ? 128 : seppia::kernels::dense::k_mx_mma_max_m;
     if (!lin.has_bias() && lin.w.format == weights::QuantFormat::nvfp4 &&
@@ -234,7 +252,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         stripped_dequant_linear_forward(lin, c, x, y);
         return;
     }
-    if (!lin.has_bias() && x.rows > seppia::kernels::dense::k_max_batch_decode_m &&
+    if (!lin.has_bias() &&
         (lin.w.format == weights::QuantFormat::int8 || lin.w.format == weights::QuantFormat::fp8)) {
         const std::size_t bf16_bytes = static_cast<std::size_t>(lin.out_features()) *
                                        static_cast<std::size_t>(lin.in_features()) *
