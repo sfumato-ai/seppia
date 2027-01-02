@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace seppia::serve {
 namespace {
@@ -44,6 +45,58 @@ void push_breakpoint(CacheBreakpointPlan* plan, int msg_index) {
     if (plan->count < 4) {
         plan->message_indices[static_cast<std::size_t>(plan->count++)] = msg_index;
     }
+}
+
+std::vector<std::string> collect_tool_references(const Json& messages) {
+    std::vector<std::string> names;
+    if (!messages.is_array()) return names;
+    for (const Json& m : messages) {
+        if (!m.is_object()) continue;
+        const auto content = m.find("content");
+        if (content == m.end() || !content->is_array()) continue;
+        for (const Json& block : *content) {
+            if (!block.is_object()) continue;
+            const std::string* type = string_at(block, "type");
+            if (!type || *type != "tool_result") continue;
+            const auto parts = block.find("content");
+            if (parts == block.end() || !parts->is_array()) continue;
+            for (const Json& sub : *parts) {
+                if (!sub.is_object()) continue;
+                const std::string* sub_type = string_at(sub, "type");
+                if (!sub_type || *sub_type != "tool_reference") continue;
+                const std::string* name = string_at(sub, "tool_name");
+                if (!name || name->empty()) {
+                    throw BadRequest("tool_reference block requires 'tool_name'", "messages");
+                }
+                if (std::find(names.begin(), names.end(), *name) == names.end()) {
+                    names.push_back(*name);
+                }
+            }
+        }
+    }
+    return names;
+}
+
+Json expand_tool_references(const Json& content) {
+    if (!content.is_array()) return content;
+    Json out = Json::array();
+    for (const Json& sub : content) {
+        const std::string* type = sub.is_object() ? string_at(sub, "type") : nullptr;
+        if (type && *type == "tool_reference") {
+            out.push_back(Json{{"type", "text"},
+                               {"text", "Tool loaded: " + *string_at(sub, "tool_name") + "\n"}});
+        } else {
+            out.push_back(sub);
+        }
+    }
+    return out;
+}
+
+bool is_deferred_tool(const Json& tool) {
+    const auto it = tool.find("defer_loading");
+    if (it == tool.end() || it->is_null()) return false;
+    if (!it->is_boolean()) throw BadRequest("'tools[].defer_loading' must be a boolean", "tools");
+    return it->get<bool>();
 }
 
 bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& total_breakpoints) {
@@ -89,7 +142,8 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                 }
             }
             Json normalized = normalize_tool_content(
-                content_it == block.end() ? Json(nullptr) : *content_it, "messages", false,
+                content_it == block.end() ? Json(nullptr) : expand_tool_references(*content_it),
+                "messages", false,
                 is_error ? std::string_view("[Tool Error]\n") : std::string_view{});
             out_messages.push_back(Json{{"role", "tool"},
                                         {"tool_call_id", *call_id},
@@ -344,9 +398,15 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         }
     }
 
+    const auto raw_messages = body.find("messages");
+    const std::vector<std::string> referenced = raw_messages == body.end()
+                                                    ? std::vector<std::string>{}
+                                                    : collect_tool_references(*raw_messages);
+
     if (const auto tools = body.find("tools"); tools != body.end() && !tools->is_null()) {
         if (!tools->is_array()) throw BadRequest("'tools' must be an array", "tools");
         Json mapped = Json::array();
+        std::vector<Json> loaded(referenced.size());
         bool tool_bp = false;
         for (const Json& t : *tools) {
             if (!t.is_object()) throw BadRequest("each tool entry must be an object", "tools");
@@ -358,11 +418,24 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
                 }
             }
             if (check_cache_control(t, total_breakpoints)) tool_bp = true;
-            if (t.contains("function")) {
-                mapped.push_back(t);
+            const bool deferred = is_deferred_tool(t);
+            Json tool = t.contains("function") ? t : make_function_tool(t, "input_schema", "tools");
+            if (!deferred) {
+                mapped.push_back(std::move(tool));
                 continue;
             }
-            mapped.push_back(make_function_tool(t, "input_schema", "tools"));
+            tool.erase("defer_loading");
+            const auto fn = tool.find("function");
+            const std::string* name =
+                fn != tool.end() && fn->is_object() ? string_at(*fn, "name") : nullptr;
+            if (!name) throw BadRequest("tool entry requires 'name'", "tools");
+            const auto ref = std::find(referenced.begin(), referenced.end(), *name);
+            if (ref != referenced.end()) {
+                loaded[static_cast<std::size_t>(ref - referenced.begin())] = std::move(tool);
+            }
+        }
+        for (Json& tool : loaded) {
+            if (!tool.is_null()) mapped.push_back(std::move(tool));
         }
         if (tool_bp) {
             if (!messages.empty()) {
