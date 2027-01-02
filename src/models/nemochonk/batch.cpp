@@ -247,6 +247,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
         (drafter_ != nullptr && drafter_->caps().kind == spec::Kind::mtp && warm_sparse_dsa)
             ? dsa_mtp_warm_plan_count(kv_.max_ctx, model_.indexer_budget)
             : 1;
+    const int fitted_verify_rows = batch_spec().max_spec_verify_rows;
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
         .has_drafter = drafter_ != nullptr,
@@ -257,7 +258,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     });
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
-        .max_spec_verify_rows = state_->batch_logits_rows,
+        .max_spec_verify_rows = fitted_verify_rows,
         .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
@@ -272,7 +273,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
-        .max_verify_rows = state_->batch_logits_rows,
+        .max_verify_rows = fitted_verify_rows,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
@@ -378,13 +379,16 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
             mem::for_each_warm_graph(plan, slot_buckets, verify_row_buckets, emit_sparse);
         }
 
+        const bool warm_solo_verify = drafter_ != nullptr && !verify_row_buckets.empty();
         const int drafter_cap =
-            (drafter_ && drafter_->caps().max_verify_nodes > 0)
+            (warm_solo_verify && drafter_->caps().max_verify_nodes > 0)
                 ? std::min(k_max_decode_m, drafter_->caps().max_verify_nodes)
                 : 0;
         const int bucket_cap =
             verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);
-        const int solo_cap = std::min(kv_.max_ctx, std::max(drafter_cap, bucket_cap));
+        const int solo_cap = verify_row_buckets.empty()
+                                 ? 1
+                                 : std::min(kv_.max_ctx, std::max(drafter_cap, bucket_cap));
         int wide_cap = std::min(kv_.max_ctx, k_max_wide_verify_m);
         if (solo_cap > 1 && !fast && !kv::is_sealed(kv_.format) && wide_cap > k_max_decode_m) {
             wide_cap = std::min(wide_cap, ensure_wide_verify_ready(wide_cap));
@@ -392,7 +396,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
 
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
-            .has_drafter = drafter_ != nullptr,
+            .has_drafter = warm_solo_verify,
             .has_taps = taps,
             .supports_tree = supports_tree,
             .warm_sparse_dsa = warm_sparse_dsa,

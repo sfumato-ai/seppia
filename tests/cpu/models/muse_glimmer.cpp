@@ -4,6 +4,7 @@
 #include "models/common/probe.h"
 #include "models/common/registry.h"
 #include "models/common/schema.h"
+#include "mem/graph_cost.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
@@ -26,6 +27,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1577,6 +1579,142 @@ void test_prefill_scratch_and_embed_host_payload_ssot() {
     }
 }
 
+void test_warm_graph_solo_budget_cartesian_parity() {
+    constexpr int k_max_slots = 4;
+    const std::array<int, 3> slot_buckets{1, 2, 4};
+    const std::array<int, 6> verify_caps{0, 1, 8, 16, 32, nn::k_max_spec_verify_rows + 16};
+    for (const bool has_drafter : {false, true}) {
+        for (const bool fast_head : {false, true}) {
+            for (const bool has_taps : {false, true}) {
+                if (has_taps && !has_drafter) continue;
+                for (const bool supports_tree : {false, true}) {
+                    if (supports_tree && !has_taps) continue;
+                    const mem::WarmGraphProfile profile = mg::warm_graph_profile({
+                        .fast_head = fast_head,
+                        .has_drafter = has_drafter,
+                        .record_taps = has_taps,
+                        .use_trees = supports_tree,
+                    });
+                    for (const bool embed_on_host : {false, true}) {
+                        for (const bool kv_is_sealed : {false, true}) {
+                            for (const mem::SoloWideMode solo_wide :
+                                 {mem::SoloWideMode::none, mem::SoloWideMode::wide_suffix}) {
+                                for (const int req_verify : verify_caps) {
+                                    const int clamped_verify =
+                                        std::clamp(req_verify, 0, nn::k_max_spec_verify_rows);
+                                    const mem::PoolConfig pool_cfg{
+                                        .max_slots = k_max_slots,
+                                        .max_spec_verify_rows = clamped_verify,
+                                        .suffix_slots = has_drafter ? 1 : 0,
+                                    };
+                                    const int verify_cap =
+                                        mem::floor_verify_bucket_rows(pool_cfg.max_spec_verify_rows);
+                                    std::vector<int> verify_buckets;
+                                    if (verify_cap > 1) {
+                                        for (int rows : mem::k_verify_bucket_rows) {
+                                            if (rows > 1 && rows <= verify_cap) {
+                                                verify_buckets.push_back(rows);
+                                            }
+                                        }
+                                    }
+                                    const mem::WarmGraphPlan plan{
+                                        .flags = profile.flags | mem::k_warm_graphs_enabled |
+                                                 mem::k_warm_pool_ready |
+                                                 (pool_cfg.suffix_slots > 0
+                                                      ? mem::k_warm_suffix_burst
+                                                      : mem::k_warm_none),
+                                        .max_slots = k_max_slots,
+                                        .max_verify_rows = verify_cap,
+                                        .max_decode_m = profile.max_decode_m,
+                                    };
+                                    std::set<std::uint64_t> batch_keys;
+                                    const auto record_batch = [&](const mem::WarmBatch& b) {
+                                        batch_keys.insert(mem::warm_batch_graph_key(b, profile));
+                                    };
+                                    mem::for_each_warm_graph(plan, slot_buckets, verify_buckets,
+                                                             record_batch);
+                                    const mg::StepKeyContext key_ctx{
+                                        .kv_format =
+                                            kv_is_sealed ? kv::Format::seal4 : kv::Format::fp8,
+                                        .kv_generation = 1u,
+                                    };
+                                    const int solo_cap =
+                                        verify_buckets.empty()
+                                            ? 1
+                                            : std::max(verify_buckets.back(), k_max_slots);
+                                    const mg::SoloWarmConfig solo_cfg{
+                                        .fast_head = fast_head,
+                                        .has_drafter = has_drafter && !verify_buckets.empty(),
+                                        .has_taps = has_taps,
+                                        .supports_tree = supports_tree,
+                                        .embed_on_host = embed_on_host,
+                                        .kv_is_sealed = kv_is_sealed,
+                                        .verify_cap = solo_cap,
+                                        .max_ctx = 4096,
+                                        .solo_wide = solo_wide,
+                                    };
+                                    std::size_t emitted_count = 0;
+                                    std::size_t emitted_wide = 0;
+                                    std::size_t emitted_gpu_embed = 0;
+                                    std::vector<nn::StepKey> unique_solo_keys;
+                                    const auto record_solo = [&](const mg::SoloWarmSpec& sp) {
+                                        ++emitted_count;
+                                        if (sp.rows > mg::k_max_decode_m) ++emitted_wide;
+                                        if (sp.is_device_handoff || sp.is_tree) {
+                                            ++emitted_gpu_embed;
+                                        }
+                                        const std::uint8_t flags = mg::make_solo_step_flags(
+                                            true, false, sp.rows, sp.record_taps, sp.is_tree,
+                                            sp.is_device_handoff);
+                                        const nn::StepKind sk =
+                                            sp.rows > 1 ? nn::StepKind::wide_verify
+                                                        : nn::StepKind::linear_decode;
+                                        const nn::StepKey key = mg::make_step_key(
+                                            key_ctx, sp.rows, 1, sp.head_path, sk, flags);
+                                        if (std::ranges::find(unique_solo_keys, key) ==
+                                            unique_solo_keys.end()) {
+                                            unique_solo_keys.push_back(key);
+                                        }
+                                    };
+                                    mg::for_each_solo_warm_spec(solo_cfg, record_solo);
+                                    SEPPIA_TEST_EQ(emitted_count, unique_solo_keys.size());
+                                    const mem::GraphCostFlags gflags{
+                                        .embed_on_host = embed_on_host,
+                                        .kv_is_sealed = kv_is_sealed,
+                                        .solo_wide = solo_wide,
+                                    };
+                                    const std::size_t total_budget = mem::count_warm_graphs(
+                                        profile, pool_cfg, has_drafter, gflags);
+                                    SEPPIA_TEST_CHECK(total_budget >= batch_keys.size());
+                                    const std::size_t budget_solo =
+                                        total_budget - batch_keys.size();
+                                    if (verify_cap == 0 || verify_cap >= mg::k_max_decode_m) {
+                                        SEPPIA_TEST_EQ(unique_solo_keys.size(), budget_solo);
+                                    } else {
+                                        SEPPIA_TEST_CHECK(unique_solo_keys.size() <= budget_solo);
+                                    }
+                                    if (kv_is_sealed) {
+                                        SEPPIA_TEST_EQ(emitted_wide, std::size_t{0});
+                                        if (has_drafter && fast_head && !embed_on_host &&
+                                            verify_cap >= mg::k_max_decode_m) {
+                                            const std::size_t want_gpu =
+                                                static_cast<std::size_t>(mg::k_max_decode_m - 1) +
+                                                ((has_taps && supports_tree)
+                                                     ? mg::k_solo_tree_widths.size()
+                                                     : std::size_t{0});
+                                            SEPPIA_TEST_EQ(emitted_gpu_embed, want_gpu);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1593,5 +1731,6 @@ int main() {
         test_can_fuse_parts_nvfp4_ggml_scale_guard();
         test_issue648b_muse_glimmer_bound_arena_ssot();
         test_prefill_scratch_and_embed_host_payload_ssot();
+        test_warm_graph_solo_budget_cartesian_parity();
     });
 }

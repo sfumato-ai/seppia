@@ -5,6 +5,7 @@
 #include "cuda/buffer.h"
 #include "core/os.h"
 #include "kernels/blas/blas.h"
+#include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "models/common/registry.h"
@@ -12,6 +13,7 @@
 #include "models/muse_glimmer/internal.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/probe.h"
+#include "spec/suffix.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -702,7 +704,7 @@ void test_deferred_state_lifecycle_and_scratch_parity() {
     } cleanup{dir};
     std::filesystem::create_directories(dir);
 
-    constexpr int k_h = 256;
+    constexpr int k_h = 512;
     constexpr int k_layers = 2;
     constexpr int k_qh = 16;
     constexpr int k_kvh = 1;
@@ -875,6 +877,249 @@ void test_deferred_state_lifecycle_and_scratch_parity() {
         for (int i = 0; i < perf_scope.note_count; ++i) {
             SEPPIA_TEST_CHECK(perf_scope.notes[static_cast<std::size_t>(i)].tag !=
                               "embed_host_auto");
+        }
+    }
+
+    {
+        class TortureTapsDrafter final : public spec::Drafter {
+          public:
+            enum class Mode { plain_m1, linear_handoff, tree_8, wide_32 };
+
+            TortureTapsDrafter() {
+                cuda::OwnedStream st = cuda::OwnedStream::create();
+                std::array<int32_t, 16> h_toks{};
+                for (std::size_t i = 0; i < h_toks.size(); ++i) {
+                    h_toks[i] = static_cast<int32_t>((i + 3u) % 64u);
+                }
+                dev_toks_ = cuda::DeviceBuffer(h_toks.size() * sizeof(int32_t));
+                dev_toks_.copy_from_host_async(h_toks.data(), h_toks.size() * sizeof(int32_t),
+                                               st.get());
+                const auto tree = seppia::kernels::make_linear_tree_spec(8);
+                dev_tree_ = cuda::DeviceBuffer(sizeof(tree));
+                dev_tree_.copy_from_host_async(&tree, sizeof(tree), st.get());
+                cuda::sync_setup(st.get());
+            }
+
+            void set_mode(Mode m) noexcept { mode_ = m; }
+
+            spec::Caps caps() const noexcept override {
+                spec::Caps c{};
+                c.kind = spec::Kind::dflash2;
+                c.fingerprint_hash = 0xFACEULL;
+                c.tap_layers = taps_;
+                c.max_tokens = 15;
+                c.max_verify_nodes = mode_ == Mode::tree_8 ? 8 : 16;
+                c.has_taps = true;
+                c.supports_tree = true;
+                return c;
+            }
+            spec::Proposal proposal_buffers() const noexcept override {
+                return {.tokens_dev = static_cast<const int32_t*>(dev_toks_.data()),
+                        .max_tokens = 15};
+            }
+            void reset(Stream) override {}
+            void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+            spec::Proposal propose(int32_t, int, const spec::DraftArgs&, Stream) override {
+                return make_prop();
+            }
+            spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                                   const spec::DraftArgs&, Stream) override {
+                return make_prop();
+            }
+            void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                              Stream) override {}
+            void save_checkpoint(Stream) override {}
+            void restore_checkpoint(Stream) override {}
+            spec::CheckpointSpans checkpoint_spans() override { return {}; }
+            bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return false; }
+
+          private:
+            spec::Proposal make_prop() const noexcept {
+                const auto* const toks = static_cast<const int32_t*>(dev_toks_.data());
+                if (mode_ == Mode::plain_m1 || mode_ == Mode::wide_32) return {};
+                if (mode_ == Mode::tree_8) {
+                    return {.tokens_dev = toks,
+                            .max_tokens = 7,
+                            .host_count = 7,
+                            .tree_spec_dev = dev_tree_.data()};
+                }
+                return {.tokens_dev = toks, .max_tokens = 3, .host_count = 3};
+            }
+
+            std::array<int, 2> taps_{0, 1};
+            cuda::DeviceBuffer dev_toks_;
+            cuda::DeviceBuffer dev_tree_;
+            Mode mode_ = Mode::linear_handoff;
+        };
+
+        const bool fast_san = seppia::env::flag("SEPPIA_SANITIZER_FAST").value_or(false);
+        for (const kv::Format kv_fmt : {kv::Format::bf16, kv::Format::seal4}) {
+            if (fast_san && kv_fmt == kv::Format::bf16) continue;
+            std::optional<VramScope> vram;
+            if (!fast_san && kv_fmt == kv::Format::seal4) vram.emplace();
+            {
+                models::RuntimeConfig gcfg = make_cfg(kv_fmt, false);
+                gcfg.use_cuda_graphs = true;
+                gcfg.profile.drafter = spec::Kind::hybrid;
+                mg::Model rt(gcfg, weights::edit::Plan{});
+                TortureTapsDrafter drafter;
+                rt.bind_drafter(&drafter);
+
+                mem::PoolConfig pcfg = pool_cfg;
+                pcfg.max_slots = fast_san ? 1 : 4;
+                pcfg.checkpoint_slots = 1;
+                if (!fast_san) {
+                    for (const int req_rows : {-1, 0, 1, 16, nn::k_max_spec_verify_rows + 32}) {
+                        pcfg.max_spec_verify_rows = req_rows;
+                        rt.init_batch_pool(pcfg);
+                        SEPPIA_TEST_EQ(rt.build_batch_spec().max_spec_verify_rows,
+                                       std::clamp(req_rows, 0, nn::k_max_spec_verify_rows));
+                    }
+                    pcfg.max_spec_verify_rows = 0;
+                    rt.init_batch_pool(pcfg);
+                    const std::array<int, 3> sb_zero{1, 2, 4};
+                    rt.warm_graphs(sb_zero, {});
+                    SEPPIA_TEST_CHECK(rt.step_graph_cache_size() > 0u);
+                }
+
+                pcfg.max_spec_verify_rows = fast_san ? 8 : 64;
+                rt.init_batch_pool(pcfg);
+                const std::array<int, 3> sb_full{1, 2, 4};
+                const std::array<int, 1> sb_fast{1};
+                const std::span<const int> sb =
+                    fast_san ? std::span<const int>(sb_fast) : std::span<const int>(sb_full);
+                const std::array<int, 9> vb_full{2, 3, 4, 6, 8, 12, 16, 32, 64};
+                const std::array<int, 1> vb_fast{8};
+                const std::span<const int> vb =
+                    fast_san ? std::span<const int>(vb_fast) : std::span<const int>(vb_full);
+                rt.warm_graphs(sb, vb);
+                SEPPIA_TEST_CHECK(rt.step_graph_cache_size() > 0u);
+
+                const std::size_t blocked_before =
+                    perf::state().engine_note_count("graph_live_capture_blocked");
+                const bool off_before = perf::state().decode_graph().off.load();
+                const int wide_before =
+                    perf::state().wide_suffix().replays.load(std::memory_order_relaxed);
+                const std::array<int32_t, 4> prompt{1, 2, 3, 4};
+                const std::array<int32_t, 8> slot_pages{0, 1, 2, 3, 4, 5, 6, 7};
+
+                const auto run_solo_mode = [&](std::span<const int32_t> req_prompt,
+                                               TortureTapsDrafter::Mode mode, int max_new,
+                                               spec::SuffixPool* suffix_ptr = nullptr,
+                                               int32_t* out_first_tok = nullptr) {
+                    rt.reset_slot(models::Model::k_all_slots);
+                    drafter.set_mode(mode);
+                    const models::PrefillOut pre = rt.prefill_one(
+                        {.tokens = req_prompt, .start_pos = 0, .record_taps = true, .slot_id = 0,
+                         .page_ids = slot_pages, .wants_logits = true},
+                        &drafter);
+                    Sampling sp{};
+                    sp.temperature = 0.0f;
+                    int produced = 0;
+                    const auto on_tok = [&](std::span<const int32_t> toks) {
+                        if (produced == 0 && !toks.empty() && out_first_tok != nullptr) {
+                            *out_first_tok = toks[0];
+                        }
+                        produced += static_cast<int>(toks.size());
+                        return produced < 2;
+                    };
+                    const auto stats = rt.run_spec_decode(
+                        {.first_logits_dev = pre.last_logits_dev,
+                         .start_pos = static_cast<int>(req_prompt.size()),
+                         .max_new_tokens = max_new,
+                         .sampling = sp,
+                         .drafter = &drafter,
+                         .suffix = suffix_ptr,
+                         .prompt_ids = req_prompt},
+                        on_tok);
+                    SEPPIA_TEST_CHECK(stats.generated_tokens >= 1);
+                };
+
+                run_solo_mode(prompt, TortureTapsDrafter::Mode::plain_m1, 2);
+                run_solo_mode(prompt, TortureTapsDrafter::Mode::linear_handoff, 8);
+                run_solo_mode(prompt, TortureTapsDrafter::Mode::tree_8, 12);
+                if (kv_fmt == kv::Format::bf16) {
+                    std::array<int32_t, 60> wide_prompt{};
+                    for (std::size_t i = 0; i < wide_prompt.size(); ++i) {
+                        wide_prompt[i] = static_cast<int32_t>((i + 1u) % 64u);
+                    }
+                    int32_t wide_first_tok = 0;
+                    run_solo_mode(wide_prompt, TortureTapsDrafter::Mode::plain_m1, 2, nullptr,
+                                  &wide_first_tok);
+                    spec::SuffixPool suffix_pool;
+                    suffix_pool.init(1);
+                    std::vector<int32_t> hist;
+                    hist.reserve(wide_prompt.size());
+                    const auto tail = std::span<const int32_t>(wide_prompt).last(12);
+                    hist.insert(hist.end(), tail.begin(), tail.end());
+                    hist.push_back(wide_first_tok);
+                    for (int i = 0; i < 35; ++i) hist.push_back((i + 20) % 64);
+                    hist.insert(hist.end(), tail.begin(), tail.end());
+                    SEPPIA_TEST_EQ(hist.size(), wide_prompt.size());
+                    suffix_pool.observe_slot(0, 0, hist);
+                    run_solo_mode(wide_prompt, TortureTapsDrafter::Mode::wide_32, 40, &suffix_pool);
+                    SEPPIA_TEST_CHECK(
+                        perf::state().wide_suffix().replays.load(std::memory_order_relaxed) >
+                        wide_before);
+                }
+
+                for (const int n_slots : {1, 4}) {
+                    if (fast_san && n_slots > pcfg.max_slots) continue;
+                    for (const bool rec_taps : {false, true}) {
+                        for (const int verify_rows : {0, 8}) {
+                            if (verify_rows > 0 && n_slots == 1) continue;
+                            rt.reset_slot(models::Model::k_all_slots);
+                            std::vector<nn::SlotInput> slots(static_cast<std::size_t>(n_slots));
+                            std::vector<nn::SlotSampling> samps(static_cast<std::size_t>(n_slots));
+                            std::vector<int32_t> drafts;
+                            int row_off = 0;
+                            for (int s = 0; s < n_slots; ++s) {
+                                const std::array<int32_t, 2> spages{s * 2, s * 2 + 1};
+                                rt.set_slot_pages(s, spages);
+                                const int draft_k = (verify_rows > 0) ? 1 : 0;
+                                slots[static_cast<std::size_t>(s)] = {
+                                    .slot_id = s,
+                                    .token_id = 7 + s,
+                                    .seq_tokens = 2,
+                                    .draft_tokens = draft_k,
+                                    .offset_rows = row_off,
+                                };
+                                samps[static_cast<std::size_t>(s)].params.temperature = 0.0f;
+                                row_off += 1 + draft_k;
+                                if (draft_k > 0) drafts.push_back(9 + s);
+                            }
+                            const nn::BatchOut bout = rt.step_batch({
+                                .bucket_slots = n_slots,
+                                .verify_bucket_rows = verify_rows,
+                                .active_slots = n_slots,
+                                .total_rows = row_off,
+                                .slots = slots,
+                                .sampling = samps,
+                                .draft_token_ids = drafts,
+                                .record_taps = rec_taps,
+                                .allow_graph = true,
+                            });
+                            SEPPIA_TEST_EQ(static_cast<int>(bout.slot_errors.size()), n_slots);
+                            for (nn::SlotError e : bout.slot_errors) {
+                                SEPPIA_TEST_EQ(e, nn::SlotError::none);
+                            }
+                        }
+                    }
+                }
+
+                SEPPIA_TEST_EQ(perf::state().engine_note_count("graph_live_capture_blocked"),
+                               blocked_before);
+                if (!off_before) {
+                    SEPPIA_TEST_CHECK(!perf::state().decode_graph().off.load());
+                }
+            }
+            const auto lim = cuda::memory_ledger().probe(
+                mem::Resource{mem::ResourceKind::device, 0});
+            SEPPIA_TEST_EQ(lim ? lim->account.owned_bytes : std::size_t{0}, std::size_t{0});
+            SEPPIA_TEST_EQ(lim ? lim->account.pending_owned_bytes : std::size_t{0}, std::size_t{0});
+            if (vram.has_value()) {
+                vram->check_clean("muse_glimmer_sealed_graph_torture_seal4");
+            }
         }
     }
 }

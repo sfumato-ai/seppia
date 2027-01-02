@@ -248,9 +248,10 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t btree_off =
             weights::bump_offset(mb, seppia::kernels::k_max_batch_tree_slots * sizeof(seppia::kernels::TreeSpec));
+        const int clamped_verify_rows = std::clamp(max_verify_rows, 0, nn::k_max_spec_verify_rows);
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
-            std::clamp(std::max({clamped_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
-                       nn::k_max_spec_verify_rows)));
+            std::clamp(std::max({clamped_slots, clamped_verify_rows, k_max_decode_m}),
+                       k_max_decode_m, nn::k_max_spec_verify_rows)));
         const std::size_t blog_off = weights::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
@@ -360,10 +361,11 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                                "muse_glimmer: prefill token ring fell back to pageable");
     }
 
+    const int clamped_verify_rows = std::clamp(max_verify_rows, 0, nn::k_max_spec_verify_rows);
     const int sampler_rows = std::max(
         batch_logits_rows_,
-        nn::resolve_sampler_max_rows(slots_.max_slots, max_verify_rows, k_max_decode_m,
-                                         drafter_ != nullptr));
+        nn::resolve_sampler_max_rows(slots_.max_slots, clamped_verify_rows, k_max_decode_m,
+                                     drafter_ != nullptr));
     sampler_.init(model_.vocab_size, slots_.max_slots, sampler_rows, stream_.get(),
                   0.0f, seppia::kernels::head::pruned::k_max_batch_rows,
                   seppia::kernels::head::pruned::k_max_top_k);
@@ -401,13 +403,11 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     const nn::BranchMode branch_mode = batch_branch_mode(num_swa_, kv_.format);
     const int reported_ckpt_slots = batch_checkpoint_slots(
         batch_pool_initialized_, slots_.checkpoint_slots, num_swa_, kv_.format);
-    const int planned_verify_rows =
-        cfg_.memory_plan.pool.max_spec_verify_rows > 0
-            ? std::min(batch_logits_rows_, cfg_.memory_plan.pool.max_spec_verify_rows)
-            : batch_logits_rows_;
     const int reported_verify_rows =
-        batch_pool_initialized_ ? std::min(planned_verify_rows, nn::k_max_spec_verify_rows)
-                                : nn::k_max_spec_verify_rows;
+        batch_pool_initialized_
+            ? std::clamp(cfg_.memory_plan.pool.max_spec_verify_rows, 0,
+                         std::min(batch_logits_rows_, nn::k_max_spec_verify_rows))
+            : nn::k_max_spec_verify_rows;
     return nn::BatchSpec{
         .branch_mode = branch_mode,
         .page_tokens = pt,

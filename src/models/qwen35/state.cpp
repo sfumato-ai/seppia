@@ -511,11 +511,11 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         kv_.mapped_ctx = std::min(max_ctx, initial_pages * page_tokens);
     }
 
+    fitted_spec_verify_rows_ = std::clamp(cfg.max_spec_verify_rows, 0, nn::k_max_spec_verify_rows);
     const int min_verify_rows = (drafter_ != nullptr) ? k_max_decode_m : 1;
     const int max_verify_rows = std::clamp(
-        std::max({cfg.max_spec_verify_rows, cfg.max_slots, min_verify_rows}), min_verify_rows,
+        std::max({fitted_spec_verify_rows_, cfg.max_slots, min_verify_rows}), min_verify_rows,
         k_max_step_rows);
-    fitted_spec_verify_rows_ = max_verify_rows;
     batch_logits_rows_ = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
     seal_kv_stash_.assign(nf, nullptr);

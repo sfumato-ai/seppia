@@ -564,7 +564,7 @@ class Model final : public models::Model {
     using models::Model::prefill;
     spec::Stats run_spec_decode(const SpecRequest& req,
                                 FunctionRef<bool(std::span<const int32_t>)> on_tokens) override;
-    bool supports_solo_fastpath(const spec::Drafter& drafter,
+    bool supports_solo_fastpath(const spec::Drafter* drafter,
                                 const Sampling& sampling) const noexcept override;
     void clear_caches(bool graphs_only = false) override;
 

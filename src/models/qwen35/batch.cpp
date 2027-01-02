@@ -162,7 +162,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     });
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
-        .max_spec_verify_rows = batch_logits_rows_,
+        .max_spec_verify_rows = fitted_spec_verify_rows_,
         .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
@@ -178,12 +178,15 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
-        .max_verify_rows = batch_logits_rows_,
+        .max_verify_rows = fitted_spec_verify_rows_,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
     const auto extra_warm = [&] {
-        if (!drafter_ || std::ranges::find(slot_buckets, 1) == slot_buckets.end()) return;
+        if (!drafter_ || verify_row_buckets.empty() ||
+            std::ranges::find(slot_buckets, 1) == slot_buckets.end()) {
+            return;
+        }
         const spec::Caps dc = drafter_->caps();
         const int linear_limit =
             std::min({std::max(dc.max_tokens + 1, k_max_decode_m), k_max_decode_m,
@@ -204,7 +207,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets,
             std::min({batch_logits_rows_, gdn_stash_max_rows_, kv_.max_ctx, bucket_max});
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
-            .has_drafter = drafter_ != nullptr,
+            .has_drafter = true,
             .supports_tree = drafter_->caps().supports_tree,
             .embed_on_host = weights_->embed_on_host,
             .kv_is_sealed = kv::is_sealed(kv_.format),

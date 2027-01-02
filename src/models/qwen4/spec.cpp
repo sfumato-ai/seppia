@@ -896,14 +896,15 @@ SoloTreeVerifyInput Model::solo_tree_verify_input(const spec::Drafter& drafter,
     };
 }
 
-bool Model::supports_solo_fastpath(const spec::Drafter& drafter,
+bool Model::supports_solo_fastpath(const spec::Drafter* drafter,
                                    const Sampling& sampling) const noexcept {
     if (info_.kv_resident_active || !state_ || !weights_ || !sampling.forced.empty() ||
         state_->gdn_stash_max_rows < k_max_decode_m) {
         return false;
     }
+    if (drafter == nullptr) return true;
     return allows_solo_fastpath(
-        solo_tree_verify_input(drafter, sampling, sampling.has_logit_modifiers()));
+        solo_tree_verify_input(*drafter, sampling, sampling.has_logit_modifiers()));
 }
 
 }  // namespace seppia::models::qwen4
