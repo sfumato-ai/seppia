@@ -441,7 +441,8 @@ class Qwen4Verify final : public models::ModelVerify {
                     seppia::kernels::head::SamplerRng rng = req.rng;
                     seppia::kernels::head::sample(st.dev_logits, tree_m, rt.model_.vocab_size,
                                                   rt.model_.vocab_size, req.sampling, rng,
-                                                  st.step_out_dev->argmax_tokens, hws, stream);
+                                                  st.step_out_dev->argmax_tokens, hws, stream,
+                                                  st.dev_tree_spec->depth);
                     seppia::kernels::head::verify_accept_tree_greedy(
                         st.step_out_dev->argmax_tokens, st.dev_tree_spec,
                         &st.step_out_dev->solo_out.accept, &st.step_out_dev->tree_commit,

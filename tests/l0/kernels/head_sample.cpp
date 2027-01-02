@@ -2881,6 +2881,141 @@ bool test_c1_gumbel_tree_verify_invariance_and_bounds(const GpuContext& ctx, boo
     return ok;
 }
 
+bool test_dense_sample_row_depths_gumbel_coupling(const GpuContext& ctx) {
+    constexpr int k_vocab = 32;
+    constexpr int k_max_rows = 16;
+    HeadWs ws(k_max_rows);
+    const head::Workspace hws = ws.view();
+
+    bool ok = true;
+    for (const int rows : {8, 16}) {
+        std::vector<int8_t> depths(sz(rows), 0);
+        for (int r = 0; r < rows; ++r) {
+            depths[sz(r)] = static_cast<int8_t>(r == 0 ? 0 : (r < 4 ? 1 : (r - 2)));
+        }
+        DeviceArray<int8_t> d_depths(depths);
+
+        std::vector<float> h_logits(sz(rows, k_vocab));
+        std::vector<int32_t> h_sorted_ids(sz(rows, k_vocab));
+        std::vector<float> h_sorted_vals(sz(rows, k_vocab));
+        for (int r = 0; r < rows; ++r) {
+            std::vector<std::pair<float, int32_t>> pairs(sz(k_vocab));
+            for (int v = 0; v < k_vocab; ++v) {
+                const float val = 2.8f - 0.14f * static_cast<float>((v * 7 + r * 3) % k_vocab);
+                h_logits[sz(r, k_vocab) + sz(v)] = val;
+                pairs[sz(v)] = {val, v};
+            }
+            std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            for (int j = 0; j < k_vocab; ++j) {
+                h_sorted_vals[sz(r, k_vocab) + sz(j)] = pairs[sz(j)].first;
+                h_sorted_ids[sz(r, k_vocab) + sz(j)] = pairs[sz(j)].second;
+            }
+        }
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<int32_t> d_out_coupled(DeviceArray<int32_t>::zeroed(rows)),
+            d_out_plain(DeviceArray<int32_t>::zeroed(rows)),
+            d_out_single(DeviceArray<int32_t>::zeroed(1));
+
+        const head::SamplingParams cfgs[] = {
+            {0.6f, 0, 1.0f, 0.0f, 0.0f},
+            {0.8f, 0, 0.90f, 30.0f, 0.05f},
+        };
+        for (const head::SamplingParams& sp : cfgs) {
+            const uint64_t seed = 0x51A7C1C2ULL + static_cast<uint64_t>(rows);
+            const uint64_t base_ctr = 17ULL;
+            head::SamplerRng rng_c{seed, base_ctr};
+            head::sample(d_logits.get(), rows, k_vocab, k_vocab, sp, rng_c, d_out_coupled.get(),
+                         hws, ctx.stream.get(), d_depths.get());
+            ctx.sync();
+            const auto got_coupled = d_out_coupled.download();
+
+            for (int r = 0; r < rows; ++r) {
+                head::SamplerRng rng_1{seed, base_ctr + static_cast<uint64_t>(depths[sz(r)])};
+                head::sample(d_logits.get() + sz(r, k_vocab), 1, k_vocab, k_vocab, sp, rng_1,
+                             d_out_single.get(), hws, ctx.stream.get(), nullptr);
+                ctx.sync();
+                const int32_t want = d_out_single.download()[0];
+                ok &= (got_coupled[sz(r)] == want);
+            }
+
+            if (sp.top_p == 1.0f && sp.min_p == 0.0f && sp.softcap == 0.0f) {
+                kernels::TreeSpec ts{};
+                ts.num_nodes = rows;
+                ts.max_depth = static_cast<int8_t>(depths.back());
+                for (int r = 0; r < rows; ++r) {
+                    const int p = (r == 0) ? -1 : ((r < 4) ? 0 : (r - 1));
+                    ts.parent[r] = static_cast<int8_t>(p);
+                    ts.depth[r] = depths[sz(r)];
+                    ts.tokens[r] =
+                        (r == 0) ? 0
+                                 : ((r == 1 || r == 2) ? ((got_coupled[0] + r) % k_vocab)
+                                                       : got_coupled[sz(p)]);
+                    ts.attn_mask[r] = (r == 0) ? 1ULL : (ts.attn_mask[p] | (1ULL << r));
+                    if (p >= 0) ts.child_mask[p] |= (1ULL << r);
+                }
+                DeviceArray<kernels::TreeSpec> d_ts(std::vector<kernels::TreeSpec>{ts});
+                DeviceArray<int32_t> d_sids(h_sorted_ids),
+                    d_emit_dense(DeviceArray<int32_t>::zeroed(rows)),
+                    d_emit_topk(DeviceArray<int32_t>::zeroed(rows));
+                DeviceArray<float> d_svals(h_sorted_vals);
+                DeviceArray<head::Acceptance> d_acc_dense(DeviceArray<head::Acceptance>::zeroed(1)),
+                    d_acc_topk(DeviceArray<head::Acceptance>::zeroed(1));
+                DeviceArray<kernels::TreeCommit> d_com_dense(
+                    DeviceArray<kernels::TreeCommit>::zeroed(1)),
+                    d_com_topk(DeviceArray<kernels::TreeCommit>::zeroed(1));
+                head::verify_accept_tree_greedy(d_out_coupled.get(), d_ts.get(), d_acc_dense.get(),
+                                                d_com_dense.get(), d_emit_dense.get(),
+                                                ctx.stream.get());
+                head::SamplingParams sp_full = sp;
+                sp_full.top_k = k_vocab;
+                head::verify_accept_tree_topk(d_sids.get(), d_svals.get(), k_vocab, d_ts.get(),
+                                              sp_full, seed, base_ctr, d_acc_topk.get(),
+                                              d_com_topk.get(), d_emit_topk.get(),
+                                              ctx.stream.get());
+                ctx.sync();
+                const auto ad = d_acc_dense.download()[0];
+                const auto at = d_acc_topk.download()[0];
+                const auto cd = d_com_dense.download()[0];
+                const auto ct = d_com_topk.download()[0];
+                const auto ed = d_emit_dense.download();
+                const auto et = d_emit_topk.download();
+                ok &= (ad.accepted == at.accepted && ad.next == at.next && cd.count == ct.count &&
+                       ad.accepted >= 2);
+                for (int j = 0; j < cd.count; ++j) {
+                    ok &= (cd.path[j] == ct.path[j] && ed[sz(j)] == et[sz(j)]);
+                }
+            }
+        }
+
+        std::vector<float> flat_logits(sz(rows, k_vocab), 1.0f);
+        DeviceArray<float> d_flat(flat_logits);
+        const head::SamplingParams sp_plain{0.8f, 0, 1.0f, 0.0f, 0.0f};
+        const std::vector<int8_t> same_depth(sz(rows), 3);
+        DeviceArray<int8_t> d_same_depth(same_depth);
+        head::SamplerRng rng_same{0xCAFE1234ULL, 5ULL};
+        head::SamplerRng rng_null{0xCAFE1234ULL, 5ULL};
+        head::sample(d_flat.get(), rows, k_vocab, k_vocab, sp_plain, rng_same, d_out_coupled.get(),
+                     hws, ctx.stream.get(), d_same_depth.get());
+        head::sample(d_flat.get(), rows, k_vocab, k_vocab, sp_plain, rng_null, d_out_plain.get(),
+                     hws, ctx.stream.get(), nullptr);
+        ctx.sync();
+        const auto same_toks = d_out_coupled.download();
+        const auto null_toks = d_out_plain.download();
+        int distinct_null = 0;
+        for (int r = 1; r < rows; ++r) {
+            ok &= (same_toks[sz(r)] == same_toks[0]);
+            if (null_toks[sz(r)] != null_toks[0]) ++distinct_null;
+        }
+        ok &= (distinct_null > 0);
+    }
+
+    std::printf("%s dense_sample_row_depths_gumbel_coupling (rows=8,16): ok=%d\n",
+                ok ? "PASS" : "FAIL", int(ok));
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2916,6 +3051,7 @@ int main(int argc, char** argv) {
         ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx, fast);
         ok &= test_lm_head_vocab_strip_rows256(ctx, rng, fast);
         ok &= test_c1_gumbel_tree_verify_invariance_and_bounds(ctx, fast);
+        ok &= test_dense_sample_row_depths_gumbel_coupling(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

@@ -133,12 +133,13 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
                                    kernels::TreeCommit* __restrict__ commit_out,
                                    int32_t* __restrict__ emitted_out) {
     __shared__ float work_z[kernels::head::k_max_pruned_topk];
+    __shared__ float work_w[kernels::head::k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int eff_k = kernels::common::effective_top_k(args->top_k, row_stride);
     kernels::head::detail::verify_accept_tree_topk_impl(
         topk_ids, topk_vals, row_stride, eff_k, tree_spec, args->temperature, args->top_p,
         args->min_p, args->softcap, args->rng_seed, args->rng_counter, accept_out, commit_out,
-        emitted_out, work_z);
+        emitted_out, work_z, work_w);
 }
 
 __global__ void __launch_bounds__(32)

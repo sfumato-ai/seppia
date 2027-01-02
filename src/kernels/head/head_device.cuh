@@ -264,7 +264,8 @@ __device__ __forceinline__ float warp_inclusive_sum(float v, int lane) {
 __device__ __forceinline__ int filter_sorted_topk(const int32_t* ids, const float* vals, int k,
                                                   float temperature, float top_p, float min_p,
                                                   float softcap, float* work_z, float* probs_out,
-                                                  int32_t& best_id_out) {
+                                                  int32_t& best_id_out,
+                                                  float* scratch_w = nullptr) {
     const bool greedy = !(temperature >= k_min_sampling_temperature);
     const float inv_t = greedy ? 1.0f : (1.0f / temperature);
     const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
@@ -308,13 +309,14 @@ __device__ __forceinline__ int filter_sorted_topk(const int32_t* ids, const floa
         (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
     const bool need_probs = (probs_out != nullptr) || (top_p > 0.0f && top_p < 1.0f);
     float sum = 0.0f;
+    float* const w_buf = (probs_out != nullptr) ? probs_out : scratch_w;
     for (int i = 0; i < k; ++i) {
         const float z = work_z[i];
         const bool keep = (z > -CUDART_INF_F) && (i == best_pos || z >= min_z);
         if (!keep) work_z[i] = -CUDART_INF_F;
         if (need_probs) {
             const float w = keep ? expf(z - zmax) : 0.0f;
-            if (probs_out != nullptr) probs_out[i] = w;
+            if (w_buf != nullptr) w_buf[i] = w;
             sum += w;
         }
     }
@@ -337,7 +339,10 @@ __device__ __forceinline__ int filter_sorted_topk(const int32_t* ids, const floa
                     const float z = work_z[i];
                     const float p = (probs_out != nullptr)
                                         ? probs_out[i]
-                                        : ((z > -CUDART_INF_F) ? expf(z - zmax) * inv_sum : 0.0f);
+                                        : ((w_buf != nullptr)
+                                               ? (w_buf[i] * inv_sum)
+                                               : ((z > -CUDART_INF_F) ? expf(z - zmax) * inv_sum
+                                                                      : 0.0f));
                     const bool keep = (i == best_pos) || (p > 0.0f && cdf < top_p);
                     cdf += p;
                     if (keep && z > -CUDART_INF_F) {
@@ -368,10 +373,10 @@ __device__ __forceinline__ int filter_sorted_topk(const int32_t* ids, const floa
 
 __device__ __forceinline__ int32_t sample_filtered_gumbel_topk(
     const int32_t* ids, const float* vals, int k, float temperature, float top_p, float min_p,
-    float softcap, uint64_t seed, uint64_t counter, float* work_z) {
+    float softcap, uint64_t seed, uint64_t counter, float* work_z, float* work_w) {
     int32_t best_id = -1;
     const int best_pos = filter_sorted_topk(ids, vals, k, temperature, top_p, min_p, softcap,
-                                            work_z, nullptr, best_id);
+                                            work_z, nullptr, best_id, work_w);
     if (best_pos < 0) return -1;
     if (!(temperature >= k_min_sampling_temperature)) return best_id;
 
@@ -391,7 +396,8 @@ __device__ __forceinline__ void verify_accept_tree_topk_impl(
     const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals, int row_stride,
     int eff_k, const TreeSpec* __restrict__ tree_spec, float temperature, float top_p, float min_p,
     float softcap, uint64_t seed, uint64_t counter, Acceptance* __restrict__ accept_out,
-    TreeCommit* __restrict__ commit_out, int32_t* __restrict__ emitted_out, float* work_z) {
+    TreeCommit* __restrict__ commit_out, int32_t* __restrict__ emitted_out, float* work_z,
+    float* work_w) {
     const int n_nodes = tree_spec->num_nodes;
     int cur = 0;
     int accepted = 0;
@@ -401,7 +407,7 @@ __device__ __forceinline__ void verify_accept_tree_topk_impl(
         const float* vals = topk_vals + static_cast<std::size_t>(cur) * row_stride;
         const int32_t pred = sample_filtered_gumbel_topk(
             ids, vals, eff_k, temperature, top_p, min_p, softcap, seed,
-            counter + static_cast<uint64_t>(accepted), work_z);
+            counter + static_cast<uint64_t>(accepted), work_z, work_w);
         emitted_out[accepted] = pred;
         int next_c = -1;
         uint64_t cm =
@@ -501,7 +507,8 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
 void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_t stride,
                                 float softcap, float inv_t, unsigned long long seed,
                                 unsigned long long counter, const uint32_t* thr,
-                                const WorkspaceView& ws, int32_t* out, Stream stream);
+                                const int8_t* row_depths, const WorkspaceView& ws, int32_t* out,
+                                Stream stream);
 
 void launch_qstats(const float* draft_logits, int rows, int vocab, int64_t stride,
                    float temperature, const WorkspaceView& ws, float* qstats_out, Stream stream);

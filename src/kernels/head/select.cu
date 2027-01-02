@@ -94,13 +94,19 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
                      float softcap, float inv_softcap, float inv_t, unsigned long long seed,
                      unsigned long long counter, SelectPartialsView part,
                      uint32_t* __restrict__ done, int32_t* __restrict__ out,
-                     const uint32_t* __restrict__ thr) {
+                     const uint32_t* __restrict__ thr,
+                     const int8_t* __restrict__ row_depths = nullptr) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
     const float* row = in + static_cast<int64_t>(r) * stride;
     const bool has_thr = (thr != nullptr);
     const uint32_t thr_r = has_thr ? thr[r] : 0u;
+    const unsigned long long row_counter =
+        (row_depths != nullptr)
+            ? (counter + static_cast<unsigned long long>(row_depths[r] > 0 ? row_depths[r] : 0))
+            : counter;
+    const uint32_t g_row = (row_depths != nullptr) ? 0u : static_cast<uint32_t>(r);
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
 
@@ -110,11 +116,10 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
             const float z = transform_logit(x, softcap, inv_softcap, inv_t);
             if (z == -CUDART_INF_F) return;
             if (has_thr && float_order_key(z) < thr_r) return;
-            s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+            s = __fadd_rn(z, gumbel(seed, row_counter, g_row, static_cast<uint32_t>(v)));
         } else {
             if (!(x > 0.0f)) return;
-            s = __fadd_rn(logf(x),
-                          gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
+            s = __fadd_rn(logf(x), gumbel(seed, row_counter, g_row, static_cast<uint32_t>(v)));
         }
         update_best(s, v, bv, bi);
     });
@@ -365,12 +370,13 @@ sample_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict
                    unsigned long long seed, unsigned long long counter,
                    int32_t* __restrict__ out) {
     __shared__ float work_z[k_max_pruned_topk];
+    __shared__ float work_w[k_max_pruned_topk];
     const int r = static_cast<int>(blockIdx.x);
     if (r >= rows || threadIdx.x != 0) return;
     const int32_t* ids = topk_ids + static_cast<std::size_t>(r) * top_k;
     const float* vals = topk_vals + static_cast<std::size_t>(r) * top_k;
     out[r] = sample_filtered_gumbel_topk(ids, vals, top_k, temperature, top_p, min_p, softcap, seed,
-                                         counter + static_cast<uint64_t>(r), work_z);
+                                         counter + static_cast<uint64_t>(r), work_z, work_w);
 }
 
 __global__ void __launch_bounds__(32)
@@ -396,7 +402,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
             const float* vals = topk_vals + static_cast<std::size_t>(acc) * top_k;
             const int32_t pred = sample_filtered_gumbel_topk(
                 ids, vals, top_k, temperature, top_p, min_p, softcap, seed,
-                counter + static_cast<uint64_t>(acc), work_z);
+                counter + static_cast<uint64_t>(acc), work_z, probs);
             if (pred != drafts[acc]) {
                 out->accepted = acc;
                 out->next = pred;
@@ -408,7 +414,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
         out->accepted = acc;
         out->next = sample_filtered_gumbel_topk(
             ids, vals, top_k, temperature, top_p, min_p, softcap, seed,
-            counter + static_cast<uint64_t>(acc), work_z);
+            counter + static_cast<uint64_t>(acc), work_z, probs);
         return;
     }
 
@@ -520,11 +526,12 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
                                TreeCommit* __restrict__ commit_out,
                                int32_t* __restrict__ emitted_out) {
     __shared__ float work_z[k_max_pruned_topk];
+    __shared__ float work_w[k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int eff_k = kernels::common::effective_top_k(params_top_k, row_stride);
     verify_accept_tree_topk_impl(topk_ids, topk_vals, row_stride, eff_k, tree_spec, temperature,
                                  top_p, min_p, softcap, seed, counter, accept_out, commit_out,
-                                 emitted_out, work_z);
+                                 emitted_out, work_z, work_w);
 }
 
 }  // namespace
@@ -534,12 +541,13 @@ namespace detail {
 void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_t stride,
                                 float softcap, float inv_t, unsigned long long seed,
                                 unsigned long long counter, const uint32_t* thr,
-                                const WorkspaceView& ws, int32_t* out, Stream stream) {
+                                const int8_t* row_depths, const WorkspaceView& ws, int32_t* out,
+                                Stream stream) {
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
     select_gumbel_kernel<SelectScore::gumbel_logit>
         <<<dim3(static_cast<unsigned>(k_fast_parts), static_cast<unsigned>(rows)), k_fast, 0,
            stream>>>(logits, vocab, stride, k_fast_parts, softcap, inv_softcap, inv_t, seed, counter,
-                     ws.select, ws.select_done, out, thr);
+                     ws.select, ws.select_done, out, thr, row_depths);
     CUDA_CHECK(cudaGetLastError());
 }
 

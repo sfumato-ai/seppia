@@ -238,7 +238,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
 
 void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elems,
             const SamplingParams& params, SamplerRng& rng, int32_t* out, const Workspace& ws,
-            Stream stream);
+            Stream stream, const int8_t* row_depths_dev = nullptr);
 
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 

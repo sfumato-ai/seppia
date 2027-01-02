@@ -90,7 +90,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
                 kernels::head::sample(dev_batch_logits_, req.m, model_.vocab_size,
                                       model_.vocab_size, req.sampling, rng,
                                       dev_step_out_->argmax_tokens, sampler_.head_workspace(),
-                                      stream);
+                                      stream, dev_tree_spec_->depth);
                 kernels::head::verify_accept_tree_greedy(
                     dev_step_out_->argmax_tokens, dev_tree_spec_, &dev_step_out_->solo_out.accept,
                     &dev_step_out_->tree_commit, dev_step_out_->solo_out.emitted, stream);
