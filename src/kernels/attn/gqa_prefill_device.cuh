@@ -207,7 +207,7 @@ __device__ __forceinline__ void load_seal_single_to_smem(
     constexpr int k_kv_slot = IsV ? 1 : 0;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(k_bits * 256 + 32);
     const int bi = tok >> 4;
-    const int phys_bi = gqa_map_block(block_table, max_pages, bi);
+    const int phys_bi = map_kv_page(block_table, max_pages, bi);
     const int slot = tok & 15;
     const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
     const auto* const cptr = static_cast<const char*>(cache);
@@ -254,7 +254,7 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             const int j = j0 + row;
             const int bytes = (j < kv_end) ? 16 : 0;
             const int j_clamped =
-                gqa_map_tok(block_table, max_pages, j < kv_end ? j : (kv_end - 1));
+                map_kv_tok(block_table, max_pages, j < kv_end ? j : (kv_end - 1));
             const uint16_t* const src =
                 ptr + (static_cast<std::size_t>(j_clamped) * kv_heads + g) * HeadDim + c * 8;
             cp_async16(dst + swizzle_chunk<k_dch>(row, c), src, bytes);
@@ -278,7 +278,7 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             float sc = 0.0f;
             if (j < kv_end) {
-                const int pj = gqa_map_tok(block_table, max_pages, j);
+                const int pj = map_kv_tok(block_table, max_pages, j);
                 const std::size_t tok_h = static_cast<std::size_t>(pj) * kv_heads + g;
                 raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * HeadDim + c * 16));
                 const float2 s2 = __ldg(a_ptr + tok_h);
@@ -304,7 +304,7 @@ __device__ __forceinline__ void stage_dense_kv_tile(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             uint16_t sc = 0u;
             if (j < kv_end) {
-                const int pj = gqa_map_tok(block_table, max_pages, j);
+                const int pj = map_kv_tok(block_table, max_pages, j);
                 const std::size_t tok_h = static_cast<std::size_t>(pj) * kv_heads + g;
                 raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * HeadDim + c * 16));
                 sc = __ldg(a_ptr + tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1));

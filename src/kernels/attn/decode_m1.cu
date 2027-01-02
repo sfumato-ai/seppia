@@ -94,7 +94,8 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
             b.v[u] = KvVec{};
             b.kp[u] = -1;
             if (j < old_end) {
-                const std::size_t off = (static_cast<std::size_t>(j) * k_hkv + g) * k_d + c * 8;
+                const int pj = Full ? map_kv_tok(p.block_table, p.max_pages, j) : j;
+                const std::size_t off = (static_cast<std::size_t>(pj) * k_hkv + g) * k_d + c * 8;
                 if constexpr (F8) {
                     b.k[u] = ld_kv8<Evict>(kc + off, kvpol);
                     b.v[u] = ld_kv8<Evict>(vc + off, kvpol);
@@ -389,7 +390,8 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
     __syncthreads();
 
     auto owner_writes = [&]() {
-        write_new_kv_rows<1, Full, F8, k_m1_nt>(s_nkv, kc, vc, g, p0, tid);
+        write_new_kv_rows<1, Full, F8, k_m1_nt>(s_nkv, kc, vc, g, p0, tid, p.block_table,
+                                                p.max_pages);
         if (!Full && g == 0 && tid == 0) p.kpos[p0 & (k_window - 1)] = p0;
     };
 

@@ -144,9 +144,10 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             const int ch = i % (k_d / 8);
             const int j = base + key;
             const bool ok = j < l_old;
+            const int pj = ok ? (Full ? map_kv_tok(p.block_table, p.max_pages, j) : j) : 0;
             l2::cp_async16<Evict>(
                 kvs + kv_off(st, key, kv, ch),
-                (kv ? vc : kc) + (static_cast<std::size_t>(ok ? j : 0) * k_hkv + g) * k_d + ch * 8,
+                (kv ? vc : kc) + (static_cast<std::size_t>(pj) * k_hkv + g) * k_d + ch * 8,
                 ok ? 16 : 0, kvpol);
         }
         if constexpr (!Full) {
@@ -190,8 +191,9 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             for (int n = 0; n < k_raw_per_thread; ++n) {
                 const int j = base + rkey0 + 16 * n;
                 const bool ok = j < l_old;
+                const int pj = ok ? map_kv_tok(p.block_table, p.max_pages, j) : 0;
                 l2::cp_async16<Evict>(dst + 16 * n * k_d,
-                                      rrow0 + static_cast<std::size_t>(ok ? j : 0) * k_hkv * k_d,
+                                      rrow0 + static_cast<std::size_t>(pj) * k_hkv * k_d,
                                       ok ? 16 : 0, kvpol);
             }
         }
@@ -594,7 +596,10 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     }
 
     auto owner_writes = [&](bool write_rows) {
-        if (write_rows) write_new_kv_rows<M, Full, F8, k_nt>(s_nkv, kc, vc, g, p0, tid);
+        if (write_rows) {
+            write_new_kv_rows<M, Full, F8, k_nt>(s_nkv, kc, vc, g, p0, tid, p.block_table,
+                                                 p.max_pages);
+        }
         if constexpr (!Tree) store_conv_state(sm + L::k_nst, p.conv_k, p.conv_v, g, tid);
     };
     auto commit_ring_kpos = [&]() {

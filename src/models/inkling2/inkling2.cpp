@@ -155,6 +155,7 @@ void Model::sync_model_info() noexcept {
     info_.pruned_unembed_active = pruned_head_.ready;
     info_.has_drafter = (drafter_ != nullptr);
     info_.kv_resident_active = state_ != nullptr && state_->kv.resident.is_active();
+    info_.supports_paged_solo_spec = inkling2::supports_paged_solo_spec(info_.kv_resident_active);
     info_.batch_spec = build_batch_spec();
     info_.kv_bytes_per_page = info_.batch_spec.kv_page_bytes;
     if (scratch_ && state_) {
@@ -172,6 +173,7 @@ void Model::sync_model_info() noexcept {
 Model::~Model() {
     if (stream_) cuda::drain_teardown(stream_.get());
     if (capture_stream_) cuda::drain_teardown(capture_stream_.get());
+    if (state_ != nullptr) state_->slots.drain_uploads();
     verify_switch_graph_.reset();
     step_graphs_.clear(stream_.get());
     tree_spec_.reset_graphs();
@@ -236,6 +238,7 @@ nn::StepKey Model::make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head
         .kv_generation = state_->kv.generation,
         .edit_plan_hash = edit_plan_hash_,
         .max_ctx_tokens = cfg_.max_ctx_tokens,
+        .paged_slot0 = state_->slot0_block_table() != nullptr,
     };
     return inkling2::make_step_key(ctx, step_kind, head_path, bucket_slots, rows, flags, top_k,
                                    solo_slot_id);
@@ -410,13 +413,7 @@ void Model::prepare_single_stream_graphs() {
                 };
                 const auto emit_verify_branch = [&](Stream s, int branch_idx) {
                     const int m = verify_widths_[static_cast<std::size_t>(branch_idx)];
-                    if (arch_.is_prod()) {
-                        ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
-                                          scratch_->pos_dev, 0, m, s);
-                    } else {
-                        kernels::verify_save(state_->control_ptrs(), scratch_->backup,
-                                             scratch_->pos_dev, 0, m, arch_, s);
-                    }
+                    save_verify_state(*state_, scratch_->backup, scratch_->pos_dev, m, arch_, s);
                     run_decode(m, scratch_->pos_dev, true, record_taps, s, nullptr, nullptr, false);
                 };
                 verify_switch_graph_ = cuda::Graph::capture_switch(
@@ -450,13 +447,8 @@ void Model::prepare_single_stream_graphs() {
                         const auto emit_tree_verify = [&](Stream s, int br) {
                             const int bm = (br == 0) ? 2 : ((br == 1 || br == 3) ? 4 : 8);
                             const bool tree = (br >= 3);
-                            if (arch_.is_prod()) {
-                                ctrl::verify_save(state_->control_ptrs(), scratch_->backup,
-                                                  scratch_->pos_dev, 0, bm, s);
-                            } else {
-                                kernels::verify_save(state_->control_ptrs(), scratch_->backup,
-                                                     scratch_->pos_dev, 0, bm, arch_, s);
-                            }
+                            save_verify_state(*state_, scratch_->backup, scratch_->pos_dev, bm,
+                                              arch_, s);
                             run_decode(bm, scratch_->pos_dev, true, record_taps, s,
                                        tree ? tprop->mask : nullptr,
                                        tree ? tprop->pos_delta : nullptr, false);

@@ -74,28 +74,6 @@ __device__ __forceinline__ T gqa_pdl_ldg(const T* ptr) {
     return __ldg(ptr);
 }
 
-__device__ __forceinline__ int gqa_map_tok(const int32_t* __restrict__ bt, int max_pages,
-                                           int tok) {
-    if (bt == nullptr) return tok;
-    const int lp = tok >> 4;
-    const int pp = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : 0;
-    return (pp << 4) | (tok & 15);
-}
-
-__device__ __forceinline__ int64_t gqa_map_tok64(const int32_t* __restrict__ bt, int max_pages,
-                                                 int64_t tok) {
-    if (bt == nullptr) return tok;
-    const int lp = static_cast<int>(tok >> 4);
-    const int pp = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : 0;
-    return (static_cast<int64_t>(pp) << 4) | (tok & 15);
-}
-
-__device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int max_pages,
-                                             int bi) {
-    if (bt == nullptr) return bi;
-    return (bi >= 0 && bi < max_pages) ? gqa_pdl_ldg(bt + bi) : 0;
-}
-
 template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, int max_pages,
                                                const int32_t* __restrict__ res_table,
@@ -103,12 +81,9 @@ __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, i
     if constexpr (!HasResTable) {
         (void)res_table;
         (void)res_table_pages;
-        return gqa_map_tok(bt, max_pages, tok);
+        return map_kv_tok(bt, max_pages, tok);
     } else {
-        const int lp = tok >> 4;
-        const int hpid = (bt != nullptr)
-                             ? ((lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : -1)
-                             : lp;
+        const int hpid = try_map_kv_page(bt, max_pages, tok >> 4);
         if (hpid < 0 || hpid >= res_table_pages) return -1;
         const int vslot = pdl_load_res_table(res_table, hpid);
         if (vslot < 0) return -1;
@@ -120,7 +95,7 @@ template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, int max_pages,
                                                 const int32_t* __restrict__ res_table,
                                                 int res_table_pages, int lp) {
-    const int hpid = (lp >= 0 && lp < max_pages) ? gqa_pdl_ldg(bt + lp) : -1;
+    const int hpid = try_map_kv_page(bt, max_pages, lp);
     if constexpr (!HasResTable) {
         (void)res_table;
         (void)res_table_pages;
@@ -615,7 +590,7 @@ __device__ __forceinline__ void gqa_tc_load_seal_row(
     constexpr int k_kv_slot = IsV ? 1 : 0;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(k_bits * 256 + 32);
     const int bi = tok >> 4;
-    const int phys_bi = gqa_map_block(block_table, max_pages, bi);
+    const int phys_bi = map_kv_page(block_table, max_pages, bi);
     const int slot = tok & 15;
     const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
     const auto* const cptr = static_cast<const char*>(cache);
@@ -750,7 +725,7 @@ __device__ __forceinline__ void load_gqa_kv_token(
         } else {
             constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
             constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
-            const int phys_bi = gqa_map_block(block_table, max_pages, tok >> 4);
+            const int phys_bi = map_kv_page(block_table, max_pages, tok >> 4);
             const int slot = tok & 15;
             const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
             const auto* const kc = static_cast<const char*>(k_cache);

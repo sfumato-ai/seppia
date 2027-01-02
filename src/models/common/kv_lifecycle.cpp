@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <numeric>
 
 namespace seppia::models {
 
@@ -550,6 +551,13 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
     perf::state().note("pageable_h2d",
                        "KvSlots::set_slot_pages: block table upload fell back to pageable H2D");
     CUDA_CHECK(cudaMemcpyAsync(dst, dst_pages.data(), bytes, cudaMemcpyHostToDevice, stream));
+}
+
+void KvSlots::set_identity_pages(int slot_id, Stream stream) {
+    if (slot_id < 0 || slot_id >= max_slots || max_pages_per_slot <= 0) return;
+    std::vector<std::int32_t> identity(static_cast<std::size_t>(max_pages_per_slot));
+    std::iota(identity.begin(), identity.end(), 0);
+    set_slot_pages(slot_id, identity, stream);
 }
 
 void KvSlots::record_page(int slot_id, int logical_page, int phys_page) {

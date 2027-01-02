@@ -412,6 +412,15 @@ struct State {
                    static_cast<std::size_t>(arch.hidden);
     }
 
+    const int32_t* slot0_block_table() const noexcept {
+        return (batch_pool_initialized && slots.max_pages_per_slot > 0)
+                   ? slots.dev_block_tables
+                   : nullptr;
+    }
+    int slot0_max_pages() const noexcept {
+        return batch_pool_initialized ? slots.max_pages_per_slot : 0;
+    }
+
     State();
     void init_layout();
     seppia::kernels::control::StatePtrs control_ptrs() const noexcept;
@@ -642,6 +651,15 @@ inline seppia::kernels::dense::Mix make_mix_args(int m, const float* const* bloc
     p.out_f32 = out_f32;
     p.m = m;
     return p;
+}
+
+inline void save_verify_state(const State& st, const seppia::kernels::control::VerifyBackup& backup,
+                              const int64_t* pos_dev, int m, const ArchParams& arch, Stream s) {
+    if (arch.is_prod()) {
+        seppia::kernels::control::verify_save(st.control_ptrs(), backup, pos_dev, 0, m, s);
+    } else {
+        kernels::verify_save(st.control_ptrs(), backup, pos_dev, 0, m, arch, s);
+    }
 }
 
 inline void hist_ptrs_for(const DecodeOut& out, const float* (&ptrs)[4]) noexcept {

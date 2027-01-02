@@ -80,7 +80,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
 
     constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
     constexpr std::size_t k_vblk_bytes = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
-    const int phys_bi = gqa_map_block(block_table, max_pages, bi);
+    const int phys_bi = map_kv_page(block_table, max_pages, bi);
     const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves + h;
     const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
     const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
@@ -370,7 +370,7 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
                 __ldg(reinterpret_cast<const uint2*>(vw + rslot * k_gqa_d + 4 * lane));
         } else {
             const int bi = t >> 4;
-            const int phys_bi = gqa_map_block(block_table, max_pages, bi);
+            const int phys_bi = map_kv_page(block_table, max_pages, bi);
             const int s_in = t & 15;
             const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves + h;
             const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;

@@ -277,14 +277,49 @@ __device__ __forceinline__ void store_conv_state(const float* nst, float* conv_k
     }
 }
 
+__device__ __forceinline__ int try_map_kv_page(const int32_t* __restrict__ block_table,
+                                               int max_pages, int logical_page) {
+    if (block_table == nullptr) return logical_page;
+    if (logical_page < 0 || logical_page >= max_pages) return -1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(block_table + logical_page);
+#else
+    return __ldg(block_table + logical_page);
+#endif
+}
+
+__device__ __forceinline__ int map_kv_page(const int32_t* __restrict__ block_table, int max_pages,
+                                           int logical_page) {
+    const int phys = try_map_kv_page(block_table, max_pages, logical_page);
+    return phys >= 0 ? phys : 0;
+}
+
+template <class Int>
+__device__ __forceinline__ Int map_kv_tok(const int32_t* __restrict__ block_table, int max_pages,
+                                          Int logical_tok) {
+    if (block_table == nullptr) return logical_tok;
+    const int phys = map_kv_page(block_table, max_pages, static_cast<int>(logical_tok >> 4));
+    return (static_cast<Int>(phys) << 4) | (logical_tok & Int{15});
+}
+
 template <int M, bool Full, bool F8, int Nt, class CacheT>
 __device__ __forceinline__ void write_new_kv_rows(const __nv_bfloat16 (*s_nkv)[M][k_d], CacheT* kc,
-                                                  CacheT* vc, int g, int p0, int tid) {
+                                                  CacheT* vc, int g, int p0, int tid,
+                                                  const int32_t* __restrict__ block_table = nullptr,
+                                                  int max_pages = 0) {
     for (int idx = tid; idx < 2 * M * 16; idx += Nt) {
         const int kv = idx / (M * 16);
         const int m = (idx / 16) % M;
         const int c8 = idx % 16;
-        const int row = Full ? (p0 + m) : ((p0 + m) & (k_window - 1));
+        int row;
+        if constexpr (Full) {
+            const int ltok = p0 + m;
+            const int phys_page = try_map_kv_page(block_table, max_pages, ltok >> 4);
+            if (phys_page < 0) continue;
+            row = (phys_page << 4) | (ltok & 15);
+        } else {
+            row = (p0 + m) & (k_window - 1);
+        }
         const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
         CacheT* const dst = (kv ? vc : kc) + (static_cast<std::size_t>(row) * k_hkv + g) * k_d;
         if constexpr (F8) {
@@ -411,6 +446,8 @@ struct DecodeBaseParams {
     uint32_t* counters;
     float* part;
     __nv_bfloat16* out;
+    const int32_t* block_table;
+    int max_pages;
     uint32_t zero_opaque;
     int cs;
     int use_cluster;
@@ -503,6 +540,8 @@ inline void fill_decode_base(DecodeBaseParams& p, const Decode& args, bool full,
     p.counters = args.workspace.counters;
     p.part = static_cast<float*>(args.workspace.scratch);
     p.out = static_cast<__nv_bfloat16*>(args.out);
+    p.block_table = full ? args.block_table : nullptr;
+    p.max_pages = full ? args.max_pages : 0;
     p.zero_opaque = 0u;
     p.cs = cs;
     p.use_cluster = use_cluster ? 1 : 0;

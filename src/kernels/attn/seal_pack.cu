@@ -197,6 +197,8 @@ struct SealStepParams {
     int m;
     int kv_base;
     int count;
+    const int32_t* block_table;
+    int max_pages;
     void* cache[2][k_seal_batch_visits];
     void* aux[k_seal_batch_visits];
     const void* win[2][k_seal_batch_visits];
@@ -230,6 +232,8 @@ __global__ void __launch_bounds__(k_pack_nt, 2) seal_step_kernel(const SealStepP
     char* const aux = static_cast<char*>(p.aux[fi]);
 
     for (int bi = old_b; bi < new_b; ++bi) {
+        const int phys_bi = try_map_kv_page(p.block_table, p.max_pages, bi);
+        if (phys_bi < 0) continue;
         for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
             const int64_t t = static_cast<int64_t>(bi) * k_seal_blk + slot;
             const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
@@ -239,7 +243,7 @@ __global__ void __launch_bounds__(k_pack_nt, 2) seal_step_kernel(const SealStepP
         }
         __syncthreads();
 
-        const std::size_t hb = static_cast<std::size_t>(bi) * k_hkv + g;
+        const std::size_t hb = static_cast<std::size_t>(phys_bi) * k_hkv + g;
         encode_seal_block_from_smem<B>(smc, s_rows, s_mu, aux + hb * k_seal_aux_bytes,
                                        cache + hb * k_blk_bytes, kv, warp, lane);
         __syncthreads();
@@ -357,6 +361,8 @@ void run_seal_step(const SealStep& args, cudaStream_t stream) {
             p.m = args.m;
             p.kv_base = 0;
             p.count = n;
+            p.block_table = args.block_table;
+            p.max_pages = args.max_pages;
             for (int i = 0; i < n; ++i) {
                 const int src = base + i;
                 p.cache[0][i] = args.k_cache[src];
@@ -372,6 +378,8 @@ void run_seal_step(const SealStep& args, cudaStream_t stream) {
             pk.m = args.m;
             pk.kv_base = 0;
             pk.count = n;
+            pk.block_table = args.block_table;
+            pk.max_pages = args.max_pages;
             SealStepParams pv = pk;
             pv.kv_base = 1;
             for (int i = 0; i < n; ++i) {

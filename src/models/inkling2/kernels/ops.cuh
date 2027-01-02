@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "cuda/check.h"
+#include "kernels/attn/common.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/numerics.cuh"
@@ -126,32 +127,29 @@ __device__ __forceinline__ int dev_proj_rows(const ArchParams& arch, bool full) 
     return full ? (base + 2 * arch.kv_heads * arch.conv_k) : base;
 }
 
-__device__ __forceinline__ uint8_t* kv_block_ptr(void* cache, int64_t pos, int g, int kv_heads,
-                                                 int head_dim, kv::Format fmt, bool is_v,
-                                                 const int32_t* block_table,
-                                                 int64_t page_stride_bytes) {
-    const int64_t page = pos >> 4;
-    const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
+__device__ __forceinline__ uint8_t* kv_block_ptr_phys(void* cache, int phys, int g, int kv_heads,
+                                                      int head_dim, kv::Format fmt, bool is_v,
+                                                      int64_t page_stride_bytes) {
     const std::size_t blk_b = dev_kv_block_bytes(fmt, is_v, head_dim);
     const int64_t stride = page_stride_bytes > 0
                                ? page_stride_bytes
                                : static_cast<int64_t>(static_cast<std::size_t>(kv_heads) * blk_b);
-    return static_cast<uint8_t*>(cache) + phys * stride +
+    return static_cast<uint8_t*>(cache) + static_cast<int64_t>(phys) * stride +
            static_cast<std::size_t>(g) * blk_b;
 }
 
-__device__ __forceinline__ const uint8_t* kv_block_ptr_c(const void* cache, int64_t pos, int g,
-                                                         int kv_heads, int head_dim, kv::Format fmt,
-                                                         bool is_v, const int32_t* block_table,
-                                                         int64_t page_stride_bytes) {
-    return kv_block_ptr(const_cast<void*>(cache), pos, g, kv_heads, head_dim, fmt, is_v,
-                        block_table, page_stride_bytes);
+__device__ __forceinline__ const uint8_t* kv_block_ptr_phys_c(const void* cache, int phys, int g,
+                                                              int kv_heads, int head_dim,
+                                                              kv::Format fmt, bool is_v,
+                                                              int64_t page_stride_bytes) {
+    return kv_block_ptr_phys(const_cast<void*>(cache), phys, g, kv_heads, head_dim, fmt, is_v,
+                             page_stride_bytes);
 }
 
 __device__ __forceinline__ void kv_store_one_head_token(
     kv::Format fmt, bool is_v, const uint16_t* src_bf16, int64_t pos, int g, int kv_heads,
-    int head_dim, void* cache, const int32_t* block_table, int64_t page_stride_bytes, void* sink,
-    void* win) {
+    int head_dim, void* cache, const int32_t* block_table, int max_pages, int64_t page_stride_bytes,
+    void* sink, void* win) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if (dev_is_sealed(fmt)) {
         if (sink != nullptr && pos < kv::k_seal_sink_tokens) {
@@ -171,27 +169,28 @@ __device__ __forceinline__ void kv_store_one_head_token(
         }
     }
 
+    const int phys = seppia::kernels::attn::detail::try_map_kv_page(
+        block_table, max_pages, static_cast<int>(pos >> 4));
+    if (phys < 0) return;
+
     if (fmt == kv::Format::bf16) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim * 2);
-        auto* dst = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(cache) + phys * stride) +
+        auto* dst = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(cache) +
+                                                static_cast<int64_t>(phys) * stride) +
                     (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim;
         for (int d = lane; d < head_dim; d += 32) dst[d] = src_bf16[d];
         return;
     }
 
     if (fmt == kv::Format::fp8) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim);
-        uint8_t* dst = static_cast<uint8_t*>(cache) + phys * stride +
+        uint8_t* dst = static_cast<uint8_t*>(cache) + static_cast<int64_t>(phys) * stride +
                        (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim;
         for (int d = lane; d < head_dim; d += 32) {
             const float v = bf16_bits_to_f32(src_bf16[d]);
@@ -203,7 +202,7 @@ __device__ __forceinline__ void kv_store_one_head_token(
     const int bits = kv_quant_bits(fmt, is_v, head_dim);
     const int in_p = static_cast<int>(pos & 15);
     uint8_t* blk =
-        kv_block_ptr(cache, pos, g, kv_heads, head_dim, fmt, is_v, block_table, page_stride_bytes);
+        kv_block_ptr_phys(cache, phys, g, kv_heads, head_dim, fmt, is_v, page_stride_bytes);
     float amax = 0.0f;
     for (int d = lane; d < head_dim; d += 32) {
         amax = fmaxf(amax, fabsf(bf16_bits_to_f32(src_bf16[d])));
@@ -243,8 +242,9 @@ __device__ __forceinline__ void kv_store_one_head_token(
 __device__ __forceinline__ void kv_load_head_row(kv::Format fmt, bool is_v, int64_t pos, int kv_len,
                                                  int g, int kv_heads, int head_dim,
                                                  const void* cache, const int32_t* block_table,
-                                                 int64_t page_stride_bytes, const void* sink,
-                                                 const void* win, float* dst_smem) {
+                                                 int max_pages, int64_t page_stride_bytes,
+                                                 const void* sink, const void* win,
+                                                 float* dst_smem) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if (dev_is_sealed(fmt)) {
         if (sink != nullptr && pos < kv::k_seal_sink_tokens) {
@@ -268,15 +268,17 @@ __device__ __forceinline__ void kv_load_head_row(kv::Format fmt, bool is_v, int6
         }
     }
 
+    const int phys = seppia::kernels::attn::detail::map_kv_page(
+        block_table, max_pages, static_cast<int>(pos >> 4));
+
     if (fmt == kv::Format::bf16) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim * 2);
         const auto* src =
-            reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(cache) + phys * stride) +
+            reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(cache) +
+                                              static_cast<int64_t>(phys) * stride) +
             (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim;
         #pragma unroll 1
         for (int d = lane; d < head_dim; d += 32) dst_smem[d] = bf16_bits_to_f32(src[d]);
@@ -284,13 +286,12 @@ __device__ __forceinline__ void kv_load_head_row(kv::Format fmt, bool is_v, int6
     }
 
     if (fmt == kv::Format::fp8) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim);
-        const uint8_t* src = static_cast<const uint8_t*>(cache) + phys * stride +
+        const uint8_t* src = static_cast<const uint8_t*>(cache) +
+                             static_cast<int64_t>(phys) * stride +
                              (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim;
         #pragma unroll 1
         for (int d = lane; d < head_dim; d += 32) {
@@ -301,8 +302,8 @@ __device__ __forceinline__ void kv_load_head_row(kv::Format fmt, bool is_v, int6
 
     const int bits = kv_quant_bits(fmt, is_v, head_dim);
     const int in_p = static_cast<int>(pos & 15);
-    const uint8_t* blk = kv_block_ptr_c(cache, pos, g, kv_heads, head_dim, fmt, is_v, block_table,
-                                        page_stride_bytes);
+    const uint8_t* blk =
+        kv_block_ptr_phys_c(cache, phys, g, kv_heads, head_dim, fmt, is_v, page_stride_bytes);
     const int tok_bytes = bits == 4 ? (head_dim / 2 + 2) : (head_dim / 4 + 2);
     const uint8_t* src = blk + static_cast<std::size_t>(in_p) * tok_bytes;
     const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(src)));
@@ -328,8 +329,8 @@ __device__ __forceinline__ void kv_load_head_row(kv::Format fmt, bool is_v, int6
 __device__ __forceinline__ float kv_load_elem(kv::Format fmt, bool is_v, int64_t pos, int kv_len,
                                               int g, int d, int kv_heads, int head_dim,
                                               const void* cache, const int32_t* block_table,
-                                              int64_t page_stride_bytes, const void* sink,
-                                              const void* win) {
+                                              int max_pages, int64_t page_stride_bytes,
+                                              const void* sink, const void* win) {
     if (dev_is_sealed(fmt)) {
         if (sink != nullptr && pos < kv::k_seal_sink_tokens) {
             const auto* src = static_cast<const uint16_t*>(sink) +
@@ -348,35 +349,36 @@ __device__ __forceinline__ float kv_load_elem(kv::Format fmt, bool is_v, int64_t
         }
     }
 
+    const int phys = seppia::kernels::attn::detail::map_kv_page(
+        block_table, max_pages, static_cast<int>(pos >> 4));
+
     if (fmt == kv::Format::bf16) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim * 2);
         const auto* src =
-            reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(cache) + phys * stride) +
+            reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(cache) +
+                                              static_cast<int64_t>(phys) * stride) +
             (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim;
         return bf16_bits_to_f32(src[d]);
     }
 
     if (fmt == kv::Format::fp8) {
-        const int64_t page = pos >> 4;
         const int64_t in_p = pos & 15;
-        const int64_t phys = block_table != nullptr ? static_cast<int64_t>(block_table[page]) : page;
         const int64_t stride = page_stride_bytes > 0
                                    ? page_stride_bytes
                                    : static_cast<int64_t>(16 * kv_heads * head_dim);
-        const uint8_t b = (static_cast<const uint8_t*>(cache) + phys * stride)[
+        const uint8_t b = (static_cast<const uint8_t*>(cache) +
+                           static_cast<int64_t>(phys) * stride)[
             (static_cast<std::size_t>(in_p) * kv_heads + g) * head_dim + d];
         return fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(b)).x;
     }
 
     const int bits = kv_quant_bits(fmt, is_v, head_dim);
     const int in_p = static_cast<int>(pos & 15);
-    const uint8_t* blk = kv_block_ptr_c(cache, pos, g, kv_heads, head_dim, fmt, is_v, block_table,
-                                        page_stride_bytes);
+    const uint8_t* blk =
+        kv_block_ptr_phys_c(cache, phys, g, kv_heads, head_dim, fmt, is_v, page_stride_bytes);
     const int tok_bytes = bits == 4 ? (head_dim / 2 + 2) : (head_dim / 4 + 2);
     const uint8_t* src = blk + static_cast<std::size_t>(in_p) * tok_bytes;
     const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(src)));
@@ -890,21 +892,19 @@ ring_update_kernel(const uint16_t* __restrict__ k_in, const uint16_t* __restrict
 }
 
 __global__ void __launch_bounds__(32)
-pack_kv_kernel(kv::Format fmt, const uint16_t* __restrict__ k_in,
-               const uint16_t* __restrict__ v_in, int tokens, int64_t pos0,
-               const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ block_table,
-               int64_t k_stride, int64_t v_stride, void* k_cache, void* v_cache, void* k_sink,
-               void* v_sink, void* k_win, void* v_win, int kv_heads, int head_dim) {
+pack_kv_kernel(AttnPackKvArgs a) {
     const int t = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
-    if (t >= tokens || g >= kv_heads) return;
-    const int64_t p = (pos_dev != nullptr ? *pos_dev : pos0) + t;
-    const uint16_t* ks = k_in + (static_cast<std::size_t>(t) * kv_heads + g) * head_dim;
-    const uint16_t* vs = v_in + (static_cast<std::size_t>(t) * kv_heads + g) * head_dim;
-    kv_store_one_head_token(fmt, false, ks, p, g, kv_heads, head_dim, k_cache, block_table,
-                            k_stride, k_sink, k_win);
-    kv_store_one_head_token(fmt, true, vs, p, g, kv_heads, head_dim, v_cache, block_table, v_stride,
-                            v_sink, v_win);
+    const int kv_heads = a.arch.kv_heads;
+    const int head_dim = a.arch.head_dim;
+    if (t >= a.tokens || g >= kv_heads) return;
+    const int64_t p = (a.pos_dev != nullptr ? *a.pos_dev : a.pos0) + t;
+    const uint16_t* ks = a.k_bf16 + (static_cast<std::size_t>(t) * kv_heads + g) * head_dim;
+    const uint16_t* vs = a.v_bf16 + (static_cast<std::size_t>(t) * kv_heads + g) * head_dim;
+    kv_store_one_head_token(a.format, false, ks, p, g, kv_heads, head_dim, a.k_cache, a.block_table,
+                            a.max_pages, a.k_page_stride_bytes, a.k_sink, a.k_win);
+    kv_store_one_head_token(a.format, true, vs, p, g, kv_heads, head_dim, a.v_cache, a.block_table,
+                            a.max_pages, a.v_page_stride_bytes, a.v_sink, a.v_win);
 }
 
 __global__ void __launch_bounds__(32)
@@ -979,8 +979,8 @@ attn_eval_kernel(AttnEvalArgs a) {
                                                    hd +
                                                d])
                             : kv_load_elem(a.format, false, kp, kv_len, g, d, a.arch.kv_heads, hd,
-                                           a.k_cache, a.block_table, a.k_page_stride_bytes,
-                                           a.k_sink, a.k_win);
+                                           a.k_cache, a.block_table, a.max_pages,
+                                           a.k_page_stride_bytes, a.k_sink, a.k_win);
                     const float vv =
                         (a.cur_v_bf16 != nullptr && kp >= base_pos)
                             ? bf16_bits_to_f32(
@@ -990,8 +990,8 @@ attn_eval_kernel(AttnEvalArgs a) {
                                                    hd +
                                                d])
                             : kv_load_elem(a.format, true, kp, kv_len, g, d, a.arch.kv_heads, hd,
-                                           a.v_cache, a.block_table, a.v_page_stride_bytes,
-                                           a.v_sink, a.v_win);
+                                           a.v_cache, a.block_table, a.max_pages,
+                                           a.v_page_stride_bytes, a.v_sink, a.v_win);
                     dot += bf16_bits_to_f32(q_row[d]) * kv;
                     v_val[rep] = vv;
                 }
@@ -1017,7 +1017,8 @@ attn_eval_kernel(AttnEvalArgs a) {
                                                    d])
                                 : kv_load_elem(a.format, false, base_pos + r, kv_len, g, d,
                                                a.arch.kv_heads, hd, a.k_cache, a.block_table,
-                                               a.k_page_stride_bytes, a.k_sink, a.k_win);
+                                               a.max_pages, a.k_page_stride_bytes, a.k_sink,
+                                               a.k_win);
                         const float vv =
                             a.cur_v_bf16 != nullptr
                                 ? bf16_bits_to_f32(
@@ -1027,7 +1028,8 @@ attn_eval_kernel(AttnEvalArgs a) {
                                                    d])
                                 : kv_load_elem(a.format, true, base_pos + r, kv_len, g, d,
                                                a.arch.kv_heads, hd, a.v_cache, a.block_table,
-                                               a.v_page_stride_bytes, a.v_sink, a.v_win);
+                                               a.max_pages, a.v_page_stride_bytes, a.v_sink,
+                                               a.v_win);
                         dot += bf16_bits_to_f32(q_row[d]) * kv;
                         v_val[rep] = vv;
                     }
@@ -1221,7 +1223,8 @@ attn_decode_paged_kv_kernel(AttnPagedStepArgs a, uint16_t* __restrict__ tmp_k,
                         : nullptr;
                 const int64_t page_stride = is_v ? a.v_page_stride_bytes : a.k_page_stride_bytes;
                 kv_store_one_head_token(a.format, is_v, row_ptr, p, g, a.arch.kv_heads, hd,
-                                        cache_ptr, bt, page_stride, sink_slot, win_slot);
+                                        cache_ptr, bt, a.max_pages_per_slot, page_stride, sink_slot,
+                                        win_slot);
             } else {
                 const int rslot = static_cast<int>(p % a.arch.window);
                 auto* ring_slot = static_cast<uint16_t*>(cache_ptr) +
@@ -1368,7 +1371,7 @@ attn_decode_paged_eval_kernel(AttnPagedStepArgs a, const uint16_t* __restrict__ 
                                   static_cast<int64_t>(si.slot_id) * a.win_slot_stride_elems
                             : nullptr;
                     kv_load_head_row(a.format, is_v, kp, kv_len, g, a.arch.kv_heads, hd,
-                                     is_v ? a.v_cache : a.k_cache, bt,
+                                     is_v ? a.v_cache : a.k_cache, bt, a.max_pages_per_slot,
                                      is_v ? a.v_page_stride_bytes : a.k_page_stride_bytes,
                                      sink_slot, win_slot, s_kv);
                 } else {
@@ -1529,10 +1532,10 @@ commit_full_kv_slot_kernel(kv::Format fmt, int fi, int max_rows, const seppia::k
         const int row = si.offset_rows + j;
         const uint16_t* ksrc = st + (static_cast<std::size_t>(row) * 2u + 0u) * kv_dim + g * head_dim;
         const uint16_t* vsrc = st + (static_cast<std::size_t>(row) * 2u + 1u) * kv_dim + g * head_dim;
-        kv_store_one_head_token(fmt, false, ksrc, p, g, kv_heads, head_dim, k_cache, bt, k_stride,
-                                ks, kw);
-        kv_store_one_head_token(fmt, true, vsrc, p, g, kv_heads, head_dim, v_cache, bt, v_stride,
-                                vs, vw);
+        kv_store_one_head_token(fmt, false, ksrc, p, g, kv_heads, head_dim, k_cache, bt,
+                                max_pages_per_slot, k_stride, ks, kw);
+        kv_store_one_head_token(fmt, true, vsrc, p, g, kv_heads, head_dim, v_cache, bt,
+                                max_pages_per_slot, v_stride, vs, vw);
     }
 }
 
@@ -1733,7 +1736,9 @@ compact_conv_kernel(Hist4 dst, Hist4 bk, Hist4 hist, int m, int path_len, uint64
 __global__ void __launch_bounds__(32)
 compact_kv_full_kernel(kv::Format fmt, int64_t pos0, int m, int path_len, uint64_t path_pack,
                        void* k_cache, void* v_cache, void* k_sink, void* v_sink, void* k_win,
-                       void* v_win, int kv_heads, int head_dim) {
+                       void* v_win, const int32_t* block_table, int max_pages,
+                       int64_t k_page_stride_bytes, int64_t v_page_stride_bytes, int kv_heads,
+                       int head_dim) {
     const int g = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (g >= kv_heads) return;
@@ -1744,19 +1749,21 @@ compact_kv_full_kernel(kv::Format fmt, int64_t pos0, int m, int path_len, uint64
         const int src = static_cast<int>((path_pack >> (k * 8)) & 0xFFu);
         for (int d = lane; d < head_dim; d += 32) {
             k_buf[k][d] = f32_to_bf16_bits(kv_load_elem(fmt, false, pos0 + src, kv_len, g, d,
-                                                        kv_heads, head_dim, k_cache, nullptr, 0,
-                                                        k_sink, k_win));
+                                                        kv_heads, head_dim, k_cache, block_table,
+                                                        max_pages, k_page_stride_bytes, k_sink,
+                                                        k_win));
             v_buf[k][d] = f32_to_bf16_bits(kv_load_elem(fmt, true, pos0 + src, kv_len, g, d,
-                                                        kv_heads, head_dim, v_cache, nullptr, 0,
-                                                        v_sink, v_win));
+                                                        kv_heads, head_dim, v_cache, block_table,
+                                                        max_pages, v_page_stride_bytes, v_sink,
+                                                        v_win));
         }
     }
     __syncwarp();
     for (int k = 0; k < path_len; ++k) {
         kv_store_one_head_token(fmt, false, k_buf[k], pos0 + k, g, kv_heads, head_dim, k_cache,
-                                nullptr, 0, k_sink, k_win);
+                                block_table, max_pages, k_page_stride_bytes, k_sink, k_win);
         kv_store_one_head_token(fmt, true, v_buf[k], pos0 + k, g, kv_heads, head_dim, v_cache,
-                                nullptr, 0, v_sink, v_win);
+                                block_table, max_pages, v_page_stride_bytes, v_sink, v_win);
     }
 }
 
@@ -1876,30 +1883,12 @@ void attn_ring_update(const uint16_t* k_bf16, const uint16_t* v_bf16, int pos0,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void attn_pack_kv(kv::Format format, const uint16_t* k_bf16, const uint16_t* v_bf16, int tokens,
-                  int64_t pos0, const int64_t* pos_dev, void* k_cache, void* v_cache,
-                  void* k_sink, void* v_sink, void* k_win, void* v_win, const ArchParams& arch,
-                  Stream stream) {
-    if (tokens <= 0) return;
-    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(arch.kv_heads));
-    detail::pack_kv_kernel<<<grid, 32, 0, stream>>>(
-        format, k_bf16, v_bf16, tokens, pos0, pos_dev, nullptr, 0, 0, k_cache, v_cache, k_sink,
-        v_sink, k_win, v_win, arch.kv_heads, arch.head_dim);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void attn_pack_kv_paged(kv::Format format, const uint16_t* k_bf16, const uint16_t* v_bf16,
-                        int tokens, int64_t pos0, const int32_t* block_table, int max_pages,
-                        void* k_cache, void* v_cache, int64_t k_page_stride_bytes,
-                        int64_t v_page_stride_bytes, void* k_sink, void* v_sink, void* k_win,
-                        void* v_win, const ArchParams& arch, Stream stream) {
-    (void)max_pages;
-    if (tokens <= 0) return;
-    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(arch.kv_heads));
-    detail::pack_kv_kernel<<<grid, 32, 0, stream>>>(
-        format, k_bf16, v_bf16, tokens, pos0, nullptr, block_table, k_page_stride_bytes,
-        v_page_stride_bytes, k_cache, v_cache, k_sink, v_sink, k_win, v_win, arch.kv_heads,
-        arch.head_dim);
+void attn_pack_kv(const AttnPackKvArgs& args, Stream stream) {
+    if (args.tokens <= 0) return;
+    SEPPIA_CHECK(args.block_table == nullptr || args.max_pages > 0,
+                 "kernels::attn_pack_kv: block_table requires max_pages > 0");
+    const dim3 grid(static_cast<unsigned>(args.tokens), static_cast<unsigned>(args.arch.kv_heads));
+    detail::pack_kv_kernel<<<grid, 32, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2028,15 +2017,20 @@ void verify_rollback(const seppia::kernels::control::StatePtrs& state,
 
 void compact_kv_full(kv::Format format, int64_t pos0, int m, const uint8_t* path, int path_len,
                      void* k_cache, void* v_cache, void* k_sink, void* v_sink, void* k_win,
-                     void* v_win, const ArchParams& arch, Stream stream) {
+                     void* v_win, const ArchParams& arch, Stream stream,
+                     const int32_t* block_table, int max_pages, int64_t k_page_stride_bytes,
+                     int64_t v_page_stride_bytes) {
     if (path_len <= 0 || path_len > m) return;
     SEPPIA_CHECK(arch.head_dim > 0 && arch.head_dim <= 128 && path_len <= 8,
                  "kernels::compact_kv_full: head_dim/path_len exceeds kernel bounds");
+    SEPPIA_CHECK(block_table == nullptr || max_pages > 0,
+                 "kernels::compact_kv_full: block_table requires max_pages > 0");
     uint64_t pack = 0ULL;
     for (int k = 0; k < path_len; ++k) pack |= static_cast<uint64_t>(path[k]) << (8 * k);
     detail::compact_kv_full_kernel<<<static_cast<unsigned>(arch.kv_heads), 32, 0, stream>>>(
         format, pos0, m, path_len, pack, k_cache, v_cache, k_sink, v_sink, k_win, v_win,
-        arch.kv_heads, arch.head_dim);
+        block_table, max_pages, k_page_stride_bytes, v_page_stride_bytes, arch.kv_heads,
+        arch.head_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -953,6 +953,33 @@ void verify_inkling2_closure() {
             }
         }
     }
+
+    SEPPIA_TEST_CHECK(ik::supports_paged_solo_spec(false));
+    SEPPIA_TEST_CHECK(!ik::supports_paged_solo_spec(true));
+
+    const ik::StepKeyContext unpaged_ctx{
+        .pruned_ready = true,
+        .kv_format = kv::Format::int8,
+        .kv_generation = 1u,
+        .max_ctx_tokens = 4096,
+        .paged_slot0 = false,
+    };
+    const ik::StepKeyContext paged_ctx{
+        .pruned_ready = true,
+        .kv_format = kv::Format::int8,
+        .kv_generation = 1u,
+        .max_ctx_tokens = 4096,
+        .paged_slot0 = true,
+    };
+    const nn::StepKey k_unpaged = ik::make_step_key(
+        unpaged_ctx, ik::k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, 1, 0u, 0);
+    const nn::StepKey k_paged = ik::make_step_key(
+        paged_ctx, ik::k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, 1, 0u, 0);
+    SEPPIA_TEST_CHECK(!(k_unpaged == k_paged));
+    SEPPIA_TEST_EQ(static_cast<std::uint8_t>(k_unpaged.flags & ik::k_step_flag_paged_slot0),
+                   std::uint8_t{0});
+    SEPPIA_TEST_EQ(static_cast<std::uint8_t>(k_paged.flags & ik::k_step_flag_paged_slot0),
+                   ik::k_step_flag_paged_slot0);
 }
 
 void verify_deepseek_closure() {

@@ -133,6 +133,7 @@ struct KvSlots {
               std::int32_t* dev_block_tables_in);
     void set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t> page_ids,
                         Stream stream);
+    void set_identity_pages(int slot_id, Stream stream);
     void record_page(int slot_id, int logical_page, int phys_page);
     void clear_slot(std::int32_t slot_id) noexcept;
     void copy_slot_meta(int dst_slot, int src_slot) noexcept;

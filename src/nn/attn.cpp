@@ -32,6 +32,8 @@ void bind_kv_decode(kernels::attn::Decode& dst, const KvView& kv, int default_wi
     dst.kpos = kv.kpos;
     dst.window = kv.window > 0 ? kv.window : default_window;
     dst.log_scaling = default_log_scaling;
+    dst.block_table = kv.block_table;
+    dst.max_pages = kv.max_pages;
 }
 
 void bind_kv_prefill(kernels::attn::Prefill& dst, const KvView& kv, int default_window) noexcept {

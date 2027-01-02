@@ -133,15 +133,6 @@ void compact_tree_taps(uint16_t* taps_dev, std::span<const uint8_t> path, int pa
     }
 }
 
-void save_verify_state(const State& st, const ctrl::VerifyBackup& backup, const int64_t* pos_dev,
-                       int m, const ArchParams& arch, Stream s) {
-    if (arch.is_prod()) {
-        ctrl::verify_save(st.control_ptrs(), backup, pos_dev, 0, m, s);
-    } else {
-        kernels::verify_save(st.control_ptrs(), backup, pos_dev, 0, m, arch, s);
-    }
-}
-
 void rollback_verify_state(const State& st, const ctrl::VerifyBackup& backup,
                            const DecodeOut& out_m, const int64_t* pos_dev, int pos,
                            const int32_t* acc_dev, int keep, int m, const ArchParams& arch,
@@ -453,7 +444,7 @@ void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, b
     uint16_t* taps_ptr = wide_.taps_dev;
     uint16_t* xf_ptr = wide_.xf_dev;
     run_chunk_pass(c, wide_.max_tokens, m, pos0, record_taps, empty_imgs, batch_tokens,
-                   &wide_.tables, &wide_, taps_ptr, xf_ptr);
+                   &wide_.tables, &wide_, taps_ptr, xf_ptr, 0, state_->slot0_block_table());
 
     const bool constrain_active = (constraint != nullptr && constraint->is_active());
     const bool fast_greedy = is_greedy && !constrain_active && pruned_head_.ready;
@@ -610,16 +601,57 @@ void Model::commit_wide_state(int pos0, int t_len, int commit_len, Stream s) {
                                        wide_.seal_win_v_base + fiu * win_visit_elems,
                                        win_visit_bytes, cudaMemcpyDeviceToDevice, s));
         }
+        const int32_t* const bt = state_->slot0_block_table();
+        const int max_pages = state_->slot0_max_pages();
         const kv::CacheView kv_view = state_->kv_cache_view();
         for (int fi = 0; fi < arch_.full_visits; ++fi) {
+            const auto fiu = static_cast<std::size_t>(fi);
             if (arch_.is_prod()) {
-                attn::pack_kv(kv_view, fi, wide_.full_k(fi), wide_.full_v(fi), commit_len, pos0, s);
+                if (bt != nullptr) {
+                    attn::PackKvPaged pkp{};
+                    pkp.format = state_->kv.format;
+                    pkp.k = wide_.full_k(fi);
+                    pkp.v = wide_.full_v(fi);
+                    pkp.tokens = commit_len;
+                    pkp.pos0 = pos0;
+                    pkp.block_table = bt;
+                    pkp.max_pages = max_pages;
+                    pkp.k_cache = state_->kv.k_ptrs[fiu];
+                    pkp.v_cache = state_->kv.v_ptrs[fiu];
+                    pkp.aux_cache = state_->kv.aux_ptrs[fiu];
+                    pkp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                    pkp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
+                    pkp.aux_page_stride_bytes = static_cast<int64_t>(state_->kv.aux_page_bytes);
+                    pkp.k_sink = state_->k_sink_at(fi, 0);
+                    pkp.v_sink = state_->v_sink_at(fi, 0);
+                    pkp.k_win = state_->k_win_at(fi, 0);
+                    pkp.v_win = state_->v_win_at(fi, 0);
+                    attn::pack_kv_paged(pkp, s);
+                } else {
+                    attn::pack_kv(kv_view, fi, wide_.full_k(fi), wide_.full_v(fi), commit_len, pos0,
+                                  s);
+                }
             } else {
-                const auto fiu = static_cast<std::size_t>(fi);
-                kernels::attn_pack_kv(state_->kv.format, wide_.full_k(fi), wide_.full_v(fi), commit_len,
-                                  pos0, nullptr, state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
-                                  state_->k_sink_at(fi), state_->v_sink_at(fi),
-                                  state_->k_win_at(fi), state_->v_win_at(fi), arch_, s);
+                kernels::attn_pack_kv(
+                    {.format = state_->kv.format,
+                     .k_bf16 = wide_.full_k(fi),
+                     .v_bf16 = wide_.full_v(fi),
+                     .tokens = commit_len,
+                     .pos0 = pos0,
+                     .block_table = bt,
+                     .max_pages = max_pages,
+                     .k_cache = state_->kv.k_ptrs[fiu],
+                     .v_cache = state_->kv.v_ptrs[fiu],
+                     .k_page_stride_bytes =
+                         bt != nullptr ? static_cast<int64_t>(state_->kv.k_page_bytes) : 0,
+                     .v_page_stride_bytes =
+                         bt != nullptr ? static_cast<int64_t>(state_->kv.v_page_bytes) : 0,
+                     .k_sink = state_->k_sink_at(fi, 0),
+                     .v_sink = state_->v_sink_at(fi, 0),
+                     .k_win = state_->k_win_at(fi, 0),
+                     .v_win = state_->v_win_at(fi, 0),
+                     .arch = arch_},
+                    s);
             }
         }
     }
@@ -981,13 +1013,13 @@ class Inkling2Verify final : public models::ModelVerify {
 
         spec::VerifyMode vm{};
         vm.caps = caps;
-        const int rem_ctx = m_.state_->kv.mapped_ctx - pos;
-        if (rem_ctx < k_inkling2_max_tree_nodes) {
+        const int remaining_tokens = m_.state_->kv.max_ctx - pos;
+        if (remaining_tokens < k_inkling2_max_tree_nodes) {
             vm.allow_branching_tree = false;
         } else if (drafter_.kind() == spec::Kind::hybrid) {
             vm.allow_branching_tree =
                 can_wide_verify_ && (!m_.wide_.initialized || m_.wide_.max_tokens >= 16) &&
-                rem_ctx >= 16;
+                remaining_tokens >= 16;
         } else {
             vm.allow_branching_tree = true;
         }
@@ -1009,7 +1041,7 @@ class Inkling2Verify final : public models::ModelVerify {
         head::SamplerRng rng = req.rng;
         head::SamplingParams sp_topk = req.sampling;
         sp_topk.softcap = 0.0f;
-        const int rem_ctx = m_.state_->kv.mapped_ctx - req.pos;
+        const int remaining_tokens = m_.state_->kv.max_ctx - req.pos;
         const spec::Proposal& prop = *req.proposal;
         std::array<uint8_t, 8> round_path{};
         int verified_m = req.m;
@@ -1048,8 +1080,8 @@ class Inkling2Verify final : public models::ModelVerify {
             }
             out.taps_dev = req.record_taps ? m_.scratch_->out(verified_m).taps : nullptr;
         } else if (req.constrain_round) {
-            m_.verify_constrained_round(req.tokens, req.pos, rem_ctx, prop, req.sampling, rng,
-                                        req.has_modifiers, req.constraint, host_blk_, dev_blk_,
+            m_.verify_constrained_round(req.tokens, req.pos, remaining_tokens, prop, req.sampling,
+                                        rng, req.has_modifiers, req.constraint, host_blk_, dev_blk_,
                                         stream_, verified_m, acc, out.emitted);
             out.emitted_filled = true;
             out.verified_rows = verified_m;
@@ -1069,13 +1101,13 @@ class Inkling2Verify final : public models::ModelVerify {
 
             const bool can_switch = req.is_device_overlap ||
                                     (is_forced && use_greedy_switch_ &&
-                                     rem_ctx >= max_verify_w_ && prop.host_count < 0);
+                                     remaining_tokens >= max_verify_w_ && prop.host_count < 0);
             const bool crossing_tree_edge =
                 use_device_overlap_ && !drafter.native_tree_enabled_at(req.pos) &&
                 drafter.native_tree_enabled_at(req.pos + max_verify_w_ + Dspark::k_block);
             const bool do_overlap =
                 req.is_device_overlap && use_device_overlap_ && !crossing_tree_edge &&
-                (rem_ctx >= max_verify_w_ + Dspark::k_block);
+                (remaining_tokens >= max_verify_w_ + Dspark::k_block);
             const bool round_tree_active = can_switch && use_tree_spec_ &&
                                            m_.tree_spec_.accept_ready &&
                                            drafter.native_tree_enabled_at(req.pos);
@@ -1122,7 +1154,7 @@ class Inkling2Verify final : public models::ModelVerify {
                 const bool use_linear_pruned_topk =
                     supports_pruned_topk_ &&
                     (prop.mode != spec::Mode::distribution || prop.sparse_ids_dev != nullptr);
-                m_.verify_linear_round(rem_ctx, can_switch, greedy_, is_forced,
+                m_.verify_linear_round(remaining_tokens, can_switch, greedy_, is_forced,
                                        req.has_modifiers, use_linear_pruned_topk,
                                        req.generated_tokens, req.forced_tokens, widths_, prop,
                                        req.sampling, sp_topk, rng, host_blk_, dev_blk_, stream_,
@@ -1240,11 +1272,13 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
+        .slot0_pos =
+            !state_->slots.host_slot_pos.empty() ? &state_->slots.host_slot_pos[0] : nullptr,
         .cur_pos = &state_->length,
         .taps_dev = drafter.has_taps() ? scratch_->out(1).taps : nullptr,
         .stream = s,
         .vocab_size = arch_.vocab_unpadded,
-        .max_ctx_tokens = state_->kv.mapped_ctx,
+        .max_ctx_tokens = state_->kv.max_ctx,
         .logits_stride_elems = arch_.logits_stride,
         .max_decode_m = max_verify_w,
         .max_wide_rows = std::min(
@@ -1256,29 +1290,13 @@ spec::Stats Model::run_spec_decode(const SpecRequest& req,
         .use_decode_logits_for_m1 = true,
     };
 
-    class AutoGrowSink final : public spec::RoundSink {
-      public:
-        explicit AutoGrowSink(Model& model) noexcept : m_(model) {}
-        bool before_round(int pos, int max_toks) override {
-            const int want = std::min(m_.cfg_.max_ctx_tokens, pos + max_toks);
-            if (want > m_.state_->kv.mapped_ctx) {
-                (void)m_.grow_kv_pages(math::ceil_div(want, k_page_tokens));
-            }
-            return true;
-        }
-      private:
-        Model& m_;
-    };
-    AutoGrowSink auto_grow(*this);
-    spec::RoundSink* active_sink = req.sink != nullptr ? req.sink : &auto_grow;
-
     Inkling2Verify vm(*this, slot0_pages, drafter,
                       static_cast<MappedControlBlock*>(chain_host_.data()),
                       static_cast<MappedControlBlock*>(chain_host_.device_ptr()), s, widths,
                       max_verify_w);
     return spec::run_verify(vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens,
                             req.sampling, req.stop_ids, drafter, on_tokens, req.cancel,
-                            req.prompt_ids, active_sink, &draft_host_io_);
+                            req.prompt_ids, req.sink, &draft_host_io_);
 }
 
 }  // namespace seppia::models::inkling2

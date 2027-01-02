@@ -154,8 +154,9 @@ seal_decode_kernel(const SealDecodeParams p) {
     }
     __syncthreads();
 
-    uint32_t qb[k_ntn == 1 ? 8 : 1][2];
-    if constexpr (k_ntn == 1) {
+    constexpr bool k_cache_q = (k_ntn == 1) && (M > 1 || B_K >= 4);
+    uint32_t qb[k_cache_q ? 8 : 1][2];
+    if constexpr (k_cache_q) {
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             qb[ks][0] = *reinterpret_cast<const uint32_t*>(qh + gid * L::k_qhs + 16 * ks + 2 * t4);
@@ -163,7 +164,7 @@ seal_decode_kernel(const SealDecodeParams p) {
         }
     }
     auto qfrag = [&](int nn, int ks, int h) {
-        if constexpr (k_ntn == 1) return qb[ks][h];
+        if constexpr (k_cache_q) return qb[ks][h];
         return *reinterpret_cast<const uint32_t*>(
             qh + (8 * nn + gid) * L::k_qhs + 16 * ks + 2 * t4 + 8 * h);
     };
@@ -208,6 +209,11 @@ seal_decode_kernel(const SealDecodeParams p) {
     const int nb_far_raw =
         (p0 > k_rel_extent + k_seal_blk - 1) ? ((p0 - k_rel_extent) / k_seal_blk) : 0;
     const int nb_seal_far = min(nb_seal_end, max(nb_sink, nb_far_raw));
+    const int nb_seal_hi =
+        (M > 1 && p0 + M - 1 > kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens &&
+         (M - 1) >= (1 + ((-p0) & (k_seal_blk - 1))))
+            ? (nb_seal_end + 1)
+            : nb_seal_end;
     const int stride = active_cs * k_nw;
 
     {
@@ -257,49 +263,35 @@ seal_decode_kernel(const SealDecodeParams p) {
         }
     }
 
-    const auto* const kc = static_cast<const char*>(p.k_cache);
-    const auto* const vc = static_cast<const char*>(p.v_cache);
-    const auto* const ac = static_cast<const char*>(p.aux_cache);
-    auto blk_k = [&](int b) {
-        return kc + (static_cast<std::size_t>(b) * k_hkv + g) * Tag::k_key_block_bytes;
+    auto call_seal_block = [&](int block_idx, auto&& score_fn) {
+        const std::size_t off =
+            static_cast<std::size_t>(map_kv_page(p.block_table, p.max_pages, block_idx)) * k_hkv +
+            static_cast<std::size_t>(blockIdx.y);
+        attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
+            static_cast<const char*>(p.k_cache) + off * Tag::k_key_block_bytes,
+            static_cast<const char*>(p.v_cache) + off * Tag::k_val_block_bytes,
+            static_cast<const char*>(p.aux_cache) + off * Tag::k_aux_block_bytes,
+            l2::policy<Evict>(), qh, L::k_qhs, k_rows, f32(L::k_dotk) + warp * k_nrp, s_lut, qfrag,
+            score_fn, st, lane);
     };
-    auto blk_v = [&](int b) {
-        return vc + (static_cast<std::size_t>(b) * k_hkv + g) * Tag::k_val_block_bytes;
-    };
-    auto blk_a = [&](int b) {
-        return ac + (static_cast<std::size_t>(b) * k_hkv + g) * Tag::k_aux_block_bytes;
-    };
-    float* const s_dot_k = f32(L::k_dotk) + warp * k_nrp;
-    const uint64_t pol = l2::policy<Evict>();
 
     int bi = nb_sink + rank * k_nw + warp;
 #pragma unroll 1
     for (; bi < nb_seal_far; bi += stride) {
-        attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
-            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
-            [&](int, int row, float sc) {
-                return (k_rows == k_nrp || row < k_rows) ? sc : -INFINITY;
-            },
-            st, lane);
+        call_seal_block(bi, [&](int, int row, float sc) {
+            return (k_rows == k_nrp || row < k_rows) ? sc : -INFINITY;
+        });
     }
 
-    const int nb_seal_hi =
-        (M > 1 && p0 + M - 1 > kv::k_seal_sink_tokens + kv::k_seal_eff_tail_tokens &&
-         (M - 1) >= (1 + ((-p0) & (k_seal_blk - 1))))
-            ? (nb_seal_end + 1)
-            : nb_seal_end;
 #pragma unroll 1
     for (; bi < nb_seal_hi; bi += stride) {
         const int kbase = bi * k_seal_blk;
-        attend_seal_block_direct<B_K, B_V, k_ntn, Evict>(
-            blk_k(bi), blk_v(bi), blk_a(bi), pol, qh, L::k_qhs, k_rows, s_dot_k, s_lut, qfrag,
-            [&](int key, int row, float sc) {
-                const int dt_lo = (M > 1 && kbase >= kv::seal_boundary(p0))
-                                      ? (1 + ((-p0) & (k_seal_blk - 1)))
-                                      : 0;
-                return fix_score(key, row, sc, kbase, false, true, dt_lo, M);
-            },
-            st, lane);
+        call_seal_block(bi, [&](int key, int row, float sc) {
+            const int dt_lo = (M > 1 && kbase >= kv::seal_boundary(p0))
+                                  ? (1 + ((-p0) & (k_seal_blk - 1)))
+                                  : 0;
+            return fix_score(key, row, sc, kbase, false, true, dt_lo, M);
+        });
     }
 
     auto* const ml = reinterpret_cast<float2*>(smc + L::k_ml);
@@ -369,6 +361,11 @@ seal_decode_kernel(const SealDecodeParams p) {
         __syncthreads();
     }
 
+    const int ep_g = blockIdx.y;
+    const int ep_rank = blockIdx.x;
+    const int ep_active_cs = stride / k_nw;
+    const bool ep_owner = (ep_rank == 0);
+
     auto owner_writes = [&]() {
         for (int m = warp; m < M; m += k_nw) {
             const int pos = p0 + m;
@@ -376,7 +373,7 @@ seal_decode_kernel(const SealDecodeParams p) {
             const uint2 vu = *reinterpret_cast<const uint2*>(own_v() + m * k_d + 4 * lane);
             if (pos < k_seal_sink) {
                 const std::size_t off =
-                    (static_cast<std::size_t>(g) * k_seal_sink + static_cast<std::size_t>(pos)) *
+                    (static_cast<std::size_t>(ep_g) * k_seal_sink + static_cast<std::size_t>(pos)) *
                         k_d +
                     4 * lane;
                 *reinterpret_cast<uint2*>(p.k_sink + off) = ku;
@@ -385,12 +382,15 @@ seal_decode_kernel(const SealDecodeParams p) {
                 const std::size_t rslot =
                     static_cast<std::size_t>((pos - k_seal_sink) & (k_seal_ring - 1));
                 const std::size_t off =
-                    (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_d + 4 * lane;
+                    (static_cast<std::size_t>(ep_g) * k_seal_ring + rslot) * k_d + 4 * lane;
                 *reinterpret_cast<uint2*>(p.k_win + off) = ku;
                 *reinterpret_cast<uint2*>(p.v_win + off) = vu;
             }
         }
-        if constexpr (!Tree) store_conv_state(f32(L::k_nst), p.conv_k, p.conv_v, g, tid);
+        if constexpr (!Tree) {
+            store_conv_state(f32(L::k_nst), p.conv_k, p.conv_v, ep_g,
+                             static_cast<int>(threadIdx.x));
+        }
     };
 
     auto write_out = [&]() {
@@ -399,18 +399,18 @@ seal_decode_kernel(const SealDecodeParams p) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) x[e] = red[row * k_d + 4 * lane + e];
             const std::size_t h =
-                static_cast<std::size_t>(row / k_gqa) * k_hq + g * k_gqa + (row % k_gqa);
+                static_cast<std::size_t>(row / k_gqa) * k_hq + ep_g * k_gqa + (row % k_gqa);
             write_seal_row(
                 x, p.out + h * k_d,
                 [&](int dim) {
                     return __ldcg(p.proj + static_cast<std::size_t>(row / k_gqa) * k_proj_cols_full +
-                                  k_off_gate + (g * k_gqa + (row % k_gqa)) * k_d + dim);
+                                  k_off_gate + (ep_g * k_gqa + (row % k_gqa)) * k_d + dim);
                 },
                 lane);
         }
     };
 
-    if (active_cs == 1) {
+    if (ep_active_cs == 1) {
         if (warp == 0) {
 #pragma unroll
             for (int nn = 0; nn < k_ntn; ++nn) {
@@ -439,7 +439,7 @@ seal_decode_kernel(const SealDecodeParams p) {
         return;
     }
 
-    float* part = p.part + static_cast<std::size_t>(g * active_cs + rank) * k_rows * k_pstr;
+    float* part = p.part + static_cast<std::size_t>(ep_g * ep_active_cs + ep_rank) * k_rows * k_pstr;
     if (warp == 0) {
 #pragma unroll
         for (int dt = 0; dt < 8; ++dt)
@@ -465,7 +465,7 @@ seal_decode_kernel(const SealDecodeParams p) {
         }
     }
     __syncthreads();
-    for (int idx = tid; idx < k_rows * (k_d / 4); idx += k_nt) {
+    for (int idx = static_cast<int>(threadIdx.x); idx < k_rows * (k_d / 4); idx += k_nt) {
         const int row = idx / (k_d / 4);
         const int d4 = idx % (k_d / 4);
         __stcg(reinterpret_cast<float4*>(part + row * k_pstr) + d4,
@@ -473,29 +473,32 @@ seal_decode_kernel(const SealDecodeParams p) {
     }
 
     __shared__ uint32_t s_last;
-    if (!split_barrier_last(p.counters + 1 + g, active_cs, tid, s_last)) {
-        if (owner) owner_writes();
+    if (!split_barrier_last(p.counters + 1 + ep_g, ep_active_cs, static_cast<int>(threadIdx.x),
+                            s_last)) {
+        if (ep_owner) owner_writes();
         return;
     }
 
     float* const w_merge = f32(L::k_qh);
     for (int row = warp; row < k_rows; row += k_nw) {
         const float* const src =
-            p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
-        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, active_cs, lane,
+            p.part + static_cast<std::size_t>(ep_g * ep_active_cs) * k_rows * k_pstr +
+            row * k_pstr;
+        merge_split_weights<k_max_splits>(src, k_rows * k_pstr, ep_active_cs, lane,
                                           f32(L::k_sink)[row] * k_log2e,
                                           w_merge + row * k_max_splits);
     }
     __syncthreads();
 
-    for (int idx = tid; idx < k_rows * (k_d / 4); idx += k_nt) {
+    for (int idx = static_cast<int>(threadIdx.x); idx < k_rows * (k_d / 4); idx += k_nt) {
         const int row = idx / (k_d / 4);
         const int d4 = idx % (k_d / 4);
         const float* const wr = w_merge + row * k_max_splits;
         const float* const src =
-            p.part + static_cast<std::size_t>(g * active_cs) * k_rows * k_pstr + row * k_pstr;
+            p.part + static_cast<std::size_t>(ep_g * ep_active_cs) * k_rows * k_pstr +
+            row * k_pstr;
         float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int q = 0; q < active_cs; ++q) {
+        for (int q = 0; q < ep_active_cs; ++q) {
             const float f = wr[q];
             const float4 v = __ldcg(reinterpret_cast<const float4*>(src + q * k_rows * k_pstr) + d4);
             a.x = fmaf(v.x, f, a.x);
@@ -508,7 +511,7 @@ seal_decode_kernel(const SealDecodeParams p) {
     __syncthreads();
     write_out();
     pdl_launch_dependents();
-    if (owner) owner_writes();
+    if (ep_owner) owner_writes();
 }
 
 template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree>

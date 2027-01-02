@@ -176,7 +176,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
             if (is_full_seal_blk) {
                 constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
                 constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
-                const int phys_bi = gqa_map_block(block_table, max_pages, tok0 >> 4);
+                const int phys_bi = map_kv_page(block_table, max_pages, tok0 >> 4);
                 const int half = (HeadDim == 256) ? (warp >> 1) : 0;
                 const int sub_w = (HeadDim == 256) ? (warp & 1) : warp;
                 const std::size_t hb0_b =

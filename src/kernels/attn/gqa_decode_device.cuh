@@ -561,7 +561,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             if (t0 >= k_seal_sink && t0 < boundary && t1 == t0 + 1 && t2 == t0 + 2 &&
                 t3 == t0 + 3 && (t0 & 15) <= 12) {
                 constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(2 * 256 + 32);
-                const int phys_bi = gqa_map_block(block_table, max_pages, t0 >> 4);
+                const int phys_bi = map_kv_page(block_table, max_pages, t0 >> 4);
                 const int slot0 = t0 & 15;
                 const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
                 const char* const k0 = static_cast<const char*>(k_cache) + hb0 * k_blk_bytes;
@@ -626,7 +626,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                         make_uint2(bf16x2_to_f16x2_clamped(rv.x), bf16x2_to_f16x2_clamped(rv.y));
                 }
             } else {
-                const int phys_bi = gqa_map_block(block_table, max_pages, tok >> 4);
+                const int phys_bi = map_kv_page(block_table, max_pages, tok >> 4);
                 const int slot = tok & 15;
                 const std::size_t hb0 = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves;
                 float x0[4];

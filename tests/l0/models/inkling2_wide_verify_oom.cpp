@@ -2,8 +2,11 @@
 #include "cuda/probe.h"
 #include "cuda/check.h"
 #include "core/perf.h"
+#include "kernels/blas/blas.h"
 #include "l0_harness.h"
 #include "models/inkling2/internal.h"
+#include "spec/round.h"
+#include "synthetic/inkling2.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>
@@ -11,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -224,6 +229,306 @@ void test_inkling2_scratch_arena_fixed_ssot(GpuContext& ctx) {
     vram.check_clean("inkling2_scratch_arena_fixed_ssot");
 }
 
+class SyntheticBurstDrafter final : public spec::Drafter {
+  public:
+    SyntheticBurstDrafter(std::vector<int32_t> ref_tokens, int vocab_size, bool trigger_wide_once,
+                          Stream stream)
+        : ref_(std::move(ref_tokens)),
+          vocab_(vocab_size),
+          trigger_wide_once_(trigger_wide_once),
+          dev_tokens_(static_cast<std::size_t>(k_max_draft) * sizeof(int32_t)) {
+        (void)stream;
+    }
+
+    int wide_rounds = 0;
+    int last_wide_proposed = 0;
+    int last_wide_accepted = -1;
+
+    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 4; }
+    uint64_t fingerprint_hash() const noexcept override { return 0x51A1C0DEull; }
+    spec::Proposal proposal_buffers() const noexcept override {
+        spec::Proposal p{};
+        p.mode = spec::Mode::greedy_only;
+        p.tokens_dev = static_cast<const int32_t*>(dev_tokens_.data());
+        p.max_tokens = 4;
+        return p;
+    }
+
+    void reset(Stream) override {
+        emitted_ = 0;
+        wide_rounds = 0;
+        last_wide_proposed = 0;
+        last_wide_accepted = -1;
+    }
+
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream stream) override {
+        return make_linear_proposal(stream);
+    }
+
+    spec::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
+                           const uint16_t*, int, float, uint64_t, Stream stream) override {
+        emitted_ += static_cast<int>(verified_tokens.size());
+        return make_linear_proposal(stream);
+    }
+
+    void finish_round(std::span<const int32_t> accepted_tokens, const int32_t*, const uint16_t*,
+                      int, Stream) override {
+        emitted_ += static_cast<int>(accepted_tokens.size());
+    }
+
+    int wide_draft_tokens(std::span<int32_t> out_tokens, float) const noexcept override {
+        if (!trigger_wide_once_ || wide_rounds > 0) return 0;
+        const int want = std::min(15, static_cast<int>(out_tokens.size()));
+        if (want < spec::k_min_wide_draft_tokens) return 0;
+        const int base = emitted_ + 1;
+        for (int i = 0; i < want; ++i) {
+            const int idx = base + i;
+            int32_t tok = (idx < static_cast<int>(ref_.size())) ? ref_[static_cast<std::size_t>(idx)]
+                                                                : 1;
+            if (i == 3) tok = (tok + 1) % vocab_;
+            out_tokens[static_cast<std::size_t>(i)] = tok;
+        }
+        return want;
+    }
+
+    void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
+        ++wide_rounds;
+        last_wide_proposed = proposed_tokens;
+        last_wide_accepted = accepted_tokens;
+    }
+
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+  private:
+    static constexpr int k_max_draft = 32;
+
+    spec::Proposal make_linear_proposal(Stream stream) {
+        std::array<int32_t, 3> host{};
+        const int base = emitted_ + 1;
+        for (int i = 0; i < 3; ++i) {
+            const int idx = base + i;
+            int32_t tok = (idx < static_cast<int>(ref_.size())) ? ref_[static_cast<std::size_t>(idx)]
+                                                                : 1;
+            if (i == 2) tok = (tok + 1) % vocab_;
+            host[static_cast<std::size_t>(i)] = tok;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), host.data(), host.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+        spec::Proposal p = proposal_buffers();
+        p.host_count = 3;
+        return p;
+    }
+
+    std::vector<int32_t> ref_;
+    int vocab_ = 1024;
+    bool trigger_wide_once_ = false;
+    int emitted_ = 0;
+    cuda::DeviceBuffer dev_tokens_;
+};
+
+int32_t argmax_dev_logits(const float* logits_dev, int vocab_size, Stream stream) {
+    std::vector<float> host(static_cast<std::size_t>(vocab_size));
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), logits_dev, host.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    int32_t best_id = 0;
+    float best_val = host[0];
+    for (int i = 1; i < vocab_size; ++i) {
+        if (host[static_cast<std::size_t>(i)] > best_val) {
+            best_val = host[static_cast<std::size_t>(i)];
+            best_id = i;
+        }
+    }
+    return best_id;
+}
+
+void test_inkling2_paged_solo_after_c4_and_wide_rollback(GpuContext& ctx) {
+    {
+        cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
+        seppia::kernels::blas::prewarm(0, warm_stream.get());
+        cuda::sync_setup(warm_stream.get());
+    }
+    test::TempDir tmp("seppia_ik2_paged_solo_spec");
+    test::synthetic::BuildOptions bopts{};
+    bopts.with_native_drafter = false;
+    const test::synthetic::CheckpointPaths cp =
+        test::synthetic::inkling2_synthetic().write_checkpoint(tmp.path(), bopts);
+    SEPPIA_TEST_CHECK(!cp.model_path.empty());
+    const ModelConfig syn_model_cfg = models::detect_model(cp.model_path).config;
+
+    const std::vector<int32_t> prompt = {
+        7, 13, 29, 41, 53, 67, 79, 89, 101, 113,
+        127, 139, 149, 163, 179, 191, 199, 211, 227, 239,
+    };
+    constexpr int k_gen_tokens = 24;
+    constexpr int k_ctx_tokens = 256;
+    constexpr int k_total_pages = k_ctx_tokens / k_page_tokens;
+
+    for (const kv::Format fmt : {kv::Format::bf16, kv::Format::seal4}) {
+        VramScope vram;
+        {
+            models::RuntimeConfig cfg{};
+            cfg.model_path = cp.model_path;
+            cfg.model = syn_model_cfg;
+            cfg.facts = ctx.facts;
+            cfg.profile.precision.dense = weights::QuantFormat::bf16;
+            cfg.profile.precision.kv = fmt;
+            cfg.profile.precision.paths = ctx.paths;
+            cfg.profile.prefill_chunk_tokens = 64;
+            cfg.max_ctx_tokens = k_ctx_tokens;
+            cfg.enable_spec = true;
+            cfg.use_cuda_graphs = false;
+
+            Model model(cfg, weights::edit::Plan{});
+            SEPPIA_TEST_EQ(model.supports_paged_solo_spec(), !model.kv_resident_active());
+            SEPPIA_TEST_CHECK(model.supports_paged_solo_spec());
+
+            const int vocab = model.vocab_size();
+            const models::PrefillOut ref_pf =
+                model.prefill_one(models::PrefillRequest{.tokens = prompt}, nullptr);
+            SEPPIA_TEST_CHECK(ref_pf.last_logits_dev != nullptr);
+            std::vector<int32_t> ref_tokens;
+            ref_tokens.reserve(k_gen_tokens);
+            int32_t cur_tok = argmax_dev_logits(ref_pf.last_logits_dev, vocab, model.stream());
+            ref_tokens.push_back(cur_tok);
+            int cur_pos = static_cast<int>(prompt.size());
+            while (static_cast<int>(ref_tokens.size()) < k_gen_tokens) {
+                const std::array<int32_t, 1> step_in{cur_tok};
+                const float* logits = model.step_logits(step_in, cur_pos);
+                cur_tok = argmax_dev_logits(logits, vocab, model.stream());
+                ref_tokens.push_back(cur_tok);
+                ++cur_pos;
+            }
+
+            const mem::PoolConfig pool_cfg{
+                .max_slots = 4,
+                .kv =
+                    {
+                        .ctx_tokens = k_ctx_tokens,
+                        .page_tokens = k_page_tokens,
+                        .reserved_pages = k_total_pages,
+                        .initial_mapped_pages = k_total_pages,
+                        .floor_pages = k_total_pages,
+                    },
+                .max_spec_verify_rows = 16,
+                .prefill_chunk_tokens = 64,
+            };
+            model.init_batch_pool(pool_cfg);
+            SEPPIA_TEST_EQ(model.supports_paged_solo_spec(), !model.kv_resident_active());
+
+            const std::array<std::array<int32_t, 4>, 4> c4_pages = {{
+                {{0, 4, 8, 12}},
+                {{1, 5, 9, 13}},
+                {{2, 6, 10, 14}},
+                {{3, 7, 11, 15}},
+            }};
+            std::array<nn::SlotInput, 4> batch_slots{};
+            std::array<nn::SlotSampling, 4> batch_sampling{};
+            for (int s = 0; s < 4; ++s) {
+                model.reset_slot(s);
+                model.update_kv_pages(models::KvPageOp{
+                    .kind = models::KvPageOpKind::set_slot,
+                    .slot_id = s,
+                    .pages = c4_pages[static_cast<std::size_t>(s)],
+                });
+                std::vector<int32_t> dirty_prompt(18);
+                for (int j = 0; j < 18; ++j) dirty_prompt[static_cast<std::size_t>(j)] = 300 + s * 31 + j;
+                const models::PrefillOut pf = model.prefill_one(
+                    models::PrefillRequest{
+                        .tokens = dirty_prompt,
+                        .slot_id = s,
+                        .page_ids = c4_pages[static_cast<std::size_t>(s)],
+                        .total_seq_tokens = static_cast<int>(dirty_prompt.size()),
+                    },
+                    nullptr);
+                SEPPIA_TEST_CHECK(pf.last_logits_dev != nullptr);
+                batch_slots[static_cast<std::size_t>(s)] = nn::SlotInput{
+                    .slot_id = s,
+                    .token_id = 350 + s,
+                    .seq_tokens = static_cast<int32_t>(dirty_prompt.size()),
+                    .draft_tokens = 0,
+                    .offset_rows = s,
+                };
+                batch_sampling[static_cast<std::size_t>(s)] = nn::SlotSampling{};
+            }
+            const nn::BatchOut c4_out = model.step_batch(nn::BatchRequest{
+                .bucket_slots = 4,
+                .verify_bucket_rows = 0,
+                .active_slots = 4,
+                .total_rows = 4,
+                .slots = batch_slots,
+                .sampling = batch_sampling,
+                .allow_graph = false,
+            });
+            SEPPIA_TEST_EQ(c4_out.sampled_tokens.size(), std::size_t{4});
+
+            const std::array<std::vector<int32_t>, 2> scrambled_sets = {{
+                {11, 7, 13, 3, 9, 1, 14, 5, 10, 2, 12, 4, 8, 6, 15, 0},
+                {14, 2, 10, 6, 15, 1, 12, 4, 8, 0, 13, 3, 9, 5, 11, 7},
+            }};
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool trigger_wide = (mode == 1);
+                for (int s = 0; s < 4; ++s) model.reset_slot(s);
+                const auto& pages = scrambled_sets[static_cast<std::size_t>(mode)];
+                model.update_kv_pages(models::KvPageOp{
+                    .kind = models::KvPageOpKind::set_slot,
+                    .slot_id = 0,
+                    .pages = pages,
+                });
+                const models::PrefillOut pf = model.prefill_one(
+                    models::PrefillRequest{
+                        .tokens = prompt,
+                        .slot_id = 0,
+                        .page_ids = pages,
+                        .total_seq_tokens = static_cast<int>(prompt.size()),
+                    },
+                    nullptr);
+                SEPPIA_TEST_CHECK(pf.last_logits_dev != nullptr);
+
+                SyntheticBurstDrafter drafter(ref_tokens, vocab, trigger_wide, model.stream());
+                std::vector<int32_t> got_tokens;
+                got_tokens.reserve(k_gen_tokens);
+                Sampling sp{};
+                sp.temperature = 0.0f;
+                const models::SpecRequest sreq{
+                    .first_logits_dev = pf.last_logits_dev,
+                    .start_pos = static_cast<int>(prompt.size()),
+                    .max_new_tokens = k_gen_tokens,
+                    .sampling = sp,
+                    .drafter = &drafter,
+                    .prompt_ids = prompt,
+                };
+                const auto on_tok = [&](std::span<const int32_t> emitted) {
+                    got_tokens.insert(got_tokens.end(), emitted.begin(), emitted.end());
+                    return true;
+                };
+                (void)model.run_spec_decode(sreq, on_tok);
+
+                SEPPIA_TEST_EQ(got_tokens.size(), ref_tokens.size());
+                for (std::size_t i = 0; i < ref_tokens.size(); ++i) {
+                    SEPPIA_TEST_EQ(got_tokens[i], ref_tokens[i]);
+                }
+                if (trigger_wide) {
+                    SEPPIA_TEST_CHECK(drafter.wide_rounds >= 1);
+                    SEPPIA_TEST_EQ(drafter.last_wide_proposed, 15);
+                    SEPPIA_TEST_EQ(drafter.last_wide_accepted, 3);
+                }
+            }
+        }
+        ctx.sync();
+        vram.check_clean("inkling2_paged_solo_after_c4_and_wide_rollback");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -237,5 +542,6 @@ int main() {
         test_wide_verify_oom_atomic_and_unpoisoned(ctx);
         test_measure_batch_scratch_dominates_all_buckets();
         test_inkling2_scratch_arena_fixed_ssot(ctx);
+        test_inkling2_paged_solo_after_c4_and_wide_rollback(ctx);
     });
 }

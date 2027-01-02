@@ -157,10 +157,13 @@ struct Decode {
     bool log_scaling = false;
     const uint64_t* tree_mask = nullptr;
     const int8_t* pos_delta = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     Workspace workspace{};
     void* out = nullptr;
     Shape shape{};
 };
+static_assert(std::is_trivially_copyable_v<Decode>);
 
 void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
@@ -174,8 +177,11 @@ struct SealStep {
     void* aux_cache[kv::k_max_full_visits]{};
     const void* k_win[kv::k_max_full_visits]{};
     const void* v_win[kv::k_max_full_visits]{};
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     Shape shape{};
 };
+static_assert(std::is_trivially_copyable_v<SealStep>);
 
 void seal_step(const SealStep& args, Stream stream);
 
@@ -198,8 +204,11 @@ struct CompactKv {
     const void* backup_k = nullptr;
     const void* backup_v = nullptr;
     const int64_t* backup_pos = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_pages = 0;
     Shape shape{};
 };
+static_assert(std::is_trivially_copyable_v<CompactKv>);
 
 void compact_kv(const CompactKv& args, Stream stream);
 
