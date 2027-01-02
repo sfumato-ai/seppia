@@ -390,6 +390,39 @@ void check_muse_glimmer_prefill_chunks_and_24g_batch4() {
     SEPPIA_TEST_CHECK(planned.is_feasible);
     SEPPIA_TEST_CHECK(planned.pool.max_slots >= 4);
     SEPPIA_TEST_CHECK(planned.pool.kv.ctx_tokens >= 32768);
+
+    mem::PlanRequest seal24 = req;
+    seal24.ctx = {mem::CtxMode::auto_fit, 32768};
+    seal24.kv_format = kv::Format::seal4;
+    seal24.is_kv_format_explicit = true;
+    seal24.max_decode_m = models::muse_glimmer::k_max_decode_m;
+    seal24.solo_wide = mem::SoloWideMode::wide_suffix;
+    seal24.pool_limits = mem::make_pool_limits({
+        .max_slots = 32,
+        .recommended_max_slots = 32,
+        .checkpoint_slots = 16,
+        .max_spec_verify_rows = nn::k_max_spec_verify_rows,
+        .requested_max_batch_slots = 4,
+        .use_multi_slot_spec = true,
+        .max_neural_slots = 4,
+        .max_suffix_slots = 32,
+        .auto_expand_slots = false,
+    });
+    const auto planned_seal24 = mem::plan(hw.devices, hw.host, fp24, seal24);
+    SEPPIA_TEST_CHECK(planned_seal24.is_feasible);
+    SEPPIA_TEST_CHECK(planned_seal24.pool.max_spec_verify_rows >=
+                      models::muse_glimmer::k_max_decode_m);
+
+    const std::array<mem::DeviceSnapshot, 1> hw80{test_fixtures::make_gpu_by_vram(80)};
+    mem::PlanRequest high_fp8 = seal24;
+    high_fp8.kv_format = kv::Format::fp8;
+    const auto planned_fp8_80 = mem::plan(hw80, hw.host, fp24, high_fp8);
+    SEPPIA_TEST_CHECK(planned_fp8_80.is_feasible);
+    SEPPIA_TEST_CHECK(planned_fp8_80.pool.max_spec_verify_rows >= nn::k_max_spec_verify_rows);
+    const auto planned_seal_80 = mem::plan(hw80, hw.host, fp24, seal24);
+    SEPPIA_TEST_CHECK(planned_seal_80.is_feasible);
+    SEPPIA_TEST_CHECK(planned_seal_80.pool.max_spec_verify_rows >=
+                      models::muse_glimmer::k_max_decode_m);
 }
 
 void check_mtp_warm_plan_dedup() {

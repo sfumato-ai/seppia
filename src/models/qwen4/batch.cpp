@@ -101,7 +101,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     });
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, state_->slots.max_slots),
-        .max_spec_verify_rows = state_->batch_logits_rows,
+        .max_spec_verify_rows = state_->fitted_spec_verify_rows,
         .suffix_slots = has_suffix ? 1 : 0,
     };
     const bool has_dual_dispatch = weights_ != nullptr && weights_->moe_cache.has_planes();
@@ -118,7 +118,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = state_->slots.max_slots,
-        .max_verify_rows = state_->batch_logits_rows,
+        .max_verify_rows = state_->fitted_spec_verify_rows,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };

@@ -2123,8 +2123,7 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
     if (allow_solo_spec && solo_verify_ready && active_.size() == 1 && active_req.slot_id == 0 &&
         has_spec_source() && !active_req.req->sampling.logprobs &&
         !runtime_.kv_resident_active() &&
-        (drafter_ == nullptr ||
-         runtime_.supports_solo_fastpath(*drafter_, active_req.req->sampling)) &&
+        runtime_.supports_solo_fastpath(drafter_, active_req.req->sampling) &&
         (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
         {

@@ -887,7 +887,7 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
                 info_.supports_paged_solo_spec = true;
             }
 
-            bool supports_solo_fastpath(const spec::Drafter&, const Sampling&) const noexcept override {
+            bool supports_solo_fastpath(const spec::Drafter*, const Sampling&) const noexcept override {
                 return allow_solo_fastpath_;
             }
 
@@ -929,13 +929,16 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
             int caps_verify_rows;
             int batch_verify_rows;
             bool allow_fastpath;
+            bool suffix_only;
             int expect_solo;
             bool expect_batch;
         };
-        const std::array<SeamCase, 3> seam_cases = {{
-            {128, 16, false, 0, true},
-            {128, 16, true, 1, false},
-            {0, 0, true, 1, false},
+        const std::array<SeamCase, 5> seam_cases = {{
+            {128, 16, false, false, 0, true},
+            {128, 16, true, false, 1, false},
+            {0, 0, true, false, 1, false},
+            {128, 16, false, true, 0, true},
+            {128, 16, true, true, 1, false},
         }};
         for (const SeamCase& sc : seam_cases) {
             seppia::test::ContractConfig cfg{};
@@ -945,11 +948,14 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
             FastpathSeamRuntime runtime(cfg, sc.caps_verify_rows, sc.batch_verify_rows,
                                         sc.allow_fastpath);
             TrackingDrafter drafter;
+            spec::SuffixPool suffix_pool;
+            if (sc.suffix_only) suffix_pool.init(2);
             engine::LoopConfig lcfg{};
             lcfg.prefill_chunk_tokens = 64;
             lcfg.idle_vmm_reclaim_ms = 0;
             lcfg.allow_solo_spec = true;
-            engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+            engine::Loop loop(runtime, sc.suffix_only ? nullptr : &drafter, nullptr, lcfg, nullptr,
+                              sc.suffix_only ? &suffix_pool : nullptr);
             const std::array<int32_t, 4> ids{1, 2, 3, 4};
             Prompt prompt{};
             prompt.ids = ids;

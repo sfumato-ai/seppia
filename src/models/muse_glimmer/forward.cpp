@@ -865,9 +865,17 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (!graphs_enabled_ || !batch_pool_initialized_) return;
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && dev_taps_ != nullptr;
+    const nn::BatchSpec bspec = batch_spec();
     const bool trees =
-        drafter_ && drafter_->caps().supports_tree && batch_spec().supports_batch_trees;
+        drafter_ && drafter_->caps().supports_tree && bspec.supports_batch_trees;
     const bool has_suffix = models::has_suffix_drafter(cfg_.profile.drafter, drafter_);
+    const mem::SoloWideMode solo_wide =
+        (drafter_ != nullptr || has_suffix)
+            ? mem::plan_solo_wide_mode(
+                  drafter_ != nullptr ? drafter_->caps().kind : spec::Kind::suffix, has_suffix,
+                  family().caps.max_dflash2_cascade_passes)
+            : mem::SoloWideMode::none;
+    const int fitted_verify_rows = bspec.max_spec_verify_rows;
 
     const mem::WarmGraphProfile profile = warm_graph_profile({
         .fast_head = fast,
@@ -877,13 +885,14 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     });
     const mem::PoolConfig pool_cfg{
         .max_slots = std::max(1, slots_.max_slots),
-        .max_spec_verify_rows = batch_logits_rows_,
+        .max_spec_verify_rows = fitted_verify_rows,
         .suffix_slots = has_suffix ? 1 : 0,
     };
     const std::size_t need_entries = mem::step_graph_cache_capacity(
         mem::count_warm_graphs(profile, pool_cfg, drafter_ != nullptr,
                                {.embed_on_host = embed_on_host_,
-                                .kv_is_sealed = kv::is_sealed(kv_.format)}),
+                                .kv_is_sealed = kv::is_sealed(kv_.format),
+                                .solo_wide = solo_wide}),
         false);
     if (need_entries > step_graphs_.max_entries()) {
         step_graphs_.set_max_entries(need_entries);
@@ -897,35 +906,28 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     const models::WarmGraphPlan plan{
         .flags = warm_flags,
         .max_slots = slots_.max_slots,
-        .max_verify_rows = batch_logits_rows_,
+        .max_verify_rows = fitted_verify_rows,
         .max_decode_m = profile.max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
     };
 
     const Stream stream = stream_.get();
     const auto extra_warm = [&] {
-        const int max_tree_cap = max_solo_tree_nodes(kv_.format);
-        const int drafter_cap =
-            (drafter_ != nullptr && drafter_->caps().max_verify_nodes > 0)
-                ? std::min(max_tree_cap, drafter_->caps().max_verify_nodes)
-                : max_tree_cap;
         const int bucket_cap =
-            verify_row_buckets.empty()
-                ? drafter_cap
-                : std::max(drafter_cap, *std::ranges::max_element(verify_row_buckets));
-        const int wide_cap =
-            (fast && !kv::is_sealed(kv_.format)) ? std::max(bucket_cap, k_max_step_rows)
-                                                 : bucket_cap;
+            verify_row_buckets.empty() ? 0 : *std::ranges::max_element(verify_row_buckets);
+        const int solo_cap =
+            verify_row_buckets.empty() ? 1 : std::max(bucket_cap, slots_.max_slots);
         const SoloWarmConfig solo_cfg{
             .fast_head = fast,
-            .has_drafter = drafter_ != nullptr,
+            .has_drafter = drafter_ != nullptr && !verify_row_buckets.empty(),
             .has_taps = taps,
             .supports_tree = drafter_ != nullptr && drafter_->caps().supports_tree &&
                              dev_tree_spec_ != nullptr,
             .embed_on_host = embed_on_host_,
             .kv_is_sealed = kv::is_sealed(kv_.format),
-            .verify_cap = wide_cap,
+            .verify_cap = solo_cap,
             .max_ctx = kv_.max_ctx,
+            .solo_wide = solo_wide,
         };
         const auto run_solo_spec = [&](const SoloWarmSpec& sp) {
             SEPPIA_CHECK(sp.head_path != nn::HeadSamplePath::dense_logits ||

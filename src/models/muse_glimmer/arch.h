@@ -476,7 +476,6 @@ inline std::size_t estimate_bound_arena_bytes(const ArchParams& arch, int prefil
     return swa_stash + slot_meta + fixed_io + prefill_io + taps + prefill_taps;
 }
 
-inline constexpr std::array<int, 6> k_wide_solo_widths{24, 32, 48, 64, 96, 128};
 inline constexpr std::array<int, 3> k_solo_tree_widths{8, 12, 16};
 
 enum StepFlags : uint8_t {
@@ -556,6 +555,7 @@ struct SoloWarmConfig {
     bool kv_is_sealed = false;
     int verify_cap = k_max_decode_m;
     int max_ctx = 0;
+    mem::SoloWideMode solo_wide = mem::SoloWideMode::none;
 };
 
 inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
@@ -571,59 +571,58 @@ inline void for_each_solo_warm_spec(const SoloWarmConfig& cfg,
     const int cap = std::min(cfg.max_ctx, cfg.verify_cap);
     const nn::HeadSamplePath fast_path =
         cfg.fast_head ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
-    const auto emit_taps_pair = [&](int rows, bool is_tree, nn::HeadSamplePath hp, bool handoff) {
+    const auto emit_one = [&](int rows, bool is_tree, nn::HeadSamplePath hp, bool handoff) {
         if (rows < 1 || rows > cap) return;
         if (cfg.kv_is_sealed && rows > (is_tree ? k_max_seal_verify_nodes : k_max_decode_m)) return;
         if (hp == nn::HeadSamplePath::dense_logits && rows > k_max_decode_m) return;
-        emit({rows, is_tree, hp, false, handoff});
-        if (cfg.has_taps) emit({rows, is_tree, hp, true, handoff});
+        if (rows == 1 && !is_tree && hp == nn::HeadSamplePath::dense_logits && !cfg.has_taps &&
+            !handoff) {
+            return;
+        }
+        emit({rows, is_tree, hp, cfg.has_taps, handoff});
     };
     for (int rows = 1; rows <= k_max_decode_m; ++rows) {
-        emit_taps_pair(rows, false, fast_path, false);
+        emit_one(rows, false, fast_path, false);
         if (cfg.fast_head) {
-            emit_taps_pair(rows, false, nn::HeadSamplePath::dense_logits, false);
+            emit_one(rows, false, nn::HeadSamplePath::dense_logits, false);
             if (rows > 1 && !cfg.embed_on_host) {
-                emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, true);
+                emit_one(rows, false, nn::HeadSamplePath::pruned_argmax, true);
             }
         }
     }
-    if (cfg.fast_head && !cfg.kv_is_sealed) {
-        for (int rows : k_wide_solo_widths) {
-            emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, false);
-            if (!cfg.embed_on_host) {
-                emit_taps_pair(rows, false, nn::HeadSamplePath::pruned_argmax, true);
+    if (cfg.fast_head && !cfg.kv_is_sealed && cfg.solo_wide != mem::SoloWideMode::none) {
+        for (int rows : mem::solo_wide_warm_buckets(cfg.solo_wide)) {
+            if (rows > k_max_decode_m) {
+                emit_one(rows, false, nn::HeadSamplePath::pruned_argmax, false);
             }
         }
     }
     if (cfg.fast_head && cfg.has_taps && cfg.supports_tree && !cfg.embed_on_host) {
         for (int rows : k_solo_tree_widths) {
-            emit_taps_pair(rows, true, nn::HeadSamplePath::pruned_argmax, false);
+            emit_one(rows, true, nn::HeadSamplePath::pruned_argmax, false);
         }
     }
 }
 
 inline constexpr mem::WarmFlags k_base_warm_flags =
-    mem::k_warm_topk_verify | mem::k_warm_seal_after;
+    mem::k_warm_topk_verify | mem::k_warm_seal_after | mem::k_warm_solo_wide_unsealed;
 
 constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileInput& in) noexcept {
     mem::WarmFlags flags = k_base_warm_flags;
     if (in.fast_head) flags |= mem::k_warm_fast_head;
     if (in.record_taps) flags |= mem::k_warm_record_taps;
     if (in.use_trees) flags |= mem::k_warm_trees;
-    const int tap_mult = in.record_taps ? 2 : 1;
     int extra_verify_solo = 0;
     int extra_verify_solo_gpu_embed = 0;
+    std::uint8_t solo_wide_per_bucket = 0;
     if (in.has_drafter) {
-        extra_verify_solo = (tap_mult - 1) + (in.fast_head ? tap_mult : 0) +
-                            (k_max_decode_m - 1) * (in.fast_head ? 2 : 1) * tap_mult +
-                            (in.fast_head ? static_cast<int>(k_wide_solo_widths.size()) * tap_mult
-                                          : 0);
+        extra_verify_solo = (in.record_taps ? 1 : 0) + (in.fast_head ? 1 : 0) +
+                            (k_max_decode_m - 1) * (in.fast_head ? 2 : 1);
         if (in.fast_head) {
-            extra_verify_solo_gpu_embed =
-                (k_max_decode_m - 1 + static_cast<int>(k_wide_solo_widths.size())) * tap_mult;
+            solo_wide_per_bucket = 1u;
+            extra_verify_solo_gpu_embed = k_max_decode_m - 1;
             if (in.record_taps && in.use_trees) {
-                extra_verify_solo_gpu_embed +=
-                    static_cast<int>(k_solo_tree_widths.size()) * tap_mult;
+                extra_verify_solo_gpu_embed += static_cast<int>(k_solo_tree_widths.size());
             }
         }
     }
@@ -633,6 +632,7 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
         .extra_solo_graphs = 1,
         .extra_verify_solo_graphs = extra_verify_solo,
         .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .solo_wide_graphs_per_bucket = solo_wide_per_bucket,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);
     return profile;

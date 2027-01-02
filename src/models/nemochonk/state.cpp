@@ -540,9 +540,12 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     const int reported_ckpt_slots =
         st.batch_pool_initialized ? slots_.checkpoint_slots
                                   : (has_rec ? nn::k_max_checkpoint_slots : 0);
-    const int max_verify_cap = k_max_step_rows;
+    const int max_verify_cap = std::min(k_max_step_rows, nn::k_max_spec_verify_rows);
     const int reported_verify_rows =
-        st.batch_pool_initialized ? std::min(st.batch_logits_rows, max_verify_cap) : max_verify_cap;
+        st.batch_pool_initialized
+            ? std::clamp(cfg_.memory_plan.pool.max_spec_verify_rows, 0,
+                         std::min(st.batch_logits_rows, max_verify_cap))
+            : max_verify_cap;
     return nn::BatchSpec{
         .branch_mode = has_rec ? nn::BranchMode::checkpointed : nn::BranchMode::any_page,
         .page_tokens = pt,

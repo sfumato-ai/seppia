@@ -153,159 +153,183 @@ void verify_muse_glimmer_closure() {
                     .record_taps = record_taps,
                     .use_trees = use_tree,
                 });
-                const mem::PoolConfig pool{
-                    .max_slots = k_max_slots,
-                    .max_spec_verify_rows = has_drafter ? k_max_verify : 0,
-                    .suffix_slots = has_drafter ? 1 : 0,
-                };
-                const mem::WarmGraphPlan plan{
-                    .flags = profile.flags | mem::k_warm_graphs_enabled | mem::k_warm_pool_ready |
-                             (pool.suffix_slots > 0 ? mem::k_warm_suffix_burst : mem::k_warm_none),
-                    .max_slots = k_max_slots,
-                    .max_verify_rows = has_drafter ? k_max_verify : 0,
-                    .max_decode_m = mg::k_max_decode_m,
-                };
-                const mg::StepKeyContext ctx{
-                    .kv_format = kv::Format::int8,
-                    .kv_generation = 1u,
-                };
+                for (const bool kv_is_sealed : {false, true}) {
+                    for (const bool embed_on_host : {false, true}) {
+                        for (const mem::SoloWideMode solo_wide :
+                             {mem::SoloWideMode::none, mem::SoloWideMode::wide_suffix}) {
+                            if (!has_drafter && solo_wide != mem::SoloWideMode::none) continue;
+                            const mem::PoolConfig pool{
+                                .max_slots = k_max_slots,
+                                .max_spec_verify_rows = has_drafter ? k_max_verify : 0,
+                                .suffix_slots = has_drafter ? 1 : 0,
+                            };
+                            const mem::WarmGraphPlan plan{
+                                .flags = profile.flags | mem::k_warm_graphs_enabled |
+                                         mem::k_warm_pool_ready |
+                                         (pool.suffix_slots > 0 ? mem::k_warm_suffix_burst
+                                                                : mem::k_warm_none),
+                                .max_slots = k_max_slots,
+                                .max_verify_rows = has_drafter ? k_max_verify : 0,
+                                .max_decode_m = mg::k_max_decode_m,
+                            };
+                            const mg::StepKeyContext ctx{
+                                .kv_format = kv_is_sealed ? kv::Format::seal4 : kv::Format::int8,
+                                .kv_generation = 1u,
+                            };
 
-                KeySet warmed;
-                const auto record_mg_batch = [&](const mem::WarmBatch& b) {
-                    const int eff_rows = mg::pick_step_row_bucket(b.rows);
-                    const bool is_verify = (b.rows > b.slots) || b.force_verify;
-                    const nn::HeadSamplePath hp =
-                        (!fast_head || eff_rows > mem::k_max_pruned_batch_rows ||
-                         b.head == mem::WarmHead::dense || b.head == mem::WarmHead::masked)
-                            ? nn::HeadSamplePath::dense_logits
-                            : (b.head == mem::WarmHead::topk ? nn::HeadSamplePath::pruned_topk
-                                                             : nn::HeadSamplePath::pruned_argmax);
-                    const std::uint8_t flags =
-                        mg::make_batch_step_flags(false, is_verify, b.record_taps, b.use_tree);
-                    warmed.insert(mg::make_step_key(ctx, eff_rows, b.slots, hp,
-                                                    nn::StepKind::batch_verify, flags));
-                };
-                mem::for_each_warm_graph(plan, slot_buckets, verify_buckets, record_mg_batch);
-                const mg::SoloWarmConfig solo_cfg{
-                    .fast_head = fast_head,
-                    .has_drafter = has_drafter,
-                    .has_taps = record_taps,
-                    .supports_tree = use_tree,
-                    .embed_on_host = false,
-                    .kv_is_sealed = false,
-                    .verify_cap = has_drafter ? 128 : mg::k_max_decode_m,
-                    .max_ctx = 4096,
-                };
-                const auto record_mg_solo = [&](const mg::SoloWarmSpec& s) {
-                    const std::uint8_t flags = mg::make_solo_step_flags(
-                        true, false, s.rows, s.record_taps, s.is_tree, s.is_device_handoff);
-                    const nn::StepKind sk =
-                        (s.is_tree || s.rows > mg::k_max_decode_m) ? nn::StepKind::wide_verify
-                                                                   : nn::StepKind::linear_decode;
-                    warmed.insert(mg::make_step_key(ctx, s.rows, 1, s.head_path, sk, flags));
-                };
-                mg::for_each_solo_warm_spec(solo_cfg, record_mg_solo);
+                            KeySet warmed;
+                            const auto record_mg_batch = [&](const mem::WarmBatch& b) {
+                                const int eff_rows = mg::pick_step_row_bucket(b.rows);
+                                const bool is_verify = (b.rows > b.slots) || b.force_verify;
+                                const nn::HeadSamplePath hp =
+                                    (!fast_head || eff_rows > mem::k_max_pruned_batch_rows ||
+                                     b.head == mem::WarmHead::dense ||
+                                     b.head == mem::WarmHead::masked)
+                                        ? nn::HeadSamplePath::dense_logits
+                                        : (b.head == mem::WarmHead::topk
+                                               ? nn::HeadSamplePath::pruned_topk
+                                               : nn::HeadSamplePath::pruned_argmax);
+                                const std::uint8_t flags = mg::make_batch_step_flags(
+                                    false, is_verify, b.record_taps, b.use_tree);
+                                warmed.insert(mg::make_step_key(ctx, eff_rows, b.slots, hp,
+                                                                nn::StepKind::batch_verify, flags));
+                            };
+                            mem::for_each_warm_graph(plan, slot_buckets, verify_buckets,
+                                                     record_mg_batch);
+                            const int solo_cap =
+                                has_drafter ? std::max(k_max_verify, k_max_slots) : 1;
+                            const mg::SoloWarmConfig solo_cfg{
+                                .fast_head = fast_head,
+                                .has_drafter = has_drafter,
+                                .has_taps = record_taps,
+                                .supports_tree = use_tree,
+                                .embed_on_host = embed_on_host,
+                                .kv_is_sealed = kv_is_sealed,
+                                .verify_cap = solo_cap,
+                                .max_ctx = 4096,
+                                .solo_wide = solo_wide,
+                            };
+                            const auto record_mg_solo = [&](const mg::SoloWarmSpec& s) {
+                                const std::uint8_t flags = mg::make_solo_step_flags(
+                                    true, false, s.rows, s.record_taps, s.is_tree,
+                                    s.is_device_handoff);
+                                const nn::StepKind sk =
+                                    (s.rows > 1) ? nn::StepKind::wide_verify
+                                                 : nn::StepKind::linear_decode;
+                                warmed.insert(
+                                    mg::make_step_key(ctx, s.rows, 1, s.head_path, sk, flags));
+                            };
+                            mg::for_each_solo_warm_spec(solo_cfg, record_mg_solo);
 
-                std::vector<nn::StepKey> live;
-                for (int slots : slot_buckets) {
-                    for (int req_rows : {slots, slots * 2, slots * 4, slots * 8, slots * 16}) {
-                        const int max_r = std::min(
-                            pool.max_spec_verify_rows,
-                            mem::pick_verify_bucket_rows(
-                                slots * std::max(mg::k_max_decode_m,
-                                                 1 + mem::k_batch_suffix_burst_tokens)));
-                        const bool is_v = req_rows > slots;
-                        if (is_v && (req_rows > max_r || max_r == 0)) continue;
-                        const int r_bucket = is_v ? mem::pick_verify_bucket_rows(req_rows) : slots;
-                        if (is_v && r_bucket > pool.max_spec_verify_rows) continue;
-                        const int eff_r = mg::pick_step_row_bucket(r_bucket);
-                        const bool can_fast = fast_head && eff_r <= mem::k_max_pruned_batch_rows;
-                        const bool suffix_only = is_v && r_bucket > slots * mg::k_max_decode_m;
-                        const bool can_tree = is_v && use_tree &&
-                                              !suffix_only &&
-                                              slots >= 2 &&
-                                              slots <= mem::k_max_batch_tree_slots &&
-                                              r_bucket >= slots * 4;
-                        for (const bool rt : {false, true}) {
-                            if (rt && !record_taps) continue;
-                            if (!is_v && rt != record_taps) continue;
-                            for (const bool tr : {false, true}) {
-                                if (tr && !can_tree) continue;
-                                const std::uint8_t f =
-                                    mg::make_batch_step_flags(false, is_v, rt, tr);
-                                if (!can_fast || (!tr && !suffix_only)) {
-                                    live.push_back(mg::make_step_key(
-                                        ctx, eff_r, slots, nn::HeadSamplePath::dense_logits,
-                                        nn::StepKind::batch_verify, f));
-                                }
-                                if (can_fast) {
-                                    live.push_back(mg::make_step_key(
-                                        ctx, eff_r, slots, nn::HeadSamplePath::pruned_argmax,
-                                        nn::StepKind::batch_verify, f));
-                                    if (!suffix_only) {
-                                        live.push_back(mg::make_step_key(
-                                            ctx, eff_r, slots, nn::HeadSamplePath::pruned_topk,
-                                            nn::StepKind::batch_verify, f));
+                            std::vector<nn::StepKey> live;
+                            for (int slots : slot_buckets) {
+                                for (int req_rows :
+                                     {slots, slots * 2, slots * 4, slots * 8, slots * 16}) {
+                                    const int max_r = std::min(
+                                        pool.max_spec_verify_rows,
+                                        mem::pick_verify_bucket_rows(
+                                            slots * std::max(mg::k_max_decode_m,
+                                                             1 + mem::k_batch_suffix_burst_tokens)));
+                                    const bool is_v = req_rows > slots;
+                                    if (is_v && (req_rows > max_r || max_r == 0)) continue;
+                                    const int r_bucket =
+                                        is_v ? mem::pick_verify_bucket_rows(req_rows) : slots;
+                                    if (is_v && r_bucket > pool.max_spec_verify_rows) continue;
+                                    const int eff_r = mg::pick_step_row_bucket(r_bucket);
+                                    const bool can_fast =
+                                        fast_head && eff_r <= mem::k_max_pruned_batch_rows;
+                                    const bool suffix_only =
+                                        is_v && r_bucket > slots * mg::k_max_decode_m;
+                                    const bool can_tree = is_v && use_tree && !suffix_only &&
+                                                          slots >= 2 &&
+                                                          slots <= mem::k_max_batch_tree_slots &&
+                                                          r_bucket >= slots * 4;
+                                    for (const bool rt : {false, true}) {
+                                        if (rt && !record_taps) continue;
+                                        if (!is_v && rt != record_taps) continue;
+                                        for (const bool tr : {false, true}) {
+                                            if (tr && !can_tree) continue;
+                                            const std::uint8_t f =
+                                                mg::make_batch_step_flags(false, is_v, rt, tr);
+                                            if (!can_fast || (!tr && !suffix_only)) {
+                                                live.push_back(mg::make_step_key(
+                                                    ctx, eff_r, slots,
+                                                    nn::HeadSamplePath::dense_logits,
+                                                    nn::StepKind::batch_verify, f));
+                                            }
+                                            if (can_fast) {
+                                                live.push_back(mg::make_step_key(
+                                                    ctx, eff_r, slots,
+                                                    nn::HeadSamplePath::pruned_argmax,
+                                                    nn::StepKind::batch_verify, f));
+                                                if (!suffix_only) {
+                                                    live.push_back(mg::make_step_key(
+                                                        ctx, eff_r, slots,
+                                                        nn::HeadSamplePath::pruned_topk,
+                                                        nn::StepKind::batch_verify, f));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-                live.push_back(mg::make_step_key(
-                    ctx, 1, 1, nn::HeadSamplePath::dense_logits, nn::StepKind::linear_decode,
-                    mg::make_solo_step_flags(true, false, 1, false, false, false)));
-                if (has_drafter) {
-                    for (int m = 1; m <= mg::k_max_decode_m; ++m) {
-                        for (const bool rt : {false, true}) {
-                            if (rt && !record_taps) continue;
                             live.push_back(mg::make_step_key(
-                                ctx, m, 1, nn::HeadSamplePath::dense_logits,
+                                ctx, 1, 1, nn::HeadSamplePath::dense_logits,
                                 nn::StepKind::linear_decode,
-                                mg::make_solo_step_flags(true, false, m, rt, false, false)));
-                            if (fast_head) {
-                                live.push_back(mg::make_step_key(
-                                    ctx, m, 1, nn::HeadSamplePath::pruned_argmax,
-                                    nn::StepKind::linear_decode,
-                                    mg::make_solo_step_flags(true, false, m, rt, false, false)));
-                                if (m > 1) {
+                                mg::make_solo_step_flags(true, false, 1, false, false, false)));
+                            if (has_drafter) {
+                                for (int m = 1; m <= mg::k_max_decode_m; ++m) {
+                                    const nn::StepKind sk =
+                                        (m > 1) ? nn::StepKind::wide_verify
+                                                : nn::StepKind::linear_decode;
                                     live.push_back(mg::make_step_key(
-                                        ctx, m, 1, nn::HeadSamplePath::pruned_argmax,
-                                        nn::StepKind::linear_decode,
-                                        mg::make_solo_step_flags(true, false, m, rt, false, true)));
+                                        ctx, m, 1, nn::HeadSamplePath::dense_logits, sk,
+                                        mg::make_solo_step_flags(true, false, m, record_taps,
+                                                                 false, false)));
+                                    if (fast_head) {
+                                        live.push_back(mg::make_step_key(
+                                            ctx, m, 1, nn::HeadSamplePath::pruned_argmax, sk,
+                                            mg::make_solo_step_flags(true, false, m, record_taps,
+                                                                     false, false)));
+                                        if (m > 1 && !embed_on_host) {
+                                            live.push_back(mg::make_step_key(
+                                                ctx, m, 1, nn::HeadSamplePath::pruned_argmax, sk,
+                                                mg::make_solo_step_flags(true, false, m,
+                                                                         record_taps, false,
+                                                                         true)));
+                                        }
+                                    }
+                                }
+                                if (fast_head && !kv_is_sealed &&
+                                    solo_wide != mem::SoloWideMode::none) {
+                                    for (int w : mem::solo_wide_warm_buckets(solo_wide)) {
+                                        if (w <= mg::k_max_decode_m || w > solo_cap) continue;
+                                        live.push_back(mg::make_step_key(
+                                            ctx, w, 1, nn::HeadSamplePath::pruned_argmax,
+                                            nn::StepKind::wide_verify,
+                                            mg::make_solo_step_flags(true, false, w, record_taps,
+                                                                     false, false)));
+                                    }
+                                }
+                                if (fast_head && use_tree && !embed_on_host) {
+                                    for (int tw : mg::k_solo_tree_widths) {
+                                        live.push_back(mg::make_step_key(
+                                            ctx, tw, 1, nn::HeadSamplePath::pruned_argmax,
+                                            nn::StepKind::wide_verify,
+                                            mg::make_solo_step_flags(true, false, tw, record_taps,
+                                                                     true, false)));
+                                    }
                                 }
                             }
-                        }
-                    }
-                    if (fast_head) {
-                        for (int w : mg::k_wide_solo_widths) {
-                            for (const bool rt : {false, true}) {
-                                if (rt && !record_taps) continue;
-                                live.push_back(mg::make_step_key(
-                                    ctx, w, 1, nn::HeadSamplePath::pruned_argmax,
-                                    nn::StepKind::wide_verify,
-                                    mg::make_solo_step_flags(true, false, w, rt, false, false)));
-                                live.push_back(mg::make_step_key(
-                                    ctx, w, 1, nn::HeadSamplePath::pruned_argmax,
-                                    nn::StepKind::wide_verify,
-                                    mg::make_solo_step_flags(true, false, w, rt, false, true)));
-                            }
-                        }
-                        if (use_tree) {
-                            for (int tw : mg::k_solo_tree_widths) {
-                                for (const bool rt : {false, true}) {
-                                    live.push_back(mg::make_step_key(
-                                        ctx, tw, 1, nn::HeadSamplePath::pruned_argmax,
-                                        nn::StepKind::wide_verify,
-                                        mg::make_solo_step_flags(true, false, tw, rt, true,
-                                                                 false)));
-                                }
-                            }
+                            assert_closure_and_budget("muse_glimmer", warmed, live, profile, pool,
+                                                      has_drafter,
+                                                      {.embed_on_host = embed_on_host,
+                                                       .kv_is_sealed = kv_is_sealed,
+                                                       .solo_wide = solo_wide},
+                                                      false);
                         }
                     }
                 }
-                assert_closure_and_budget("muse_glimmer", warmed, live, profile, pool, has_drafter,
-                                          mem::GraphCostFlags{}, false);
             }
         }
     }

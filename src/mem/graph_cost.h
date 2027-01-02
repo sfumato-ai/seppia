@@ -100,6 +100,7 @@ enum WarmFlag : std::uint32_t {
     k_warm_topk_verify = 1u << 6,
     k_warm_seal_after = 1u << 7,
     k_warm_suffix_burst = 1u << 8,
+    k_warm_solo_wide_unsealed = 1u << 9,
 };
 using WarmFlags = std::uint32_t;
 
@@ -247,7 +248,8 @@ constexpr bool solo_wide_enabled(const WarmGraphProfile& profile,
                                  GraphCostFlags flags) noexcept {
     return profile.solo_wide_graphs_per_bucket > 0 && flags.solo_wide != SoloWideMode::none &&
            (!profile.solo_wide_requires_gpu_embed || !flags.embed_on_host) &&
-           (!profile.solo_requires_unsealed_kv || !flags.kv_is_sealed);
+           (!profile.solo_requires_unsealed_kv || !flags.kv_is_sealed) &&
+           !(flags.kv_is_sealed && has_warm_flag(profile.flags, k_warm_solo_wide_unsealed));
 }
 
 constexpr int max_solo_wide_verify_rows(const WarmGraphProfile& profile,

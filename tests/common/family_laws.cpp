@@ -683,6 +683,16 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
         SEPPIA_TEST_CHECK(!rt->sampler()->slot_has_modifiers(0));
         SEPPIA_TEST_CHECK(!rt->sampler()->slot_has_modifiers(1));
         ++assertions;
+
+        if (bspec.max_spec_verify_rows > 0) {
+            const int cap = bspec.max_spec_verify_rows;
+            for (const int req_rows : {-1, 0, 1, 16, nn::k_max_spec_verify_rows + 32}) {
+                pcfg.max_spec_verify_rows = req_rows;
+                rt->init_batch_pool(pcfg);
+                SEPPIA_TEST_EQ(rt->batch_spec().max_spec_verify_rows, std::clamp(req_rows, 0, cap));
+                ++assertions;
+            }
+        }
     }
 
     ledger.record_positive("M1", fam->name, "U3_spec_tree_suffix_scratch", OracleKind::zero_ulp,

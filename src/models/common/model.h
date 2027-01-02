@@ -468,7 +468,7 @@ class Model {
 
     virtual spec::Stats run_spec_decode(const SpecRequest& req,
                                         FunctionRef<bool(std::span<const int32_t>)> on_tokens) = 0;
-    virtual bool supports_solo_fastpath(const spec::Drafter& drafter,
+    virtual bool supports_solo_fastpath(const spec::Drafter* drafter,
                                         const Sampling& sampling) const noexcept {
         (void)drafter;
         (void)sampling;
