@@ -48,7 +48,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 |---|---|---|---|
 | `MODEL` *(positional)* | `SEPPIA_MODEL`, `SEPPIA_MODEL_PATH`, `SEPPIA_MODELS` | — | Model checkpoint path (Safetensors directory or `.gguf` file), local name under `$SEPPIA_MODELS` (default `~/.seppia/models`, `~/.cache/seppia/models`), or HuggingFace cache repo ID (`org/repo`, `org/repo@rev`, `org/repo/subpath` via `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`). `SEPPIA_MODEL` takes priority over `SEPPIA_MODEL_PATH`; mutually exclusive with `--model`/`--models-config` in `serve` |
 | `--device N` | `SEPPIA_DEVICE` | `0` | CUDA device index (`>= 0`) |
-| `--profile {auto,3090,4090,5090,none}` *(advanced)* | `SEPPIA_PROFILE` | `auto` | GPU serving profile preset (see [Section 7](#7-profiles--warmup-presets)) |
+| `--profile {auto,3090,4090,4090d,5090,none}` *(advanced)* | `SEPPIA_PROFILE` | `auto` | GPU serving profile preset (see [Section 7](#7-profiles--warmup-presets)) |
 | `--quant COMP=FMT[,...]` | `SEPPIA_QUANT`, `SEPPIA_DENSE`, `SEPPIA_EXL3_DENSE`, `SEPPIA_DRAFTER_QUANT`/`SEPPIA_DRAFT_QUANT`, `SEPPIA_KV`, `SEPPIA_VISION_QUANT` | Profile default | Repeatable quantization spec (`_` normalizes to `-`); components: `dense`, `exl3-dense` (`exl3_dense`), `drafter` (`draft`), `kv`, `vision` (details below) |
 | `--ctx N\|auto\|auto:CAP` | `SEPPIA_CTX` | Profile default | Fixed context tokens (`>= 16`), `auto` (fits free VRAM up to `512000`), or `auto:CAP` (auto-fit capped at `CAP`) |
 | `--prefill-chunk N` *(advanced)* | `SEPPIA_PREFILL_CHUNK` | Profile default (`2048` / `4096`) | Prompt tokens processed per prefill chunk (`> 0`) |
@@ -194,12 +194,13 @@ All adapter and activation editing flags are advanced engine options (`--help-al
 
 ### GPU Serving Profiles (`--profile` / `SEPPIA_PROFILE`)
 
-When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86`, 20–28 GiB, 78–86 SMs), RTX 4090 (`sm_89`, 20–28 GiB, 120–136 SMs), or RTX 5090 (`sm_120`, 28–36 GiB, 160–180 SMs). Other GPUs fall back to the `auto` VRAM tier (`>= 30 GiB` vs `< 30 GiB`). Any explicit `--quant`, `--ctx`, `--drafter`, `--embed-host`, `--vision`, or `--prefill-chunk` flag overrides the profile value.
+When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86`, 20–28 GiB, 78–86 SMs), RTX 4090 (`sm_89`, 20–28 GiB, 120–136 SMs), or RTX 5090 (`sm_120`, 28–36 GiB, 160–180 SMs). Other GPUs fall back to the `auto` VRAM tier (`>= 30 GiB` vs `< 30 GiB`). The RTX 4090 D (`sm_89`, 114 SMs, ~48 GiB) has a dedicated `4090d` profile. Any explicit `--quant`, `--ctx`, `--drafter`, `--embed-host`, `--vision`, or `--prefill-chunk` flag overrides the profile value.
 
 | Profile | `dense` | `kv` | `ctx` | `prefill_chunk` | `drafter` | `embed_host` | `vision` | Notable Kernel Paths |
 |---|---|---|---|---:|---|---|---|---|
 | `3090` | `int8` | `int8` | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
 | `4090` | `int8` | `fp8` | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
+| `4090d` | `fp8` | `fp8` | `auto` (`<= 512K`) | `4096` *(8192 for sparse-idx HC models)* | `dspark` | `off` | `resident` | Tuned for the 114-SM RTX 4090 D: `moe_down=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2`, FP8 dense + FP8 KV fast path |
 | `5090` | `fp8` | `fp8` | `auto` (`<= 512K`) | `8192` | `dspark` | `off` | `resident` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
 | `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `auto` (`<= 512K` / `524K` on `>= 64 GiB`) | `2048` (`30–47 GiB`) / `4096` (`>= 48 GiB`) / `8192` (`sm_120+`) | `dspark` | `off` | `resident` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
 | `auto` (`< 30 GiB`) | `int8` *(or `fp8` on `sm_120+`)* | `fp8` *(or `int8` on `sm_86`)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | Auto-selected from GPU `Facts` |
@@ -476,7 +477,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MODEL_PATH` | `MODEL` | — | Fallback model checkpoint path/name if `SEPPIA_MODEL` is unset |
 | `SEPPIA_MODELS` | — | `~/.seppia/models`, `~/.cache/seppia/models` | Primary local model store searched before HuggingFace cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`; set `off` to disable) |
 | `SEPPIA_DEVICE` | `--device` | `0` | CUDA device index (`>= 0`) |
-| `SEPPIA_PROFILE` | `--profile` | `auto` | GPU serving profile: `auto`, `3090`, `4090`, `5090`, `none` |
+| `SEPPIA_PROFILE` | `--profile` | `auto` | GPU serving profile: `auto`, `3090`, `4090`, `4090d`, `5090`, `none` |
 | `SEPPIA_QUANT` | `--quant` | Profile default | Compound comma-separated `COMP=FMT` quantization spec (`dense`, `exl3-dense`, `drafter`/`draft`, `kv`, `vision`; `_` normalizes to `-`) |
 | `SEPPIA_DENSE` | `--quant dense=...` | Profile default | Dense weight format (`auto`, `native`, `bf16`, `mxfp8`, `fp8`, `int8`, `int4`, or GGUF/EXL3 storage format name) |
 | `SEPPIA_EXL3_DENSE` | `--quant exl3-dense=...` | Profile default | EXL3 dense weight mode: `native`, `q8_0` |
