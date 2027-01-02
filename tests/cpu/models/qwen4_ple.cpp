@@ -342,6 +342,19 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     SEPPIA_TEST_EQ(std::memcmp(got_mmap.data(), got_ram.data(), got_ram.size()), 0);
     SEPPIA_TEST_EQ(std::memcmp(got_dir.data(), got_ram.data(), got_ram.size()), 0);
 
+    for (const int n : {1, 511, 512, 513, 1023, 1024, 4099}) {
+        std::vector<int32_t> ids(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) ids[static_cast<std::size_t>(i)] = (i * 97 + 5) % k_rows;
+        std::vector<std::byte> want(ids.size() * row_bytes);
+        std::vector<std::byte> got(ids.size() * row_bytes);
+        ram_tbl.host.gather_rows_raw(ids, want.data());
+        mmap_tbl.host.gather_rows_raw(ids, got.data());
+        SEPPIA_TEST_EQ(std::memcmp(got.data(), want.data(), want.size()), 0);
+    }
+    const std::vector<int32_t> out_of_range = {0, k_rows};
+    SEPPIA_TEST_THROWS(mmap_tbl.host.gather_rows_raw(out_of_range, got_mmap.data()),
+                       std::exception);
+
     weights::HostTablePrefetchWorker worker;
     constexpr int k_threads = 8;
     std::barrier gate(k_threads);

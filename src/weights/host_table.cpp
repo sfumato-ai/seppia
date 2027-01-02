@@ -918,7 +918,24 @@ void HostTable::gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* ds
     const std::size_t n = row_ids.size();
     constexpr std::size_t k_prefetch_dist = 8;
 
+    auto read_ahead_range = [&](std::size_t begin, std::size_t end) {
+        constexpr std::size_t k_batch = 512;
+        std::array<os::PrefaultRange, k_batch> ranges;
+        for (std::size_t b = begin; b < end; b += k_batch) {
+            const std::size_t count = std::min(k_batch, end - b);
+            for (std::size_t i = 0; i < count; ++i) {
+                const uint64_t r = row_ids[b + i];
+                const Shard* sh = find_shard(r);
+                ranges[i] = (sh != nullptr && sh->data != nullptr)
+                                ? os::PrefaultRange{sh->data + (r - sh->row_begin) * rb, rb}
+                                : os::PrefaultRange{};
+            }
+            os::read_ahead(std::span<const os::PrefaultRange>(ranges.data(), count));
+        }
+    };
+
     auto gather_range = [&](std::size_t begin, std::size_t end) {
+        if (io_mode_ == HostTableIoMode::mmap) read_ahead_range(begin, end);
         if (shards_.size() == 1) {
             const Shard& sh = shards_[0];
             SEPPIA_CHECK(sh.data != nullptr,

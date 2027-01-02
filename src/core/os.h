@@ -286,6 +286,8 @@ struct PrefaultRange {
     std::size_t bytes = 0;
 };
 
+void read_ahead(std::span<const PrefaultRange> ranges) noexcept;
+
 class AsyncPrefaulter {
   public:
     AsyncPrefaulter() noexcept;

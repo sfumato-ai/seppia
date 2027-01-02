@@ -65,25 +65,34 @@ bool is_transient_win32_fs_error(DWORD err) noexcept {
 
 }  // namespace
 
-namespace detail {
-
-void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
-    if (ptr == nullptr || bytes == 0) return;
 #ifdef _WIN32
-    struct WinMemRange {
-        PVOID virtual_address;
-        SIZE_T number_of_bytes;
-    };
+namespace {
+
+struct WinMemRange {
+    PVOID virtual_address;
+    SIZE_T number_of_bytes;
+};
+
+void prefetch_ranges(WinMemRange* ranges, std::size_t count) noexcept {
     using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, WinMemRange*, ULONG);
     static const PrefetchFn prefetch_vm = []() noexcept -> PrefetchFn {
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
         return k32 ? reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory"))
                    : nullptr;
     }();
-    if (prefetch_vm) {
-        WinMemRange entry{const_cast<std::byte*>(ptr), bytes};
-        (void)prefetch_vm(GetCurrentProcess(), 1, &entry, 0);
-    }
+    if (prefetch_vm) (void)prefetch_vm(GetCurrentProcess(), count, ranges, 0);
+}
+
+}  // namespace
+#endif
+
+namespace detail {
+
+void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes == 0) return;
+#ifdef _WIN32
+    WinMemRange entry{const_cast<std::byte*>(ptr), bytes};
+    prefetch_ranges(&entry, 1);
 #else
     const std::size_t pg = page_size_bytes();
     const auto raw = reinterpret_cast<std::uintptr_t>(ptr);
@@ -97,6 +106,25 @@ void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
 }
 
 }  // namespace detail
+
+void read_ahead(std::span<const PrefaultRange> ranges) noexcept {
+#ifdef _WIN32
+    constexpr std::size_t k_batch = 512;
+    std::array<WinMemRange, k_batch> batch;
+    std::size_t used = 0;
+    for (const PrefaultRange& r : ranges) {
+        if (r.data == nullptr || r.bytes == 0) continue;
+        batch[used++] = WinMemRange{const_cast<std::byte*>(r.data), r.bytes};
+        if (used == k_batch) {
+            prefetch_ranges(batch.data(), used);
+            used = 0;
+        }
+    }
+    if (used > 0) prefetch_ranges(batch.data(), used);
+#else
+    (void)ranges;
+#endif
+}
 
 struct AsyncPrefaulter::State {
     std::atomic<bool> stop{false};
