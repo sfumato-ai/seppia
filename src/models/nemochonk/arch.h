@@ -703,8 +703,34 @@ inline PrefillIoLayout layout_prefill_io(int target, int hidden) {
     return l;
 }
 
+inline constexpr int k_dsa_select_subchunk = 64;
+
+constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
+    const int capped = needed_tokens < max_ctx ? needed_tokens : max_ctx;
+    int lim = 4096;
+    uint8_t b = 0;
+    while (lim < capped && b < 10) {
+        lim <<= 1;
+        ++b;
+    }
+    return b;
+}
+
+constexpr int dsa_horizon_from_bucket(uint8_t bucket, int max_ctx) noexcept {
+    const int lim = 4096 << (bucket < 10 ? bucket : 10);
+    return lim < max_ctx ? lim : max_ctx;
+}
+
+constexpr int dsa_mtp_warm_plan_count(int max_ctx, int indexer_budget) noexcept {
+    if (indexer_budget <= 0 || max_ctx <= indexer_budget) return 1;
+    const uint8_t min_bucket = pick_dsa_horizon_bucket(indexer_budget + 1, max_ctx);
+    const uint8_t max_bucket = pick_dsa_horizon_bucket(max_ctx, max_ctx);
+    return 1 + static_cast<int>(max_bucket - min_bucket) + 1;
+}
+
 inline std::size_t estimate_unstaged_prefill_bytes(const ArchConfig& arch, int tap_count,
-                                                   int min_chunk_tokens = 64) noexcept {
+                                                   int min_chunk_tokens = 64,
+                                                   int ctx_tokens = 0) noexcept {
     constexpr std::size_t k_align = weights::k_align_bytes;
     const ModelConfig& cfg = arch.base;
     const int rows_i = std::max(min_chunk_tokens, 64);
@@ -737,10 +763,25 @@ inline std::size_t estimate_unstaged_prefill_bytes(const ArchConfig& arch, int t
     const std::size_t idx_dim = static_cast<std::size_t>(std::max(1, cfg.indexer_q_heads)) *
                                 static_cast<std::size_t>(std::max(1, cfg.indexer_head_dim));
     const std::size_t idx_topk = static_cast<std::size_t>(std::max(1, cfg.indexer_budget));
+    const int idx_ratio = std::max(
+        1, cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress);
+    const int eff_ctx =
+        ctx_tokens > 0 ? ctx_tokens : std::max(rows_i, cfg.max_position_embeddings);
+    const int max_blocks = math::ceil_div(eff_ctx, idx_ratio);
+    const std::size_t sel_ws =
+        (arch.schedule.num_dsa > 0 && cfg.indexer_budget > 0)
+            ? aligned(seppia::kernels::attn::qsa_index_select_scratch_bytes(
+                  std::min(rows_i, k_dsa_select_subchunk), max_blocks))
+            : std::size_t{0};
     const std::size_t dsa_peak =
-        aligned(rows * (q_dim + 2u * kv_dim) * sizeof(uint16_t)) +
+        aligned(rows * (q_dim + 2u * kv_dim +
+                        static_cast<std::size_t>(std::max(1, cfg.indexer_head_dim)) +
+                        static_cast<std::size_t>(std::max(1, cfg.indexer_q_heads))) *
+                sizeof(uint16_t)) +
+        aligned(rows * hidden * sizeof(uint16_t)) +
         aligned(rows * q_dim * sizeof(uint16_t)) + aligned(rows * idx_dim * sizeof(uint16_t)) +
-        aligned(rows * idx_topk * sizeof(int32_t)) + blas_ws;
+        aligned(rows * idx_topk * sizeof(int32_t)) + aligned(rows * sizeof(int32_t)) +
+        sel_ws + blas_ws;
 
     const std::size_t dense_inter = static_cast<std::size_t>(std::max(1, arch.dense_inter_size));
     const std::size_t moe_inter = static_cast<std::size_t>(std::max(1, arch.moe_inter_size));
@@ -786,6 +827,10 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
             ? (((k_max_decode_m - 1 + wide_n) + (in.record_taps && in.use_trees ? 1 : 0)) *
                sparse_mult * tap_mult)
             : 0;
+    const std::uint8_t drafter_plans =
+        (in.has_drafter && in.has_sparse_attn && in.drafter_warm_plans > 1)
+            ? static_cast<std::uint8_t>(std::min(in.drafter_warm_plans, 16))
+            : std::uint8_t{1};
     mem::WarmGraphProfile profile{
         .flags = flags,
         .max_decode_m = k_max_decode_m,
@@ -793,6 +838,7 @@ constexpr mem::WarmGraphProfile warm_graph_profile(const mem::WarmGraphProfileIn
         .extra_solo_graphs = solo_1,
         .extra_verify_solo_graphs = extra_verify_solo,
         .extra_verify_solo_gpu_embed_graphs = extra_verify_solo_gpu_embed,
+        .drafter_warm_plans = drafter_plans,
         .doubles_sparse_batches = in.has_sparse_attn,
     };
     mem::set_step_row_buckets(profile, k_step_row_buckets);

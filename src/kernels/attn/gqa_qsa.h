@@ -27,6 +27,9 @@ inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 2048;
 inline constexpr int k_qsa_grouped_max_top_blocks = 512;
+inline constexpr int k_qsa_topk_multi_max_m = 128;
+inline constexpr int k_qsa_fused_part_min_blocks = 16384;
+inline constexpr std::size_t k_qsa_fused_aux_bytes_per_row = 65664u;
 
 #ifdef __CUDACC__
 __host__ __device__ __forceinline__
@@ -313,7 +316,15 @@ constexpr std::size_t qsa_prefill_u16_row_bytes(int max_blocks) noexcept {
     return static_cast<std::size_t>((max_blocks + 7) & ~7) * sizeof(uint16_t);
 }
 
-std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept;
+constexpr std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
+    if (max_m <= 0 || max_blocks <= 0) return 0;
+    const std::size_t score_b =
+        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    if (max_blocks <= k_qsa_fused_part_min_blocks) return score_b;
+    const std::size_t aligned_score_b = (score_b + 127u) & ~std::size_t{127};
+    const int aux_rows = max_m < k_qsa_topk_multi_max_m ? max_m : k_qsa_topk_multi_max_m;
+    return aligned_score_b + static_cast<std::size_t>(aux_rows) * k_qsa_fused_aux_bytes_per_row;
+}
 void qsa_index_select(const QsaIndexSelect& args, Stream stream);
 
 struct GqaDecode {

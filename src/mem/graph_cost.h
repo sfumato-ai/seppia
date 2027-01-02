@@ -148,6 +148,7 @@ struct WarmGraphProfileInput {
     bool staged_ple = false;
     int graph_layers = 0;
     int max_compress_ratio = 1;
+    int drafter_warm_plans = 1;
 };
 static_assert(std::is_trivially_copyable_v<WarmGraphProfileInput>);
 
@@ -164,6 +165,7 @@ struct WarmGraphProfile {
     std::uint8_t step_row_bucket_count = 0;
     std::uint8_t solo_wide_graphs_per_bucket = 0;
     std::uint8_t solo_wide_graphs_above_pruned = 0;
+    std::uint8_t drafter_warm_plans = 1;
     bool solo_wide_requires_gpu_embed = false;
     bool doubles_sparse_batches = false;
     bool solo_requires_unsealed_kv = false;
@@ -174,8 +176,8 @@ struct WarmGraphProfile {
                extra_solo_graphs == 0 && extra_verify_solo_graphs == 0 &&
                extra_verify_solo_gpu_embed_graphs == 0 && step_row_bucket_count == 0 &&
                solo_wide_graphs_per_bucket == 0 && solo_wide_graphs_above_pruned == 0 &&
-               !solo_wide_requires_gpu_embed && !doubles_sparse_batches &&
-               !solo_requires_unsealed_kv;
+               drafter_warm_plans == 1 && !solo_wide_requires_gpu_embed &&
+               !doubles_sparse_batches && !solo_requires_unsealed_kv;
     }
 
     constexpr bool operator==(const WarmGraphProfile&) const noexcept = default;

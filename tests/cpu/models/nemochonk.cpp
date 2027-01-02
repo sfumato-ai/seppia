@@ -1908,6 +1908,82 @@ void test_mtp_extra_slot_budget_cap_in_memory_plan() {
     }
 }
 
+void test_sparse_dsa_prefill_and_mtp_warm_graph_accounting() {
+    nc::ArchConfig arch{};
+    arch.base = nc::default_nano_model_config();
+    arch.base.indexer_compress_ratio = 1;
+    arch.base.indexer_budget = 2048;
+    arch.schedule = nc::parse_hybrid_pattern(nc::k_nano_pattern);
+
+    const std::size_t pf_2k = nc::estimate_unstaged_prefill_bytes(arch, 6, 64, 2048);
+    const std::size_t pf_16k = nc::estimate_unstaged_prefill_bytes(arch, 6, 64, 16384);
+    const std::size_t pf_64k = nc::estimate_unstaged_prefill_bytes(arch, 6, 64, 65536);
+    const std::size_t pf_128k = nc::estimate_unstaged_prefill_bytes(arch, 6, 64, 131072);
+    const std::size_t pf_256k = nc::estimate_unstaged_prefill_bytes(arch, 6, 64, 262144);
+    const std::size_t sel_64k = seppia::kernels::attn::qsa_index_select_scratch_bytes(64, 65536);
+    const std::size_t sel_128k = seppia::kernels::attn::qsa_index_select_scratch_bytes(64, 131072);
+    SEPPIA_TEST_CHECK(pf_16k >= pf_2k);
+    SEPPIA_TEST_CHECK(pf_64k > pf_2k);
+    SEPPIA_TEST_CHECK(pf_128k >= pf_64k + (sel_128k - sel_64k) - 256u);
+    SEPPIA_TEST_CHECK(pf_128k - pf_64k >= (std::size_t{16} << 20));
+    SEPPIA_TEST_CHECK(pf_256k - pf_128k >= (std::size_t{32} << 20));
+
+    SEPPIA_TEST_EQ(nc::dsa_mtp_warm_plan_count(2048, 2048), 1);
+    SEPPIA_TEST_EQ(nc::dsa_mtp_warm_plan_count(16384, 2048), 4);
+    SEPPIA_TEST_EQ(nc::dsa_mtp_warm_plan_count(65536, 2048), 6);
+    SEPPIA_TEST_EQ(nc::dsa_mtp_warm_plan_count(131072, 2048), 7);
+    SEPPIA_TEST_EQ(nc::dsa_mtp_warm_plan_count(262144, 2048), 8);
+
+    const mem::WarmGraphProfile p1 = nc::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .has_sparse_attn = true,
+        .drafter_warm_plans = 1,
+    });
+    const mem::WarmGraphProfile p6 = nc::warm_graph_profile({
+        .has_drafter = true,
+        .record_taps = true,
+        .has_sparse_attn = true,
+        .drafter_warm_plans = 6,
+    });
+    SEPPIA_TEST_EQ(p1.drafter_warm_plans, std::uint8_t{1});
+    SEPPIA_TEST_EQ(p6.drafter_warm_plans, std::uint8_t{6});
+
+    const mem::PoolConfig solo_pool{.max_slots = 1, .neural_slots = 1};
+    const mem::PoolConfig c2_pool{.max_slots = 2, .neural_slots = 2};
+    const mem::PoolConfig c4_pool{.max_slots = 4, .neural_slots = 4};
+    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, solo_pool, p6),
+                   mem::prepare_graph_bytes(40, true, true, solo_pool, p1));
+    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, c2_pool, p6) -
+                       mem::prepare_graph_bytes(40, true, true, c2_pool, p1),
+                   std::size_t{5} * mem::k_prepare_drafter_slot_graph_bytes);
+    SEPPIA_TEST_EQ(mem::prepare_graph_bytes(40, true, true, c4_pool, p6) -
+                       mem::prepare_graph_bytes(40, true, true, c4_pool, p1),
+                   std::size_t{15} * mem::k_prepare_drafter_slot_graph_bytes);
+
+    models::FootprintProbeInput pin{};
+    pin.config = nc::default_nano_model_config();
+    pin.config.has_mtp = true;
+    pin.config.indexer_compress_ratio = 1;
+    pin.config.indexer_budget = 2048;
+    pin.facts.vram_bytes = std::size_t{24} << 30;
+    pin.facts.sms = 128;
+    pin.facts.has_fp8 = true;
+    pin.has_drafter = true;
+    pin.profile.drafter = spec::Kind::mtp;
+    pin.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
+    const mem::ModelFootprint fp_64k = nc::family().probe_footprint(pin);
+    SEPPIA_TEST_EQ(static_cast<int>(fp_64k.warm_graphs.drafter_warm_plans), 6);
+    pin.profile.drafter = spec::Kind::dflash2;
+    const mem::ModelFootprint fp_df_64k = nc::family().probe_footprint(pin);
+    SEPPIA_TEST_EQ(static_cast<int>(fp_df_64k.warm_graphs.drafter_warm_plans), 1);
+    pin.profile.drafter = spec::Kind::mtp;
+    pin.profile.ctx = mem::CtxLimit{mem::CtxMode::fixed, 2048};
+    const mem::ModelFootprint fp_2k = nc::family().probe_footprint(pin);
+    SEPPIA_TEST_EQ(static_cast<int>(fp_2k.warm_graphs.drafter_warm_plans), 1);
+    SEPPIA_TEST_CHECK(fp_64k.prefill.minimum_bytes > fp_2k.prefill.minimum_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -1933,5 +2009,6 @@ int main() {
     test_prefill_arena_reclaim_and_q8_footprint();
     test_mtp_runtime_workspace_accounting();
     test_mtp_extra_slot_budget_cap_in_memory_plan();
+    test_sparse_dsa_prefill_and_mtp_warm_graph_accounting();
     return 0;
 }

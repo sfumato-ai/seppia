@@ -239,10 +239,14 @@ std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_d
                      k_prepare_graph_per_layer_per_graph_bytes);
     std::size_t drafter_bytes = 0;
     if (has_drafter) {
+        const std::size_t drafter_plans =
+            std::max<std::size_t>(1u, static_cast<std::size_t>(profile.drafter_warm_plans));
         drafter_bytes = k_prepare_drafter_graph_bytes;
         for (int bucket : {2, 3, 4, 8}) {
             if (pool.neural_slots >= bucket) {
-                drafter_bytes = checked::add(drafter_bytes, k_prepare_drafter_slot_graph_bytes);
+                drafter_bytes = checked::add(
+                    drafter_bytes,
+                    checked::mul(k_prepare_drafter_slot_graph_bytes, drafter_plans));
             }
         }
     }

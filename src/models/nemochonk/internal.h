@@ -69,26 +69,9 @@ namespace seppia::models::nemochonk {
 class NemochonkVerify;
 
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr int k_dsa_select_subchunk = 64;
 
 inline constexpr uint8_t k_head_none = 0xFEu;
 inline constexpr uint8_t k_head_prefill_last = 0xFFu;
-
-constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
-    const int capped = needed_tokens < max_ctx ? needed_tokens : max_ctx;
-    int lim = 4096;
-    uint8_t b = 0;
-    while (lim < capped && b < 10) {
-        lim <<= 1;
-        ++b;
-    }
-    return b;
-}
-
-constexpr int dsa_horizon_from_bucket(uint8_t bucket, int max_ctx) noexcept {
-    const int lim = 4096 << (bucket < 10 ? bucket : 10);
-    return lim < max_ctx ? lim : max_ctx;
-}
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
