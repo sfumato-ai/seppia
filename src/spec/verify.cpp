@@ -717,6 +717,14 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         const int max_m =
             neural != nullptr ? std::min(cfg.max_decode_m, ncaps.max_tokens + 1)
                               : std::min(cfg.max_decode_m, suffix->max_tokens() + 1);
+        int max_suf_k = 0;
+        if (suffix != nullptr) {
+            const int cap_from_neural =
+                (neural != nullptr && ncaps.suffix_max_tokens > 0)
+                    ? std::min(ncaps.suffix_max_tokens, suffix->max_tokens())
+                    : suffix->max_tokens();
+            max_suf_k = std::max(0, std::min(cfg.max_decode_m - 1, cap_from_neural));
+        }
         const float neural_exp =
             tree_meta.has_meta ? std::max(1.5f, tree_meta.ema_exp_full)
                                : (tree_cut.target_nodes >= 4
@@ -730,6 +738,7 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
             .can_wide_verify = can_wide_now,
             .stochastic = sp.temperature > 0.0f,
             .max_decode_m = max_m,
+            .max_suffix_k = max_suf_k,
             .max_wide_rows = cfg.max_wide_rows,
             .rem_ctx_tokens = live_rem_ctx,
             .rem_gen_tokens = live_rem_gen,

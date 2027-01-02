@@ -50,11 +50,13 @@ struct LatencyKey {
 struct LatencyTable {
     static constexpr int k_max_entries = 64;
     static constexpr int64_t k_stale_rounds = 64;
+    static constexpr float k_offload_spill_shift = 0.08f;
 
     struct Entry {
         LatencyKey key{};
         float ema_ms = 0.0f;
         float samples = 0.0f;
+        float spill_miss_rate = -1.0f;
         int64_t seen_round = 0;
         bool occupied = false;
     };
@@ -64,9 +66,10 @@ struct LatencyTable {
     int64_t round_count = 0;
 
     void reset() noexcept;
-    bool observe(LatencyKey key, float ms, bool was_graph_capture = false) noexcept;
-    float lookup(LatencyKey key) const noexcept;
-    bool is_measured(LatencyKey key) const noexcept;
+    bool observe(LatencyKey key, float ms, bool was_graph_capture = false,
+                 float spill_miss_rate = -1.0f) noexcept;
+    float lookup(LatencyKey key, float spill_miss_rate = -1.0f) const noexcept;
+    bool is_measured(LatencyKey key, float spill_miss_rate = -1.0f) const noexcept;
     float estimate_rows(LatencyKey key, bool is_moe, float spill_miss_rate) const noexcept;
 };
 

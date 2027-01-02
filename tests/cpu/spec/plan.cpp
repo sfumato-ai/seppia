@@ -1985,7 +1985,7 @@ void test_traj_noisy_winning_t06_no_false_cooldown() {
                                                .kind = RoundKind::neural_tree,
                                                .stochastic = true});
         SEPPIA_TEST_EQ(sampled_budget.cooldown_rounds, 0);
-        SEPPIA_TEST_EQ(sampled_budget.breakeven_low_streak, 10);
+        SEPPIA_TEST_EQ(sampled_budget.breakeven_low_streak, 4);
 
         DraftBudget greedy_budget{};
         greedy_budget.timing = &reprobe_timing;
@@ -2488,6 +2488,155 @@ void test_wide_suffix_cold_gate_and_warm_relaxation() {
     SEPPIA_TEST_EQ(pick_round(b, warm_m6).choice, RoundChoice::neural);
 }
 
+void test_parta_batch_window_suffix_short_and_offloaded_stochastic_breakeven() {
+    {
+        Timing dense{};
+        dense.configure(false, false);
+        for (int r : {1, 4, 8, 12, 16}) {
+            dense.observe_latency(1, r, false, 10.0f);
+        }
+        DraftBudget b{};
+        b.timing = &dense;
+        b.stops = make_stop_config(SpecMode::auto_pick, 16, 0.05f, 1.05f);
+        std::array<float, 15> flat_probs{};
+        flat_probs.fill(0.65f);
+        const std::array<SlotDraftCandidate, 1> slots{
+            SlotDraftCandidate{0, 15, 15, true, false, flat_probs.data()},
+        };
+        const BatchWindowPlan bp = pick_batch_window(b, slots, 16);
+        SEPPIA_TEST_CHECK(bp.use_spec);
+        SEPPIA_TEST_EQ(bp.verify_bucket_rows, 16);
+        SEPPIA_TEST_EQ(bp.chosen_drafts[0], 15);
+
+        DraftBudget loopy{};
+        loopy.stops = make_stop_config(SpecMode::loopy, 16, 0.05f, 1.05f);
+        const BatchWindowPlan lp = pick_batch_window(loopy, slots, 16);
+        SEPPIA_TEST_CHECK(lp.use_spec);
+        SEPPIA_TEST_CHECK(lp.chosen_drafts[0] < 15);
+    }
+
+    {
+        Timing mtp{};
+        mtp.configure(true, true);
+        mtp.observe_latency(1, 1, false, 8.0f);
+        mtp.observe_latency(1, 3, false, 10.0f);
+        mtp.observe_latency(1, 4, false, 10.5f);
+        mtp.observe_latency(1, 6, false, 11.5f);
+        mtp.observe_latency(1, 7, false, 12.0f);
+        mtp.observe_latency(1, 8, false, 12.5f);
+        mtp.observe_draft_ms(3, false, 1.5f);
+        DraftBudget b{};
+        b.timing = &mtp;
+        b.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        const RoundInput in{
+            .has_neural = true,
+            .neural_supports_tree = false,
+            .can_wide_verify = false,
+            .stochastic = false,
+            .max_decode_m = 3,
+            .max_suffix_k = 7,
+            .max_wide_rows = 3,
+            .rem_ctx_tokens = 256,
+            .rem_gen_tokens = 256,
+            .neural_exp_tokens = 2.0f,
+            .suffix_match = SuffixWideMatch{.count = 6, .match_len = 8, .support = 3, .total_ties = 3},
+        };
+        const RoundPlan rp = pick_round(b, in);
+        SEPPIA_TEST_EQ(rp.choice, RoundChoice::suffix_short);
+        SEPPIA_TEST_CHECK(rp.draft_tokens > 2 && rp.draft_tokens <= 6);
+        SEPPIA_TEST_CHECK(rp.commit_neural_only);
+    }
+
+    {
+        LatencyTable tbl{};
+        const LatencyKey off_plain{1, 1, false, true};
+        const LatencyKey res_plain{1, 1, false, false};
+        SEPPIA_TEST_CHECK(tbl.observe(off_plain, 18.0f, false, 0.65f));
+        SEPPIA_TEST_CHECK(tbl.observe(res_plain, 5.0f, false, -1.0f));
+        SEPPIA_TEST_CHECK(tbl.is_measured(off_plain, 0.62f));
+        SEPPIA_TEST_CHECK(!tbl.is_measured(off_plain, 0.40f));
+
+        SEPPIA_TEST_CHECK(tbl.observe(off_plain, 11.0f, false, 0.40f));
+        SEPPIA_TEST_CHECK(std::fabs(tbl.lookup(off_plain, 0.40f) - 11.0f) < 1e-4f);
+        for (int i = 0; i < LatencyTable::k_stale_rounds + 2; ++i) {
+            (void)tbl.observe(LatencyKey{1, 4, false, true}, 15.0f, false, 0.40f);
+        }
+        SEPPIA_TEST_CHECK(!tbl.is_measured(off_plain, 0.40f));
+        SEPPIA_TEST_CHECK(tbl.is_measured(res_plain));
+
+        Timing sto{};
+        sto.configure(true, true);
+        sto.observe_latency(1, 1, false, 10.0f, false, 0.40f);
+        sto.observe_latency(1, 4, false, 24.0f, false, 0.40f);
+        DraftBudget sb{};
+        sb.timing = &sto;
+        sb.spill_miss_rate = 0.40f;
+        sb.reset_slot(SpecMode::auto_pick, 16, 0.05f);
+        for (int r = 0; r < 6; ++r) {
+            observe_round(sb, RoundObs{.slots = 1,
+                                       .verify_rows = 4,
+                                       .draft_tokens = 2,
+                                       .accepted_tokens = 1,
+                                       .round_ms = 24.0f,
+                                       .verify_ms = 24.0f,
+                                       .draft_ms = 1.0f,
+                                       .spill_miss_rate = 0.40f,
+                                       .kind = RoundKind::neural_linear,
+                                       .stochastic = true});
+        }
+        int first_cooldown = 0;
+        for (int r = 0; r < 24; ++r) {
+            const int acc = (r == 3) ? 2 : 1;
+            observe_round(sb, RoundObs{.slots = 1,
+                                       .verify_rows = 4,
+                                       .draft_tokens = 2,
+                                       .accepted_tokens = acc,
+                                       .round_ms = 24.0f,
+                                       .verify_ms = 24.0f,
+                                       .draft_ms = 1.0f,
+                                       .spill_miss_rate = 0.40f,
+                                       .kind = RoundKind::neural_linear,
+                                       .stochastic = true});
+            if (sb.cooldown_rounds > 0) {
+                first_cooldown = sb.cooldown_rounds;
+                break;
+            }
+        }
+        SEPPIA_TEST_EQ(first_cooldown, 16);
+
+        for (int i = 0; i < 16; ++i) {
+            observe_round(sb, RoundObs{.slots = 1,
+                                       .verify_rows = 1,
+                                       .draft_tokens = 0,
+                                       .accepted_tokens = 0,
+                                       .round_ms = 10.0f,
+                                       .verify_ms = 10.0f,
+                                       .spill_miss_rate = 0.40f,
+                                       .kind = RoundKind::plain,
+                                       .stochastic = true});
+        }
+        SEPPIA_TEST_CHECK(sb.reprobe_neural);
+        int second_cooldown = 0;
+        for (int r = 0; r < 4; ++r) {
+            observe_round(sb, RoundObs{.slots = 1,
+                                       .verify_rows = 4,
+                                       .draft_tokens = 2,
+                                       .accepted_tokens = 1,
+                                       .round_ms = 24.0f,
+                                       .verify_ms = 24.0f,
+                                       .draft_ms = 1.0f,
+                                       .spill_miss_rate = 0.40f,
+                                       .kind = RoundKind::neural_linear,
+                                       .stochastic = true});
+            if (sb.cooldown_rounds > 0) {
+                second_cooldown = sb.cooldown_rounds;
+                break;
+            }
+        }
+        SEPPIA_TEST_EQ(second_cooldown, 64);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2521,6 +2670,7 @@ int main() {
         test_pick_batch_window_no_permanent_lockout_on_noisy_latency();
         test_batch_bayesian_breakeven_hysteresis_reprobe_and_slot_isolation();
         test_wide_suffix_cold_gate_and_warm_relaxation();
+        test_parta_batch_window_suffix_short_and_offloaded_stochastic_breakeven();
         test_traj_marginal_loser_converges();
         test_traj_noisy_winning_t06_no_false_cooldown();
         test_traj_batch_c4_stability_and_tree_width();

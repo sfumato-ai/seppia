@@ -55,6 +55,7 @@ struct DraftBudget {
     int low_accept_streak = 0;
     int breakeven_low_streak = 0;
     int cooldown_rounds = 0;
+    int cooldown_escalations = 0;
     int spec_rounds = 0;
     bool reprobe_neural = false;
     bool wide_suffix_warm = false;
@@ -103,6 +104,7 @@ struct RoundInput {
     bool can_wide_verify = false;
     bool stochastic = false;
     int max_decode_m = 8;
+    int max_suffix_k = 0;
     int max_wide_rows = 0;
     int rem_ctx_tokens = 0;
     int rem_gen_tokens = 0;
