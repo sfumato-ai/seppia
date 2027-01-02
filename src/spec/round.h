@@ -28,7 +28,8 @@ struct RoundSink {
     virtual ~RoundSink() = default;
     virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
     virtual bool after_round(int /*new_pos_tokens*/,
-                             std::span<const int32_t> /*committed_tokens*/) {
+                             std::span<const int32_t> /*committed_tokens*/,
+                             int /*round_draft_tokens*/ = 0) {
         return true;
     }
     virtual std::chrono::steady_clock::time_point now() {

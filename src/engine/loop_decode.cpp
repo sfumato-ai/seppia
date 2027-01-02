@@ -162,6 +162,9 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
         bool& handoff_ref;
         bool& hit_oom_ref;
         std::chrono::steady_clock::time_point& t0_ref;
+        int spec_rounds = 0;
+        int spec_accepted = 0;
+        bool saw_round = false;
 
         SoloSpecSink(Impl& l, ActiveReq& r, spec::SpecGate* g, int lim, int pt, bool sealed,
                      int& cur_p, int& sealed_p, bool& handoff, bool& oom,
@@ -225,20 +228,35 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
             return true;
         }
 
-        bool after_round(int new_pos_tokens, std::span<const int32_t> committed) override {
+        bool after_round(int new_pos_tokens, std::span<const int32_t> committed,
+                         int round_draft_tokens = 0) override {
             if (!committed.empty()) {
+                saw_round = true;
                 const auto round_t1 = loop.now();
                 const double dt_s = std::chrono::duration<double>(round_t1 - t0_ref).count();
                 t0_ref = round_t1;
                 req.seq_tokens = static_cast<int>(req.all_tokens.size());
                 req.kv_synced_tokens = std::max(0, req.seq_tokens - 1);
                 loop.used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
+                const int draft_k = std::max(0, round_draft_tokens);
+                if (draft_k > 0) {
+                    ++spec_rounds;
+                    spec_accepted += std::max(0, static_cast<int>(committed.size()) - 1);
+                }
+                loop.live_spec_draft_k_ = draft_k;
+                loop.live_spec_tokens_per_round_ =
+                    spec_rounds > 0
+                        ? static_cast<double>(spec_accepted + spec_rounds) /
+                              static_cast<double>(spec_rounds)
+                        : 0.0;
                 if (dt_s > 0.0) {
                     const int64_t now_ns =
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             round_t1.time_since_epoch())
                             .count();
                     loop.publish_live_decode(now_ns, static_cast<int>(committed.size()), dt_s);
+                } else {
+                    loop.publish_stats_snapshot();
                 }
                 const int full_pages = std::max(0, req.seq_tokens - 1) / page_tokens_val;
                 if (full_pages >= last_sealed_pages_ref + k_solo_page_chunk) {
@@ -300,6 +318,17 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
     active_req.req->stats.spec_plain_rounds += spec_stats.plain_rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
     active_req.req->stats.spec_accepted_tokens += spec_stats.accepted_tokens;
+    if (!sink.saw_round) {
+        live_spec_draft_k_ =
+            spec_stats.rounds > 0 ? (spec_stats.draft_tokens / spec_stats.rounds) : 0;
+        const int tot_rounds = active_req.req->stats.spec_rounds;
+        live_spec_tokens_per_round_ =
+            tot_rounds > 0
+                ? static_cast<double>(active_req.req->stats.spec_accepted_tokens + tot_rounds) /
+                      static_cast<double>(tot_rounds)
+                : 0.0;
+        publish_stats_snapshot();
+    }
     active_req.req->stats.generated_tokens = static_cast<int>(active_req.req->committed_gen.size());
     active_req.kv_synced_tokens = std::max(0, active_req.seq_tokens - 1);
     active_req.neural_synced_pos = spec_stats.drafter_synced ? active_req.seq_tokens : -1;
@@ -1740,6 +1769,9 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         logprobs_view = logprobs_snapshot;
     };
     std::vector<uint32_t> bonus_bitmask_words;
+    int step_draft_k_max = 0;
+    int step_spec_rounds_sum = 0;
+    int step_spec_accepted_sum = 0;
 
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
@@ -1841,6 +1873,7 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         if (plan.use_spec && plan.slot_inputs[didx].draft_tokens > 0) {
             ++ar.req->stats.spec_rounds;
             ar.req->stats.spec_draft_tokens += plan.slot_inputs[didx].draft_tokens;
+            step_draft_k_max = std::max(step_draft_k_max, plan.slot_inputs[didx].draft_tokens);
             const int eff_accepted = emit.grammar_rejected ? committed_tokens : accepted_tokens;
             const int accepted_drafts = std::max(0, eff_accepted - 1);
             ar.req->stats.spec_accepted_tokens += accepted_drafts;
@@ -1858,6 +1891,10 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
         } else if (drafter_ != nullptr && !emit.grammar_rejected && committed_tokens > 0) {
             ++ar.req->stats.spec_plain_rounds;
             slot_gate.observe_plain_round(committed_tokens, step_round_ms);
+        }
+        if (ar.req->stats.spec_rounds > 0) {
+            step_spec_rounds_sum += ar.req->stats.spec_rounds;
+            step_spec_accepted_sum += ar.req->stats.spec_accepted_tokens;
         }
         total_committed_tokens += committed_tokens;
         ar.req->rng_counter += static_cast<uint64_t>(committed_tokens);
@@ -1906,11 +1943,19 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
             plan.batch_tree_nodes,
             static_cast<double>(tree_accept_sum) / static_cast<double>(tree_accept_slots));
     }
+    live_spec_draft_k_ = step_draft_k_max;
+    live_spec_tokens_per_round_ =
+        step_spec_rounds_sum > 0
+            ? static_cast<double>(step_spec_accepted_sum + step_spec_rounds_sum) /
+                  static_cast<double>(step_spec_rounds_sum)
+            : 0.0;
     if (total_committed_tokens > 0 && step_round_ms > 0.0) {
         const auto t_now = now();
         const int64_t now_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(t_now.time_since_epoch()).count();
         publish_live_decode(now_ns, total_committed_tokens, step_round_ms / 1000.0);
+    } else if (total_committed_tokens > 0) {
+        publish_stats_snapshot();
     }
     if (live_has_offloaded_experts()) {
         const float miss_ema = runtime_.spill_stats().miss_frac_ema;

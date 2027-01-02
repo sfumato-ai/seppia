@@ -385,6 +385,8 @@ void Loop::Impl::publish_stats_snapshot() noexcept {
         cache_state_.moe_vram_used_bytes,
         active_slots > 0 ? live_prefill_tok_s_ : 0.0,
         active_slots > 0 ? live_decode_tok_s_ : 0.0,
+        active_slots > 0 ? live_spec_draft_k_ : 0,
+        active_slots > 0 ? live_spec_tokens_per_round_ : 0.0,
         kv_memory_.committed_bytes,
         kv_memory_.reserved_bytes,
         kv_memory_.reservoir_bytes,
@@ -419,6 +421,8 @@ void Loop::Impl::clear_live_prefill() noexcept {
 void Loop::Impl::clear_live_decode() noexcept {
     decode_rate_window_.clear();
     live_decode_tok_s_ = 0.0;
+    live_spec_draft_k_ = 0;
+    live_spec_tokens_per_round_ = 0.0;
 }
 
 void Loop::Impl::refresh_elastic_cache_gauges() noexcept {

@@ -1162,6 +1162,109 @@ void test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly(
     }
 }
 
+void test_loop_live_spec_draft_k_and_idle_clear() {
+    class MinimalDrafter final : public spec::Drafter {
+      public:
+        spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
+        bool has_taps() const noexcept override { return false; }
+        int max_tokens() const noexcept override { return 7; }
+        uint64_t fingerprint_hash() const noexcept override { return 7; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
+        void reset(Stream) override {}
+        void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                               float, uint64_t, Stream) override {
+            return {};
+        }
+        void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                          Stream) override {}
+        void save_checkpoint(Stream) override {}
+        void restore_checkpoint(Stream) override {}
+        std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+        std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+        std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+        bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+    };
+
+    class LiveDraftProbeRuntime final : public seppia::test::ContractRuntime {
+      public:
+        explicit LiveDraftProbeRuntime(const seppia::test::ContractConfig& config)
+            : seppia::test::ContractRuntime(config) {
+            info_.caps.batch.max_spec_verify_rows = 16;
+            info_.batch_spec.max_spec_verify_rows = 16;
+            info_.supports_paged_solo_spec = true;
+        }
+
+        void set_loop(engine::Loop* loop) noexcept { loop_ = loop; }
+
+        spec::Stats run_spec_decode(const models::SpecRequest& req,
+                                    FunctionRef<bool(std::span<const int32_t>)> emit) override {
+            spec::Stats st{};
+            int pos = req.start_pos;
+
+            const std::array<int32_t, 4> spec_chunk{7, 8, 9, 10};
+            if (emit) (void)emit(spec_chunk);
+            pos += 4;
+            if (req.sink != nullptr) (void)req.sink->after_round(pos, spec_chunk, 7);
+            if (loop_ != nullptr) snap_spec_ = loop_->stats();
+
+            const std::array<int32_t, 1> plain_tok{11};
+            if (emit) (void)emit(plain_tok);
+            pos += 1;
+            if (req.sink != nullptr) (void)req.sink->after_round(pos, plain_tok, 0);
+            if (loop_ != nullptr) snap_plain_ = loop_->stats();
+
+            st.rounds = 1;
+            st.plain_rounds = 1;
+            st.draft_tokens = 7;
+            st.accepted_tokens = 3;
+            st.generated_tokens = 5;
+            st.finish = FinishReason::length;
+            return st;
+        }
+
+        const engine::LoopStats& snap_spec() const noexcept { return snap_spec_; }
+        const engine::LoopStats& snap_plain() const noexcept { return snap_plain_; }
+
+      private:
+        engine::Loop* loop_ = nullptr;
+        engine::LoopStats snap_spec_{};
+        engine::LoopStats snap_plain_{};
+    };
+
+    seppia::test::ContractConfig cfg{};
+    cfg.max_ctx_tokens = 256;
+    cfg.max_batch_slots = 1;
+    LiveDraftProbeRuntime runtime(cfg);
+    MinimalDrafter drafter;
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 64;
+    lcfg.idle_vmm_reclaim_ms = 0;
+    lcfg.allow_solo_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, lcfg);
+    runtime.set_loop(&loop);
+
+    const std::array<int32_t, 4> prompt_ids{1, 2, 3, 4};
+    Prompt prompt{};
+    prompt.ids = prompt_ids;
+    Sampling sampling{};
+    sampling.temperature = 0.0f;
+    NullTokenStream sink;
+    const GenerateStats gs = loop.generate(prompt, 5, sampling, {}, sink);
+    SEPPIA_TEST_EQ(gs.generated_tokens, 5);
+    SEPPIA_TEST_EQ(gs.spec_draft_tokens, 7);
+    SEPPIA_TEST_EQ(runtime.snap_spec().live_spec_draft_k, 7);
+    SEPPIA_TEST_CHECK(std::abs(runtime.snap_spec().live_spec_tokens_per_round - 4.0) < 1e-9);
+    SEPPIA_TEST_EQ(runtime.snap_plain().live_spec_draft_k, 0);
+    SEPPIA_TEST_CHECK(std::abs(runtime.snap_plain().live_spec_tokens_per_round - 4.0) < 1e-9);
+
+    const engine::LoopStats idle = loop.stats();
+    SEPPIA_TEST_EQ(idle.live_spec_draft_k, 0);
+    SEPPIA_TEST_EQ(idle.live_spec_tokens_per_round, 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1173,5 +1276,6 @@ int main() {
     test_loop_startup_exposes_moe_cache_stats_before_first_step();
     test_loop_solo_spec_blocked_when_verify_rows_below_two();
     test_loop_solo_non_tree_routes_to_batch_c1_and_before_round_yields_cleanly();
+    test_loop_live_spec_draft_k_and_idle_clear();
     return 0;
 }

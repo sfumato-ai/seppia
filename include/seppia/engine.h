@@ -242,6 +242,8 @@ struct LiveStats {
     std::size_t moe_vram_used_bytes = 0;
     double live_prefill_tok_s = 0.0;
     double live_decode_tok_s = 0.0;
+    int live_spec_draft_k = 0;
+    double live_spec_tokens_per_round = 0.0;
     int max_ctx_tokens = 0;
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;

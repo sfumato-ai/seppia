@@ -320,6 +320,47 @@ void test_status_json_dense_vs_moe_precision() {
     }
 }
 
+void test_stats_json_live_and_last_spec_draft_k() {
+    serve::telemetry::Snapshot tel{};
+
+    LiveStats active{};
+    active.model_id = "spec-model";
+    active.drafter = spec::Kind::dflash2;
+    active.live_decode_tok_s = 142.5;
+    active.live_spec_draft_k = 15;
+    active.live_spec_tokens_per_round = 3.5;
+    active.last_request.spec_rounds = 3;
+    active.last_request.spec_draft_tokens = 12;
+    active.last_request.spec_accepted_tokens = 9;
+    const Json j_active = serve::stats_json(active, engine::SchedulerStats{1, 0}, &tel);
+    SEPPIA_TEST_EQ(j_active.at("live").at("spec_draft_k").get<int>(), 15);
+    SEPPIA_TEST_CHECK(
+        std::abs(j_active.at("live").at("spec_tokens_per_round").get<double>() - 3.5) < 1e-9);
+    SEPPIA_TEST_EQ(j_active.at("last_request").at("spec_draft_tokens").get<int>(), 12);
+    SEPPIA_TEST_CHECK(
+        std::abs(j_active.at("last_request").at("spec_draft_tokens_per_round").get<double>() -
+                 4.0) < 1e-9);
+    SEPPIA_TEST_CHECK(
+        std::abs(j_active.at("last_request").at("spec_tokens_per_round").get<double>() - 4.0) <
+        1e-9);
+
+    LiveStats zero_rounds{};
+    zero_rounds.model_id = "spec-model";
+    zero_rounds.drafter = spec::Kind::dflash2;
+    zero_rounds.live_decode_tok_s = 90.0;
+    zero_rounds.live_spec_draft_k = 0;
+    zero_rounds.live_spec_tokens_per_round = 0.0;
+    zero_rounds.last_request.spec_rounds = 0;
+    zero_rounds.last_request.spec_draft_tokens = 7;
+    zero_rounds.last_request.spec_accepted_tokens = 5;
+    const Json j_zero = serve::stats_json(zero_rounds, engine::SchedulerStats{1, 0}, &tel);
+    SEPPIA_TEST_EQ(j_zero.at("live").at("spec_draft_k").get<int>(), 0);
+    SEPPIA_TEST_EQ(j_zero.at("live").at("spec_tokens_per_round").get<double>(), 0.0);
+    SEPPIA_TEST_EQ(j_zero.at("last_request").at("spec_draft_tokens").get<int>(), 7);
+    SEPPIA_TEST_EQ(j_zero.at("last_request").at("spec_draft_tokens_per_round").get<double>(), 0.0);
+    SEPPIA_TEST_EQ(j_zero.at("last_request").at("spec_tokens_per_round").get<double>(), 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -330,5 +371,6 @@ int main() {
         test_public_hud_and_history_endpoints();
         test_f4d_history_uaf_and_multi_server_log_sink_registry();
         test_status_json_dense_vs_moe_precision();
+        test_stats_json_live_and_last_spec_draft_k();
     });
 }

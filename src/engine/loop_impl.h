@@ -504,6 +504,8 @@ struct Loop::Impl {
     LiveRateWindow decode_rate_window_{};
     double live_prefill_tok_s_ = 0.0;
     double live_decode_tok_s_ = 0.0;
+    int live_spec_draft_k_ = 0;
+    double live_spec_tokens_per_round_ = 0.0;
 
     std::atomic<int> waiting_count_{0};
     std::atomic<int> parked_request_count_{0};
