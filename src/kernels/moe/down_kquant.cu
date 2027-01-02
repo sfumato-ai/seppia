@@ -766,6 +766,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                          const Workspace& ws, const LaunchConfig& policy, bool use_tree,
                          bool enable_pdl, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
+    constexpr int k_mma_min_tokens = kF == QuantFormat::iq4_xs ? 2 : 4;
     if (m == 1) {
         if constexpr (kF == QuantFormat::q4_k || kF == QuantFormat::q5_k ||
                       kF == QuantFormat::q6_k) {
@@ -782,7 +783,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                                   dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
                                   conv_state, out_f32, conv_hist_f32));
         }
-    } else if (m >= 4 && policy.cc >= 80 && is_kquant_fast_format(kF)) {
+    } else if (m >= k_mma_min_tokens && policy.cc >= 80 && is_kquant_fast_format(kF)) {
         const int nslots = m * k_topk;
         const std::size_t total_blks = static_cast<std::size_t>(nslots) * (kI / 32);
         const std::size_t qs_bytes = math::align_up(total_blks * 8 * sizeof(uint32_t), 256u);
