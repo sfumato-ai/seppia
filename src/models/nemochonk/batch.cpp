@@ -244,7 +244,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
     if (has_suffix) warm_flags |= models::k_warm_suffix_burst;
 
     const int mtp_warm_plans =
-        (drafter_ != nullptr && drafter_->kind() == spec::Kind::mtp && warm_sparse_dsa)
+        (drafter_ != nullptr && drafter_->caps().kind == spec::Kind::mtp && warm_sparse_dsa)
             ? dsa_mtp_warm_plan_count(kv_.max_ctx, model_.indexer_budget)
             : 1;
     const mem::WarmGraphProfile profile = warm_graph_profile({

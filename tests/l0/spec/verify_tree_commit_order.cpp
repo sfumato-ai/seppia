@@ -471,7 +471,7 @@ void test_inkling2_tree_commit_5_post_paths_issue_706() {
             std::vector<int32_t>& pages;
             int after_calls = 0;
             BundleSink(models::Model& mod, std::vector<int32_t>& p) : m(mod), pages(p) {}
-            bool after_round(int, std::span<const int32_t>) override {
+            bool after_round(int, std::span<const int32_t>, int) override {
                 ++after_calls;
                 models::StateBundle bundle{};
                 (void)m.describe_state_bundle(pages, nn::SlotRef{0, nn::SlotKind::active}, bundle,

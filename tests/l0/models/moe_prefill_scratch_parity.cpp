@@ -274,7 +274,7 @@ void test_nemochonk_unstaged_prefill_dominates_measured() {
         model.bind_drafter(drafter.get());
 
         const std::size_t live_deferred = model.deferred_working_bytes();
-        const int tap_count = static_cast<int>(drafter->requested_tap_layers().size());
+        const int tap_count = static_cast<int>(drafter->caps().tap_layers.size());
         const std::size_t est = models::nemochonk::estimate_unstaged_prefill_bytes(
             model.arch(), tap_count, moe::k_spill_max_decode_rows, test_ctx);
         SEPPIA_TEST_CHECK(live_deferred > 0);
