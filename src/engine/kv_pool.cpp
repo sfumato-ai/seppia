@@ -107,22 +107,69 @@ int32_t select_checkpoint_victim(std::span<const CheckpointVictimCandidate> cand
         merged_gap[ancestor_order[k]] = std::max(0, next_pos - prev_pos);
     }
 
-    auto victim_tier = [](const CheckpointVictimCandidate& c) noexcept -> int {
-        if (c.is_slot_prompt_end) return 5;
+    std::vector<uint8_t> is_protected(candidates.size(), 0);
+    for (std::size_t idx : ancestor_order) {
+        if (!candidates[idx].is_intermediate) {
+            is_protected[idx] = 1;
+            break;
+        }
+    }
+    constexpr std::size_t k_protected_recent_turns = 3;
+    std::vector<std::size_t> turn_order;
+    turn_order.reserve(candidates.size());
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const CheckpointVictimCandidate& c = candidates[i];
+        if (!c.is_intermediate && !c.is_redundant && !c.is_slot_prompt_end) {
+            turn_order.push_back(i);
+        }
+    }
+    std::sort(turn_order.begin(), turn_order.end(), [&](std::size_t lhs, std::size_t rhs) {
+        if (candidates[lhs].tenant_ns != candidates[rhs].tenant_ns) {
+            return candidates[lhs].tenant_ns < candidates[rhs].tenant_ns;
+        }
+        if (candidates[lhs].last_used_tick != candidates[rhs].last_used_tick) {
+            return candidates[lhs].last_used_tick > candidates[rhs].last_used_tick;
+        }
+        return candidates[lhs].tokens > candidates[rhs].tokens;
+    });
+    for (std::size_t i = 0; i < turn_order.size();) {
+        const uint64_t tenant = candidates[turn_order[i]].tenant_ns;
+        std::size_t kept = 0;
+        while (i < turn_order.size() && candidates[turn_order[i]].tenant_ns == tenant) {
+            if (kept < k_protected_recent_turns) {
+                is_protected[turn_order[i]] = 1;
+                ++kept;
+            }
+            ++i;
+        }
+    }
+
+    auto victim_tier = [&](std::size_t idx) noexcept -> int {
+        const CheckpointVictimCandidate& c = candidates[idx];
+        if (c.is_slot_prompt_end) return 6;
         if (!c.is_ancestor) {
             if (c.is_intermediate) return 0;
             if (c.is_redundant) return 1;
-            return 3;
+            return is_protected[idx] ? 5 : 3;
         }
-        return c.is_intermediate ? 2 : 4;
+        if (c.is_intermediate) return 2;
+        return is_protected[idx] ? 5 : 4;
+    };
+
+    auto tenant_slots = [&](uint64_t tenant_ns) noexcept -> std::size_t {
+        std::size_t count = 0;
+        for (const CheckpointVictimCandidate& c : candidates) {
+            if (c.tenant_ns == tenant_ns) ++count;
+        }
+        return count;
     };
 
     std::size_t best_idx = 0;
-    int best_tier = victim_tier(candidates[0]);
+    int best_tier = victim_tier(0);
     for (std::size_t i = 1; i < candidates.size(); ++i) {
         const CheckpointVictimCandidate& cur = candidates[i];
         const CheckpointVictimCandidate& best = candidates[best_idx];
-        const int cur_tier = victim_tier(cur);
+        const int cur_tier = victim_tier(i);
         bool better = false;
         if (cur_tier != best_tier) {
             better = cur_tier < best_tier;
@@ -132,11 +179,21 @@ int32_t select_checkpoint_victim(std::span<const CheckpointVictimCandidate> cand
             } else {
                 better = cur.last_used_tick < best.last_used_tick;
             }
-        } else if (cur_tier == 2 || cur_tier >= 4) {
+        } else if (cur_tier == 2 || cur_tier == 4 || cur_tier == 6) {
             if (merged_gap[i] != merged_gap[best_idx]) {
                 better = merged_gap[i] < merged_gap[best_idx];
             } else {
                 better = cur.last_used_tick < best.last_used_tick;
+            }
+        } else if (cur_tier == 5) {
+            const std::size_t cur_tc = tenant_slots(cur.tenant_ns);
+            const std::size_t best_tc = tenant_slots(best.tenant_ns);
+            if (cur_tc != best_tc) {
+                better = cur_tc > best_tc;
+            } else if (cur.last_used_tick != best.last_used_tick) {
+                better = cur.last_used_tick < best.last_used_tick;
+            } else {
+                better = cur.tokens < best.tokens;
             }
         } else {
             better = cur.last_used_tick < best.last_used_tick;
@@ -1361,6 +1418,24 @@ SealStats KvPool::seal_pages(int32_t slot_id, std::span<const int32_t> all_token
     int32_t cur = 0;
     uint64_t cur_hash = 0;
     int32_t page_idx = 0;
+    if (slot.sealed_pages > 0) {
+        const int32_t last_pid = slot.pages[static_cast<std::size_t>(slot.sealed_pages - 1)];
+        const int32_t nid = pages_[static_cast<std::size_t>(last_pid)].radix_node;
+        if (nid > 0 && nid < static_cast<int32_t>(nodes_.size())) {
+            const RadixNode& tail = nodes_[static_cast<std::size_t>(nid)];
+            if (tail.is_alive && tail.tenant_ns == eff_tenant && !tail.pages.empty() &&
+                tail.pages.back() == last_pid && !tail.page_chain_hashes.empty() &&
+                node_depth_tokens_locked(nid) == slot.sealed_pages * cfg_.page_tokens) {
+                cur = nid;
+                cur_hash = tail.page_chain_hashes.back();
+                page_idx = slot.sealed_pages;
+                for (int32_t walk = nid; walk > 0;
+                     walk = nodes_[static_cast<std::size_t>(walk)].parent) {
+                    nodes_[static_cast<std::size_t>(walk)].last_used_tick = tick;
+                }
+            }
+        }
+    }
     int dedup_pages = 0;
     int newly_sealed = 0;
 

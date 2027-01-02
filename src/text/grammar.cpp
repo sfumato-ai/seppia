@@ -657,6 +657,15 @@ class GrammarConstraint final : public TokenConstraint {
                phase_ == Phase::probing_think_close;
     }
 
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ != Phase::forcing_prefix || prefix_pos_ >= prefix_tokens_.size()) return {};
+        if (prefix_pos_ == 0 && allow_ws_before_prefix_ && ws_before_prefix_count_ < 4 &&
+            !ws_token_ids_.empty()) {
+            return {};
+        }
+        return std::span<const int32_t>(prefix_tokens_).subspan(prefix_pos_);
+    }
+
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
         SEPPIA_CHECK(dst_words != nullptr && word_count >= bitmask_words_,
                      "grammar: bitmask buffer too small");

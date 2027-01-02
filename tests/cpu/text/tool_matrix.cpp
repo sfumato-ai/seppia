@@ -3235,6 +3235,93 @@ void test_f4e_schema_ref_nullable_probe_call_id_and_utf8_flush() {
     }
 }
 
+void test_w2d_canonical_tool_call_arguments() {
+    const ChatFormat nemo = test::make_nemochonk_chat_format();
+    const ChatFormat qwen4 = test::make_qwen4_chat_format();
+    const OJson tools = OJson::parse(R"([{
+        "type": "function",
+        "function": {
+            "name": "run",
+            "description": "run",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    }])");
+
+    auto make_hist = [](OJson args_val) {
+        return OJson::array({
+            {{"role", "user"}, {"content", "go"}},
+            {{"role", "assistant"},
+             {"content", ""},
+             {"tool_calls",
+              OJson::array({
+                  {{"id", "c1"},
+                   {"type", "function"},
+                   {"function", {{"name", "run"}, {"arguments", std::move(args_val)}}}},
+              })}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "ok"}},
+        });
+    };
+
+    for (const ChatFormat* fmt : {&nemo, &qwen4}) {
+        const RenderedPrompt r1 = fmt->render(
+            make_hist(R"({ "z" : 1 , "a" : { "d" : 4 , "b" : 2 } })"), tools, ChatOptions{});
+        const RenderedPrompt r2 = fmt->render(
+            make_hist(R"({"a":{"b":2,"d":4},"z":1})"), tools, ChatOptions{});
+        const RenderedPrompt r3 = fmt->render(
+            make_hist(OJson{{"z", 1}, {"a", OJson{{"d", 4}, {"b", 2}}}}), tools, ChatOptions{});
+        SEPPIA_TEST_EQ(r1.text, r2.text);
+        SEPPIA_TEST_EQ(r1.text, r3.text);
+        SEPPIA_TEST_EQ(r1.ids, r2.ids);
+
+        const RenderedPrompt arr1 = fmt->render(
+            make_hist(R"({"z":0,"arr":[3,1,{"y":2,"x":1}]})"), tools, ChatOptions{});
+        const RenderedPrompt arr2 = fmt->render(
+            make_hist(R"({"arr":[3,1,{"x":1,"y":2}],"z":0})"), tools, ChatOptions{});
+        const RenderedPrompt arr_reordered = fmt->render(
+            make_hist(R"({"arr":[1,3,{"x":1,"y":2}],"z":0})"), tools, ChatOptions{});
+        SEPPIA_TEST_EQ(arr1.text, arr2.text);
+        SEPPIA_TEST_CHECK(arr1.text != arr_reordered.text);
+
+        const RenderedPrompt e_empty = fmt->render(make_hist(""), tools, ChatOptions{});
+        const RenderedPrompt e_ws = fmt->render(make_hist("   \t\n  "), tools, ChatOptions{});
+        const RenderedPrompt e_null = fmt->render(make_hist(nullptr), tools, ChatOptions{});
+        const RenderedPrompt e_null_str = fmt->render(make_hist("null"), tools, ChatOptions{});
+        const RenderedPrompt e_obj = fmt->render(make_hist("{}"), tools, ChatOptions{});
+        SEPPIA_TEST_EQ(e_empty.text, e_obj.text);
+        SEPPIA_TEST_EQ(e_ws.text, e_obj.text);
+        SEPPIA_TEST_EQ(e_null.text, e_obj.text);
+        SEPPIA_TEST_EQ(e_null_str.text, e_obj.text);
+
+        const RenderedPrompt num_int = fmt->render(make_hist(R"({"n":1})"), tools, ChatOptions{});
+        const RenderedPrompt num_flt = fmt->render(make_hist(R"({"n":1.0})"), tools, ChatOptions{});
+        SEPPIA_TEST_CHECK(num_int.text != num_flt.text);
+
+        const std::string utf8_raw = "{\"b\":\"caf\\u00e9\",\"a\":\"\xF0\x9F\x9A\x80\"}";
+        const RenderedPrompt u1 = fmt->render(make_hist(utf8_raw), tools, ChatOptions{});
+        const RenderedPrompt u2 =
+            fmt->render(make_hist("{\"a\":\"\xF0\x9F\x9A\x80\",\"b\":\"caf\xC3\xA9\"}"), tools,
+                        ChatOptions{});
+        SEPPIA_TEST_EQ(u1.text, u2.text);
+
+        const std::string bad_raw = R"({"b": 1, "a": [1, 2)";
+        const RenderedPrompt bad_r = fmt->render(make_hist(bad_raw), tools, ChatOptions{});
+        SEPPIA_TEST_CHECK(bad_r.text.find(bad_raw) != std::string::npos);
+
+        std::string deep40;
+        for (int i = 0; i < 40; ++i) deep40 += "{\"z\":0,\"a\":";
+        deep40 += "1";
+        for (int i = 0; i < 40; ++i) deep40 += "}";
+        const RenderedPrompt deep40_r = fmt->render(make_hist(deep40), tools, ChatOptions{});
+        SEPPIA_TEST_CHECK(!deep40_r.ids.empty());
+
+        std::string deep80;
+        for (int i = 0; i < 80; ++i) deep80 += "{\"k\":";
+        deep80 += "1";
+        for (int i = 0; i < 80; ++i) deep80 += "}";
+        SEPPIA_TEST_THROWS(fmt->render(make_hist(deep80), tools, ChatOptions{}), ChatError);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3256,5 +3343,6 @@ int main() {
         test_repeated_invoke_names_with_irregular_tool_lists();
         test_repeated_invoke_names_stay_verbatim_in_other_tag_dialects();
         test_f4e_schema_ref_nullable_probe_call_id_and_utf8_flush();
+        test_w2d_canonical_tool_call_arguments();
     });
 }

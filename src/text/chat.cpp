@@ -108,6 +108,30 @@ void resolve_optional_id(const Tokenizer& tok, std::string_view name, int32_t& o
     if (const auto id = tok.token_id(name)) out = *id;
 }
 
+constexpr int k_max_canonical_json_depth = 64;
+
+Json canonicalize_json_value(const Json& value, int depth = 0) {
+    if (depth >= k_max_canonical_json_depth) return value;
+    if (value.is_object()) {
+        std::vector<std::pair<std::string_view, const Json*>> entries;
+        entries.reserve(value.size());
+        for (const auto& [k, v] : value.items()) entries.emplace_back(k, &v);
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+        Json out = Json::object();
+        for (const auto& [k, vp] : entries) {
+            out[std::string(k)] = canonicalize_json_value(*vp, depth + 1);
+        }
+        return out;
+    }
+    if (value.is_array()) {
+        Json out = Json::array();
+        for (const Json& elem : value) out.push_back(canonicalize_json_value(elem, depth + 1));
+        return out;
+    }
+    return value;
+}
+
 Json normalize_tool_call(const Json& tc) {
     const Json* function = detail::get_field(tc, "function");
     if (!tc.is_object() || function == nullptr || !function->is_object()) {
@@ -119,21 +143,30 @@ Json normalize_tool_call(const Json& tc) {
     }
     const Json* arguments = detail::get_field(*function, "arguments");
     Json args;
-    if (detail::is_none(arguments) ||
-        (arguments->is_string() && arguments->get_ref<const std::string&>().empty())) {
+    if (detail::is_none(arguments)) {
         args = Json::object();
     } else if (arguments->is_string()) {
         const std::string& raw = arguments->get_ref<const std::string&>();
-        try {
-            Json parsed = py::json_loads(raw);
-            args = parsed.is_object() ? std::move(parsed) : Json(raw);
-        } catch (const py::JsonDecodeError&) {
-            args = raw;
+        if (parse::trim_ascii(raw).empty()) {
+            args = Json::object();
+        } else {
+            try {
+                Json parsed = py::json_loads(raw);
+                if (parsed.is_object()) {
+                    args = canonicalize_json_value(parsed);
+                } else if (parsed.is_null()) {
+                    args = Json::object();
+                } else {
+                    args = Json(raw);
+                }
+            } catch (const py::JsonDecodeError&) {
+                args = raw;
+            }
         }
     } else if (arguments->is_object()) {
-        args = *arguments;
+        args = canonicalize_json_value(*arguments);
     } else {
-        args = py::json_dumps(*arguments);
+        args = py::json_dumps(canonicalize_json_value(*arguments));
     }
 
     Json fn = Json::object();

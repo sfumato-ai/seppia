@@ -2483,6 +2483,82 @@ void test_probing_think_close_bitmask_parity_and_split_ticks() {
     }
 }
 
+void test_w2d_forcing_prefix_pending_forced_tokens_and_ws_guard() {
+    const ChatFormat qwen4 = seppia::test::make_qwen4_chat_format();
+    const Tokenizer& tok = qwen4.tokenizer();
+    GrammarCache engine(qwen4);
+
+    const std::string tools_json = R"([{
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "description": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "required": ["x"]
+            }
+        }
+    }])";
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(tools_json);
+
+    const int32_t think_close = *tok.token_id("</think>");
+    const int32_t tool_open = *tok.token_id("<tool_call>");
+    const std::vector<int32_t> ws_nl = tok.encode("\n", false);
+    SEPPIA_TEST_CHECK(!ws_nl.empty());
+    const int32_t ws_id = ws_nl[0];
+    const int vocab_size = static_cast<int>(tok.vocab_size());
+    const int words = (vocab_size + 31) / 32;
+
+    const auto check_mask_parity = [&](seppia::TokenConstraint& c) {
+        std::vector<uint32_t> bm(static_cast<std::size_t>(words), 0u);
+        SEPPIA_TEST_CHECK(c.fill_bitmask(bm.data(), words));
+        const int mark = c.checkpoint();
+        for (int32_t id = 0; id < vocab_size; ++id) {
+            const bool allowed = bit_allowed(bm, id);
+            const bool accepted = c.try_accept(id);
+            SEPPIA_TEST_EQ(accepted, allowed);
+            if (accepted) c.rollback_to(mark);
+        }
+        return bm;
+    };
+
+    ToolChoice tc_req{ToolChoiceKind::required, {}};
+    auto c = engine.create_tool_constraint(tc_req, tools, true, false,
+                                           std::vector<int32_t>{*tok.token_id("<think>")});
+    SEPPIA_TEST_CHECK(c != nullptr);
+    SEPPIA_TEST_CHECK(c->try_accept(think_close));
+    SEPPIA_TEST_CHECK(c->is_active());
+
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+    const std::vector<uint32_t> bm0 = check_mask_parity(*c);
+    SEPPIA_TEST_CHECK(bit_allowed(bm0, tool_open));
+    SEPPIA_TEST_CHECK(bit_allowed(bm0, ws_id));
+
+    const int at_prefix_start = c->checkpoint();
+    for (int i = 0; i < 4; ++i) {
+        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(c->try_accept(ws_id));
+    }
+    const auto forced_after_ws = c->pending_forced_tokens();
+    SEPPIA_TEST_CHECK(!forced_after_ws.empty());
+    SEPPIA_TEST_EQ(forced_after_ws[0], tool_open);
+    const std::vector<uint32_t> bm_forced = check_mask_parity(*c);
+    SEPPIA_TEST_CHECK(bit_allowed(bm_forced, tool_open));
+    SEPPIA_TEST_CHECK(!bit_allowed(bm_forced, ws_id));
+
+    c->rollback_to(at_prefix_start);
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+    SEPPIA_TEST_CHECK(c->try_accept(tool_open));
+    const auto tail_forced = c->pending_forced_tokens();
+    if (!tail_forced.empty()) {
+        const std::vector<uint32_t> bm_tail = check_mask_parity(*c);
+        SEPPIA_TEST_CHECK(bit_allowed(bm_tail, tail_forced[0]));
+        for (int32_t tid : tail_forced) SEPPIA_TEST_CHECK(c->try_accept(tid));
+    }
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -2508,5 +2584,6 @@ int main() {
         test_issue547_recipient_header_constrained_tool_choice();
         test_f4e_grammar_eos_backtick_ws_single_call_and_muse_guard();
         test_probing_think_close_bitmask_parity_and_split_ticks();
+        test_w2d_forcing_prefix_pending_forced_tokens_and_ws_guard();
     });
 }
