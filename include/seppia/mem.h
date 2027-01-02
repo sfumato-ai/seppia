@@ -307,6 +307,7 @@ enum class Preset : uint8_t {
     auto_pick,
     rtx_3090,
     rtx_4090,
+    rtx_4090d,
     rtx_5090,
     none,
 };
@@ -315,6 +316,7 @@ inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view,
     {"auto", Preset::auto_pick},
     {"3090", Preset::rtx_3090},
     {"4090", Preset::rtx_4090},
+    {"4090d", Preset::rtx_4090d},
     {"5090", Preset::rtx_5090},
     {"none", Preset::none},
 });

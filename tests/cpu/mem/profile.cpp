@@ -162,6 +162,51 @@ int main() {
     }
 
     {
+        Facts f4090d{};
+        f4090d.cc_major = 8;
+        f4090d.cc_minor = 9;
+        f4090d.sms = 114;
+        f4090d.l2_bytes = 72ULL << 20;
+        f4090d.persisting_l2_max_bytes = 48ULL << 20;
+        f4090d.access_policy_max_window_bytes = 128ULL << 20;
+        f4090d.vram_bytes = 49140ULL << 20;
+        f4090d.cuda_runtime_version = 12080;
+        f4090d.cuda_driver_version = 12080;
+        f4090d.has_fp8 = true;
+        f4090d.has_clusters = false;
+        f4090d.has_pdl = false;
+        f4090d.has_l2_evict_first = true;
+        f4090d.has_coop_launch = true;
+        f4090d.has_graph_conditionals = true;
+        f4090d.has_block_scaled_mma = false;
+
+        const Profile p = pick(f4090d, Preset::rtx_4090d);
+        SEPPIA_TEST_CHECK(p.support == Support::tested);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::QuantFormat::fp8);
+        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
+        SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
+        SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
+        SEPPIA_TEST_CHECK(!p.is_embed_host);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
+        SEPPIA_TEST_CHECK(p.precision.paths.moe_down == MoeDownPath::split_k);
+        SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::pinned_algo);
+        SEPPIA_TEST_CHECK(p.precision.paths.sliding_prefill == SlidingPrefillPath::split_1024_l2);
+        SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
+        SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f4090d));
+
+        ModelConfig sparse_idx{};
+        sparse_idx.hc_count = 2;
+        sparse_idx.hc_lowrank = 0;
+        sparse_idx.indexer_budget = 2048;
+        const Profile p_sparse = pick(f4090d, Preset::rtx_4090d, {}, sparse_idx);
+        SEPPIA_TEST_CHECK(p_sparse.prefill_chunk_tokens == 8192);
+
+        SEPPIA_TEST_CHECK(mem::parse("4090d") == std::optional<Preset>(Preset::rtx_4090d));
+        SEPPIA_TEST_CHECK(name_of(Preset::rtx_4090d) == "4090d");
+    }
+
+    {
         const Profile p3090_none = pick(f3090, Preset::none);
         SEPPIA_TEST_CHECK(p3090_none.precision.dense == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(p3090_none.precision.kv == kv::Format::int8);

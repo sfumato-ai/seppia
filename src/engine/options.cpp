@@ -498,7 +498,7 @@ Options options_from_env(Options base) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }
     apply_env_enum("SEPPIA_PROFILE", base.preset, mem::parse,
-                   "must be one of auto, 3090, 4090, 5090, none");
+                   "must be one of auto, 3090, 4090, 4090d, 5090, none");
     if (const std::string v = env::str("SEPPIA_QUANT"); !v.empty()) {
         apply_quant_spec("SEPPIA_QUANT", v, base.overrides);
     }

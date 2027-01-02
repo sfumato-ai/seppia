@@ -37,6 +37,7 @@ constexpr int k_default_prefill_chunk_tokens = 2048;
 constexpr int k_hc_24g_prefill_chunk_tokens = 4096;
 constexpr int k_sparse_idx_24g_prefill_chunk_tokens = 8192;
 constexpr int k_sparse_idx_120_prefill_chunk_tokens = 16384;
+constexpr int k_4090d_prefill_chunk_tokens = 4096;
 
 constexpr bool is_static_hc_sparse_idx(const ModelConfig& model) noexcept {
     return model.hc_count > 1 && model.hc_lowrank == 0 && model.indexer_budget > 0;
@@ -156,6 +157,20 @@ Profile build_preset(const gpu::Facts& facts, Preset preset, Support support,
             p.prefill_chunk_tokens = default_sub30g_prefill_chunk(eff_vram_bytes, model);
             p.drafter = spec::Kind::dspark;
             p.is_embed_host = true;
+            p.vision_mode = gpu::VisionMode::resident;
+            break;
+
+        case Preset::rtx_4090d:
+            p.precision.dense = weights::QuantFormat::fp8;
+            p.precision.paths.moe_down = gpu::MoeDownPath::split_k;
+            p.precision.paths.prefill_gemm = gpu::PrefillGemmPath::pinned_algo;
+            p.precision.paths.sliding_prefill = gpu::SlidingPrefillPath::split_1024_l2;
+            p.ctx = CtxLimit::auto_uncapped();
+            p.prefill_chunk_tokens = is_static_hc_sparse_idx(model)
+                                         ? k_sparse_idx_24g_prefill_chunk_tokens
+                                         : k_4090d_prefill_chunk_tokens;
+            p.drafter = spec::Kind::dspark;
+            p.is_embed_host = false;
             p.vision_mode = gpu::VisionMode::resident;
             break;
 
