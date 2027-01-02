@@ -123,6 +123,7 @@ seppia serve ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --quant kv=seal2 --ctx auto
 ### Benchmark
 | GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 3090 | [`Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | 71.3% | 134.2 | 1,575 | 308.9 ms | 133.1 | 170.5 | 23.1 GiB |
 | RTX PRO 6000 | [`NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 64.2% | 317.4 | 10,392 | 213.9 ms | 344.3 | 475.3 | 27.0 GiB |
 
 ## Inkling-2-Mini
